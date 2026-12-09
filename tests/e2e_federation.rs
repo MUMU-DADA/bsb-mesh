@@ -3,11 +3,13 @@ use bsb_mesh::config::{Config, TrustSourceConfig};
 use bsb_mesh::crypto::{video_id_sha256_hex, NodeKeyPair};
 use bsb_mesh::db::genesis::import_database_zip;
 use bsb_mesh::federation::{
-    poll_all_trust_sources, reconcile_with_peer, sync_one_peer_fast, FedIngestResponse,
+    poll_all_trust_sources, reconcile_with_peer, sync_one_peer_fast, sync_one_peer_stats_rollups,
+    FedIngestResponse, FedRollupIngestResponse,
 };
 use bsb_mesh::protocol::{
-    now_unix_ms, EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
-    SignedTrustList, TrustAction, TrustAttestPayload, TrustSubjectType, VoteType,
+    now_unix_ms, unix_ms_to_cst_date, DailySkipEntry, EventKind, EventOrigin, SegmentSubmitPayload,
+    SegmentVotePayload, SignedEvent, SignedStatsRollup, SignedTrustList, TrustAction,
+    TrustAttestPayload, TrustSubjectType, VoteType,
 };
 use bsb_mesh::state::{is_allowed_peer_url, AppState};
 use serde_json::{json, Value};
@@ -40,6 +42,9 @@ async fn spawn_test_node(mut cfg: Config) -> (AppState, String, tokio::task::Joi
     cfg.federation.reject_private_peers = false;
     cfg.pow.submit_bits = 8; // fast deterministic PoW in tests
     cfg.pow.vote_bits = 6;
+    cfg.stats.untrusted_rollup_pow_bits = 6; // fast deterministic rollup PoW in tests
+    cfg.stats.max_untrusted_skips_per_segment_per_day = 500;
+    cfg.stats.max_untrusted_total_skips_per_day = 5_000;
 
     let state = AppState::build(cfg).unwrap();
     let router = build_router(state.clone());
@@ -445,15 +450,66 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     assert_eq!(restored_a.as_array().unwrap().len(), 1);
     assert_eq!(restored_a[0]["UUID"], alice_ev.event_id);
 
-    // 8. Async view counting + flush
+    // 8. Async view counting + local anti-spam dedup + flush
+    // Same IP pinging the same UUID twice within cooldown window must only count ONCE!
     http.post(format!(
         "{url_a}/api/viewedVideoSponsorTime?UUID={}",
         alice_ev.event_id
     ))
+    .header("X-Forwarded-For", "203.0.113.10")
+    .send()
+    .await
+    .unwrap();
+    http.post(format!(
+        "{url_a}/api/viewedVideoSponsorTime?UUID={}",
+        alice_ev.event_id
+    ))
+    .header("X-Forwarded-For", "203.0.113.10")
+    .send()
+    .await
+    .unwrap();
+    // Second distinct client IP -> counted (+1, so Node A has 2 skips on Alice's 35s segment)
+    http.post(format!(
+        "{url_a}/api/viewedVideoSponsorTime?UUID={}",
+        alice_ev.event_id
+    ))
+    .header("X-Forwarded-For", "203.0.113.11")
+    .send()
+    .await
+    .unwrap();
+    // Node A also records 1 skip on genesis 30s segment
+    http.post(format!(
+        "{url_a}/api/viewedVideoSponsorTime?UUID=legacy-genesis-uuid-01"
+    ))
+    .header("X-Forwarded-For", "203.0.113.12")
     .send()
     .await
     .unwrap();
     state_a.flush_view_buffer().await;
+
+    // Make sure Node B has Alice's segment visible too (re-sync trust source back to empty on Node B)
+    let empty_tl = SignedTrustList::build_and_sign(&mod_kp, now_unix_ms() + 20, vec![]).unwrap();
+    std::fs::write(&trust_file, serde_json::to_string(&empty_tl).unwrap()).unwrap();
+    poll_all_trust_sources(&state_b).await;
+
+    // Node B independently records 1 skip on Alice's 35s segment and 1 skip on Bridge's 49s segment
+    http.post(format!(
+        "{url_b}/api/viewedVideoSponsorTime?UUID={}",
+        alice_ev.event_id
+    ))
+    .header("X-Forwarded-For", "198.51.100.20")
+    .send()
+    .await
+    .unwrap();
+    http.post(format!(
+        "{url_b}/api/viewedVideoSponsorTime?UUID={bridge_uuid}"
+    ))
+    .header("X-Forwarded-For", "198.51.100.21")
+    .send()
+    .await
+    .unwrap();
+    state_b.flush_view_buffer().await;
+
     let stats_a: Value = http
         .get(format!("{url_a}/api/getTotalStats"))
         .send()
@@ -462,13 +518,306 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         .json()
         .await
         .unwrap();
-    assert!(stats_a["viewCount"].as_u64().unwrap() >= 101);
+    // Genesis base_views=100 + Node A local (2 + 1) = 103 before syncing with Node B
+    assert_eq!(stats_a["viewCount"].as_u64().unwrap(), 103);
+    assert!(stats_a["minutesSaved"].as_f64().unwrap() > 0.0);
 
-    // 9. Distributed network observability: sync Node B with Node A's new votes, verify identical root_xor_hash,
-    //    security funnel counters, Prometheus /metrics, and built-in /dashboard HTML!
+    // 9. Distributed network observability & CRDT Stats Convergence:
+    //    Sync events AND signed daily stats rollups bidirectionally between Node A and Node B
     state_b.peers.add_discovered(&url_a);
     let _ = sync_one_peer_fast(&state_b, &url_a).await.unwrap();
     let _ = reconcile_with_peer(&state_a, &url_b).await.unwrap();
+
+    let synced_ab = sync_one_peer_stats_rollups(&state_a, &url_b).await.unwrap();
+    let synced_ba = sync_one_peer_stats_rollups(&state_b, &url_a).await.unwrap();
+    assert_eq!(synced_ab, 1, "Node A should pull Node B's signed stats rollup");
+    assert_eq!(synced_ba, 1, "Node B should pull Node A's signed stats rollup");
+
+    // Strict idempotency: syncing again MUST accept 0 new rollups and NEVER double-count!
+    let replay_ab = sync_one_peer_stats_rollups(&state_a, &url_b).await.unwrap();
+    assert_eq!(replay_ab, 0);
+
+    // Verify 100% convergence on /api/overview, /api/communityStats, /api/leaderboard, /api/contributionStats!
+    let ov_a: Value = http
+        .get(format!("{url_a}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ov_b: Value = http
+        .get(format!("{url_b}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Expected totals:
+    //   genesis base_views=100 (30s = 30_000ms -> 3_000_000ms)
+    //   + Node A: 2*35_000ms (Alice) + 1*30_000ms (genesis) = 100_000ms (3 skips)
+    //   + Node B: 1*35_000ms (Alice) + 1*49_000ms (bridge)  =  84_000ms (2 skips)
+    //   Total skips = 105, Total savedMs = 3_184_000, Today skips = 5, Today savedMs = 184_000
+    assert_eq!(ov_a["totals"], ov_b["totals"]);
+    assert_eq!(ov_a["totals"]["skips"], 105);
+    assert_eq!(ov_a["totals"]["savedMs"], 3_184_000);
+    assert_eq!(ov_a["totals"]["segments"], 3);
+    assert_eq!(ov_a["totals"]["videos"], 3);
+    assert_eq!(ov_a["totals"]["contributors"], 3);
+    assert_eq!(ov_a["categories"], ov_b["categories"]);
+    assert_eq!(ov_a["history"], ov_b["history"]);
+    assert_eq!(
+        ov_a["federation"]["statsRootHash"],
+        ov_b["federation"]["statsRootHash"],
+        "Both nodes must converge to the exact same statsRootHash"
+    );
+    assert_eq!(ov_a["federation"]["reportingNodes"], 2);
+
+    let cs_a: Value = http
+        .get(format!("{url_a}/api/communityStats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cs_b: Value = http
+        .get(format!("{url_b}/api/communityStats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cs_a["totals"], cs_b["totals"]);
+    assert_eq!(cs_a["totals"]["skips"], 5);
+    assert_eq!(cs_a["totals"]["savedMs"], 184_000);
+    assert_eq!(cs_a["topSegments"], cs_b["topSegments"]);
+    // Alice's segment got 2 (Node A) + 1 (Node B) = 3 skips today -> must be #1 topSegment!
+    assert_eq!(cs_a["topSegments"][0]["uuid"], alice_ev.event_id);
+    assert_eq!(cs_a["topSegments"][0]["skips"], 3);
+    assert_eq!(cs_a["topSegments"][0]["savedMs"], 105_000);
+
+    for sort in ["submissions", "saved", "skips"] {
+        let lb_a: Value = http
+            .get(format!("{url_a}/api/leaderboard?sort={sort}&page=1&limit=10"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lb_b: Value = http
+            .get(format!("{url_b}/api/leaderboard?sort={sort}&page=1&limit=10"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lb_a["rows"], lb_b["rows"], "leaderboard sort={sort} must match identically");
+        assert_eq!(lb_a["pagination"]["total"], 3);
+    }
+
+    let cstats_a: Value = http
+        .get(format!(
+            "{url_a}/api/contributionStats?publicUserID={}",
+            alice.pubkey_hex()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cstats_a["lifetime"]["submissions"], 1);
+    assert_eq!(cstats_a["lifetime"]["skips"], 3);
+    assert_eq!(cstats_a["lifetime"]["savedMs"], 105_000);
+
+    // 10. Malicious Stats Node Defense & Retroactive Web-of-Trust Purge:
+    let today = unix_ms_to_cst_date(now_unix_ms());
+    let evil_node = NodeKeyPair::generate();
+
+    // (a) Inflation attack exceeding per-segment untrusted daily cap (500) -> rejected!
+    let inflated = SignedStatsRollup::build_and_sign(
+        &evil_node,
+        today.clone(),
+        1,
+        now_unix_ms(),
+        vec![DailySkipEntry {
+            segment_id: alice_ev.event_id.clone(),
+            skips: 999_999,
+        }],
+        6,
+    )
+    .unwrap();
+    let r_inf = http
+        .post(format!("{url_a}/fed/v1/stats/rollups"))
+        .json(&inflated)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inf.status(), reqwest::StatusCode::BAD_REQUEST);
+    let r_inf_body: FedRollupIngestResponse = r_inf.json().await.unwrap();
+    assert_eq!(r_inf_body.rejected, 1);
+
+    // (b) Tampered signature -> rejected!
+    let mut bad_sig_rollup = SignedStatsRollup::build_and_sign(
+        &evil_node,
+        today.clone(),
+        1,
+        now_unix_ms(),
+        vec![DailySkipEntry {
+            segment_id: alice_ev.event_id.clone(),
+            skips: 50,
+        }],
+        6,
+    )
+    .unwrap();
+    bad_sig_rollup.sig = "0".repeat(128);
+    let r_bsig = state_a
+        .verify_and_merge_rollups(vec![bad_sig_rollup])
+        .await
+        .unwrap();
+    assert_eq!(r_bsig.rejected, 1);
+
+    // (c) Future-dated rollup -> rejected!
+    let future_rollup = SignedStatsRollup::build_and_sign(
+        &evil_node,
+        "2099-01-01".into(),
+        1,
+        now_unix_ms(),
+        vec![DailySkipEntry {
+            segment_id: alice_ev.event_id.clone(),
+            skips: 10,
+        }],
+        6,
+    )
+    .unwrap();
+    let r_fdat = state_a
+        .verify_and_merge_rollups(vec![future_rollup])
+        .await
+        .unwrap();
+    assert_eq!(r_fdat.rejected, 1);
+
+    // (d) Valid under-cap rollup from evil_node accepted initially, replay is idempotent,
+    //     stale rev=1 after rev=2 is ignored, shrinkage triggers equivocation counter,
+    //     and banning evil_node via TrustList RETROACTIVELY purges all its skips!
+    let evil_rev2 = SignedStatsRollup::build_and_sign(
+        &evil_node,
+        today.clone(),
+        2,
+        now_unix_ms(),
+        vec![DailySkipEntry {
+            segment_id: alice_ev.event_id.clone(),
+            skips: 100,
+        }],
+        6,
+    )
+    .unwrap();
+    let r_ok = state_a
+        .verify_and_merge_rollups(vec![evil_rev2.clone()])
+        .await
+        .unwrap();
+    assert_eq!(r_ok.accepted, 1);
+
+    // Replay exact same rev=2 -> strict duplicate (idempotent)
+    let r_dup = state_a
+        .verify_and_merge_rollups(vec![evil_rev2])
+        .await
+        .unwrap();
+    assert_eq!(r_dup.accepted, 0);
+    assert_eq!(r_dup.duplicates, 1);
+
+    // Out-of-order stale rev=1 -> ignored!
+    let evil_rev1 = SignedStatsRollup::build_and_sign(
+        &evil_node,
+        today.clone(),
+        1,
+        now_unix_ms() + 1000,
+        vec![DailySkipEntry {
+            segment_id: alice_ev.event_id.clone(),
+            skips: 50,
+        }],
+        6,
+    )
+    .unwrap();
+    let r_old = state_a
+        .verify_and_merge_rollups(vec![evil_rev1])
+        .await
+        .unwrap();
+    assert_eq!(r_old.accepted, 0);
+    assert_eq!(r_old.duplicates, 1);
+
+    // Equivocation / shrinkage (rev=3 lowers 100 -> 40) -> detected and counted!
+    let evil_rev3_shrink = SignedStatsRollup::build_and_sign(
+        &evil_node,
+        today.clone(),
+        3,
+        now_unix_ms() + 2000,
+        vec![DailySkipEntry {
+            segment_id: alice_ev.event_id.clone(),
+            skips: 40,
+        }],
+        6,
+    )
+    .unwrap();
+    let r_eq = state_a
+        .verify_and_merge_rollups(vec![evil_rev3_shrink])
+        .await
+        .unwrap();
+    assert_eq!(r_eq.accepted, 1);
+    assert_eq!(r_eq.equivocations, 1);
+
+    // Confirm evil_node's 40 skips are counted BEFORE ban (105 + 40 = 145)
+    let ov_before_ban: Value = http
+        .get(format!("{url_a}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_before_ban["totals"]["skips"], 145);
+
+    // Now ban evil_node via subscribed TrustList on Node B (and re-attach on Node A) ->
+    // evil_node's 40 skips MUST instantaneously vanish retroactively back to 105!
+    let ban_evil_tl = SignedTrustList::build_and_sign(
+        &mod_kp,
+        now_unix_ms() + 3000,
+        vec![TrustAttestPayload {
+            subject_type: TrustSubjectType::Pubkey,
+            subject_id: evil_node.pubkey_hex(),
+            action: TrustAction::Ban,
+            category: None,
+            reason: "stats inflation & equivocation".into(),
+            expires_at: None,
+        }],
+    )
+    .unwrap();
+    std::fs::write(&trust_file, serde_json::to_string(&ban_evil_tl).unwrap()).unwrap();
+    poll_all_trust_sources(&state_a).await;
+    poll_all_trust_sources(&state_b).await;
+
+    let ov_after_ban: Value = http
+        .get(format!("{url_a}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ov_after_ban["totals"]["skips"], 105,
+        "Banning evil_node must retroactively purge all its skip counts"
+    );
+    assert_eq!(ov_after_ban["totals"]["savedMs"], 3_184_000);
+    assert_eq!(
+        ov_after_ban["federation"]["statsRootHash"],
+        ov_b["federation"]["statsRootHash"],
+        "After banning evil_node, Node A's statsRootHash must match clean Node B again!"
+    );
 
     let net_a: Value = http
         .get(format!("{url_a}/fed/v1/network"))
@@ -487,14 +836,24 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         .await
         .unwrap();
 
-    // Mathematical proof of full event-set convergence across federated peers:
+    // Mathematical proof of full event-set & stats-set convergence across federated peers:
     assert_eq!(
         net_a["reconcile"]["root_xor_hash"],
         net_b["reconcile"]["root_xor_hash"],
         "Both nodes must have identical root_xor_hash after federation convergence"
     );
+    assert_eq!(
+        net_a["stats_federation"]["stats_root_hash"],
+        net_b["stats_federation"]["stats_root_hash"],
+        "Both nodes must have identical stats_root_hash after convergence & ban purge"
+    );
     assert!(net_a["security"]["rejected_future_skew"].as_u64().unwrap() >= 1);
     assert!(net_a["security"]["rejected_bad_payload_or_hash"].as_u64().unwrap() >= 1);
+    assert!(net_a["stats_federation"]["views_deduped_or_limited"].as_u64().unwrap() >= 1);
+    assert!(net_a["stats_federation"]["rollups_rejected_cap_exceeded"].as_u64().unwrap() >= 1);
+    assert!(net_a["stats_federation"]["rollups_rejected_bad_sig"].as_u64().unwrap() >= 1);
+    assert!(net_a["stats_federation"]["rollups_rejected_date_or_skew"].as_u64().unwrap() >= 1);
+    assert!(net_a["stats_federation"]["rollups_equivocations_detected"].as_u64().unwrap() >= 1);
     assert!(net_b["security"]["ingress_duplicates"].as_u64().unwrap() >= 1);
     assert_eq!(net_b["peers"]["healthy"].as_u64().unwrap(), 1);
     assert_eq!(net_b["peers"]["list"][0]["genesis_match"], true);
@@ -510,19 +869,184 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         .unwrap();
     assert!(prom.contains("bsb_mesh_events_total"));
     assert!(prom.contains("bsb_mesh_ingress_rejected_by_reason"));
+    assert!(prom.contains("bsb_mesh_stats_skips_total"));
+    assert!(prom.contains("bsb_mesh_stats_rollups_total"));
 
-    let dash = http
-        .get(format!("{url_a}/dashboard"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(dash.contains("BSB-Mesh"));
-    assert!(dash.contains("/fed/v1/network"));
+    for path in ["/dashboard", "/stats", "/stats/overview"] {
+        let html = http
+            .get(format!("{url_a}{path}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("BSB-Mesh"));
+        assert!(html.contains("/api/overview"));
+        assert!(html.contains("/api/communityStats"));
+    }
 
     h_a.abort();
     h_b.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_stats_multihop_gossip_low_pow_and_trusted_only_sybil_defense() {
+    let root = temp_dir("stats_sec");
+    let cfg_a = make_node_cfg(&root, "node_a");
+    let cfg_b = make_node_cfg(&root, "node_b");
+    let mut cfg_c = make_node_cfg(&root, "node_c");
+    // Node C enforces strict `trusted_nodes_only = true` (100% Sybil-proof stats mode)
+    cfg_c.stats.trusted_nodes_only = true;
+
+    let mod_kp = NodeKeyPair::generate();
+    let trust_file = root.join("trust-c.json");
+    std::fs::write(
+        &trust_file,
+        serde_json::to_string(
+            &SignedTrustList::build_and_sign(&mod_kp, now_unix_ms(), vec![]).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    cfg_c.trust_sources.push(TrustSourceConfig {
+        name: "mod-c".into(),
+        url: format!("file://{}", trust_file.display()),
+        pubkey: mod_kp.pubkey_hex(),
+        weight: 2.0,
+        poll_interval_secs: 60,
+    });
+
+    let (state_a, url_a, h_a) = spawn_test_node(cfg_a).await;
+    let (state_b, url_b, h_b) = spawn_test_node(cfg_b).await;
+    let (state_c, url_c, h_c) = spawn_test_node(cfg_c).await;
+    let http = reqwest::Client::new();
+
+    // 1. Create a 20s segment on Node A and propagate A -> B -> C
+    let author = NodeKeyPair::generate();
+    let seg_ev = SignedEvent::build_and_sign(
+        &author,
+        EventOrigin::Native,
+        EventKind::SegmentSubmit,
+        serde_json::to_value(SegmentSubmitPayload {
+            video_id: "BV1MultiHop01".into(),
+            cid: "1001".into(),
+            start_ms: 10_000,
+            end_ms: 30_000,
+            video_duration_ms: 120_000,
+            category: "sponsor".into(),
+            action_type: "skip".into(),
+            description: "".into(),
+            service: "Bilibili".into(),
+            legacy_user_hash: None,
+        })
+        .unwrap(),
+        now_unix_ms(),
+        8,
+    )
+    .unwrap();
+    state_a
+        .verify_and_ingest_batch(vec![seg_ev.clone()], false)
+        .await
+        .unwrap();
+    let _ = sync_one_peer_fast(&state_b, &url_a).await.unwrap();
+    let _ = sync_one_peer_fast(&state_c, &url_b).await.unwrap();
+
+    // 2. Node A records 2 skips (distinct IPs) and flushes -> signs rollup
+    for ip in ["203.0.113.1", "203.0.113.2"] {
+        http.post(format!(
+            "{url_a}/api/viewedVideoSponsorTime?UUID={}",
+            seg_ev.event_id
+        ))
+        .header("X-Forwarded-For", ip)
+        .send()
+        .await
+        .unwrap();
+    }
+    state_a.flush_view_buffer().await;
+
+    // 3. Test low-PoW Sybil rejection on Node B (enforce 24-bit PoW check on a 0-bit rollup)
+    let sybil = NodeKeyPair::generate();
+    let low_pow_rollup = SignedStatsRollup::build_and_sign(
+        &sybil,
+        unix_ms_to_cst_date(now_unix_ms()),
+        1,
+        now_unix_ms(),
+        vec![DailySkipEntry {
+            segment_id: seg_ev.event_id.clone(),
+            skips: 10,
+        }],
+        0,
+    )
+    .unwrap();
+    let h = low_pow_rollup.verify_hash_and_structure(100).unwrap();
+    assert!(low_pow_rollup.check_pow(&h, 24).is_err());
+
+    // 4. Transitive multi-hop gossip A -> B (B has A's signed rollup now)
+    assert_eq!(sync_one_peer_stats_rollups(&state_b, &url_a).await.unwrap(), 1);
+
+    // 5. Node C (`trusted_nodes_only = true`) pulls from Node B BEFORE trusting Node A ->
+    //    Node A's untrusted rollup MUST be rejected by `trusted_nodes_only` policy!
+    assert_eq!(sync_one_peer_stats_rollups(&state_c, &url_b).await.unwrap(), 0);
+    let ov_c_before: Value = http
+        .get(format!("{url_c}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_c_before["totals"]["skips"], 0);
+    assert_eq!(ov_c_before["federation"]["trustedNodesOnly"], true);
+
+    // 6. Moderator adds Node A's pubkey as Trusted on Node C ->
+    //    Now Node C pulls ONLY from Node B (never talks directly to Node A!) and receives
+    //    Node A's original Ed25519-signed rollup intact via transitive gossip!
+    let trust_a_tl = SignedTrustList::build_and_sign(
+        &mod_kp,
+        now_unix_ms() + 100,
+        vec![TrustAttestPayload {
+            subject_type: TrustSubjectType::Pubkey,
+            subject_id: state_a.node_kp.pubkey_hex(),
+            action: TrustAction::Trust,
+            category: None,
+            reason: "verified community relay".into(),
+            expires_at: None,
+        }],
+    )
+    .unwrap();
+    std::fs::write(&trust_file, serde_json::to_string(&trust_a_tl).unwrap()).unwrap();
+    poll_all_trust_sources(&state_c).await;
+
+    assert_eq!(sync_one_peer_stats_rollups(&state_c, &url_b).await.unwrap(), 1);
+
+    let ov_a: Value = http
+        .get(format!("{url_a}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ov_c: Value = http
+        .get(format!("{url_c}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_c["totals"]["skips"], 2);
+    assert_eq!(ov_c["totals"]["savedMs"], 40_000);
+    assert_eq!(
+        ov_c["federation"]["statsRootHash"],
+        ov_a["federation"]["statsRootHash"],
+        "Multi-hop transitive gossip A -> B -> C must yield identical statsRootHash!"
+    );
+
+    h_a.abort();
+    h_b.abort();
+    h_c.abort();
     let _ = std::fs::remove_dir_all(&root);
 }

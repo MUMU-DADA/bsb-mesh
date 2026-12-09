@@ -1,0 +1,1117 @@
+use crate::config::StatsConfig;
+use crate::protocol::{
+    cst_date_bounds_ms, last_n_cst_dates, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc,
+    SignedStatsRollup,
+};
+use crate::trust::TrustSnapshot;
+use anyhow::Result;
+use rusqlite::Connection;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+const MAX_VALID_SEG_DURATION_MS: i64 = 86_400_000;
+
+/// Policy context applied consistently across all decentralized stats queries.
+/// Enforces Web-of-Trust exclusion (banned nodes immediately vanish retroactively),
+/// optional `trusted_nodes_only` mode, and deterministic per-node daily sanity bounds.
+#[derive(Clone)]
+pub struct StatsPolicyFilter {
+    pub self_pubkey: String,
+    pub trusted_only: bool,
+    pub trust: TrustSnapshot,
+    pub max_untrusted_seg_skips: u64,
+    pub max_trusted_seg_skips: u64,
+}
+
+impl StatsPolicyFilter {
+    pub fn new(self_pubkey: String, cfg: &StatsConfig, trust: TrustSnapshot) -> Self {
+        Self {
+            self_pubkey,
+            trusted_only: cfg.trusted_nodes_only,
+            trust,
+            max_untrusted_seg_skips: cfg.max_untrusted_skips_per_segment_per_day,
+            max_trusted_seg_skips: cfg.max_trusted_skips_per_segment_per_day,
+        }
+    }
+
+    pub fn is_node_eligible(&self, node_pubkey: &str) -> bool {
+        if node_pubkey == self.self_pubkey {
+            return true;
+        }
+        if self.trust.is_banned(node_pubkey) {
+            return false;
+        }
+        if self.trusted_only {
+            return self.trust.is_trusted(node_pubkey);
+        }
+        true
+    }
+
+    pub fn is_node_trusted(&self, node_pubkey: &str) -> bool {
+        node_pubkey == self.self_pubkey || self.trust.is_trusted(node_pubkey)
+    }
+
+    pub fn effective_entry_cap(&self, node_pubkey: &str) -> u64 {
+        if self.is_node_trusted(node_pubkey) {
+            self.max_trusted_seg_skips
+        } else {
+            self.max_untrusted_seg_skips
+        }
+    }
+
+    pub fn clamp_skips(&self, node_pubkey: &str, raw_skips: u64) -> u64 {
+        let cap = self.effective_entry_cap(node_pubkey);
+        if cap == 0 {
+            raw_skips
+        } else {
+            raw_skips.min(cap)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StatsRollupSummary {
+    pub reporting_nodes: usize,
+    pub total_rollups: usize,
+    pub local_skips: u64,
+    pub federated_skips: u64,
+    pub stats_root_hash: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TotalStatsSummary {
+    pub contributors: u64,
+    pub segments: u64,
+    pub videos: u64,
+    pub skips: u64,
+    pub saved_ms: u64,
+    pub total_events: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbOverviewTotals {
+    pub contributors: u64,
+    pub segments: u64,
+    pub videos: u64,
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbOverviewCollection {
+    pub enabled: bool,
+    #[serde(rename = "startedAt")]
+    pub started_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbOverviewHistoryRow {
+    pub date: String,
+    pub submissions: u64,
+    pub skips: Option<u64>,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbOverviewCategoryRow {
+    pub category: String,
+    pub segments: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbStatsFederationMeta {
+    #[serde(rename = "reportingNodes")]
+    pub reporting_nodes: usize,
+    #[serde(rename = "trustedNodesOnly")]
+    pub trusted_nodes_only: bool,
+    #[serde(rename = "statsRootHash")]
+    pub stats_root_hash: String,
+    #[serde(rename = "eventsRootXor", skip_serializing_if = "Option::is_none")]
+    pub events_root_xor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbOverviewResponse {
+    #[serde(rename = "apiVersion")]
+    pub api_version: u32,
+    #[serde(rename = "generatedAt")]
+    pub generated_at: String,
+    pub totals: BsbOverviewTotals,
+    pub collection: BsbOverviewCollection,
+    pub history: Vec<BsbOverviewHistoryRow>,
+    pub categories: Vec<BsbOverviewCategoryRow>,
+    pub federation: BsbStatsFederationMeta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderboardSort {
+    Submissions,
+    Saved,
+    Skips,
+}
+
+impl LeaderboardSort {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.unwrap_or("submissions") {
+            "submissions" => Ok(Self::Submissions),
+            "saved" => Ok(Self::Saved),
+            "skips" => Ok(Self::Skips),
+            other => Err(format!(
+                "invalid sort '{other}' (expected submissions | saved | skips)"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Submissions => "submissions",
+            Self::Saved => "saved",
+            Self::Skips => "skips",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbLeaderboardRow {
+    pub rank: usize,
+    #[serde(rename = "publicUserID")]
+    pub public_user_id: String,
+    #[serde(rename = "userName")]
+    pub user_name: String,
+    pub submissions: u64,
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbLeaderboardPagination {
+    pub page: usize,
+    pub limit: usize,
+    pub total: usize,
+    #[serde(rename = "totalPages")]
+    pub total_pages: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbLeaderboardResponse {
+    #[serde(rename = "apiVersion")]
+    pub api_version: u32,
+    #[serde(rename = "generatedAt")]
+    pub generated_at: String,
+    pub sort: String,
+    pub rows: Vec<BsbLeaderboardRow>,
+    pub pagination: BsbLeaderboardPagination,
+    pub federation: BsbStatsFederationMeta,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbCommunityTotals {
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+    pub contributors: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbCommunityTopSegment {
+    pub uuid: String,
+    #[serde(rename = "videoID")]
+    pub video_id: String,
+    pub cid: String,
+    #[serde(rename = "startTime")]
+    pub start_time: f64,
+    #[serde(rename = "endTime")]
+    pub end_time: f64,
+    pub category: String,
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+    pub title: Option<String>,
+    pub part: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbCommunityTopSaved {
+    #[serde(rename = "publicUserID")]
+    pub public_user_id: String,
+    #[serde(rename = "userName")]
+    pub user_name: String,
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbCommunityTopSubmission {
+    #[serde(rename = "publicUserID")]
+    pub public_user_id: String,
+    #[serde(rename = "userName")]
+    pub user_name: String,
+    pub submissions: u64,
+    pub videos: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbCommunityStatsResponse {
+    #[serde(rename = "apiVersion")]
+    pub api_version: u32,
+    pub today: String,
+    pub timezone: String,
+    #[serde(rename = "generatedAt")]
+    pub generated_at: String,
+    #[serde(rename = "collectionStartedAt")]
+    pub collection_started_at: Option<String>,
+    pub totals: BsbCommunityTotals,
+    #[serde(rename = "topSegments")]
+    pub top_segments: Vec<BsbCommunityTopSegment>,
+    #[serde(rename = "topSaved")]
+    pub top_saved: Vec<BsbCommunityTopSaved>,
+    #[serde(rename = "topSubmissions")]
+    pub top_submissions: Vec<BsbCommunityTopSubmission>,
+    pub federation: BsbStatsFederationMeta,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbContributionLifetime {
+    pub submissions: u64,
+    #[serde(rename = "skipSegments")]
+    pub skip_segments: u64,
+    #[serde(rename = "usedSegments")]
+    pub used_segments: u64,
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+    #[serde(rename = "positiveSegments")]
+    pub positive_segments: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbRecentSubmission {
+    pub uuid: String,
+    #[serde(rename = "videoID")]
+    pub video_id: String,
+    pub cid: String,
+    #[serde(rename = "startTime")]
+    pub start_time: f64,
+    #[serde(rename = "endTime")]
+    pub end_time: f64,
+    pub category: String,
+    pub title: Option<String>,
+    pub part: Option<u32>,
+    #[serde(rename = "timeSubmitted")]
+    pub time_submitted: i64,
+    #[serde(rename = "actionType")]
+    pub action_type: String,
+    pub skips: u64,
+    pub status: String,
+    pub positive: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbContributionStatsResponse {
+    #[serde(rename = "apiVersion")]
+    pub api_version: u32,
+    #[serde(rename = "todaySubmissions")]
+    pub today_submissions: u64,
+    pub lifetime: BsbContributionLifetime,
+    #[serde(rename = "recentSubmissions")]
+    pub recent_submissions: Vec<BsbRecentSubmission>,
+}
+
+/// Deterministic duration contributing to `savedMs` (only `action_type == "skip"` saves watch time).
+#[inline]
+fn skip_duration_ms(action_type: &str, start_ms: i64, end_ms: i64) -> u64 {
+    if action_type == "skip" && end_ms > start_ms {
+        (end_ms - start_ms).min(MAX_VALID_SEG_DURATION_MS) as u64
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn effective_contributor_id(contributor_id: String, author: String) -> String {
+    if !contributor_id.is_empty() {
+        contributor_id
+    } else if let Some(stripped) = author.strip_prefix("genesis:") {
+        stripped.to_string()
+    } else {
+        author
+    }
+}
+
+fn load_user_names_map(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    let mut stmt = conn.prepare("SELECT public_user_id, user_name FROM user_names")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        map.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+    }
+    Ok(map)
+}
+
+fn display_name(user_names: &HashMap<String, String>, public_user_id: &str) -> String {
+    user_names
+        .get(public_user_id)
+        .cloned()
+        .unwrap_or_else(|| public_user_id.to_string())
+}
+
+/// Compute deterministic `stats_root_hash` and summary over all policy-eligible stored rollups.
+/// Two peers with the same eligible rollup set produce the exact same `stats_root_hash`.
+pub fn query_stats_rollup_summary(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+) -> Result<StatsRollupSummary> {
+    let mut hasher = Sha256::new();
+    let mut nodes: HashSet<String> = HashSet::new();
+    let mut total_rollups = 0usize;
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT stat_date, node_pubkey, rev, rollup_hash
+             FROM stats_rollups
+             ORDER BY stat_date ASC, node_pubkey ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let stat_date: String = r.get(0)?;
+            let node_pk: String = r.get(1)?;
+            let rev: i64 = r.get(2)?;
+            let rhash: String = r.get(3)?;
+            if !policy.is_node_eligible(&node_pk) {
+                continue;
+            }
+            nodes.insert(node_pk.clone());
+            total_rollups += 1;
+            hasher.update(stat_date.as_bytes());
+            hasher.update(b"|");
+            hasher.update(node_pk.as_bytes());
+            hasher.update(b"|");
+            hasher.update(rev.to_le_bytes());
+            hasher.update(b"|");
+            hasher.update(rhash.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+
+    let mut local_skips = 0u64;
+    let mut federated_skips = 0u64;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT d.node_pubkey, d.skip_count
+             FROM daily_skip_counters d
+             INNER JOIN segments_view s ON s.segment_id = d.segment_id
+             WHERE s.hidden = 0 AND s.votes > -2",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let node_pk: String = r.get(0)?;
+            if !policy.is_node_eligible(&node_pk) {
+                continue;
+            }
+            let cnt = policy.clamp_skips(&node_pk, r.get::<_, i64>(1)?.max(0) as u64);
+            if node_pk == policy.self_pubkey {
+                local_skips = local_skips.saturating_add(cnt);
+            } else {
+                federated_skips = federated_skips.saturating_add(cnt);
+            }
+            nodes.insert(node_pk);
+        }
+    }
+
+    Ok(StatsRollupSummary {
+        reporting_nodes: nodes.len(),
+        total_rollups,
+        local_skips,
+        federated_skips,
+        stats_root_hash: hex::encode(hasher.finalize()),
+    })
+}
+
+/// Export all policy-eligible signed rollups with `stat_date >= since_date` (supports transitive multi-hop gossip).
+pub fn query_eligible_rollups_since(
+    conn: &Connection,
+    since_date: &str,
+    policy: &StatsPolicyFilter,
+    limit: usize,
+) -> Result<(String, Vec<SignedStatsRollup>)> {
+    let summary = query_stats_rollup_summary(conn, policy)?;
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT node_pubkey, raw_json
+         FROM stats_rollups
+         WHERE stat_date >= ?1
+         ORDER BY stat_date DESC, node_pubkey ASC",
+    )?;
+    let mut rows = stmt.query([since_date])?;
+    while let Some(r) = rows.next()? {
+        if out.len() >= limit {
+            break;
+        }
+        let node_pk: String = r.get(0)?;
+        if !policy.is_node_eligible(&node_pk) {
+            continue;
+        }
+        let raw: String = r.get(1)?;
+        if let Ok(rollup) = serde_json::from_str::<SignedStatsRollup>(&raw) {
+            out.push(rollup);
+        }
+    }
+    Ok((summary.stats_root_hash, out))
+}
+
+/// Aggregate eligible federated daily skips grouped by `segment_id` -> total_skips.
+fn load_eligible_skips_by_segment(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+) -> Result<HashMap<String, u64>> {
+    let mut by_seg: HashMap<String, u64> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT node_pubkey, segment_id, skip_count
+         FROM daily_skip_counters
+         WHERE skip_count > 0",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let node_pk: String = r.get(0)?;
+        if !policy.is_node_eligible(&node_pk) {
+            continue;
+        }
+        let seg_id: String = r.get(1)?;
+        let cnt = policy.clamp_skips(&node_pk, r.get::<_, i64>(2)?.max(0) as u64);
+        if cnt > 0 {
+            let e = by_seg.entry(seg_id).or_insert(0);
+            *e = e.saturating_add(cnt);
+        }
+    }
+    Ok(by_seg)
+}
+
+/// Aggregate real network-wide totals (used by `/api/getTotalStats` and `/api/status`).
+pub fn query_total_stats_with_policy(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+) -> Result<TotalStatsSummary> {
+    let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+    let mut contributors: HashSet<String> = HashSet::new();
+    let mut videos: HashSet<String> = HashSet::new();
+    let mut segments = 0u64;
+    let mut skips = 0u64;
+    let mut saved_ms = 0u64;
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT segment_id, video_id, author, contributor_id, action_type, start_ms, end_ms, views
+             FROM segments_view
+             WHERE hidden = 0 AND votes > -2",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let seg_id: String = r.get(0)?;
+            let vid: String = r.get(1)?;
+            let author: String = r.get(2)?;
+            let cid: String = r.get(3)?;
+            let act: String = r.get(4)?;
+            let start_ms: i64 = r.get(5)?;
+            let end_ms: i64 = r.get(6)?;
+            let base_views = r.get::<_, i64>(7)?.max(0) as u64;
+
+            let contrib = effective_contributor_id(cid, author);
+            if !contrib.is_empty() {
+                contributors.insert(contrib);
+            }
+            videos.insert(vid);
+            segments += 1;
+
+            let eff_skips = base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
+            skips = skips.saturating_add(eff_skips);
+            let dur = skip_duration_ms(&act, start_ms, end_ms);
+            saved_ms = saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+        }
+    }
+
+    let total_events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+    Ok(TotalStatsSummary {
+        contributors: contributors.len() as u64,
+        segments,
+        videos: videos.len() as u64,
+        skips,
+        saved_ms,
+        total_events: total_events as u64,
+    })
+}
+
+/// Mainline-compatible `GET /api/overview` (backs `/stats/overview/`).
+pub fn query_bsb_overview(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    collection_enabled: bool,
+    collection_started_date: &str,
+    now_ms: u64,
+    days: usize,
+    events_root_xor: String,
+) -> Result<BsbOverviewResponse> {
+    let days = days.clamp(1, 90);
+    let dates = last_n_cst_dates(now_ms, days);
+    let first_date = dates.first().cloned().unwrap_or_default();
+    let window_start_ms = cst_date_bounds_ms(&first_date).map(|(s, _)| s).unwrap_or(0);
+
+    let rollup_summary = query_stats_rollup_summary(conn, policy)?;
+    let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+
+    let mut contributors: HashSet<String> = HashSet::new();
+    let mut videos: HashSet<String> = HashSet::new();
+    let mut total_segments = 0u64;
+    let mut total_skips = 0u64;
+    let mut total_saved_ms = 0u64;
+    let mut cat_counts: HashMap<String, u64> = HashMap::new();
+    let mut daily_submissions: HashMap<String, u64> = HashMap::new();
+    let mut seg_dur_map: HashMap<String, u64> = HashMap::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT segment_id, video_id, author, contributor_id, category, action_type,
+                    start_ms, end_ms, views, time_submitted_ms
+             FROM segments_view
+             WHERE hidden = 0 AND votes > -2",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let seg_id: String = r.get(0)?;
+            let vid: String = r.get(1)?;
+            let author: String = r.get(2)?;
+            let cid: String = r.get(3)?;
+            let cat: String = r.get(4)?;
+            let act: String = r.get(5)?;
+            let start_ms: i64 = r.get(6)?;
+            let end_ms: i64 = r.get(7)?;
+            let base_views = r.get::<_, i64>(8)?.max(0) as u64;
+            let submitted_ms: i64 = r.get(9)?;
+
+            let contrib = effective_contributor_id(cid, author);
+            if !contrib.is_empty() {
+                contributors.insert(contrib);
+            }
+            videos.insert(vid);
+            total_segments += 1;
+            *cat_counts.entry(cat).or_insert(0) += 1;
+
+            let dur = skip_duration_ms(&act, start_ms, end_ms);
+            let eff_skips = base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
+            total_skips = total_skips.saturating_add(eff_skips);
+            total_saved_ms = total_saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+            seg_dur_map.insert(seg_id, dur);
+
+            if submitted_ms >= window_start_ms && submitted_ms > 0 {
+                let d = unix_ms_to_cst_date(submitted_ms as u64);
+                *daily_submissions.entry(d).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Aggregate daily skips & savedMs over the requested CST date window
+    let mut daily_skips_saved: HashMap<String, (u64, u64)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT stat_date, node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE stat_date >= ?1 AND skip_count > 0",
+        )?;
+        let mut rows = stmt.query([&first_date])?;
+        while let Some(r) = rows.next()? {
+            let d: String = r.get(0)?;
+            let node_pk: String = r.get(1)?;
+            if !policy.is_node_eligible(&node_pk) {
+                continue;
+            }
+            let seg_id: String = r.get(2)?;
+            let Some(&dur) = seg_dur_map.get(&seg_id) else {
+                // Hidden, downvoted, or non-existent segment -> ignored!
+                continue;
+            };
+            let cnt = policy.clamp_skips(&node_pk, r.get::<_, i64>(3)?.max(0) as u64);
+            let entry = daily_skips_saved.entry(d).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(cnt);
+            entry.1 = entry.1.saturating_add(cnt.saturating_mul(dur));
+        }
+    }
+
+    let history: Vec<BsbOverviewHistoryRow> = dates
+        .into_iter()
+        .map(|d| {
+            let subs = daily_submissions.get(&d).copied().unwrap_or(0);
+            if !collection_enabled || d.as_str() < collection_started_date {
+                BsbOverviewHistoryRow {
+                    date: d,
+                    submissions: subs,
+                    skips: None,
+                    saved_ms: None,
+                }
+            } else {
+                let (sk, sv) = daily_skips_saved.get(&d).copied().unwrap_or((0, 0));
+                BsbOverviewHistoryRow {
+                    date: d,
+                    submissions: subs,
+                    skips: Some(sk),
+                    saved_ms: Some(sv),
+                }
+            }
+        })
+        .collect();
+
+    let mut categories: Vec<BsbOverviewCategoryRow> = cat_counts
+        .into_iter()
+        .map(|(category, segments)| BsbOverviewCategoryRow { category, segments })
+        .collect();
+    categories.sort_by(|a, b| b.segments.cmp(&a.segments).then(a.category.cmp(&b.category)));
+
+    let started_at = if collection_enabled && !collection_started_date.is_empty() {
+        Some(format!("{collection_started_date}T00:00:00+08:00"))
+    } else {
+        None
+    };
+
+    Ok(BsbOverviewResponse {
+        api_version: 1,
+        generated_at: unix_ms_to_rfc3339_utc(now_ms),
+        totals: BsbOverviewTotals {
+            contributors: contributors.len() as u64,
+            segments: total_segments,
+            videos: videos.len() as u64,
+            skips: total_skips,
+            saved_ms: total_saved_ms,
+        },
+        collection: BsbOverviewCollection {
+            enabled: collection_enabled,
+            started_at,
+        },
+        history,
+        categories,
+        federation: BsbStatsFederationMeta {
+            reporting_nodes: rollup_summary.reporting_nodes,
+            trusted_nodes_only: policy.trusted_only,
+            stats_root_hash: rollup_summary.stats_root_hash,
+            events_root_xor: Some(events_root_xor),
+        },
+    })
+}
+
+/// Mainline-compatible `GET /api/leaderboard?sort={submissions|saved|skips}&page=&limit=` (backs `/stats/`).
+pub fn query_bsb_leaderboard(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    sort: LeaderboardSort,
+    page: usize,
+    limit: usize,
+    now_ms: u64,
+) -> Result<BsbLeaderboardResponse> {
+    let page = page.max(1);
+    let limit = limit.clamp(1, 50);
+
+    let rollup_summary = query_stats_rollup_summary(conn, policy)?;
+    let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+    let user_names = load_user_names_map(conn)?;
+
+    // contributor_id -> (submissions, skips, saved_ms)
+    let mut agg: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT segment_id, author, contributor_id, action_type, start_ms, end_ms, views
+             FROM segments_view
+             WHERE hidden = 0 AND votes > -2",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let seg_id: String = r.get(0)?;
+            let author: String = r.get(1)?;
+            let cid: String = r.get(2)?;
+            let act: String = r.get(3)?;
+            let start_ms: i64 = r.get(4)?;
+            let end_ms: i64 = r.get(5)?;
+            let base_views = r.get::<_, i64>(6)?.max(0) as u64;
+
+            let contrib = effective_contributor_id(cid, author);
+            if contrib.is_empty() {
+                continue;
+            }
+            let eff_skips = base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
+            let dur = skip_duration_ms(&act, start_ms, end_ms);
+            let saved = eff_skips.saturating_mul(dur);
+
+            let e = agg.entry(contrib).or_insert((0, 0, 0));
+            e.0 = e.0.saturating_add(1);
+            e.1 = e.1.saturating_add(eff_skips);
+            e.2 = e.2.saturating_add(saved);
+        }
+    }
+
+    let mut list: Vec<(String, u64, u64, u64)> = agg
+        .into_iter()
+        .map(|(uid, (subs, sk, sv))| (uid, subs, sk, sv))
+        .collect();
+
+    // Strict deterministic total order across all peers
+    list.sort_by(|a, b| match sort {
+        LeaderboardSort::Submissions => b
+            .1
+            .cmp(&a.1)
+            .then(b.3.cmp(&a.3))
+            .then(b.2.cmp(&a.2))
+            .then(a.0.cmp(&b.0)),
+        LeaderboardSort::Saved => b
+            .3
+            .cmp(&a.3)
+            .then(b.2.cmp(&a.2))
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(&b.0)),
+        LeaderboardSort::Skips => b
+            .2
+            .cmp(&a.2)
+            .then(b.3.cmp(&a.3))
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(&b.0)),
+    });
+
+    let total = list.len();
+    let total_pages = if total == 0 {
+        0
+    } else {
+        total.div_ceil(limit)
+    };
+    let offset = (page - 1).saturating_mul(limit);
+    let rows: Vec<BsbLeaderboardRow> = list
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .enumerate()
+        .map(|(idx, (uid, submissions, skips, saved_ms))| BsbLeaderboardRow {
+            rank: offset + idx + 1,
+            user_name: display_name(&user_names, &uid),
+            public_user_id: uid,
+            submissions,
+            skips,
+            saved_ms,
+        })
+        .collect();
+
+    Ok(BsbLeaderboardResponse {
+        api_version: 1,
+        generated_at: unix_ms_to_rfc3339_utc(now_ms),
+        sort: sort.as_str().to_string(),
+        rows,
+        pagination: BsbLeaderboardPagination {
+            page,
+            limit,
+            total,
+            total_pages,
+        },
+        federation: BsbStatsFederationMeta {
+            reporting_nodes: rollup_summary.reporting_nodes,
+            trusted_nodes_only: policy.trusted_only,
+            stats_root_hash: rollup_summary.stats_root_hash,
+            events_root_xor: None,
+        },
+    })
+}
+
+/// Mainline-compatible `GET /api/communityStats` (backs today's community stats on `/stats/`).
+pub fn query_bsb_community_stats(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    collection_enabled: bool,
+    collection_started_date: &str,
+    now_ms: u64,
+) -> Result<BsbCommunityStatsResponse> {
+    let today = unix_ms_to_cst_date(now_ms);
+    let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
+    let rollup_summary = query_stats_rollup_summary(conn, policy)?;
+    let user_names = load_user_names_map(conn)?;
+
+    // 1. Aggregate today's eligible skips per segment_id
+    let mut today_skips_by_seg: HashMap<String, u64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE stat_date = ?1 AND skip_count > 0",
+        )?;
+        let mut rows = stmt.query([&today])?;
+        while let Some(r) = rows.next()? {
+            let node_pk: String = r.get(0)?;
+            if !policy.is_node_eligible(&node_pk) {
+                continue;
+            }
+            let seg_id: String = r.get(1)?;
+            let cnt = policy.clamp_skips(&node_pk, r.get::<_, i64>(2)?.max(0) as u64);
+            if cnt > 0 {
+                let e = today_skips_by_seg.entry(seg_id).or_insert(0);
+                *e = e.saturating_add(cnt);
+            }
+        }
+    }
+
+    // 2. Join with visible segments_view for topSegments, topSaved, and today's totals
+    let mut total_skips = 0u64;
+    let mut total_saved_ms = 0u64;
+    let mut today_contributors: HashSet<String> = HashSet::new();
+    let mut top_segments: Vec<BsbCommunityTopSegment> = Vec::new();
+    // contributor_id -> (skips, saved_ms)
+    let mut today_saved_by_user: HashMap<String, (u64, u64)> = HashMap::new();
+
+    if !today_skips_by_seg.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type, author, contributor_id
+             FROM segments_view
+             WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
+        )?;
+        for (seg_id, skips) in &today_skips_by_seg {
+            let row_opt = stmt
+                .query_row([seg_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                })
+                .ok();
+            let Some((uuid, video_id, cid, start_ms, end_ms, category, act, author, contrib_raw)) =
+                row_opt
+            else {
+                continue;
+            };
+            let dur = skip_duration_ms(&act, start_ms, end_ms);
+            let saved_ms = skips.saturating_mul(dur);
+            total_skips = total_skips.saturating_add(*skips);
+            total_saved_ms = total_saved_ms.saturating_add(saved_ms);
+
+            let contrib = effective_contributor_id(contrib_raw, author);
+            if !contrib.is_empty() {
+                today_contributors.insert(contrib.clone());
+                let u = today_saved_by_user.entry(contrib).or_insert((0, 0));
+                u.0 = u.0.saturating_add(*skips);
+                u.1 = u.1.saturating_add(saved_ms);
+            }
+
+            top_segments.push(BsbCommunityTopSegment {
+                uuid,
+                video_id,
+                cid,
+                start_time: start_ms as f64 / 1000.0,
+                end_time: end_ms as f64 / 1000.0,
+                category,
+                skips: *skips,
+                saved_ms,
+                title: None,
+                part: None,
+            });
+        }
+    }
+
+    top_segments.sort_by(|a, b| {
+        b.skips
+            .cmp(&a.skips)
+            .then(b.saved_ms.cmp(&a.saved_ms))
+            .then(a.uuid.cmp(&b.uuid))
+    });
+    top_segments.truncate(10);
+
+    let mut top_saved: Vec<BsbCommunityTopSaved> = today_saved_by_user
+        .into_iter()
+        .map(|(uid, (skips, saved_ms))| BsbCommunityTopSaved {
+            user_name: display_name(&user_names, &uid),
+            public_user_id: uid,
+            skips,
+            saved_ms,
+        })
+        .collect();
+    top_saved.sort_by(|a, b| {
+        b.saved_ms
+            .cmp(&a.saved_ms)
+            .then(b.skips.cmp(&a.skips))
+            .then(a.public_user_id.cmp(&b.public_user_id))
+    });
+    top_saved.truncate(5);
+
+    // 3. Today's top submissions (by time_submitted_ms in Asia/Shanghai today bounds)
+    let mut subs_by_user: HashMap<String, (u64, HashSet<String>)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT video_id, author, contributor_id
+             FROM segments_view
+             WHERE hidden = 0 AND votes > -2
+               AND time_submitted_ms >= ?1 AND time_submitted_ms < ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![today_start_ms, today_end_ms])?;
+        while let Some(r) = rows.next()? {
+            let vid: String = r.get(0)?;
+            let author: String = r.get(1)?;
+            let contrib_raw: String = r.get(2)?;
+            let contrib = effective_contributor_id(contrib_raw, author);
+            if contrib.is_empty() {
+                continue;
+            }
+            today_contributors.insert(contrib.clone());
+            let entry = subs_by_user
+                .entry(contrib)
+                .or_insert_with(|| (0, HashSet::new()));
+            entry.0 += 1;
+            entry.1.insert(vid);
+        }
+    }
+
+    let mut top_submissions: Vec<BsbCommunityTopSubmission> = subs_by_user
+        .into_iter()
+        .map(|(uid, (submissions, vids))| BsbCommunityTopSubmission {
+            user_name: display_name(&user_names, &uid),
+            public_user_id: uid,
+            submissions,
+            videos: vids.len() as u64,
+        })
+        .collect();
+    top_submissions.sort_by(|a, b| {
+        b.submissions
+            .cmp(&a.submissions)
+            .then(b.videos.cmp(&a.videos))
+            .then(a.public_user_id.cmp(&b.public_user_id))
+    });
+    top_submissions.truncate(5);
+
+    let collection_started_at = if collection_enabled && !collection_started_date.is_empty() {
+        Some(format!("{collection_started_date}T00:00:00+08:00"))
+    } else {
+        None
+    };
+
+    Ok(BsbCommunityStatsResponse {
+        api_version: 1,
+        today,
+        timezone: "Asia/Shanghai".to_string(),
+        generated_at: unix_ms_to_rfc3339_utc(now_ms),
+        collection_started_at,
+        totals: BsbCommunityTotals {
+            skips: total_skips,
+            saved_ms: total_saved_ms,
+            contributors: today_contributors.len() as u64,
+        },
+        top_segments,
+        top_saved,
+        top_submissions,
+        federation: BsbStatsFederationMeta {
+            reporting_nodes: rollup_summary.reporting_nodes,
+            trusted_nodes_only: policy.trusted_only,
+            stats_root_hash: rollup_summary.stats_root_hash,
+            events_root_xor: None,
+        },
+    })
+}
+
+/// Mainline-compatible `GET /api/contributionStats?publicUserID=<id>`.
+pub fn query_bsb_contribution_stats(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    public_user_id: &str,
+    now_ms: u64,
+) -> Result<BsbContributionStatsResponse> {
+    let today = unix_ms_to_cst_date(now_ms);
+    let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
+    let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+
+    let legacy_prefixed = format!("genesis:{public_user_id}");
+    let mut stmt = conn.prepare(
+        "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                votes, hidden, views, time_submitted_ms
+         FROM segments_view
+         WHERE contributor_id = ?1 OR author = ?1 OR author = ?2
+         ORDER BY time_submitted_ms DESC, segment_id ASC",
+    )?;
+
+    let mut today_submissions = 0u64;
+    let mut lifetime = BsbContributionLifetime {
+        submissions: 0,
+        skip_segments: 0,
+        used_segments: 0,
+        skips: 0,
+        saved_ms: 0,
+        positive_segments: 0,
+    };
+    let mut recent_submissions = Vec::new();
+
+    let mut rows = stmt.query(rusqlite::params![public_user_id, legacy_prefixed])?;
+    while let Some(r) = rows.next()? {
+        let uuid: String = r.get(0)?;
+        let video_id: String = r.get(1)?;
+        let cid: String = r.get(2)?;
+        let start_ms: i64 = r.get(3)?;
+        let end_ms: i64 = r.get(4)?;
+        let category: String = r.get(5)?;
+        let action_type: String = r.get(6)?;
+        let votes: i64 = r.get(7)?;
+        let hidden: i64 = r.get(8)?;
+        let base_views = r.get::<_, i64>(9)?.max(0) as u64;
+        let time_submitted: i64 = r.get(10)?;
+
+        let visible = hidden == 0 && votes > -2;
+        let eff_skips = base_views.saturating_add(daily_by_seg.get(&uuid).copied().unwrap_or(0));
+        let dur = skip_duration_ms(&action_type, start_ms, end_ms);
+
+        if visible {
+            lifetime.submissions += 1;
+            if action_type == "skip" {
+                lifetime.skip_segments += 1;
+            }
+            if eff_skips > 0 {
+                lifetime.used_segments += 1;
+            }
+            if votes > 0 {
+                lifetime.positive_segments += 1;
+            }
+            lifetime.skips = lifetime.skips.saturating_add(eff_skips);
+            lifetime.saved_ms = lifetime.saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+            if time_submitted >= today_start_ms && time_submitted < today_end_ms {
+                today_submissions += 1;
+            }
+        }
+
+        if recent_submissions.len() < 20 {
+            let status = if hidden != 0 {
+                "hidden"
+            } else if votes <= -2 {
+                "downvoted"
+            } else {
+                "visible"
+            };
+            recent_submissions.push(BsbRecentSubmission {
+                uuid,
+                video_id,
+                cid,
+                start_time: start_ms as f64 / 1000.0,
+                end_time: end_ms as f64 / 1000.0,
+                category,
+                title: None,
+                part: None,
+                time_submitted,
+                action_type,
+                skips: eff_skips,
+                status: status.to_string(),
+                positive: votes > 0,
+            });
+        }
+    }
+
+    Ok(BsbContributionStatsResponse {
+        api_version: 1,
+        today_submissions,
+        lifetime,
+        recent_submissions,
+    })
+}

@@ -278,6 +278,7 @@ pub fn materialize_one_segment(
         description: String,
         service: String,
         author: String,
+        contributor_id: String,
         origin: String,
         base_votes: i64,
         base_locked: i64,
@@ -311,6 +312,7 @@ pub fn materialize_one_segment(
                     description: r.get(9)?,
                     service: r.get(10)?,
                     author: format!("genesis:{luid}"),
+                    contributor_id: luid,
                     origin: "genesis".to_string(),
                     base_votes: r.get(12)?,
                     base_locked: r.get(13)?,
@@ -342,6 +344,10 @@ pub fn materialize_one_segment(
                 let p: SegmentSubmitPayload = serde_json::from_str(&payload_json).ok()?;
                 let hash_full = video_id_sha256_hex(&p.video_id);
                 let hash_prefix4 = hash_full[..4].to_string();
+                let contributor_id = match (&origin[..], p.legacy_user_hash.as_deref()) {
+                    ("bridge", Some(lh)) if !lh.is_empty() => lh.to_string(),
+                    _ => author.clone(),
+                };
                 Some(BaseSeg {
                     video_id: p.video_id,
                     cid: p.cid,
@@ -355,6 +361,7 @@ pub fn materialize_one_segment(
                     description: p.description,
                     service: p.service,
                     author,
+                    contributor_id,
                     origin,
                     base_votes: 0,
                     base_locked: 0,
@@ -371,15 +378,10 @@ pub fn materialize_one_segment(
         return Ok(());
     };
 
-    // Preserve accumulated runtime views if already present in segments_view
-    let existing_views: i64 = tx
-        .query_row(
-            "SELECT views FROM segments_view WHERE segment_id = ?1",
-            [segment_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(seg.base_views);
+    // `segments_view.views` stores only the immutable genesis baseline (`base_views`);
+    // all post-genesis local and federated skip counts are stored in `daily_skip_counters`
+    // so there is never any double-counting and banned nodes can be excluded retroactively.
+    let base_views = seg.base_views;
 
     // 2. Apply trusted CID migrations for this video_id
     {
@@ -520,9 +522,9 @@ pub fn materialize_one_segment(
         "INSERT OR REPLACE INTO segments_view (
             segment_id, video_id, cid, hash_full, hash_prefix4,
             start_ms, end_ms, video_duration_ms, category, action_type,
-            description, service, author, origin, votes, vote_score,
+            description, service, author, contributor_id, origin, votes, vote_score,
             locked, hidden, views, time_submitted_ms
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
         rusqlite::params![
             segment_id,
             seg.video_id,
@@ -537,12 +539,13 @@ pub fn materialize_one_segment(
             seg.description,
             seg.service,
             seg.author,
+            seg.contributor_id,
             seg.origin,
             votes_int,
             vote_score,
             locked,
             hidden,
-            existing_views,
+            base_views,
             seg.time_submitted_ms,
         ],
     )?;
@@ -896,6 +899,7 @@ pub fn query_network_breakdown(conn: &Connection) -> Result<DbNetworkBreakdown> 
     Ok(b)
 }
 
+#[allow(dead_code)]
 pub fn query_total_stats(conn: &Connection) -> Result<(u64, u64, u64)> {
     let (total_segments, total_views): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(views), 0) FROM segments_view WHERE hidden = 0",

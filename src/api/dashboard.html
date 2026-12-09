@@ -3,77 +3,129 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>BSB-Mesh 分布式网络监控看板</title>
+<title>BSB-Mesh 分布式联邦统计与监控看板</title>
 <style>
   :root {
-    --bg: #0d1117; --card: #161b22; --border: #30363d;
+    --bg: #0d1117; --card: #161b22; --card2: #1c2128; --border: #30363d;
     --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
-    --green: #3fb950; --yellow: #d29922; --red: #f85149; --purple: #bc8cff;
+    --green: #3fb950; --yellow: #d29922; --red: #f85149; --purple: #bc8cff; --cyan: #39c5cf;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; font-size: 14px; }
-  h1 { margin: 0 0 6px; font-size: 20px; display: flex; align-items: center; gap: 10px; }
-  .sub { color: var(--muted); font-size: 12px; margin-bottom: 20px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  body { margin: 0; padding: 20px 24px 40px; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+  h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+  .tab { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; transition: all .15s; }
+  .tab:hover { color: var(--text); border-color: var(--accent); }
+  .tab.active { background: rgba(88,166,255,.16); color: var(--accent); border-color: var(--accent); }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 18px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; margin-bottom: 16px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
-  .card h2 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-  .kpi { font-size: 26px; font-weight: 700; color: var(--text); }
+  .card h2 { margin: 0 0 10px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .kpi { font-size: 24px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
   .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; font-size: 12px; }
   .pill { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; }
   .ok { background: rgba(63,185,80,.15); color: var(--green); }
   .warn { background: rgba(210,153,34,.18); color: var(--yellow); }
   .bad { background: rgba(248,81,73,.18); color: var(--red); }
   .info { background: rgba(88,166,255,.15); color: var(--accent); }
+  .purp { background: rgba(188,140,255,.16); color: var(--purple); }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 600; font-size: 12px; }
-  .section { margin-bottom: 18px; }
-  .kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; font-size: 13px; }
+  tr:last-child td { border-bottom: none; }
+  .section { margin-bottom: 16px; }
+  .kv { display: grid; grid-template-columns: 180px 1fr; gap: 6px 12px; font-size: 13px; }
   .kv .k { color: var(--muted); }
   a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .view { display: none; }
+  .view.active { display: block; }
+  .bar-row { display: grid; grid-template-columns: 140px 1fr 76px; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 12px; }
+  .bar-track { height: 10px; background: var(--card2); border-radius: 6px; overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--purple)); border-radius: 6px; }
+  .chart { display: flex; align-items: flex-end; gap: 6px; height: 150px; padding: 12px 4px 4px; border-bottom: 1px solid var(--border); }
+  .chart-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 18px; }
+  .chart-bar { width: 100%; max-width: 34px; border-radius: 4px 4px 0 0; background: var(--accent); min-height: 2px; transition: height .2s; }
+  .chart-bar.skips { background: var(--green); }
+  .chart-bar.saved { background: var(--purple); }
+  .chart-bar.null { background: #30363d; opacity: .35; }
+  .chart-lbl { font-size: 10px; color: var(--muted); margin-top: 5px; white-space: nowrap; }
+  .chart-val { font-size: 10px; color: var(--text); margin-bottom: 3px; }
+  .btn-group { display: inline-flex; gap: 6px; }
+  .btn { background: var(--card2); border: 1px solid var(--border); color: var(--text); padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+  .btn:hover { border-color: var(--accent); }
+  .btn.active { background: rgba(88,166,255,.18); color: var(--accent); border-color: var(--accent); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .uid-link { cursor: pointer; color: var(--accent); }
+  .uid-link:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
-  <h1>BSB-Mesh 分布式联邦网络状态 <span id="proto" class="pill info">bsb-mesh/v1</span></h1>
+  <div class="topbar">
+    <h1>BSB-Mesh 分布式空降助手网络 <span id="proto" class="pill info">bsb-mesh/v1</span></h1>
+    <div class="tabs">
+      <button class="tab" data-tab="network" onclick="switchTab('network', '/dashboard')">网络拓扑与安全</button>
+      <button class="tab" data-tab="overview" onclick="switchTab('overview', '/stats/overview')">全网统计总览 (/stats/overview)</button>
+      <button class="tab" data-tab="community" onclick="switchTab('community', '/stats')">社区动态与排行榜 (/stats)</button>
+    </div>
+  </div>
   <div class="sub">
     <span id="meta">正在拉取节点遥测...</span>
-    <span><a href="/fed/v1/network" target="_blank">JSON API</a> · <a href="/metrics" target="_blank">Prometheus /metrics</a> · 每 5 秒自动刷新</span>
+    <span>
+      <a href="/api/overview" target="_blank">/api/overview</a> ·
+      <a href="/api/communityStats" target="_blank">/api/communityStats</a> ·
+      <a href="/api/leaderboard" target="_blank">/api/leaderboard</a> ·
+      <a href="/fed/v1/network" target="_blank">/fed/v1/network</a> ·
+      <a href="/metrics" target="_blank">/metrics</a>
+    </span>
   </div>
 
-  <div class="grid">
-    <div class="card"><h2>有效片段 (Segments)</h2><div class="kpi" id="k-seg">-</div><div class="kpi-sub" id="k-seg-sub">-</div></div>
-    <div class="card"><h2>签名事件 (Events)</h2><div class="kpi" id="k-ev">-</div><div class="kpi-sub" id="k-ev-sub">-</div></div>
-    <div class="card"><h2>联邦节点 (Peers)</h2><div class="kpi" id="k-peers">-</div><div class="kpi-sub" id="k-peers-sub">-</div></div>
-    <div class="card"><h2>安全漏斗拦截</h2><div class="kpi" id="k-rej">-</div><div class="kpi-sub" id="k-rej-sub">-</div></div>
-    <div class="card"><h2>BSB 读查询 / 播放跳过</h2><div class="kpi" id="k-q">-</div><div class="kpi-sub" id="k-q-sub">-</div></div>
-  </div>
-
-  <div class="card section">
-    <h2>节点身份与集合一致性根指纹 (对比各节点 Root XOR 即可确认 100% 收敛)</h2>
-    <div class="kv">
-      <div class="k">Node Pubkey</div><div class="mono" id="s-pk">-</div>
-      <div class="k">Bridge Pubkey</div><div class="mono" id="s-bpk">-</div>
-      <div class="k">Genesis Hash</div><div class="mono" id="s-gen">-</div>
-      <div class="k">Reconcile Root XOR</div><div class="mono" id="s-xor" style="color:var(--purple)">-</div>
-      <div class="k">65,536 桶占用 / 同步</div><div id="s-buckets">-</div>
+  <!-- TAB 1: DISTRIBUTED NETWORK & SECURITY -->
+  <div id="view-network" class="view">
+    <div class="grid">
+      <div class="card"><h2>有效片段 (Segments)</h2><div class="kpi" id="k-seg">-</div><div class="kpi-sub" id="k-seg-sub">-</div></div>
+      <div class="card"><h2>签名事件 (Events)</h2><div class="kpi" id="k-ev">-</div><div class="kpi-sub" id="k-ev-sub">-</div></div>
+      <div class="card"><h2>全网汇总跳过 / 省时</h2><div class="kpi" id="k-skips">-</div><div class="kpi-sub" id="k-skips-sub">-</div></div>
+      <div class="card"><h2>联邦节点 (Peers)</h2><div class="kpi" id="k-peers">-</div><div class="kpi-sub" id="k-peers-sub">-</div></div>
+      <div class="card"><h2>安全漏斗拦截</h2><div class="kpi" id="k-rej">-</div><div class="kpi-sub" id="k-rej-sub">-</div></div>
     </div>
-  </div>
 
-  <div class="card section">
-    <h2>联邦对等节点拓扑 (Peers)</h2>
-    <table>
-      <thead><tr><th>Peer URL</th><th>类型</th><th>状态</th><th>创世一致</th><th>RTT</th><th>远端事件</th><th>落后 (Lag)</th><th>失败 / 惩罚</th></tr></thead>
-      <tbody id="tb-peers"><tr><td colspan="8" style="color:var(--muted)">暂无 Peer</td></tr></tbody>
-    </table>
-  </div>
-
-  <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));">
-    <div class="card">
-      <h2>5 层入站/出站安全防护明细</h2>
-      <div class="kv" id="sec-kv"></div>
+    <div class="card section">
+      <h2>节点身份与双集合一致性根指纹 (对比 Events XOR 与 Stats Root 即可数学验证全网 100% 收敛)</h2>
+      <div class="kv">
+        <div class="k">Node Pubkey</div><div class="mono" id="s-pk">-</div>
+        <div class="k">Bridge Pubkey</div><div class="mono" id="s-bpk">-</div>
+        <div class="k">Genesis Hash</div><div class="mono" id="s-gen">-</div>
+        <div class="k">Events Root XOR</div><div class="mono" id="s-xor" style="color:var(--purple)">-</div>
+        <div class="k">Stats CRDT Root Hash</div><div class="mono" id="s-sroot" style="color:var(--cyan)">-</div>
+        <div class="k">65,536 桶占用 / 同步</div><div id="s-buckets">-</div>
+      </div>
     </div>
-    <div class="card">
+
+    <div class="card section">
+      <h2>联邦对等节点拓扑 (Peers)</h2>
+      <table>
+        <thead><tr><th>Peer URL</th><th>类型</th><th>状态</th><th>创世一致</th><th>RTT</th><th>远端事件</th><th>落后 (Lag)</th><th>失败 / 惩罚</th></tr></thead>
+        <tbody id="tb-peers"><tr><td colspan="8" style="color:var(--muted)">暂无 Peer</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>事件 5 层安全漏斗 (SignedEvent)</h2>
+        <div class="kv" id="sec-kv"></div>
+      </div>
+      <div class="card">
+        <h2>统计 6 层防作弊漏斗 (SignedStatsRollup CRDT)</h2>
+        <div class="kv" id="stats-sec-kv"></div>
+      </div>
+    </div>
+
+    <div class="card section">
       <h2>可订阅签名审核源 (Web of Trust)</h2>
       <div class="kpi-sub" id="trust-sum" style="margin-bottom:10px">-</div>
       <table>
@@ -83,88 +135,393 @@
     </div>
   </div>
 
+  <!-- TAB 2: OVERVIEW (/stats/overview) -->
+  <div id="view-overview" class="view">
+    <div class="grid">
+      <div class="card"><h2>累计贡献者</h2><div class="kpi" id="ov-contrib">-</div><div class="kpi-sub">跨创世 + 联邦独立提交者</div></div>
+      <div class="card"><h2>有效空降片段</h2><div class="kpi" id="ov-segs">-</div><div class="kpi-sub">hidden=0 且 votes&gt;-2</div></div>
+      <div class="card"><h2>覆盖视频数</h2><div class="kpi" id="ov-vids">-</div><div class="kpi-sub">独立 BV 号覆盖</div></div>
+      <div class="card"><h2>全网累计跳过</h2><div class="kpi" id="ov-skips">-</div><div class="kpi-sub" id="ov-skips-sub">-</div></div>
+      <div class="card"><h2>累计为大家节省</h2><div class="kpi" id="ov-saved">-</div><div class="kpi-sub" id="ov-saved-sub">由本地验证片段时长确定性算出</div></div>
+    </div>
+
+    <div class="card section">
+      <h2>
+        <span>近 14 日全网趋势 (Asia/Shanghai)</span>
+        <span class="btn-group">
+          <button class="btn active" id="m-subs" onclick="setChartMetric('submissions')">每日提交</button>
+          <button class="btn" id="m-skips" onclick="setChartMetric('skips')">每日跳过</button>
+          <button class="btn" id="m-saved" onclick="setChartMetric('savedMs')">每日省时</button>
+        </span>
+      </h2>
+      <div class="chart" id="ov-chart"></div>
+      <div class="kpi-sub" id="ov-coll" style="margin-top:8px">-</div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>片段分类分布 (Categories)</h2>
+        <div id="ov-cats"></div>
+      </div>
+      <div class="card">
+        <h2>分布式汇总可验证指纹</h2>
+        <div class="kv" id="ov-fed-kv"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 3: COMMUNITY STATS & LEADERBOARD (/stats) -->
+  <div id="view-community" class="view">
+    <div class="grid">
+      <div class="card"><h2>今日全网跳过 (<span id="cm-today">-</span>)</h2><div class="kpi" id="cm-skips">-</div><div class="kpi-sub">Asia/Shanghai 时区 · 多节点 CRDT 汇总</div></div>
+      <div class="card"><h2>今日为大家节省</h2><div class="kpi" id="cm-saved">-</div><div class="kpi-sub">防伪造本地确定性计算</div></div>
+      <div class="card"><h2>今日活跃贡献者</h2><div class="kpi" id="cm-contrib">-</div><div class="kpi-sub" id="cm-fed">-</div></div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>今日热门空降片段 (Top 10)</h2>
+        <table>
+          <thead><tr><th>视频 / 分类</th><th>区间</th><th>跳过</th><th>节省</th></tr></thead>
+          <tbody id="tb-top-segs"><tr><td colspan="4" style="color:var(--muted)">暂无今日跳过记录</td></tr></tbody>
+        </table>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card">
+          <h2>今日最省时贡献者 (Top 5)</h2>
+          <table>
+            <thead><tr><th>贡献者</th><th>跳过</th><th>节省时长</th></tr></thead>
+            <tbody id="tb-top-saved"><tr><td colspan="3" style="color:var(--muted)">暂无数据</td></tr></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h2>今日提交榜 (Top 5)</h2>
+          <table>
+            <thead><tr><th>贡献者</th><th>提交片段</th><th>覆盖视频</th></tr></thead>
+            <tbody id="tb-top-subs"><tr><td colspan="3" style="color:var(--muted)">暂无数据</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card section">
+      <h2>
+        <span>总贡献排行榜 (点击用户查看个人详情)</span>
+        <span class="btn-group">
+          <button class="btn active" id="lb-submissions" onclick="setLbSort('submissions')">按提交数</button>
+          <button class="btn" id="lb-saved" onclick="setLbSort('saved')">按节省时长</button>
+          <button class="btn" id="lb-skips" onclick="setLbSort('skips')">按跳过次数</button>
+        </span>
+      </h2>
+      <table>
+        <thead><tr><th>#</th><th>贡献者</th><th>提交片段</th><th>累计跳过</th><th>累计节省</th></tr></thead>
+        <tbody id="tb-lb"><tr><td colspan="5" style="color:var(--muted)">加载中...</td></tr></tbody>
+      </table>
+      <div class="pager">
+        <span id="lb-info">-</span>
+        <span class="btn-group">
+          <button class="btn" id="lb-prev" onclick="changeLbPage(-1)">上一页</button>
+          <button class="btn" id="lb-next" onclick="changeLbPage(1)">下一页</button>
+        </span>
+      </div>
+    </div>
+
+    <div class="card section" id="user-panel" style="display:none;">
+      <h2>
+        <span>贡献者详情: <span class="mono" id="u-id">-</span></span>
+        <button class="btn" onclick="$('user-panel').style.display='none'">关闭</button>
+      </h2>
+      <div class="kpi-sub" id="u-life" style="margin-bottom:10px">-</div>
+      <table>
+        <thead><tr><th>视频 / 分类</th><th>区间</th><th>动作</th><th>跳过</th><th>状态</th></tr></thead>
+        <tbody id="tb-user-recent"></tbody>
+      </table>
+    </div>
+  </div>
+
 <script>
 const $ = id => document.getElementById(id);
-function badge(st) {
-  if (st === 'healthy') return '<span class="pill ok">healthy</span>';
-  if (st === 'degraded' || st === 'pending') return '<span class="pill warn">' + st + '</span>';
-  return '<span class="pill bad">' + st + '</span>';
+let currentTab = 'network';
+let chartMetric = 'submissions';
+let lastOverview = null;
+let lbSort = 'submissions';
+let lbPage = 1;
+let lbTotalPages = 1;
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function shortId(s) {
+  const str = String(s || '');
+  return str.length > 18 ? str.slice(0, 10) + '…' + str.slice(-6) : str;
 }
 function fmtUptime(s) {
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
   return `${h}h ${m}m ${sec}s`;
 }
-async function refresh() {
+function fmtDurationMs(ms) {
+  if (ms == null) return '-';
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec} 秒`;
+  const min = sec / 60;
+  if (min < 60) return `${min.toFixed(1)} 分钟`;
+  const hr = min / 60;
+  if (hr < 24) return `${hr.toFixed(1)} 小时`;
+  return `${(hr / 24).toFixed(1)} 天`;
+}
+function fmtSec(s) {
+  const n = Math.max(0, Number(s) || 0);
+  const m = Math.floor(n / 60), sec = (n % 60).toFixed(1).padStart(4, '0');
+  return `${m}:${sec}`;
+}
+function badge(st) {
+  if (st === 'healthy' || st === 'visible') return `<span class="pill ok">${esc(st)}</span>`;
+  if (st === 'degraded' || st === 'pending') return `<span class="pill warn">${esc(st)}</span>`;
+  return `<span class="pill bad">${esc(st)}</span>`;
+}
+
+function switchTab(tab, pushPath) {
+  currentTab = tab;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + tab));
+  if (pushPath && window.location.pathname !== pushPath) {
+    try { history.pushState({}, '', pushPath); } catch (_) {}
+  }
+  refreshActive();
+}
+
+function setChartMetric(m) {
+  chartMetric = m;
+  $('m-subs').classList.toggle('active', m === 'submissions');
+  $('m-skips').classList.toggle('active', m === 'skips');
+  $('m-saved').classList.toggle('active', m === 'savedMs');
+  if (lastOverview) renderChart(lastOverview.history || []);
+}
+
+function renderChart(history) {
+  const vals = history.map(h => h[chartMetric]);
+  const maxVal = Math.max(1, ...vals.filter(v => v != null));
+  const cls = chartMetric === 'skips' ? 'skips' : (chartMetric === 'savedMs' ? 'saved' : '');
+  $('ov-chart').innerHTML = history.map(h => {
+    const v = h[chartMetric];
+    const pct = v == null ? 6 : Math.max(3, Math.round((v / maxVal) * 100));
+    const lbl = (h.date || '').slice(5);
+    const valTxt = v == null ? '-' : (chartMetric === 'savedMs' ? fmtDurationMs(v) : v.toLocaleString());
+    return `<div class="chart-col" title="${esc(h.date)}: ${esc(valTxt)}">
+      <div class="chart-val">${esc(v == null ? '' : (chartMetric === 'savedMs' ? Math.round(v/60000)+'m' : v))}</div>
+      <div class="chart-bar ${v == null ? 'null' : cls}" style="height:${pct}%"></div>
+      <div class="chart-lbl">${esc(lbl)}</div>
+    </div>`;
+  }).join('');
+}
+
+async function refreshNetwork() {
+  const r = await fetch('/fed/v1/network');
+  const d = await r.json();
+  const sf = d.stats_federation || {};
+  $('meta').textContent = `版本 v${d.self_node.version} · 运行时长 ${fmtUptime(d.self_node.uptime_secs)} · seq=${d.self_node.latest_seq} · 汇总节点 ${sf.reporting_nodes || 0} · 更新于 ${new Date().toLocaleTimeString()}`;
+
+  $('k-seg').textContent = d.data.visible_segments.toLocaleString();
+  $('k-seg-sub').textContent = `创世 ${d.data.genesis_segments} / 联邦 ${d.data.federated_segments} / 隐藏 ${d.data.hidden_segments} · 视频 ${d.data.unique_videos}`;
+  $('k-ev').textContent = d.self_node.total_events.toLocaleString();
+  const o = d.data.events_by_origin || {};
+  $('k-ev-sub').textContent = `原生 ${o.native || 0} / 桥接 ${o.bridge || 0} · BSB 读查询 ${d.self_node.bsb_queries_served}`;
+  $('k-skips').textContent = (sf.total_skips || 0).toLocaleString();
+  $('k-skips-sub').textContent = `节省 ${fmtDurationMs(sf.total_saved_ms || 0)} · 本地 ${sf.local_skips || 0} + 联邦 ${sf.federated_skips || 0}`;
+  $('k-peers').textContent = `${d.peers.healthy} / ${d.peers.total}`;
+  $('k-peers-sub').textContent = `置顶 ${d.peers.pinned} · 发现 ${d.peers.discovered} · 降级 ${d.peers.degraded} · 隔离 ${d.peers.quarantined}`;
+  $('k-rej').textContent = (d.security.ingress_rejected + (sf.rollups_rejected || 0)).toLocaleString();
+  $('k-rej-sub').textContent = `事件拦截 ${d.security.ingress_rejected} · Rollup 拦截 ${sf.rollups_rejected || 0} · 刷量去重 ${sf.views_deduped_or_limited || 0}`;
+
+  $('s-pk').textContent = d.self_node.node_pubkey;
+  $('s-bpk').textContent = d.self_node.bridge_pubkey;
+  $('s-gen').textContent = d.self_node.genesis_hash;
+  $('s-xor').textContent = d.reconcile.root_xor_hash;
+  $('s-sroot').textContent = sf.stats_root_hash || '-';
+  $('s-buckets').textContent = `${d.reconcile.non_empty_buckets} / ${d.reconcile.total_buckets} 非空桶 · 对账 ${d.reconcile.queries_served} 次 · Rollups ${sf.total_rollups || 0} 份 (${sf.reporting_nodes || 0} 节点)`;
+
+  const tb = $('tb-peers');
+  if (!d.peers.list.length) {
+    tb.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">单机独立运行（尚未配置或发现 Peer）</td></tr>';
+  } else {
+    tb.innerHTML = d.peers.list.map(p => `<tr>
+      <td class="mono">${esc(p.url)}</td>
+      <td>${p.pinned ? '<span class="pill info">pinned</span>' : '<span class="pill">dynamic</span>'}</td>
+      <td>${badge(p.state)}</td>
+      <td>${p.genesis_match === null ? '-' : (p.genesis_match ? '<span class="pill ok">匹配</span>' : '<span class="pill warn">不同</span>')}</td>
+      <td>${p.rtt_ms == null ? '-' : p.rtt_ms + ' ms'}</td>
+      <td>${p.remote_event_count}</td>
+      <td>${p.lag_events === 0 ? '<span style="color:var(--green)">0 (已追平)</span>' : '<span style="color:var(--yellow)">' + p.lag_events + '</span>'}</td>
+      <td>${p.fail_count} / ${p.bad_score}</td>
+    </tr>`).join('');
+  }
+
+  const sec = d.security;
+  $('sec-kv').innerHTML = [
+    ['通过 / 幂等去重', `${sec.ingress_accepted} / ${sec.ingress_duplicates}`],
+    ['坏签名拦截 (bad_sig)', sec.rejected_bad_sig],
+    ['低 PoW 拦截 (low_pow)', sec.rejected_low_pow],
+    ['黑名单作者拦截', sec.rejected_banned_author],
+    ['未来时间戳拦截', sec.rejected_future_skew],
+    ['格式/哈希异常拦截', sec.rejected_bad_payload_or_hash],
+    ['陌生日配额 / Bridge 限流', `${sec.rejected_quota} / ${sec.bridge_rate_limited}`],
+    ['动态 PoW 抬升', `${sec.adaptive_pow_active ? 'ON (+4b)' : 'OFF'} (${sec.effective_submit_pow_bits}/${sec.effective_vote_pow_bits}b)`],
+  ].map(([k, v]) => `<div class="k">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join('');
+
+  $('stats-sec-kv').innerHTML = [
+    ['可信模式 (trusted_only)', sf.trusted_nodes_only ? 'ON (仅可信节点)' : 'OFF (开放+PoW+封顶)'],
+    ['Rollup 接受 / 幂等去重', `${sf.rollups_accepted || 0} / ${sf.rollups_duplicates || 0}`],
+    ['坏签名拦截 (bad_sig)', sf.rollups_rejected_bad_sig || 0],
+    ['低 PoW 拦截 (low_pow)', sf.rollups_rejected_low_pow || 0],
+    ['超额刷量封顶拦截 (cap)', sf.rollups_rejected_cap_exceeded || 0],
+    ['黑名单/非信任策略拦截', `${sf.rollups_rejected_banned_node || 0} / ${sf.rollups_rejected_untrusted_policy || 0}`],
+    ['日期/结构异常拦截', `${sf.rollups_rejected_date_or_skew || 0} / ${sf.rollups_rejected_bad_structure || 0}`],
+    ['双花/回缩检测 / IP 去重', `${sf.rollups_equivocations_detected || 0} / ${sf.views_deduped_or_limited || 0}`],
+  ].map(([k, v]) => `<div class="k">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join('');
+
+  $('trust-sum').textContent = `信任公钥 ${d.trust.trusted_pubkeys} · 封禁公钥 ${d.trust.banned_pubkeys} · 封禁旧用户 ${d.trust.banned_legacy_users} · 隐藏片段 ${d.trust.hidden_segments} · 锁分类 ${d.trust.locked_categories}`;
+  const tbt = $('tb-trust');
+  if (!d.trust.sources.length) {
+    tbt.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">未配置外部审核源</td></tr>';
+  } else {
+    tbt.innerHTML = d.trust.sources.map(s => `<tr>
+      <td>${esc(s.name)}</td><td>${esc(s.weight)}</td><td>${esc(s.rules_count)}</td>
+      <td>${s.last_fetch_error ? `<span class="pill warn">${s.using_cached_snapshot ? '缓存容灾' : '拉取失败'}</span>` : '<span class="pill ok">正常</span>'}</td>
+    </tr>`).join('');
+  }
+}
+
+async function refreshOverview() {
+  const r = await fetch('/api/overview?days=14');
+  const d = await r.json();
+  lastOverview = d;
+  $('ov-contrib').textContent = d.totals.contributors.toLocaleString();
+  $('ov-segs').textContent = d.totals.segments.toLocaleString();
+  $('ov-vids').textContent = d.totals.videos.toLocaleString();
+  $('ov-skips').textContent = d.totals.skips.toLocaleString();
+  $('ov-skips-sub').textContent = `由 ${d.federation.reportingNodes} 个合规节点汇总`;
+  $('ov-saved').textContent = fmtDurationMs(d.totals.savedMs);
+  $('ov-coll').textContent = d.collection.enabled
+    ? `统计收集已启用 · 起始时间 ${d.collection.startedAt} · 生成于 ${d.generatedAt}`
+    : '跳过统计收集未启用';
+
+  renderChart(d.history || []);
+
+  const cats = d.categories || [];
+  const maxCat = Math.max(1, ...cats.map(c => c.segments));
+  $('ov-cats').innerHTML = cats.length ? cats.map(c => {
+    const pct = Math.max(2, Math.round((c.segments / maxCat) * 100));
+    return `<div class="bar-row">
+      <div class="mono">${esc(c.category)}</div>
+      <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+      <div style="text-align:right">${c.segments.toLocaleString()}</div>
+    </div>`;
+  }).join('') : '<div style="color:var(--muted)">暂无片段</div>';
+
+  $('ov-fed-kv').innerHTML = [
+    ['参与汇总节点数', d.federation.reportingNodes],
+    ['防女巫策略', d.federation.trustedNodesOnly ? '仅可信节点 (trusted_nodes_only)' : '开放节点 (PoW + 每日封顶 + Web of Trust)'],
+    ['Stats Root Hash', d.federation.statsRootHash],
+    ['Events Root XOR', d.federation.eventsRootXor || '-'],
+  ].map(([k, v]) => `<div class="k">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join('');
+}
+
+async function refreshCommunity() {
+  const r = await fetch('/api/communityStats');
+  const d = await r.json();
+  $('cm-today').textContent = d.today;
+  $('cm-skips').textContent = d.totals.skips.toLocaleString();
+  $('cm-saved').textContent = fmtDurationMs(d.totals.savedMs);
+  $('cm-contrib').textContent = d.totals.contributors.toLocaleString();
+  $('cm-fed').textContent = `汇总节点 ${d.federation.reportingNodes} · Root ${shortId(d.federation.statsRootHash)}`;
+
+  $('tb-top-segs').innerHTML = (d.topSegments || []).length ? d.topSegments.map(s => `<tr>
+    <td><span class="mono">${esc(s.videoID)}</span> <span class="pill purp">${esc(s.category)}</span></td>
+    <td class="mono">${fmtSec(s.startTime)} - ${fmtSec(s.endTime)}</td>
+    <td>${s.skips.toLocaleString()}</td>
+    <td>${fmtDurationMs(s.savedMs)}</td>
+  </tr>`).join('') : '<tr><td colspan="4" style="color:var(--muted)">今日暂无跳过记录</td></tr>';
+
+  $('tb-top-saved').innerHTML = (d.topSaved || []).length ? d.topSaved.map(u => `<tr>
+    <td><span class="uid-link mono" onclick="inspectUser('${esc(u.publicUserID)}')">${esc(shortId(u.userName))}</span></td>
+    <td>${u.skips.toLocaleString()}</td>
+    <td>${fmtDurationMs(u.savedMs)}</td>
+  </tr>`).join('') : '<tr><td colspan="3" style="color:var(--muted)">暂无数据</td></tr>';
+
+  $('tb-top-subs').innerHTML = (d.topSubmissions || []).length ? d.topSubmissions.map(u => `<tr>
+    <td><span class="uid-link mono" onclick="inspectUser('${esc(u.publicUserID)}')">${esc(shortId(u.userName))}</span></td>
+    <td>${u.submissions.toLocaleString()}</td>
+    <td>${u.videos.toLocaleString()}</td>
+  </tr>`).join('') : '<tr><td colspan="3" style="color:var(--muted)">暂无数据</td></tr>';
+
+  await refreshLeaderboard();
+}
+
+function setLbSort(s) {
+  lbSort = s;
+  lbPage = 1;
+  ['submissions', 'saved', 'skips'].forEach(k => $('lb-' + k).classList.toggle('active', k === s));
+  refreshLeaderboard();
+}
+function changeLbPage(delta) {
+  const next = lbPage + delta;
+  if (next >= 1 && next <= Math.max(1, lbTotalPages)) {
+    lbPage = next;
+    refreshLeaderboard();
+  }
+}
+async function refreshLeaderboard() {
+  const r = await fetch(`/api/leaderboard?sort=${encodeURIComponent(lbSort)}&page=${lbPage}&limit=20`);
+  const d = await r.json();
+  lbTotalPages = d.pagination.totalPages || 1;
+  $('lb-info').textContent = `第 ${d.pagination.page} / ${Math.max(1, d.pagination.totalPages)} 页 · 共 ${d.pagination.total.toLocaleString()} 位贡献者`;
+  $('lb-prev').disabled = lbPage <= 1;
+  $('lb-next').disabled = lbPage >= lbTotalPages;
+  $('tb-lb').innerHTML = (d.rows || []).length ? d.rows.map(row => `<tr>
+    <td>${row.rank}</td>
+    <td><span class="uid-link mono" onclick="inspectUser('${esc(row.publicUserID)}')">${esc(shortId(row.userName))}</span></td>
+    <td>${row.submissions.toLocaleString()}</td>
+    <td>${row.skips.toLocaleString()}</td>
+    <td>${fmtDurationMs(row.savedMs)}</td>
+  </tr>`).join('') : '<tr><td colspan="5" style="color:var(--muted)">暂无排行榜数据</td></tr>';
+}
+
+async function inspectUser(uid) {
+  const r = await fetch(`/api/contributionStats?publicUserID=${encodeURIComponent(uid)}`);
+  if (!r.ok) return;
+  const d = await r.json();
+  $('user-panel').style.display = 'block';
+  $('u-id').textContent = uid;
+  $('u-life').textContent = `今日提交 ${d.todaySubmissions} · 总提交 ${d.lifetime.submissions} (可跳过 ${d.lifetime.skipSegments}, 生效 ${d.lifetime.usedSegments}) · 累计跳过 ${d.lifetime.skips} · 累计省时 ${fmtDurationMs(d.lifetime.savedMs)}`;
+  $('tb-user-recent').innerHTML = (d.recentSubmissions || []).map(s => `<tr>
+    <td><span class="mono">${esc(s.videoID)}</span> <span class="pill purp">${esc(s.category)}</span></td>
+    <td class="mono">${fmtSec(s.startTime)} - ${fmtSec(s.endTime)}</td>
+    <td>${esc(s.actionType)}</td>
+    <td>${s.skips.toLocaleString()}</td>
+    <td>${badge(s.status)}</td>
+  </tr>`).join('');
+  $('user-panel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function refreshActive() {
   try {
-    const r = await fetch('/fed/v1/network');
-    const d = await r.json();
-    $('meta').textContent = `版本 v${d.self_node.version} · 运行时长 ${fmtUptime(d.self_node.uptime_secs)} · 最新游标 seq=${d.self_node.latest_seq} · 更新于 ${new Date().toLocaleTimeString()}`;
-    $('k-seg').textContent = d.data.visible_segments.toLocaleString();
-    $('k-seg-sub').textContent = `创世 ${d.data.genesis_segments} / 联邦 ${d.data.federated_segments} / 隐藏 ${d.data.hidden_segments} · 视频 ${d.data.unique_videos}`;
-    $('k-ev').textContent = d.self_node.total_events.toLocaleString();
-    const o = d.data.events_by_origin || {};
-    $('k-ev-sub').textContent = `原生 ${o.native || 0} / 桥接 ${o.bridge || 0} · 独立作者 ${d.data.unique_authors}`;
-    $('k-peers').textContent = `${d.peers.healthy} / ${d.peers.total}`;
-    $('k-peers-sub').textContent = `置顶 ${d.peers.pinned} · 发现 ${d.peers.discovered} · 降级 ${d.peers.degraded} · 隔离 ${d.peers.quarantined}`;
-    $('k-rej').textContent = d.security.ingress_rejected.toLocaleString();
-    $('k-rej-sub').textContent = `通过 ${d.security.ingress_accepted} · 去重 ${d.security.ingress_duplicates} · 动态PoW ${d.security.adaptive_pow_active ? 'ON' : 'OFF'} (${d.security.effective_submit_pow_bits}/${d.security.effective_vote_pow_bits}b)`;
-    $('k-q').textContent = d.self_node.bsb_queries_served.toLocaleString();
-    $('k-q-sub').textContent = `累计跳过 ${d.data.total_views.toLocaleString()} · 待刷盘缓冲 ${d.self_node.pending_views_buffer}`;
-
-    $('s-pk').textContent = d.self_node.node_pubkey;
-    $('s-bpk').textContent = d.self_node.bridge_pubkey;
-    $('s-gen').textContent = d.self_node.genesis_hash;
-    $('s-xor').textContent = d.reconcile.root_xor_hash;
-    $('s-buckets').textContent = `${d.reconcile.non_empty_buckets} / ${d.reconcile.total_buckets} 非空桶 · 已响应对账 ${d.reconcile.queries_served} 次 · 收到 Announce ${d.security.announces_received} 次`;
-
-    const tb = $('tb-peers');
-    if (!d.peers.list.length) {
-      tb.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">单机独立运行（尚未配置或发现 Peer）</td></tr>';
-    } else {
-      tb.innerHTML = d.peers.list.map(p => `<tr>
-        <td class="mono">${p.url}</td>
-        <td>${p.pinned ? '<span class="pill info">pinned</span>' : '<span class="pill">dynamic</span>'}</td>
-        <td>${badge(p.state)}</td>
-        <td>${p.genesis_match === null ? '-' : (p.genesis_match ? '<span class="pill ok">匹配</span>' : '<span class="pill warn">不同</span>')}</td>
-        <td>${p.rtt_ms == null ? '-' : p.rtt_ms + ' ms'}</td>
-        <td>${p.remote_event_count}</td>
-        <td>${p.lag_events === 0 ? '<span style="color:var(--green)">0 (已追平)</span>' : '<span style="color:var(--yellow)">' + p.lag_events + '</span>'}</td>
-        <td>${p.fail_count} / ${p.bad_score}</td>
-      </tr>`).join('');
-    }
-
-    const sec = d.security;
-    const rows = [
-      ['坏签名拦截 (bad_sig)', sec.rejected_bad_sig],
-      ['低 PoW 拦截 (low_pow)', sec.rejected_low_pow],
-      ['黑名单作者拦截', sec.rejected_banned_author],
-      ['未来时间戳拦截', sec.rejected_future_skew],
-      ['格式/哈希异常拦截', sec.rejected_bad_payload_or_hash],
-      ['陌生日配额拦截', sec.rejected_quota],
-      ['远端 Bridge 策略拦截', sec.rejected_bridge_policy],
-      ['Bridge IP 限流次数', sec.bridge_rate_limited],
-      ['出站同步响应 / 限流', `${sec.egress_pulls_served} / ${sec.egress_rate_limited}`],
-    ];
-    $('sec-kv').innerHTML = rows.map(([k, v]) => `<div class="k">${k}</div><div class="mono">${v}</div>`).join('');
-
-    $('trust-sum').textContent = `信任公钥 ${d.trust.trusted_pubkeys} · 封禁公钥 ${d.trust.banned_pubkeys} · 封禁旧用户 ${d.trust.banned_legacy_users} · 隐藏片段 ${d.trust.hidden_segments} · 锁分类 ${d.trust.locked_categories}`;
-    const tbt = $('tb-trust');
-    if (!d.trust.sources.length) {
-      tbt.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">未配置外部审核源</td></tr>';
-    } else {
-      tbt.innerHTML = d.trust.sources.map(s => `<tr>
-        <td>${s.name}</td>
-        <td>${s.weight}</td>
-        <td>${s.rules_count}</td>
-        <td>${s.last_fetch_error ? `<span class="pill warn">${s.using_cached_snapshot ? '缓存容灾' : '拉取失败'}</span>` : '<span class="pill ok">正常</span>'}</td>
-      </tr>`).join('');
-    }
+    await refreshNetwork();
+    if (currentTab === 'overview') await refreshOverview();
+    if (currentTab === 'community') await refreshCommunity();
   } catch (e) {
     $('meta').textContent = '拉取状态失败: ' + e;
   }
 }
-refresh();
-setInterval(refresh, 5000);
+
+function initFromPath() {
+  const p = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (p === '/stats/overview') switchTab('overview');
+  else if (p === '/stats') switchTab('community');
+  else switchTab('network');
+}
+window.addEventListener('popstate', initFromPath);
+initFromPath();
+setInterval(refreshActive, 5000);
 </script>
 </body>
 </html>

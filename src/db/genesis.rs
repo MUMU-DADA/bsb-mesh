@@ -83,6 +83,26 @@ pub fn import_database_zip(db_path: &Path, zip_path: &Path) -> Result<GenesisImp
         tx.commit()?;
     }
 
+    // 2b. Optional userNames.csv (contributor display names for /api/leaderboard)
+    if let Ok(entry) = archive.by_name("userNames.csv") {
+        let tx = conn.transaction()?;
+        let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(entry);
+        let headers = header_map(rdr.headers()?);
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO user_names (public_user_id, user_name) VALUES (?1, ?2)",
+        )?;
+        for rec in rdr.records() {
+            let rec = rec?;
+            let uid = get_col(&rec, &headers, "userID").unwrap_or("").trim();
+            let uname = get_col(&rec, &headers, "userName").unwrap_or("").trim();
+            if !uid.is_empty() && !uname.is_empty() {
+                stmt.execute(rusqlite::params![uid, uname])?;
+            }
+        }
+        drop(stmt);
+        tx.commit()?;
+    }
+
     // 3. Required sponsorTimes.csv
     let entry = archive
         .by_name("sponsorTimes.csv")
@@ -127,9 +147,9 @@ fn import_sponsor_times_stream<R: Read>(
         "INSERT OR REPLACE INTO segments_view (
             segment_id, video_id, cid, hash_full, hash_prefix4,
             start_ms, end_ms, video_duration_ms, category, action_type,
-            description, service, author, origin, votes, vote_score,
+            description, service, author, contributor_id, origin, votes, vote_score,
             locked, hidden, views, time_submitted_ms
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'genesis',?14,?15,?16,?17,?18,?19)",
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'genesis',?15,?16,?17,?18,?19,?20)",
     )?;
 
     for rec in rdr.records() {
@@ -236,6 +256,7 @@ fn import_sponsor_times_stream<R: Read>(
             description,
             service,
             virtual_author,
+            legacy_uid,
             votes,
             votes as f64,
             locked,

@@ -334,6 +334,7 @@ fn print_pretty_network_status(v: &serde_json::Value) {
     let sn = &v["self_node"];
     let rec = &v["reconcile"];
     let data = &v["data"];
+    let sf = &v["stats_federation"];
     let sec = &v["security"];
     let peers = &v["peers"];
     let trust = &v["trust"];
@@ -346,7 +347,8 @@ fn print_pretty_network_status(v: &serde_json::Value) {
     println!("==============================================================");
     println!("Node Pubkey  : {}", sn["node_pubkey"].as_str().unwrap_or("?"));
     println!("Genesis Hash : {}", sn["genesis_hash"].as_str().unwrap_or("?"));
-    println!("Root XOR     : {}", rec["root_xor_hash"].as_str().unwrap_or("?"));
+    println!("Events XOR   : {}", rec["root_xor_hash"].as_str().unwrap_or("?"));
+    println!("Stats Root   : {}", sf["stats_root_hash"].as_str().unwrap_or("?"));
     println!(
         "Uptime       : {}s | latest_seq={} | buckets={}/{}",
         sn["uptime_secs"].as_u64().unwrap_or(0),
@@ -354,17 +356,31 @@ fn print_pretty_network_status(v: &serde_json::Value) {
         rec["non_empty_buckets"].as_u64().unwrap_or(0),
         rec["total_buckets"].as_u64().unwrap_or(65536),
     );
+    let saved_mins = sf["total_saved_ms"].as_u64().unwrap_or(0) as f64 / 60_000.0;
     println!(
-        "Data         : segments={} (genesis={}, federated={}, hidden={}) | events={} | views={}",
+        "Data         : segments={} (genesis={}, federated={}, hidden={}) | videos={} | contributors={}",
         data["visible_segments"].as_u64().unwrap_or(0),
         data["genesis_segments"].as_u64().unwrap_or(0),
         data["federated_segments"].as_u64().unwrap_or(0),
         data["hidden_segments"].as_u64().unwrap_or(0),
-        sn["total_events"].as_u64().unwrap_or(0),
-        data["total_views"].as_u64().unwrap_or(0),
+        data["unique_videos"].as_u64().unwrap_or(0),
+        sf["total_contributors"].as_u64().unwrap_or(0),
     );
     println!(
-        "Security     : accepted={} dup={} rejected={} (bad_sig={} low_pow={} banned={} future={} quota={}) | adaptive_pow={}",
+        "Stats CRDT   : skips={} (local={}, federated={}) | saved={:.2}m | nodes={} | rollups={} (acc={} dup={} rej={} eq={})",
+        sf["total_skips"].as_u64().unwrap_or(0),
+        sf["local_skips"].as_u64().unwrap_or(0),
+        sf["federated_skips"].as_u64().unwrap_or(0),
+        saved_mins,
+        sf["reporting_nodes"].as_u64().unwrap_or(0),
+        sf["total_rollups"].as_u64().unwrap_or(0),
+        sf["rollups_accepted"].as_u64().unwrap_or(0),
+        sf["rollups_duplicates"].as_u64().unwrap_or(0),
+        sf["rollups_rejected"].as_u64().unwrap_or(0),
+        sf["rollups_equivocations_detected"].as_u64().unwrap_or(0),
+    );
+    println!(
+        "Security     : events(acc={} dup={} rej={}: sig={} pow={} ban={} fut={} quota={}) | views_dedup={} | adaptive_pow={}",
         sec["ingress_accepted"].as_u64().unwrap_or(0),
         sec["ingress_duplicates"].as_u64().unwrap_or(0),
         sec["ingress_rejected"].as_u64().unwrap_or(0),
@@ -373,6 +389,7 @@ fn print_pretty_network_status(v: &serde_json::Value) {
         sec["rejected_banned_author"].as_u64().unwrap_or(0),
         sec["rejected_future_skew"].as_u64().unwrap_or(0),
         sec["rejected_quota"].as_u64().unwrap_or(0),
+        sf["views_deduped_or_limited"].as_u64().unwrap_or(0),
         sec["adaptive_pow_active"].as_bool().unwrap_or(false),
     );
     println!(

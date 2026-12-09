@@ -15,6 +15,8 @@ pub struct Config {
     #[serde(default)]
     pub federation: FederationConfig,
     #[serde(default)]
+    pub stats: StatsConfig,
+    #[serde(default)]
     pub trust_sources: Vec<TrustSourceConfig>,
 }
 
@@ -26,6 +28,7 @@ impl Default for Config {
             legacy_bridge: LegacyBridgeConfig::default(),
             pow: PowConfig::default(),
             federation: FederationConfig::default(),
+            stats: StatsConfig::default(),
             trust_sources: Vec::new(),
         }
     }
@@ -174,6 +177,70 @@ impl Default for FederationConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatsConfig {
+    /// Enable daily skip/view collection and federated CRDT rollup syncing.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional explicit Asia/Shanghai start date ("YYYY-MM-DD"). Auto-initialized if empty.
+    #[serde(default)]
+    pub collection_started_date: String,
+    /// When true, only count rollups from self + trusted Web-of-Trust pubkeys (100% Sybil-proof).
+    /// When false, untrusted non-banned peers are also counted subject to PoW and strict daily caps.
+    #[serde(default)]
+    pub trusted_nodes_only: bool,
+    /// Required PoW leading-zero bits for rollups authored by non-trusted reporting nodes.
+    #[serde(default = "default_rollup_pow_bits")]
+    pub untrusted_rollup_pow_bits: u32,
+    /// Hard cap on skips a single untrusted node may report for one segment in one day.
+    #[serde(default = "default_max_untrusted_seg_skips")]
+    pub max_untrusted_skips_per_segment_per_day: u64,
+    /// Hard cap on total skips a single untrusted node may report across all segments in one day.
+    #[serde(default = "default_max_untrusted_total_skips")]
+    pub max_untrusted_total_skips_per_day: u64,
+    /// Sanity cap on skips a single trusted node may report for one segment in one day.
+    #[serde(default = "default_max_trusted_seg_skips")]
+    pub max_trusted_skips_per_segment_per_day: u64,
+    /// Sanity cap on total skips a single trusted node may report across all segments in one day.
+    #[serde(default = "default_max_trusted_total_skips")]
+    pub max_trusted_total_skips_per_day: u64,
+    /// Maximum distinct segment entries allowed in a single SignedStatsRollup.
+    #[serde(default = "default_max_rollup_entries")]
+    pub max_entries_per_rollup: usize,
+    /// Maximum age (Asia/Shanghai days) accepted for incoming rollups.
+    #[serde(default = "default_max_rollup_age_days")]
+    pub max_rollup_age_days: u32,
+    /// Periodic rollup sync interval across peers (seconds).
+    #[serde(default = "default_rollup_sync_interval")]
+    pub rollup_sync_interval_secs: u64,
+    /// Local client anti-spam: max POST /api/viewedVideoSponsorTime requests per IP per minute.
+    #[serde(default = "default_max_views_per_ip_per_min")]
+    pub max_views_per_ip_per_min: u32,
+    /// Local client anti-spam: cooldown window (seconds) to deduplicate repeated (IP, UUID) skip pings.
+    #[serde(default = "default_view_dedup_window")]
+    pub view_dedup_window_secs: u64,
+}
+
+impl Default for StatsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            collection_started_date: String::new(),
+            trusted_nodes_only: false,
+            untrusted_rollup_pow_bits: default_rollup_pow_bits(),
+            max_untrusted_skips_per_segment_per_day: default_max_untrusted_seg_skips(),
+            max_untrusted_total_skips_per_day: default_max_untrusted_total_skips(),
+            max_trusted_skips_per_segment_per_day: default_max_trusted_seg_skips(),
+            max_trusted_total_skips_per_day: default_max_trusted_total_skips(),
+            max_entries_per_rollup: default_max_rollup_entries(),
+            max_rollup_age_days: default_max_rollup_age_days(),
+            rollup_sync_interval_secs: default_rollup_sync_interval(),
+            max_views_per_ip_per_min: default_max_views_per_ip_per_min(),
+            view_dedup_window_secs: default_view_dedup_window(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustSourceConfig {
     pub name: String,
     pub url: String,
@@ -278,5 +345,35 @@ fn default_trust_weight() -> f64 {
     2.0
 }
 fn default_trust_poll() -> u64 {
+    300
+}
+fn default_rollup_pow_bits() -> u32 {
+    14
+}
+fn default_max_untrusted_seg_skips() -> u64 {
+    500
+}
+fn default_max_untrusted_total_skips() -> u64 {
+    5_000
+}
+fn default_max_trusted_seg_skips() -> u64 {
+    50_000
+}
+fn default_max_trusted_total_skips() -> u64 {
+    500_000
+}
+fn default_max_rollup_entries() -> usize {
+    2_000
+}
+fn default_max_rollup_age_days() -> u32 {
+    30
+}
+fn default_rollup_sync_interval() -> u64 {
+    30
+}
+fn default_max_views_per_ip_per_min() -> u32 {
+    60
+}
+fn default_view_dedup_window() -> u64 {
     300
 }

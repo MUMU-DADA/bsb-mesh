@@ -14,10 +14,17 @@
 3. **uBlock 式可订阅签名审核源（Web of Trust）+ 5 层防 DoS 漏斗**
    - 非对称信任仲裁 `Score(P) = Σ W_s * (+1 trust, -2 ban)`，本地规则优先；审核源本地持久化容灾（上游 404 不清空），变更时仅对受影响脏集合增量微批重算，读写零阻塞。
    - 5 层入站漏斗：256 KB / 100 条硬截断 → 内存去重 → 时间窗 → 内存黑名单 → SHA-256 + 动态 PoW（提交 18 bits / 投票 14 bits，信任公钥免检）→ `ed25519-dalek` 批量验签。
-4. **Drop-in 兼容现有空降助手生态（`/api/*`）**
-   - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照，内存 `< 30 MB`），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。
-   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/ready`、`/api/status`，现有 Firefox / Chrome / Android 插件填上节点地址即可直接读写（旧版无私钥写入经独立 `bridge_keypair` + IP 限流 + `origin="bridge"` 协议级隔离）。
-5. **极简单二进制部署**
+4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板）**
+   - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`，内存 `< 30 MB`），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。
+   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/ready`、`/api/status`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/contributionStats`、`/api/getTotalStats`。
+5. **去中心化防作弊全网统计（CRDT 签名 Rollup）**
+   - **强最终一致性 + 严格幂等性**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（域分离 `bsb-mesh:stats-rollup:v1:`），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成 `stats_root_hash` 一致性根指纹，任意重放、乱序、多跳中继绝不重复计数。
+   - **防恶意节点与防刷量**：`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；6 层 Rollup 安全漏斗（封禁检查 → `trusted_nodes_only` 抗女巫模式 → 时间窗校验 → JCS 规范结构验证 → 每日单片段/单节点刷量封顶 + Rollup PoW → Ed25519 批量验签）；发现恶意节点拉黑后其历史刷量计数**瞬间全网溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
+6. **内置零依赖统计与监控页面**
+   - `/dashboard`（网络拓扑、双一致性指纹、事件与统计双安全漏斗）
+   - `/stats/overview`（对标原主线 `/stats/overview/`：全网 KPI、近 14 日趋势图、分类分布）
+   - `/stats`（对标原主线 `/stats/`：今日热门片段 / 省时榜 / 提交榜 + 总贡献排行榜与个人明细查询）
+7. **极简单二进制部署**
    - Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index）+ `reqwest (rustls-tls)`，无 OpenSSL / PostgreSQL / Redis 依赖。
 
 ---

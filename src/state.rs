@@ -1,9 +1,12 @@
 use crate::config::Config;
 use crate::crypto::{
     parse_hex_32, parse_hex_64, verify_domain_batch, NodeKeyPair, DOMAIN_EVENT_V1,
+    DOMAIN_STATS_ROLLUP_V1,
 };
-use crate::db::{repo, DbHandle};
-use crate::protocol::{now_unix_ms, EventKind, EventOrigin, SignedEvent};
+use crate::db::{repo, stats::StatsPolicyFilter, DbHandle};
+use crate::protocol::{
+    now_unix_ms, unix_ms_to_cst_date, EventKind, EventOrigin, SignedEvent, SignedStatsRollup,
+};
 use anyhow::Result;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
@@ -110,6 +113,19 @@ pub struct NodeMetrics {
     pub reconcile_queries_served: AtomicU64,
     pub announces_received: AtomicU64,
     pub bsb_queries_served: AtomicU64,
+    // Distributed stats & CRDT rollup security funnel
+    pub views_deduped_or_limited: AtomicU64,
+    pub rollups_accepted: AtomicU64,
+    pub rollups_duplicates: AtomicU64,
+    pub rollups_rejected: AtomicU64,
+    pub rollups_rejected_bad_sig: AtomicU64,
+    pub rollups_rejected_bad_structure: AtomicU64,
+    pub rollups_rejected_low_pow: AtomicU64,
+    pub rollups_rejected_banned_node: AtomicU64,
+    pub rollups_rejected_untrusted_policy: AtomicU64,
+    pub rollups_rejected_cap_exceeded: AtomicU64,
+    pub rollups_rejected_date_or_skew: AtomicU64,
+    pub rollups_equivocations_detected: AtomicU64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -383,6 +399,15 @@ pub struct BatchVerifyStats {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct RollupVerifyStats {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    pub equivocations: usize,
+    pub errors: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -394,6 +419,9 @@ pub struct AppState {
     pub bridge_submit_limiter: Arc<RateLimiter>,
     pub bridge_vote_limiter: Arc<RateLimiter>,
     pub fed_egress_limiter: Arc<RateLimiter>,
+    pub view_rate_limiter: Arc<RateLimiter>,
+    pub view_dedup: Arc<DashMap<String, Instant>>,
+    pub stats_cache: Arc<DashMap<String, (u64, Instant, Vec<u8>)>>,
     pub surge_monitor: Arc<SurgeMonitor>,
     pub view_buffer: Arc<DashMap<String, u64>>,
     pub peers: Arc<PeerRegistry>,
@@ -441,6 +469,9 @@ impl AppState {
             bridge_submit_limiter: Arc::new(RateLimiter::new()),
             bridge_vote_limiter: Arc::new(RateLimiter::new()),
             fed_egress_limiter: Arc::new(RateLimiter::new()),
+            view_rate_limiter: Arc::new(RateLimiter::new()),
+            view_dedup: Arc::new(DashMap::new()),
+            stats_cache: Arc::new(DashMap::new()),
             surge_monitor: Arc::new(SurgeMonitor::new()),
             view_buffer: Arc::new(DashMap::new()),
             peers,
@@ -685,14 +716,63 @@ impl AppState {
         Ok(stats)
     }
 
-    pub fn record_view(&self, uuid: &str) {
-        if uuid.is_empty() || uuid.len() > 128 {
-            return;
-        }
-        *self.view_buffer.entry(uuid.to_string()).or_insert(0) += 1;
+    pub fn stats_policy(&self) -> StatsPolicyFilter {
+        StatsPolicyFilter::new(
+            self.node_kp.pubkey_hex(),
+            &self.config.stats,
+            self.db.current_trust(),
+        )
     }
 
+    /// Record a local skip view with anti-spam protections:
+    /// 1. Per-IP token-bucket rate limit (`max_views_per_ip_per_min`)
+    /// 2. `(ip, uuid)` deduplication cooldown window (`view_dedup_window_secs`)
+    pub fn record_view(&self, client_ip: &str, uuid: &str) -> bool {
+        if !self.config.stats.enabled || uuid.is_empty() || uuid.len() > 128 {
+            return false;
+        }
+        if !self
+            .view_rate_limiter
+            .allow(client_ip, self.config.stats.max_views_per_ip_per_min)
+        {
+            self.metrics
+                .views_deduped_or_limited
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let dedup_secs = self.config.stats.view_dedup_window_secs;
+        if dedup_secs > 0 {
+            let dedup_key = format!("{client_ip}:{uuid}");
+            let now = Instant::now();
+            if let Some(prev) = self.view_dedup.get(&dedup_key) {
+                if now.duration_since(*prev).as_secs() < dedup_secs {
+                    self.metrics
+                        .views_deduped_or_limited
+                        .fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+            }
+            // Prevent unbounded memory under distributed IP floods
+            if self.view_dedup.len() > 200_000 {
+                self.view_dedup.clear();
+            }
+            self.view_dedup.insert(dedup_key, now);
+        }
+        *self.view_buffer.entry(uuid.to_string()).or_insert(0) += 1;
+        true
+    }
+
+    /// Flush buffered local skip counts into `daily_skip_counters` and sign a new
+    /// monotonic `SignedStatsRollup` (with PoW mined off the writer thread).
     pub async fn flush_view_buffer(&self) {
+        // Prune stale dedup entries periodically
+        let dedup_secs = self.config.stats.view_dedup_window_secs;
+        if dedup_secs > 0 && !self.view_dedup.is_empty() {
+            let now = Instant::now();
+            self.view_dedup
+                .retain(|_, ts| now.duration_since(*ts).as_secs() < dedup_secs);
+        }
+
         let keys: Vec<String> = self.view_buffer.iter().map(|e| e.key().clone()).collect();
         let mut drained = Vec::new();
         for k in keys {
@@ -702,10 +782,261 @@ impl AppState {
                 }
             }
         }
-        if !drained.is_empty() {
-            if let Err(e) = self.db.flush_views(drained).await {
-                warn!("failed flushing async view counts: {e}");
-            }
+        if drained.is_empty() {
+            return;
         }
+        let today_cst = unix_ms_to_cst_date(now_unix_ms());
+        let draft = match self.db.flush_views(today_cst, drained).await {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("failed flushing async view counts: {e}");
+                return;
+            }
+        };
+
+        let Some(draft) = draft else {
+            return;
+        };
+
+        // Respect max_entries_per_rollup if local node has huge traffic
+        let max_entries = self.config.stats.max_entries_per_rollup.max(1);
+        let mut entries = draft.entries;
+        if entries.len() > max_entries {
+            entries.sort_by(|a, b| b.skips.cmp(&a.skips).then(a.segment_id.cmp(&b.segment_id)));
+            entries.truncate(max_entries);
+            entries.sort_by(|a, b| a.segment_id.cmp(&b.segment_id));
+        }
+
+        let kp = self.node_kp.clone();
+        let pow_bits = self.config.stats.untrusted_rollup_pow_bits;
+        let now = now_unix_ms();
+        let stat_date = draft.stat_date;
+        let rev = draft.rev;
+        let signed = tokio::task::spawn_blocking(move || {
+            SignedStatsRollup::build_and_sign(&kp, stat_date, rev, now, entries, pow_bits)
+        })
+        .await;
+
+        match signed {
+            Ok(Ok(rollup)) => {
+                if let Err(e) = self.db.store_local_rollup(rollup).await {
+                    warn!("failed storing signed local stats rollup: {e}");
+                }
+            }
+            Ok(Err(e)) => warn!("failed signing local stats rollup: {e}"),
+            Err(e) => warn!("local stats rollup signing task panicked: {e}"),
+        }
+    }
+
+    /// 6-layer Byzantine-resistant Security Funnel for incoming `SignedStatsRollup`s:
+    /// 1. Banned reporting node check (Web-of-Trust)
+    /// 2. Optional `trusted_nodes_only` policy check (100% Sybil-proof mode)
+    /// 3. Future timestamp skew + CST date window guard
+    /// 4. Strict canonical entry sorting/uniqueness + JCS SHA-256 verification
+    /// 5. Per-segment/day & per-node/day inflation caps + Rollup PoW for untrusted nodes
+    /// 6. Batch Ed25519 signature verification (`DOMAIN_STATS_ROLLUP_V1`)
+    pub async fn verify_and_merge_rollups(
+        &self,
+        rollups: Vec<SignedStatsRollup>,
+    ) -> Result<RollupVerifyStats> {
+        let mut stats = RollupVerifyStats::default();
+        if rollups.is_empty() {
+            return Ok(stats);
+        }
+
+        let trust = self.db.current_trust();
+        let self_pk = self.node_kp.pubkey_hex();
+        let now_ms = now_unix_ms();
+        let max_skew_ms = self.config.pow.max_future_skew_secs * 1000;
+        let scfg = &self.config.stats;
+
+        let mut candidates: Vec<(SignedStatsRollup, [u8; 32], [u8; 32], [u8; 64])> = Vec::new();
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+
+        for r in rollups {
+            if !seen_hashes.insert(r.rollup_hash.clone()) {
+                stats.duplicates += 1;
+                self.metrics
+                    .rollups_duplicates
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // Never accept external copy of our own pubkey's rollup
+            if r.node_pubkey == self_pk {
+                stats.duplicates += 1;
+                self.metrics
+                    .rollups_duplicates
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // Layer 1: Banned node check
+            if trust.is_banned(&r.node_pubkey) {
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_banned_node
+                    .fetch_add(1, Ordering::Relaxed);
+                stats
+                    .errors
+                    .push(format!("{}: reporting node banned", r.node_pubkey));
+                continue;
+            }
+            // Layer 2: Trusted-only mode check
+            let is_trusted = trust.is_trusted(&r.node_pubkey);
+            if scfg.trusted_nodes_only && !is_trusted {
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_untrusted_policy
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!(
+                    "{}: untrusted node rejected by trusted_nodes_only policy",
+                    r.node_pubkey
+                ));
+                continue;
+            }
+            // Layer 3: Future clock skew & date window guard
+            if let Err(e) = r
+                .check_future_skew(now_ms, max_skew_ms)
+                .and_then(|_| r.check_date_window(now_ms, scfg.max_rollup_age_days))
+            {
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_date_or_skew
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!("{}: {e}", r.node_pubkey));
+                continue;
+            }
+            // Layer 4: Structure, canonical sorting, uniqueness & JCS SHA-256
+            let hash32 = match r.verify_hash_and_structure(scfg.max_entries_per_rollup) {
+                Ok(h) => h,
+                Err(e) => {
+                    stats.rejected += 1;
+                    self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rollups_rejected_bad_structure
+                        .fetch_add(1, Ordering::Relaxed);
+                    stats.errors.push(format!("{}: {e}", r.node_pubkey));
+                    continue;
+                }
+            };
+            // Layer 5: Anti-inflation daily caps & Rollup PoW
+            let (seg_cap, total_cap) = if is_trusted {
+                (
+                    scfg.max_trusted_skips_per_segment_per_day,
+                    scfg.max_trusted_total_skips_per_day,
+                )
+            } else {
+                (
+                    scfg.max_untrusted_skips_per_segment_per_day,
+                    scfg.max_untrusted_total_skips_per_day,
+                )
+            };
+            if (seg_cap > 0 && r.max_entry_skips() > seg_cap)
+                || (total_cap > 0 && r.total_skips() > total_cap)
+            {
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_cap_exceeded
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!(
+                    "{}: rollup exceeds daily skip caps (max_entry={}, total={})",
+                    r.node_pubkey,
+                    r.max_entry_skips(),
+                    r.total_skips()
+                ));
+                continue;
+            }
+            if !is_trusted {
+                if let Err(e) = r.check_pow(&hash32, scfg.untrusted_rollup_pow_bits) {
+                    stats.rejected += 1;
+                    self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rollups_rejected_low_pow
+                        .fetch_add(1, Ordering::Relaxed);
+                    stats.errors.push(format!("{}: {e}", r.node_pubkey));
+                    continue;
+                }
+            }
+
+            let pk32 = match parse_hex_32(&r.node_pubkey) {
+                Ok(v) => v,
+                Err(_) => {
+                    stats.rejected += 1;
+                    self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rollups_rejected_bad_structure
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            let sig64 = match parse_hex_64(&r.sig) {
+                Ok(v) => v,
+                Err(_) => {
+                    stats.rejected += 1;
+                    self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rollups_rejected_bad_sig
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            candidates.push((r, pk32, hash32, sig64));
+        }
+
+        if candidates.is_empty() {
+            return Ok(stats);
+        }
+
+        // Layer 6: Batch Ed25519 signature verification (with per-item fallback)
+        let batch_tuples: Vec<([u8; 32], [u8; 32], [u8; 64])> = candidates
+            .iter()
+            .map(|(_, pk, h, sig)| (*pk, *h, *sig))
+            .collect();
+
+        let valid_rollups: Vec<SignedStatsRollup> =
+            if verify_domain_batch(DOMAIN_STATS_ROLLUP_V1, &batch_tuples).is_ok() {
+                candidates.into_iter().map(|(r, _, _, _)| r).collect()
+            } else {
+                let mut good = Vec::new();
+                for (r, _, h, _) in candidates {
+                    if r.verify_signature(&h).is_ok() {
+                        good.push(r);
+                    } else {
+                        stats.rejected += 1;
+                        self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .rollups_rejected_bad_sig
+                            .fetch_add(1, Ordering::Relaxed);
+                        stats
+                            .errors
+                            .push(format!("{}: invalid rollup ed25519 signature", r.node_pubkey));
+                    }
+                }
+                good
+            };
+
+        if valid_rollups.is_empty() {
+            return Ok(stats);
+        }
+
+        let outcome = self.db.merge_stats_rollups(valid_rollups).await?;
+        stats.accepted = outcome.accepted;
+        stats.duplicates += outcome.duplicates;
+        stats.equivocations = outcome.equivocations;
+        self.metrics
+            .rollups_accepted
+            .fetch_add(outcome.accepted as u64, Ordering::Relaxed);
+        self.metrics
+            .rollups_duplicates
+            .fetch_add(outcome.duplicates as u64, Ordering::Relaxed);
+        if outcome.equivocations > 0 {
+            self.metrics
+                .rollups_equivocations_detected
+                .fetch_add(outcome.equivocations as u64, Ordering::Relaxed);
+        }
+        Ok(stats)
     }
 }

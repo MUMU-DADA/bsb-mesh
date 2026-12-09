@@ -1,5 +1,5 @@
 use crate::crypto::sha256_hex;
-use crate::db::repo;
+use crate::db::{repo, stats as db_stats};
 use crate::protocol::{
     now_unix_ms, EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
     VoteType, VALID_ACTION_TYPES, VALID_CATEGORIES,
@@ -31,12 +31,16 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         .filter(|p| p.fail_count == 0 && p.bad_score < 5)
         .count();
 
-    let (total_segments, total_views, total_events) = state
+    let policy = state.stats_policy();
+    let summary = state
         .db
         .reader
-        .with_conn(repo::query_total_stats)
+        .with_conn(move |conn| db_stats::query_total_stats_with_policy(conn, &policy))
         .await
-        .unwrap_or((0, 0, event_count));
+        .unwrap_or_else(|_| db_stats::TotalStatsSummary {
+            total_events: event_count,
+            ..Default::default()
+        });
 
     Json(json!({
         "uptime": uptime,
@@ -44,9 +48,11 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         "role": "federated-peer",
         "nodePubkey": state.node_kp.pubkey_hex(),
         "genesisHash": state.db.genesis_hash.as_ref(),
-        "totalSegments": total_segments,
-        "totalEvents": total_events,
-        "totalViews": total_views,
+        "totalSegments": summary.segments,
+        "totalEvents": summary.total_events,
+        "totalViews": summary.skips,
+        "totalSavedMs": summary.saved_ms,
+        "contributors": summary.contributors,
         "peersTotal": peers.len(),
         "peersHealthy": healthy_peers,
         "statusRequests": reqs,
@@ -55,21 +61,23 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 pub async fn get_total_stats(State(state): State<AppState>) -> impl IntoResponse {
-    let (total_segments, total_views, total_events) = state
+    let policy = state.stats_policy();
+    let summary = state
         .db
         .reader
-        .with_conn(repo::query_total_stats)
+        .with_conn(move |conn| db_stats::query_total_stats_with_policy(conn, &policy))
         .await
-        .unwrap_or((0, 0, 0));
+        .unwrap_or_default();
 
     Json(json!({
-        "userCount": 0,
-        "activeUsers": 0,
-        "apiUsers": 0,
-        "viewCount": total_views,
-        "totalSubmissions": total_segments,
-        "totalSignedEvents": total_events,
-        "minutesSaved": 0
+        "userCount": summary.contributors,
+        "activeUsers": summary.contributors,
+        "apiUsers": summary.contributors,
+        "viewCount": summary.skips,
+        "totalSubmissions": summary.segments,
+        "totalSignedEvents": summary.total_events,
+        "minutesSaved": (summary.saved_ms as f64) / 60_000.0,
+        "savedMs": summary.saved_ms
     }))
 }
 
@@ -619,7 +627,9 @@ struct ViewBody {
 
 pub async fn post_viewed_video_sponsor_time(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
     let body: ViewBody = serde_json::from_slice(&body_bytes).unwrap_or_default();
@@ -630,7 +640,8 @@ pub async fn post_viewed_video_sponsor_time(
     if uuid.is_empty() {
         return (StatusCode::BAD_REQUEST, "UUID required");
     }
-    state.record_view(&uuid);
+    let ip_key = client_ip_key(&headers, addr);
+    state.record_view(&ip_key, &uuid);
     (StatusCode::OK, "OK")
 }
 

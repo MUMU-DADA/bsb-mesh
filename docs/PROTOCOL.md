@@ -56,3 +56,22 @@
 - `POST /fed/v1/events` — Batch ingest (max 256 KB / 100 events). Verified strictly in order: dedup → time window → banned pubkey → SHA-256 + PoW → Ed25519 `verify_batch`.
 - `POST /fed/v1/announce` — Lightweight notification `{ node_pubkey, public_url, latest_seq, event_ids[<=64] }`.
 - `GET /fed/v1/trust-list` — Signed `TrustList` document of this node's local `trust.attest` rules.
+- `GET /fed/v1/stats/rollups?since_date=YYYY-MM-DD` — Exports `{ stats_root_hash, rollups: [SignedStatsRollup] }` for transitive multi-hop gossip of daily skip counters.
+- `POST /fed/v1/stats/rollups` — Zero-trust batch ingestion of `SignedStatsRollup`s (max 50 / 256 KB).
+
+## 4. Decentralized Statistics & Byzantine Defense (`SignedStatsRollup`)
+
+To replicate mainline BilibiliSponsorBlock's `/api/overview`, `/api/communityStats`, `/api/leaderboard`, and `/api/contributionStats` across a leaderless federated network with **Strong Eventual Consistency**, **strict idempotency**, and **malicious-node protection**:
+
+1. **State-Based Cumulative Rollup (No Wire `savedMs`)**:
+   - Each node tracks local skips per `(stat_date_cst, self_node_pubkey, segment_id)` and signs a cumulative `SignedStatsRollup` with domain `"bsb-mesh:stats-rollup:v1:"` and strictly monotonic `rev >= 1`.
+   - `savedMs` is **never** transmitted over the wire; every node deterministically computes `savedMs = skips * clamp(end_ms - start_ms, 0..=86_400_000)` locally from verified `segments_view` (`action_type == "skip"`, `hidden == 0`, `votes > -2`), eliminating duration/time forgery.
+2. **Convergence & Idempotency**:
+   - Per `(stat_date, node_pubkey)`, peers select the winning rollup via strict total order `(rev, updated_at, rollup_hash)` and compute `stats_root_hash = SHA-256(sorted (stat_date, node_pubkey, rev, rollup_hash))`.
+   - Replays, retries, multi-hop duplicates, and stale out-of-order rollups are pure no-ops (zero double-counting).
+3. **6-Layer Anti-Malicious-Node Funnel**:
+   - **Web-of-Trust Ban & Retroactive Purge**: Rollups from banned `node_pubkey`s are rejected at Ingress AND dynamically excluded at query time (banning a compromised node retroactively wipes its fake skips network-wide).
+   - **Sybil Defense**: Optional `trusted_nodes_only = true` mode, or open mode requiring Rollup PoW (`untrusted_rollup_pow_bits`, default 14) plus strict daily per-segment and per-node caps (`max_untrusted_skips_per_segment_per_day`, `max_untrusted_total_skips_per_day`).
+   - **Clock & Structure Guard**: Strict CST date window, future skew check, sorted unique `segment_id` entries, `skips > 0`, and max entries cap.
+   - **Equivocation Detection & Peer Penalty**: Counter shrinkage across revisions increments `rollups_equivocations_detected` and penalizes peer `bad_score` (auto-quarantine at `>= 10`).
+   - **Local Client Anti-Spam**: `POST /api/viewedVideoSponsorTime` enforces per-IP token bucket + `(IP, UUID)` cooldown deduplication.

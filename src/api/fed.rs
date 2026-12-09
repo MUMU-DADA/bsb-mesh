@@ -1,9 +1,13 @@
 use crate::api::bsb::client_ip_key;
-use crate::db::repo;
+use crate::db::{repo, stats as db_stats};
 use crate::federation::{
     build_fed_info, pull_specific_events, FedAnnounceRequest, FedEventsPage, FedIngestResponse,
+    FedRollupIngestResponse, FedStatsRollupsPage,
 };
-use crate::protocol::{now_unix_ms, SignedEvent, SignedTrustList};
+use crate::protocol::{
+    day_index_to_cst_date, now_unix_ms, parse_cst_date, unix_ms_to_cst_day_index, SignedEvent,
+    SignedStatsRollup, SignedTrustList,
+};
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Query, State},
@@ -246,6 +250,125 @@ pub async fn get_fed_trust_list(State(state): State<AppState>) -> Response {
     };
     match SignedTrustList::build_and_sign(&state.node_kp, now_unix_ms(), rules) {
         Ok(tl) => Json(tl).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FedRollupsQuery {
+    pub since_date: Option<String>,
+    #[serde(default = "default_rollup_limit")]
+    pub limit: usize,
+}
+
+fn default_rollup_limit() -> usize {
+    200
+}
+
+/// Export all policy-eligible signed stats rollups (`since_date` in `Asia/Shanghai` `YYYY-MM-DD`).
+/// Rate-limited by `fed_egress_limiter` to prevent bandwidth abuse.
+pub async fn get_fed_stats_rollups(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<FedRollupsQuery>,
+) -> Response {
+    let ip_key = client_ip_key(&headers, addr);
+    if !state.fed_egress_limiter.allow(
+        &ip_key,
+        state.config.federation.max_outbound_pulls_per_ip_per_min,
+    ) {
+        state
+            .metrics
+            .egress_rate_limited
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Federation egress rate limit exceeded",
+        )
+            .into_response();
+    }
+
+    let since_date = match q.since_date {
+        Some(ref d) if parse_cst_date(d).is_some() => d.clone(),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "invalid since_date (expected YYYY-MM-DD)",
+            )
+                .into_response();
+        }
+        None => {
+            let idx = unix_ms_to_cst_day_index(now_unix_ms()) - 14;
+            day_index_to_cst_date(idx)
+        }
+    };
+    let limit = q.limit.clamp(1, 500);
+    let policy = state.stats_policy();
+
+    let res = state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            db_stats::query_eligible_rollups_since(conn, &since_date, &policy, limit)
+        })
+        .await;
+
+    match res {
+        Ok((stats_root_hash, rollups)) => Json(FedStatsRollupsPage {
+            stats_root_hash,
+            rollups,
+        })
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum IngestRollupsPayload {
+    Single(SignedStatsRollup),
+    Batch { rollups: Vec<SignedStatsRollup> },
+    Array(Vec<SignedStatsRollup>),
+}
+
+/// Zero-trust batch ingestion for `SignedStatsRollup`s (max 50 per request, 256 KB limit).
+pub async fn post_fed_stats_rollups(
+    State(state): State<AppState>,
+    Json(payload): Json<IngestRollupsPayload>,
+) -> Response {
+    let rollups = match payload {
+        IngestRollupsPayload::Single(r) => vec![r],
+        IngestRollupsPayload::Batch { rollups } => rollups,
+        IngestRollupsPayload::Array(rollups) => rollups,
+    };
+    if rollups.is_empty() || rollups.len() > 50 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Batch must contain between 1 and 50 signed stats rollups",
+        )
+            .into_response();
+    }
+
+    match state.verify_and_merge_rollups(rollups).await {
+        Ok(stats) => {
+            let status = if stats.accepted > 0 || stats.duplicates > 0 {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(FedRollupIngestResponse {
+                    accepted: stats.accepted,
+                    duplicates: stats.duplicates,
+                    rejected: stats.rejected,
+                    equivocations: stats.equivocations,
+                    errors: stats.errors,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

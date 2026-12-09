@@ -1,5 +1,6 @@
 pub mod bsb;
 pub mod fed;
+pub mod stats;
 pub mod telemetry;
 
 use crate::state::AppState;
@@ -20,14 +21,22 @@ pub fn build_router(state: AppState) -> Router {
         .allow_headers(Any);
 
     Router::new()
-        // Built-in live decentralized network dashboard & Prometheus metrics
+        // Built-in live decentralized network & BSB statistics console + Prometheus metrics
         .route("/", get(telemetry::get_dashboard))
         .route("/dashboard", get(telemetry::get_dashboard))
+        .route("/stats", get(telemetry::get_dashboard))
+        .route("/stats/", get(telemetry::get_dashboard))
+        .route("/stats/overview", get(telemetry::get_dashboard))
+        .route("/stats/overview/", get(telemetry::get_dashboard))
         .route("/metrics", get(telemetry::get_prometheus_metrics))
         // Drop-in BilibiliSponsorBlock compatible REST API (/api/*)
         .route("/api/ready", get(bsb::get_ready))
         .route("/api/status", get(bsb::get_status))
         .route("/api/getTotalStats", get(bsb::get_total_stats))
+        .route("/api/overview", get(stats::get_overview))
+        .route("/api/leaderboard", get(stats::get_leaderboard))
+        .route("/api/communityStats", get(stats::get_community_stats))
+        .route("/api/contributionStats", get(stats::get_contribution_stats))
         .route(
             "/api/skipSegments",
             get(bsb::get_skip_segments).post(bsb::post_skip_segments),
@@ -47,6 +56,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/fed/v1/events",
             get(fed::get_fed_events).post(fed::post_fed_events),
+        )
+        .route(
+            "/fed/v1/stats/rollups",
+            get(fed::get_fed_stats_rollups).post(fed::post_fed_stats_rollups),
         )
         .route("/fed/v1/announce", post(fed::post_fed_announce))
         .route("/fed/v1/trust-list", get(fed::get_fed_trust_list))

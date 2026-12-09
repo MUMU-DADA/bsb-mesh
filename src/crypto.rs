@@ -7,6 +7,7 @@ use thiserror::Error;
 
 pub const DOMAIN_EVENT_V1: &[u8] = b"bsb-mesh:event:v1:";
 pub const DOMAIN_TRUST_LIST_V1: &[u8] = b"bsb-mesh:trust-list:v1:";
+pub const DOMAIN_STATS_ROLLUP_V1: &[u8] = b"bsb-mesh:stats-rollup:v1:";
 
 #[derive(Debug, Error)]
 pub enum CryptoError {

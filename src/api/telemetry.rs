@@ -1,4 +1,5 @@
 use crate::db::repo::{self, DbNetworkBreakdown};
+use crate::db::stats as db_stats;
 use crate::state::{AppState, TrustSourceRuntimeStatus};
 use axum::{
     extract::State,
@@ -14,9 +15,37 @@ pub struct NetworkStatsResponse {
     pub self_node: SelfNodeStats,
     pub reconcile: ReconcileSummaryStats,
     pub data: DbNetworkBreakdown,
+    pub stats_federation: StatsFederationTelemetry,
     pub security: SecurityFunnelStats,
     pub peers: PeersSummaryStats,
     pub trust: TrustSummaryStats,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatsFederationTelemetry {
+    pub enabled: bool,
+    pub trusted_nodes_only: bool,
+    pub collection_started_date: String,
+    pub reporting_nodes: usize,
+    pub total_rollups: usize,
+    pub stats_root_hash: String,
+    pub local_skips: u64,
+    pub federated_skips: u64,
+    pub total_skips: u64,
+    pub total_saved_ms: u64,
+    pub total_contributors: u64,
+    pub views_deduped_or_limited: u64,
+    pub rollups_accepted: u64,
+    pub rollups_duplicates: u64,
+    pub rollups_rejected: u64,
+    pub rollups_rejected_bad_sig: u64,
+    pub rollups_rejected_bad_structure: u64,
+    pub rollups_rejected_low_pow: u64,
+    pub rollups_rejected_banned_node: u64,
+    pub rollups_rejected_untrusted_policy: u64,
+    pub rollups_rejected_cap_exceeded: u64,
+    pub rollups_rejected_date_or_skew: u64,
+    pub rollups_equivocations_detected: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -106,12 +135,26 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let (total_events, non_empty_buckets, root_xor_hash) =
         state.db.reconcile_index.read().unwrap().summary();
 
-    let data = state
+    let mut data = state
         .db
         .reader
         .with_conn(repo::query_network_breakdown)
         .await
         .unwrap_or_default();
+
+    let policy = state.stats_policy();
+    let policy_for_totals = policy.clone();
+    let (rollup_summary, total_summary) = state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            let rs = db_stats::query_stats_rollup_summary(conn, &policy)?;
+            let ts = db_stats::query_total_stats_with_policy(conn, &policy_for_totals)?;
+            Ok((rs, ts))
+        })
+        .await
+        .unwrap_or_default();
+    data.total_views = total_summary.skips;
 
     let m = &state.metrics;
     let surge = state
@@ -204,6 +247,37 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             queries_served: m.reconcile_queries_served.load(Ordering::Relaxed),
         },
         data,
+        stats_federation: StatsFederationTelemetry {
+            enabled: state.config.stats.enabled,
+            trusted_nodes_only: state.config.stats.trusted_nodes_only,
+            collection_started_date: state.db.collection_started_date(),
+            reporting_nodes: rollup_summary.reporting_nodes,
+            total_rollups: rollup_summary.total_rollups,
+            stats_root_hash: rollup_summary.stats_root_hash,
+            local_skips: rollup_summary.local_skips,
+            federated_skips: rollup_summary.federated_skips,
+            total_skips: total_summary.skips,
+            total_saved_ms: total_summary.saved_ms,
+            total_contributors: total_summary.contributors,
+            views_deduped_or_limited: m.views_deduped_or_limited.load(Ordering::Relaxed),
+            rollups_accepted: m.rollups_accepted.load(Ordering::Relaxed),
+            rollups_duplicates: m.rollups_duplicates.load(Ordering::Relaxed),
+            rollups_rejected: m.rollups_rejected.load(Ordering::Relaxed),
+            rollups_rejected_bad_sig: m.rollups_rejected_bad_sig.load(Ordering::Relaxed),
+            rollups_rejected_bad_structure: m
+                .rollups_rejected_bad_structure
+                .load(Ordering::Relaxed),
+            rollups_rejected_low_pow: m.rollups_rejected_low_pow.load(Ordering::Relaxed),
+            rollups_rejected_banned_node: m.rollups_rejected_banned_node.load(Ordering::Relaxed),
+            rollups_rejected_untrusted_policy: m
+                .rollups_rejected_untrusted_policy
+                .load(Ordering::Relaxed),
+            rollups_rejected_cap_exceeded: m.rollups_rejected_cap_exceeded.load(Ordering::Relaxed),
+            rollups_rejected_date_or_skew: m.rollups_rejected_date_or_skew.load(Ordering::Relaxed),
+            rollups_equivocations_detected: m
+                .rollups_equivocations_detected
+                .load(Ordering::Relaxed),
+        },
         security: SecurityFunnelStats {
             ingress_accepted: m.ingress_accepted.load(Ordering::Relaxed),
             ingress_duplicates: m.ingress_duplicates.load(Ordering::Relaxed),
@@ -301,7 +375,25 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
          # TYPE bsb_mesh_trust_rules_count gauge\n\
          bsb_mesh_trust_rules_count{{kind=\"trusted_pubkeys\"}} {}\n\
          bsb_mesh_trust_rules_count{{kind=\"banned_pubkeys\"}} {}\n\
-         bsb_mesh_trust_rules_count{{kind=\"hidden_segments\"}} {}\n",
+         bsb_mesh_trust_rules_count{{kind=\"hidden_segments\"}} {}\n\
+         # HELP bsb_mesh_stats_skips_total Authoritative network-wide skips (genesis + eligible rollups)\n\
+         # TYPE bsb_mesh_stats_skips_total gauge\n\
+         bsb_mesh_stats_skips_total {}\n\
+         # HELP bsb_mesh_stats_saved_ms_total Authoritative network-wide saved milliseconds\n\
+         # TYPE bsb_mesh_stats_saved_ms_total gauge\n\
+         bsb_mesh_stats_saved_ms_total {}\n\
+         # HELP bsb_mesh_stats_reporting_nodes Eligible reporting nodes in stats CRDT set\n\
+         # TYPE bsb_mesh_stats_reporting_nodes gauge\n\
+         bsb_mesh_stats_reporting_nodes {}\n\
+         # HELP bsb_mesh_stats_rollups_total Signed stats rollups processed by security funnel\n\
+         # TYPE bsb_mesh_stats_rollups_total counter\n\
+         bsb_mesh_stats_rollups_total{{result=\"accepted\"}} {}\n\
+         bsb_mesh_stats_rollups_total{{result=\"duplicate\"}} {}\n\
+         bsb_mesh_stats_rollups_total{{result=\"rejected\"}} {}\n\
+         bsb_mesh_stats_rollups_total{{result=\"equivocation\"}} {}\n\
+         # HELP bsb_mesh_views_deduped_or_limited_total Local view pings blocked by IP rate limit or cooldown dedup\n\
+         # TYPE bsb_mesh_views_deduped_or_limited_total counter\n\
+         bsb_mesh_views_deduped_or_limited_total {}\n",
         s.self_node.uptime_secs,
         s.self_node.total_events,
         s.data.visible_segments,
@@ -328,6 +420,14 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         s.trust.trusted_pubkeys,
         s.trust.banned_pubkeys,
         s.trust.hidden_segments,
+        s.stats_federation.total_skips,
+        s.stats_federation.total_saved_ms,
+        s.stats_federation.reporting_nodes,
+        s.stats_federation.rollups_accepted,
+        s.stats_federation.rollups_duplicates,
+        s.stats_federation.rollups_rejected,
+        s.stats_federation.rollups_equivocations_detected,
+        s.stats_federation.views_deduped_or_limited,
     );
     (
         StatusCode::OK,

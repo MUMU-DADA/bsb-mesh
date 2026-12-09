@@ -1,5 +1,8 @@
-use crate::db::repo;
-use crate::protocol::{now_unix_ms, ReconcileBucket, SignedEvent};
+use crate::db::{repo, stats as db_stats};
+use crate::protocol::{
+    day_index_to_cst_date, now_unix_ms, unix_ms_to_cst_day_index, ReconcileBucket, SignedEvent,
+    SignedStatsRollup,
+};
 use crate::state::AppState;
 use crate::trust::fetch_signed_trust_list;
 use anyhow::Result;
@@ -45,6 +48,22 @@ pub struct FedIngestResponse {
     pub accepted: usize,
     pub duplicates: usize,
     pub rejected: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedStatsRollupsPage {
+    pub stats_root_hash: String,
+    pub rollups: Vec<SignedStatsRollup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedRollupIngestResponse {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    pub equivocations: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }
@@ -113,6 +132,19 @@ pub fn spawn_background_loops(state: AppState) {
             tokio::time::sleep(Duration::from_secs(3)).await;
             loop {
                 reconcile_all_peers(&st).await;
+                tokio::time::sleep(interval).await;
+            }
+        });
+    }
+
+    // 5. Federated CRDT stats rollup sync loop (Byzantine-resistant network-wide skips & savedMs)
+    if state.config.stats.enabled {
+        let st = state.clone();
+        let interval = Duration::from_secs(st.config.stats.rollup_sync_interval_secs.max(5));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            loop {
+                sync_all_peers_stats_rollups(&st).await;
                 tokio::time::sleep(interval).await;
             }
         });
@@ -454,6 +486,72 @@ pub async fn pull_specific_events(state: AppState, peer_url: String, missing_ids
             let _ = sync_one_peer_fast(&state, &peer_url).await;
         }
     }
+}
+
+pub async fn sync_all_peers_stats_rollups(state: &AppState) {
+    let peers = state.peers.list_active_due(now_unix_ms());
+    for peer in peers {
+        match sync_one_peer_stats_rollups(state, &peer.url).await {
+            Ok(n) => {
+                if n > 0 {
+                    debug!("Synced {} signed stats rollups from {}", n, peer.url);
+                }
+            }
+            Err(e) => {
+                debug!("Stats rollup sync failed for {}: {e}", peer.url);
+            }
+        }
+    }
+}
+
+/// Pull signed daily stats rollups from a peer, run the 6-layer Byzantine defense funnel,
+/// and merge deterministically via LWW-CRDT. Penalizes peers that serve fraudulent rollups.
+pub async fn sync_one_peer_stats_rollups(state: &AppState, peer_url: &str) -> Result<usize> {
+    let age = state.config.stats.max_rollup_age_days.max(1) as i64;
+    let since_idx = unix_ms_to_cst_day_index(now_unix_ms()) - age;
+    let since_date = day_index_to_cst_date(since_idx);
+    let url = format!("{peer_url}/fed/v1/stats/rollups?since_date={since_date}");
+
+    let page: FedStatsRollupsPage = state
+        .http
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    // Fast-path: identical stats_root_hash means rollups are already 100% converged
+    let policy = state.stats_policy();
+    let local_summary = state
+        .db
+        .reader
+        .with_conn(move |conn| db_stats::query_stats_rollup_summary(conn, &policy))
+        .await?;
+    if !page.stats_root_hash.is_empty() && page.stats_root_hash == local_summary.stats_root_hash {
+        return Ok(0);
+    }
+
+    if page.rollups.is_empty() {
+        return Ok(0);
+    }
+
+    let res = state.verify_and_merge_rollups(page.rollups).await?;
+    if res.rejected > 0 && res.accepted == 0 && res.duplicates == 0 {
+        let bs = state.peers.penalize(peer_url, 2);
+        warn!(
+            "Peer {} served {} rejected stats rollups (bad_score={})",
+            peer_url, res.rejected, bs
+        );
+    }
+    if res.equivocations > 0 {
+        let bs = state.peers.penalize(peer_url, 1);
+        warn!(
+            "Peer {} served {} equivocating/shrinking stats rollups (bad_score={})",
+            peer_url, res.equivocations, bs
+        );
+    }
+    Ok(res.accepted)
 }
 
 pub fn build_fed_info(state: &AppState) -> FedInfoResponse {

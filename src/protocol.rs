@@ -1,6 +1,7 @@
 use crate::crypto::{
     canonical_json, leading_zero_bits, parse_hex_32, parse_hex_64, sha256_bytes,
-    verify_domain_signature, CryptoError, NodeKeyPair, DOMAIN_EVENT_V1, DOMAIN_TRUST_LIST_V1,
+    verify_domain_signature, CryptoError, NodeKeyPair, DOMAIN_EVENT_V1, DOMAIN_STATS_ROLLUP_V1,
+    DOMAIN_TRUST_LIST_V1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -479,6 +480,341 @@ impl SignedTrustList {
     }
 }
 
+/// Cumulative skip counter entry for a single segment on one `Asia/Shanghai` calendar day.
+/// Note: `saved_ms` is intentionally NOT transmitted over the wire — every receiving peer
+/// computes `saved_ms` deterministically from its own verified `segments_view` to prevent forgery.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DailySkipEntry {
+    pub segment_id: String,
+    pub skips: u64,
+}
+
+/// Signed, cumulative, state-based G-Counter CRDT daily skip rollup published by a federation node.
+/// Convergence rule across peers: deterministic total order `(rev, updated_at, rollup_hash)` per
+/// `(stat_date, node_pubkey)` guarantees Strong Eventual Consistency and strict idempotency under
+/// retries, out-of-order delivery, and multi-hop gossip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedStatsRollup {
+    pub v: u32,
+    pub node_pubkey: String,
+    /// Calendar date in `Asia/Shanghai` (`UTC+08:00`), format `YYYY-MM-DD`
+    pub stat_date: String,
+    /// Strictly monotonic revision counter per `(node_pubkey, stat_date)` (>= 1)
+    pub rev: u64,
+    pub updated_at: u64,
+    /// Strictly sorted by `segment_id` ascending, unique, `skips > 0`
+    pub entries: Vec<DailySkipEntry>,
+    pub pow_nonce: u64,
+    pub rollup_hash: String,
+    pub sig: String,
+}
+
+impl SignedStatsRollup {
+    /// Canonicalize entries (sort by `segment_id`), mine optional PoW, and sign with `DOMAIN_STATS_ROLLUP_V1`.
+    pub fn build_and_sign(
+        kp: &NodeKeyPair,
+        stat_date: String,
+        rev: u64,
+        updated_at: u64,
+        mut entries: Vec<DailySkipEntry>,
+        min_pow_bits: u32,
+    ) -> Result<Self, ProtocolError> {
+        if rev == 0 {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                "rev must be >= 1".into(),
+            ));
+        }
+        if parse_cst_date(&stat_date).is_none() {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                "invalid stat_date (expected YYYY-MM-DD)".into(),
+            ));
+        }
+        entries.retain(|e| !e.segment_id.is_empty() && e.segment_id.len() <= 128 && e.skips > 0);
+        entries.sort_by(|a, b| a.segment_id.cmp(&b.segment_id));
+        entries.dedup_by(|a, b| {
+            if a.segment_id == b.segment_id {
+                b.skips = b.skips.max(a.skips);
+                true
+            } else {
+                false
+            }
+        });
+
+        let node_pubkey = kp.pubkey_hex();
+        let mut nonce: u64 = 0;
+        let (hash_bytes, hash_hex) = loop {
+            let unsigned = json!({
+                "v": PROTOCOL_VERSION,
+                "node_pubkey": node_pubkey,
+                "stat_date": stat_date,
+                "rev": rev,
+                "updated_at": updated_at,
+                "entries": entries,
+                "pow_nonce": nonce,
+            });
+            let canon = canonical_json(&unsigned)?;
+            let hash = sha256_bytes(canon.as_bytes());
+            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
+                break (hash, hex::encode(hash));
+            }
+            nonce = nonce.wrapping_add(1);
+        };
+
+        let sig = kp.sign_domain(DOMAIN_STATS_ROLLUP_V1, &hash_bytes);
+        let rollup = Self {
+            v: PROTOCOL_VERSION,
+            node_pubkey,
+            stat_date,
+            rev,
+            updated_at,
+            entries,
+            pow_nonce: nonce,
+            rollup_hash: hash_hex,
+            sig,
+        };
+        Ok(rollup)
+    }
+
+    /// Validate version, hex shapes, date format, strict sorted uniqueness of entries, caps, and canonical SHA-256.
+    /// Does NOT verify Ed25519 signature (call `verify_signature` or batch verify separately).
+    pub fn verify_hash_and_structure(
+        &self,
+        max_entries: usize,
+    ) -> Result<[u8; 32], ProtocolError> {
+        if self.v != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(self.v));
+        }
+        let _ = parse_hex_32(&self.node_pubkey)?;
+        let _ = parse_hex_32(&self.rollup_hash)?;
+        let _ = parse_hex_64(&self.sig)?;
+        if self.rev == 0 {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                "rev must be >= 1".into(),
+            ));
+        }
+        if parse_cst_date(&self.stat_date).is_none() {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                format!("invalid stat_date '{}'", self.stat_date),
+            ));
+        }
+        if self.entries.len() > max_entries {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                format!("entries count {} exceeds max {}", self.entries.len(), max_entries),
+            ));
+        }
+        let mut prev_id: Option<&str> = None;
+        for e in &self.entries {
+            if e.segment_id.is_empty() || e.segment_id.len() > 128 {
+                return Err(ProtocolError::InvalidPayload(
+                    "stats_rollup".into(),
+                    "invalid segment_id in rollup entry".into(),
+                ));
+            }
+            if e.skips == 0 {
+                return Err(ProtocolError::InvalidPayload(
+                    "stats_rollup".into(),
+                    "rollup entry skips must be > 0".into(),
+                ));
+            }
+            if let Some(prev) = prev_id {
+                if e.segment_id.as_str() <= prev {
+                    return Err(ProtocolError::InvalidPayload(
+                        "stats_rollup".into(),
+                        "rollup entries must be strictly sorted and unique by segment_id".into(),
+                    ));
+                }
+            }
+            prev_id = Some(&e.segment_id);
+        }
+
+        let unsigned = json!({
+            "v": self.v,
+            "node_pubkey": self.node_pubkey,
+            "stat_date": self.stat_date,
+            "rev": self.rev,
+            "updated_at": self.updated_at,
+            "entries": self.entries,
+            "pow_nonce": self.pow_nonce,
+        });
+        let canon = canonical_json(&unsigned)?;
+        let computed = sha256_bytes(canon.as_bytes());
+        let computed_hex = hex::encode(computed);
+        if computed_hex != self.rollup_hash {
+            return Err(ProtocolError::EventIdMismatch {
+                computed: computed_hex,
+                got: self.rollup_hash.clone(),
+            });
+        }
+        Ok(computed)
+    }
+
+    pub fn verify_signature(&self, hash32: &[u8; 32]) -> Result<(), ProtocolError> {
+        verify_domain_signature(&self.node_pubkey, DOMAIN_STATS_ROLLUP_V1, hash32, &self.sig)?;
+        Ok(())
+    }
+
+    pub fn check_pow(&self, hash32: &[u8; 32], required_bits: u32) -> Result<(), ProtocolError> {
+        if required_bits == 0 {
+            return Ok(());
+        }
+        let got = leading_zero_bits(hash32);
+        if got < required_bits {
+            return Err(ProtocolError::InsufficientPow {
+                got,
+                required: required_bits,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check_future_skew(&self, now_ms: u64, max_skew_ms: u64) -> Result<(), ProtocolError> {
+        if self.updated_at > now_ms {
+            let skew_ms = self.updated_at - now_ms;
+            if skew_ms > max_skew_ms {
+                return Err(ProtocolError::FutureTimestamp {
+                    skew_ms,
+                    max_ms: max_skew_ms,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Guard against future-dated or ancient backfill rollups.
+    /// Allows `today_cst - max_age_days <= stat_date <= today_cst + 1` (1-day clock tolerance).
+    pub fn check_date_window(&self, now_ms: u64, max_age_days: u32) -> Result<(), ProtocolError> {
+        let Some(entry_day) = parse_cst_date(&self.stat_date) else {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                "invalid stat_date".into(),
+            ));
+        };
+        let today_day = unix_ms_to_cst_day_index(now_ms);
+        if entry_day > today_day + 1 {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                format!("stat_date '{}' is in the future", self.stat_date),
+            ));
+        }
+        if max_age_days > 0 && entry_day < today_day - max_age_days as i64 {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                format!("stat_date '{}' exceeds max age ({max_age_days}d)", self.stat_date),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn total_skips(&self) -> u64 {
+        self.entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.skips))
+    }
+
+    pub fn max_entry_skips(&self) -> u64 {
+        self.entries.iter().map(|e| e.skips).max().unwrap_or(0)
+    }
+}
+
+pub const CST_OFFSET_MS: i64 = 8 * 3600 * 1000;
+pub const MS_PER_DAY: i64 = 86_400_000;
+
+/// Howard Hinnant's civil-calendar conversion: days since Unix epoch (1970-01-01) -> (year, month, day).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+/// Howard Hinnant's civil-calendar conversion: (year, month, day) -> days since 1970-01-01.
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+pub fn unix_ms_to_cst_day_index(unix_ms: u64) -> i64 {
+    (unix_ms as i64 + CST_OFFSET_MS).div_euclid(MS_PER_DAY)
+}
+
+pub fn day_index_to_cst_date(day_idx: i64) -> String {
+    let (y, m, d) = civil_from_days(day_idx);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Convert Unix epoch milliseconds to `Asia/Shanghai` (`UTC+08:00`) date string `YYYY-MM-DD`.
+pub fn unix_ms_to_cst_date(unix_ms: u64) -> String {
+    day_index_to_cst_date(unix_ms_to_cst_day_index(unix_ms))
+}
+
+/// Strictly validate and parse `YYYY-MM-DD` into Unix day index.
+pub fn parse_cst_date(date: &str) -> Option<i64> {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let y: i64 = date[0..4].parse().ok()?;
+    let m: u32 = date[5..7].parse().ok()?;
+    let d: u32 = date[8..10].parse().ok()?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let idx = days_from_civil(y, m, d);
+    if civil_from_days(idx) != (y, m, d) {
+        return None;
+    }
+    Some(idx)
+}
+
+/// Return `[start_unix_ms, end_unix_ms_exclusive)` for an `Asia/Shanghai` calendar date.
+pub fn cst_date_bounds_ms(date: &str) -> Option<(i64, i64)> {
+    let idx = parse_cst_date(date)?;
+    let start = idx * MS_PER_DAY - CST_OFFSET_MS;
+    Some((start, start + MS_PER_DAY))
+}
+
+/// Return the last `days` `Asia/Shanghai` dates ending on `today_ms` (ascending order).
+pub fn last_n_cst_dates(today_ms: u64, days: usize) -> Vec<String> {
+    let days = days.max(1);
+    let end_idx = unix_ms_to_cst_day_index(today_ms);
+    let start_idx = end_idx - (days as i64 - 1);
+    (start_idx..=end_idx).map(day_index_to_cst_date).collect()
+}
+
+/// Format Unix epoch ms as RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn unix_ms_to_rfc3339_utc(unix_ms: u64) -> String {
+    let total_ms = unix_ms as i64;
+    let day_idx = total_ms.div_euclid(MS_PER_DAY);
+    let rem_ms = total_ms.rem_euclid(MS_PER_DAY);
+    let (y, m, d) = civil_from_days(day_idx);
+    let hours = rem_ms / 3_600_000;
+    let rem = rem_ms % 3_600_000;
+    let mins = rem / 60_000;
+    let rem = rem % 60_000;
+    let secs = rem / 1_000;
+    let millis = rem % 1_000;
+    format!("{y:04}-{m:02}-{d:02}T{hours:02}:{mins:02}:{secs:02}.{millis:03}Z")
+}
+
 /// 2.3 MB in-memory 65,536-bucket XOR index for O(1) 16-way prefix-split set reconciliation.
 #[derive(Debug, Clone)]
 pub struct ReconcileIndex {
@@ -687,5 +1023,75 @@ mod tests {
 
         let other = NodeKeyPair::generate();
         assert!(tl.verify(&other.pubkey_hex()).is_err());
+    }
+
+    #[test]
+    fn cst_date_and_rfc3339_conversions() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(parse_cst_date("2024-02-29").is_some(), true);
+        assert_eq!(parse_cst_date("2025-02-29").is_none(), true);
+        assert_eq!(parse_cst_date("2026-04-31").is_none(), true);
+
+        // 2026-12-09T18:05:01.107Z == 2026-12-10 02:05:01.107 +08:00
+        let ts: u64 = 1_796_839_501_107;
+        assert_eq!(unix_ms_to_rfc3339_utc(ts), "2026-12-09T18:05:01.107Z");
+        assert_eq!(unix_ms_to_cst_date(ts), "2026-12-10");
+
+        let (start, end) = cst_date_bounds_ms("2026-12-10").unwrap();
+        assert!(ts as i64 >= start && (ts as i64) < end);
+        assert_eq!(end - start, MS_PER_DAY);
+
+        let window = last_n_cst_dates(ts, 3);
+        assert_eq!(window, vec!["2026-12-08", "2026-12-09", "2026-12-10"]);
+    }
+
+    #[test]
+    fn signed_stats_rollup_sign_verify_pow_and_tamper_defense() {
+        let kp = NodeKeyPair::generate();
+        let now = 1_796_839_501_107u64;
+        let rollup = SignedStatsRollup::build_and_sign(
+            &kp,
+            "2026-12-10".into(),
+            1,
+            now,
+            vec![
+                DailySkipEntry {
+                    segment_id: "seg-b".into(),
+                    skips: 5,
+                },
+                DailySkipEntry {
+                    segment_id: "seg-a".into(),
+                    skips: 3,
+                },
+            ],
+            8,
+        )
+        .unwrap();
+
+        // Entries auto-sorted by segment_id
+        assert_eq!(rollup.entries[0].segment_id, "seg-a");
+        assert_eq!(rollup.entries[1].segment_id, "seg-b");
+        assert_eq!(rollup.total_skips(), 8);
+
+        let h = rollup.verify_hash_and_structure(100).unwrap();
+        rollup.verify_signature(&h).unwrap();
+        rollup.check_pow(&h, 8).unwrap();
+        rollup.check_date_window(now, 30).unwrap();
+
+        // Tamper skip count -> fails hash verification
+        let mut tampered = rollup.clone();
+        tampered.entries[0].skips = 999999;
+        assert!(tampered.verify_hash_and_structure(100).is_err());
+
+        // Unsorted entries -> rejected
+        let mut unsorted = rollup.clone();
+        unsorted.entries.reverse();
+        assert!(unsorted.verify_hash_and_structure(100).is_err());
+
+        // Future stat_date -> rejected
+        let mut future = rollup.clone();
+        future.stat_date = "2026-12-20".into();
+        assert!(future.check_date_window(now, 30).is_err());
     }
 }
