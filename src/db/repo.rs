@@ -832,6 +832,70 @@ pub fn count_recent_events_by_author(
     Ok(cnt as u32)
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DbNetworkBreakdown {
+    pub visible_segments: u64,
+    pub hidden_segments: u64,
+    pub genesis_segments: u64,
+    pub federated_segments: u64,
+    pub unique_videos: u64,
+    pub unique_authors: u64,
+    pub total_views: u64,
+    pub events_by_kind: HashMap<String, u64>,
+    pub events_by_origin: HashMap<String, u64>,
+}
+
+pub fn query_network_breakdown(conn: &Connection) -> Result<DbNetworkBreakdown> {
+    let mut b = DbNetworkBreakdown::default();
+    let (vis, hid, views, vids): (i64, i64, i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN hidden = 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN hidden != 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(views), 0),
+            COUNT(DISTINCT video_id)
+         FROM segments_view",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    b.visible_segments = vis as u64;
+    b.hidden_segments = hid as u64;
+    b.total_views = views as u64;
+    b.unique_videos = vids as u64;
+
+    let (gen_cnt, fed_cnt): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN origin = 'genesis' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN origin != 'genesis' THEN 1 ELSE 0 END), 0)
+         FROM segments_view",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    b.genesis_segments = gen_cnt as u64;
+    b.federated_segments = fed_cnt as u64;
+
+    let authors: i64 = conn.query_row("SELECT COUNT(DISTINCT author) FROM events", [], |r| r.get(0))?;
+    b.unique_authors = authors as u64;
+
+    {
+        let mut stmt = conn.prepare("SELECT kind, COUNT(*) FROM events GROUP BY kind")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            b.events_by_kind
+                .insert(r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64);
+        }
+    }
+    {
+        let mut stmt = conn.prepare("SELECT origin, COUNT(*) FROM events GROUP BY origin")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            b.events_by_origin
+                .insert(r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64);
+        }
+    }
+
+    Ok(b)
+}
+
 pub fn query_total_stats(conn: &Connection) -> Result<(u64, u64, u64)> {
     let (total_segments, total_views): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(views), 0) FROM segments_view WHERE hidden = 0",

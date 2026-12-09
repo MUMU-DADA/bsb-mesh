@@ -131,12 +131,28 @@ pub async fn poll_all_trust_sources(state: &AppState) {
     for src in &state.config.trust_sources {
         match fetch_signed_trust_list(&state.http, src).await {
             Ok(list) => {
+                let rules_count = list.rules.len();
+                let list_updated_at = list.updated_at;
                 match state
                     .db
                     .update_trust_source(src.name.clone(), src.weight, list)
                     .await
                 {
                     Ok(remat) => {
+                        state.trust_source_status.insert(
+                            src.name.clone(),
+                            crate::state::TrustSourceRuntimeStatus {
+                                name: src.name.clone(),
+                                url: src.url.clone(),
+                                pubkey: src.pubkey.clone(),
+                                weight: src.weight,
+                                rules_count,
+                                list_updated_at,
+                                last_fetch_ok_ms: now_unix_ms(),
+                                last_fetch_error: None,
+                                using_cached_snapshot: false,
+                            },
+                        );
                         info!(
                             "Trust source '{}' refreshed (weight={}); rematerialized {} dirty segments",
                             src.name, src.weight, remat
@@ -147,6 +163,25 @@ pub async fn poll_all_trust_sources(state: &AppState) {
             }
             Err(e) => {
                 // Keep last persisted verified snapshot on network/404 failure!
+                let err_msg = e.to_string();
+                state
+                    .trust_source_status
+                    .entry(src.name.clone())
+                    .and_modify(|st| {
+                        st.last_fetch_error = Some(err_msg.clone());
+                        st.using_cached_snapshot = st.last_fetch_ok_ms > 0;
+                    })
+                    .or_insert_with(|| crate::state::TrustSourceRuntimeStatus {
+                        name: src.name.clone(),
+                        url: src.url.clone(),
+                        pubkey: src.pubkey.clone(),
+                        weight: src.weight,
+                        rules_count: 0,
+                        list_updated_at: 0,
+                        last_fetch_ok_ms: 0,
+                        last_fetch_error: Some(err_msg),
+                        using_cached_snapshot: false,
+                    });
                 warn!(
                     "Failed fetching trust source '{}' ({}): {e} — keeping persisted snapshot",
                     src.name, src.url
@@ -169,7 +204,8 @@ pub async fn sync_all_peers_fast(state: &AppState) {
 }
 
 pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usize> {
-    // 1. Fetch peer info for peer discovery & genesis check
+    // 1. Fetch peer info for peer discovery, RTT measurement & genesis check
+    let t0 = std::time::Instant::now();
     let info_url = format!("{peer_url}/fed/v1/info");
     let info: FedInfoResponse = state
         .http
@@ -179,6 +215,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         .error_for_status()?
         .json()
         .await?;
+    let rtt_ms = t0.elapsed().as_millis() as u64;
 
     if info.node_pubkey == state.node_kp.pubkey_hex() {
         return Ok(0);
@@ -199,6 +236,15 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         .await?;
 
     if info.latest_seq <= cursor {
+        state.peers.record_handshake_telemetry(
+            peer_url,
+            info.node_pubkey,
+            info.genesis_hash,
+            info.event_count,
+            info.latest_seq,
+            cursor,
+            rtt_ms,
+        );
         return Ok(0);
     }
 
@@ -248,6 +294,15 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         .db
         .update_peer_cursor(peer_url.to_string(), cursor, 0, bad_score)
         .await?;
+    state.peers.record_handshake_telemetry(
+        peer_url,
+        info.node_pubkey,
+        info.genesis_hash,
+        info.event_count,
+        info.latest_seq,
+        cursor,
+        rtt_ms,
+    );
     Ok(total_accepted)
 }
 

@@ -512,6 +512,24 @@ impl ReconcileIndex {
         self.buckets.iter().map(|(c, _)| *c as u64).sum()
     }
 
+    /// Returns `(total_events, non_empty_buckets, root_xor_hex)`.
+    /// Two nodes with identical `root_xor_hex` hold the exact same set of signed events.
+    pub fn summary(&self) -> (u64, u32, String) {
+        let mut total = 0u64;
+        let mut non_empty = 0u32;
+        let mut root_xor = [0u8; 32];
+        for &(c, ref x) in &self.buckets {
+            if c > 0 {
+                total += c as u64;
+                non_empty += 1;
+                for (dst, &src) in root_xor.iter_mut().zip(x.iter()) {
+                    *dst ^= src;
+                }
+            }
+        }
+        (total, non_empty, hex::encode(root_xor))
+    }
+
     /// Given a hex prefix of length 0..=3, returns its 16 child prefix buckets (length + 1).
     /// Given a hex prefix of length 4, returns the single exact 2-byte bucket.
     pub fn query_children(&self, prefix: &str) -> Result<Vec<ReconcileBucket>, ProtocolError> {

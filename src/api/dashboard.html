@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BSB-Mesh 分布式网络监控看板</title>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+    --green: #3fb950; --yellow: #d29922; --red: #f85149; --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; font-size: 14px; }
+  h1 { margin: 0 0 6px; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 20px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi { font-size: 26px; font-weight: 700; color: var(--text); }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; }
+  .ok { background: rgba(63,185,80,.15); color: var(--green); }
+  .warn { background: rgba(210,153,34,.18); color: var(--yellow); }
+  .bad { background: rgba(248,81,73,.18); color: var(--red); }
+  .info { background: rgba(88,166,255,.15); color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .section { margin-bottom: 18px; }
+  .kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; font-size: 13px; }
+  .kv .k { color: var(--muted); }
+  a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+  <h1>BSB-Mesh 分布式联邦网络状态 <span id="proto" class="pill info">bsb-mesh/v1</span></h1>
+  <div class="sub">
+    <span id="meta">正在拉取节点遥测...</span>
+    <span><a href="/fed/v1/network" target="_blank">JSON API</a> · <a href="/metrics" target="_blank">Prometheus /metrics</a> · 每 5 秒自动刷新</span>
+  </div>
+
+  <div class="grid">
+    <div class="card"><h2>有效片段 (Segments)</h2><div class="kpi" id="k-seg">-</div><div class="kpi-sub" id="k-seg-sub">-</div></div>
+    <div class="card"><h2>签名事件 (Events)</h2><div class="kpi" id="k-ev">-</div><div class="kpi-sub" id="k-ev-sub">-</div></div>
+    <div class="card"><h2>联邦节点 (Peers)</h2><div class="kpi" id="k-peers">-</div><div class="kpi-sub" id="k-peers-sub">-</div></div>
+    <div class="card"><h2>安全漏斗拦截</h2><div class="kpi" id="k-rej">-</div><div class="kpi-sub" id="k-rej-sub">-</div></div>
+    <div class="card"><h2>BSB 读查询 / 播放跳过</h2><div class="kpi" id="k-q">-</div><div class="kpi-sub" id="k-q-sub">-</div></div>
+  </div>
+
+  <div class="card section">
+    <h2>节点身份与集合一致性根指纹 (对比各节点 Root XOR 即可确认 100% 收敛)</h2>
+    <div class="kv">
+      <div class="k">Node Pubkey</div><div class="mono" id="s-pk">-</div>
+      <div class="k">Bridge Pubkey</div><div class="mono" id="s-bpk">-</div>
+      <div class="k">Genesis Hash</div><div class="mono" id="s-gen">-</div>
+      <div class="k">Reconcile Root XOR</div><div class="mono" id="s-xor" style="color:var(--purple)">-</div>
+      <div class="k">65,536 桶占用 / 同步</div><div id="s-buckets">-</div>
+    </div>
+  </div>
+
+  <div class="card section">
+    <h2>联邦对等节点拓扑 (Peers)</h2>
+    <table>
+      <thead><tr><th>Peer URL</th><th>类型</th><th>状态</th><th>创世一致</th><th>RTT</th><th>远端事件</th><th>落后 (Lag)</th><th>失败 / 惩罚</th></tr></thead>
+      <tbody id="tb-peers"><tr><td colspan="8" style="color:var(--muted)">暂无 Peer</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));">
+    <div class="card">
+      <h2>5 层入站/出站安全防护明细</h2>
+      <div class="kv" id="sec-kv"></div>
+    </div>
+    <div class="card">
+      <h2>可订阅签名审核源 (Web of Trust)</h2>
+      <div class="kpi-sub" id="trust-sum" style="margin-bottom:10px">-</div>
+      <table>
+        <thead><tr><th>名称</th><th>权重</th><th>规则数</th><th>状态</th></tr></thead>
+        <tbody id="tb-trust"><tr><td colspan="4" style="color:var(--muted)">未配置外部审核源</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+const $ = id => document.getElementById(id);
+function badge(st) {
+  if (st === 'healthy') return '<span class="pill ok">healthy</span>';
+  if (st === 'degraded' || st === 'pending') return '<span class="pill warn">' + st + '</span>';
+  return '<span class="pill bad">' + st + '</span>';
+}
+function fmtUptime(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return `${h}h ${m}m ${sec}s`;
+}
+async function refresh() {
+  try {
+    const r = await fetch('/fed/v1/network');
+    const d = await r.json();
+    $('meta').textContent = `版本 v${d.self_node.version} · 运行时长 ${fmtUptime(d.self_node.uptime_secs)} · 最新游标 seq=${d.self_node.latest_seq} · 更新于 ${new Date().toLocaleTimeString()}`;
+    $('k-seg').textContent = d.data.visible_segments.toLocaleString();
+    $('k-seg-sub').textContent = `创世 ${d.data.genesis_segments} / 联邦 ${d.data.federated_segments} / 隐藏 ${d.data.hidden_segments} · 视频 ${d.data.unique_videos}`;
+    $('k-ev').textContent = d.self_node.total_events.toLocaleString();
+    const o = d.data.events_by_origin || {};
+    $('k-ev-sub').textContent = `原生 ${o.native || 0} / 桥接 ${o.bridge || 0} · 独立作者 ${d.data.unique_authors}`;
+    $('k-peers').textContent = `${d.peers.healthy} / ${d.peers.total}`;
+    $('k-peers-sub').textContent = `置顶 ${d.peers.pinned} · 发现 ${d.peers.discovered} · 降级 ${d.peers.degraded} · 隔离 ${d.peers.quarantined}`;
+    $('k-rej').textContent = d.security.ingress_rejected.toLocaleString();
+    $('k-rej-sub').textContent = `通过 ${d.security.ingress_accepted} · 去重 ${d.security.ingress_duplicates} · 动态PoW ${d.security.adaptive_pow_active ? 'ON' : 'OFF'} (${d.security.effective_submit_pow_bits}/${d.security.effective_vote_pow_bits}b)`;
+    $('k-q').textContent = d.self_node.bsb_queries_served.toLocaleString();
+    $('k-q-sub').textContent = `累计跳过 ${d.data.total_views.toLocaleString()} · 待刷盘缓冲 ${d.self_node.pending_views_buffer}`;
+
+    $('s-pk').textContent = d.self_node.node_pubkey;
+    $('s-bpk').textContent = d.self_node.bridge_pubkey;
+    $('s-gen').textContent = d.self_node.genesis_hash;
+    $('s-xor').textContent = d.reconcile.root_xor_hash;
+    $('s-buckets').textContent = `${d.reconcile.non_empty_buckets} / ${d.reconcile.total_buckets} 非空桶 · 已响应对账 ${d.reconcile.queries_served} 次 · 收到 Announce ${d.security.announces_received} 次`;
+
+    const tb = $('tb-peers');
+    if (!d.peers.list.length) {
+      tb.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">单机独立运行（尚未配置或发现 Peer）</td></tr>';
+    } else {
+      tb.innerHTML = d.peers.list.map(p => `<tr>
+        <td class="mono">${p.url}</td>
+        <td>${p.pinned ? '<span class="pill info">pinned</span>' : '<span class="pill">dynamic</span>'}</td>
+        <td>${badge(p.state)}</td>
+        <td>${p.genesis_match === null ? '-' : (p.genesis_match ? '<span class="pill ok">匹配</span>' : '<span class="pill warn">不同</span>')}</td>
+        <td>${p.rtt_ms == null ? '-' : p.rtt_ms + ' ms'}</td>
+        <td>${p.remote_event_count}</td>
+        <td>${p.lag_events === 0 ? '<span style="color:var(--green)">0 (已追平)</span>' : '<span style="color:var(--yellow)">' + p.lag_events + '</span>'}</td>
+        <td>${p.fail_count} / ${p.bad_score}</td>
+      </tr>`).join('');
+    }
+
+    const sec = d.security;
+    const rows = [
+      ['坏签名拦截 (bad_sig)', sec.rejected_bad_sig],
+      ['低 PoW 拦截 (low_pow)', sec.rejected_low_pow],
+      ['黑名单作者拦截', sec.rejected_banned_author],
+      ['未来时间戳拦截', sec.rejected_future_skew],
+      ['格式/哈希异常拦截', sec.rejected_bad_payload_or_hash],
+      ['陌生日配额拦截', sec.rejected_quota],
+      ['远端 Bridge 策略拦截', sec.rejected_bridge_policy],
+      ['Bridge IP 限流次数', sec.bridge_rate_limited],
+      ['出站同步响应 / 限流', `${sec.egress_pulls_served} / ${sec.egress_rate_limited}`],
+    ];
+    $('sec-kv').innerHTML = rows.map(([k, v]) => `<div class="k">${k}</div><div class="mono">${v}</div>`).join('');
+
+    $('trust-sum').textContent = `信任公钥 ${d.trust.trusted_pubkeys} · 封禁公钥 ${d.trust.banned_pubkeys} · 封禁旧用户 ${d.trust.banned_legacy_users} · 隐藏片段 ${d.trust.hidden_segments} · 锁分类 ${d.trust.locked_categories}`;
+    const tbt = $('tb-trust');
+    if (!d.trust.sources.length) {
+      tbt.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">未配置外部审核源</td></tr>';
+    } else {
+      tbt.innerHTML = d.trust.sources.map(s => `<tr>
+        <td>${s.name}</td>
+        <td>${s.weight}</td>
+        <td>${s.rules_count}</td>
+        <td>${s.last_fetch_error ? `<span class="pill warn">${s.using_cached_snapshot ? '缓存容灾' : '拉取失败'}</span>` : '<span class="pill ok">正常</span>'}</td>
+      </tr>`).join('');
+    }
+  } catch (e) {
+    $('meta').textContent = '拉取状态失败: ' + e;
+  }
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

@@ -1,5 +1,6 @@
 pub mod bsb;
 pub mod fed;
+pub mod telemetry;
 
 use crate::state::AppState;
 use axum::{
@@ -19,6 +20,10 @@ pub fn build_router(state: AppState) -> Router {
         .allow_headers(Any);
 
     Router::new()
+        // Built-in live decentralized network dashboard & Prometheus metrics
+        .route("/", get(telemetry::get_dashboard))
+        .route("/dashboard", get(telemetry::get_dashboard))
+        .route("/metrics", get(telemetry::get_prometheus_metrics))
         // Drop-in BilibiliSponsorBlock compatible REST API (/api/*)
         .route("/api/ready", get(bsb::get_ready))
         .route("/api/status", get(bsb::get_status))
@@ -35,8 +40,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/lockCategories/{prefix}", get(bsb::get_empty_list_stub))
         .route("/api/videoLabels/{prefix}", get(bsb::get_empty_list_stub))
-        // Decentralized Federation Sync API (/fed/v1/*)
+        // Decentralized Federation Sync & Telemetry API (/fed/v1/*)
         .route("/fed/v1/info", get(fed::get_fed_info))
+        .route("/fed/v1/network", get(telemetry::get_fed_network))
         .route("/fed/v1/reconcile", get(fed::get_fed_reconcile))
         .route(
             "/fed/v1/events",

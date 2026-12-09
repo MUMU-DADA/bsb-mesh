@@ -77,6 +77,52 @@ impl SurgeMonitor {
         let c = self.window_count.fetch_add(1, Ordering::Relaxed) + 1;
         c > threshold_per_sec as u64
     }
+
+    pub fn is_currently_surging(&self, threshold_per_sec: u32) -> bool {
+        if threshold_per_sec == 0 {
+            return false;
+        }
+        let now_sec = now_unix_ms() / 1000;
+        let prev = self.window_start_sec.load(Ordering::Relaxed);
+        if now_sec != prev {
+            return false;
+        }
+        self.window_count.load(Ordering::Relaxed) > threshold_per_sec as u64
+    }
+}
+
+/// Lock-free atomic telemetry counters for Ingress/Egress security funnel and API traffic.
+#[derive(Default)]
+pub struct NodeMetrics {
+    pub ingress_accepted: AtomicU64,
+    pub ingress_duplicates: AtomicU64,
+    pub ingress_rejected: AtomicU64,
+    pub rejected_bad_sig: AtomicU64,
+    pub rejected_bad_payload_or_hash: AtomicU64,
+    pub rejected_low_pow: AtomicU64,
+    pub rejected_banned_author: AtomicU64,
+    pub rejected_future_skew: AtomicU64,
+    pub rejected_quota: AtomicU64,
+    pub rejected_bridge_policy: AtomicU64,
+    pub bridge_rate_limited: AtomicU64,
+    pub egress_pulls_served: AtomicU64,
+    pub egress_rate_limited: AtomicU64,
+    pub reconcile_queries_served: AtomicU64,
+    pub announces_received: AtomicU64,
+    pub bsb_queries_served: AtomicU64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TrustSourceRuntimeStatus {
+    pub name: String,
+    pub url: String,
+    pub pubkey: String,
+    pub weight: f64,
+    pub rules_count: usize,
+    pub list_updated_at: u64,
+    pub last_fetch_ok_ms: u64,
+    pub last_fetch_error: Option<String>,
+    pub using_cached_snapshot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +133,43 @@ pub struct PeerEntry {
     pub bad_score: u32,
     pub last_ok_ms: u64,
     pub next_try_ms: u64,
+    pub node_pubkey: Option<String>,
+    pub genesis_hash: Option<String>,
+    pub remote_event_count: u64,
+    pub remote_latest_seq: u64,
+    pub local_cursor_seq: u64,
+    pub rtt_ms: Option<u64>,
+}
+
+impl PeerEntry {
+    fn new(url: String, pinned: bool) -> Self {
+        Self {
+            url,
+            pinned,
+            fail_count: 0,
+            bad_score: 0,
+            last_ok_ms: 0,
+            next_try_ms: 0,
+            node_pubkey: None,
+            genesis_hash: None,
+            remote_event_count: 0,
+            remote_latest_seq: 0,
+            local_cursor_seq: 0,
+            rtt_ms: None,
+        }
+    }
+
+    pub fn health_state(&self) -> &'static str {
+        if self.bad_score >= 10 {
+            "quarantined"
+        } else if self.fail_count > 0 {
+            "degraded"
+        } else if self.last_ok_ms > 0 {
+            "healthy"
+        } else {
+            "pending"
+        }
+    }
 }
 
 pub struct PeerRegistry {
@@ -103,17 +186,7 @@ impl PeerRegistry {
         for raw in &cfg.federation.pinned_peers {
             if let Some(norm) = normalize_peer_url(raw) {
                 if !norm.is_empty() && norm != self_url {
-                    map.insert(
-                        norm.clone(),
-                        PeerEntry {
-                            url: norm,
-                            pinned: true,
-                            fail_count: 0,
-                            bad_score: 0,
-                            last_ok_ms: 0,
-                            next_try_ms: 0,
-                        },
-                    );
+                    map.insert(norm.clone(), PeerEntry::new(norm, true));
                 }
             }
         }
@@ -153,17 +226,7 @@ impl PeerRegistry {
                 return false;
             }
         }
-        guard.insert(
-            norm.clone(),
-            PeerEntry {
-                url: norm,
-                pinned: false,
-                fail_count: 0,
-                bad_score: 0,
-                last_ok_ms: 0,
-                next_try_ms: 0,
-            },
-        );
+        guard.insert(norm.clone(), PeerEntry::new(norm, false));
         true
     }
 
@@ -195,6 +258,30 @@ impl PeerRegistry {
             p.fail_count = 0;
             p.last_ok_ms = now_unix_ms();
             p.next_try_ms = 0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_handshake_telemetry(
+        &self,
+        url: &str,
+        node_pubkey: String,
+        genesis_hash: String,
+        remote_event_count: u64,
+        remote_latest_seq: u64,
+        local_cursor_seq: u64,
+        rtt_ms: u64,
+    ) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.fail_count = 0;
+            p.last_ok_ms = now_unix_ms();
+            p.next_try_ms = 0;
+            p.node_pubkey = Some(node_pubkey);
+            p.genesis_hash = Some(genesis_hash);
+            p.remote_event_count = remote_event_count;
+            p.remote_latest_seq = remote_latest_seq;
+            p.local_cursor_seq = local_cursor_seq;
+            p.rtt_ms = Some(rtt_ms);
         }
     }
 
@@ -311,6 +398,8 @@ pub struct AppState {
     pub view_buffer: Arc<DashMap<String, u64>>,
     pub peers: Arc<PeerRegistry>,
     pub status_requests: Arc<AtomicU64>,
+    pub metrics: Arc<NodeMetrics>,
+    pub trust_source_status: Arc<DashMap<String, TrustSourceRuntimeStatus>>,
 }
 
 impl AppState {
@@ -324,6 +413,23 @@ impl AppState {
             .user_agent(format!("bsb-mesh/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         let peers = Arc::new(PeerRegistry::new(&cfg));
+        let trust_source_status = Arc::new(DashMap::new());
+        for src in &cfg.trust_sources {
+            trust_source_status.insert(
+                src.name.clone(),
+                TrustSourceRuntimeStatus {
+                    name: src.name.clone(),
+                    url: src.url.clone(),
+                    pubkey: src.pubkey.clone(),
+                    weight: src.weight,
+                    rules_count: 0,
+                    list_updated_at: 0,
+                    last_fetch_ok_ms: 0,
+                    last_fetch_error: None,
+                    using_cached_snapshot: false,
+                },
+            );
+        }
 
         Ok(Self {
             config: Arc::new(cfg),
@@ -339,6 +445,8 @@ impl AppState {
             view_buffer: Arc::new(DashMap::new()),
             peers,
             status_requests: Arc::new(AtomicU64::new(0)),
+            metrics: Arc::new(NodeMetrics::default()),
+            trust_source_status,
         })
     }
 
@@ -392,22 +500,29 @@ impl AppState {
             // Layer 1: O(1) dedup
             if self.db.has_event(&ev.event_id) || !seen_in_batch.insert(ev.event_id.clone()) {
                 stats.duplicates += 1;
+                self.metrics.ingress_duplicates.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             // Layer 2: Future clock skew defense
             if let Err(e) = ev.check_future_skew(now_ms, max_skew_ms) {
                 stats.rejected += 1;
+                self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics.rejected_future_skew.fetch_add(1, Ordering::Relaxed);
                 stats.errors.push(format!("{}: {e}", ev.event_id));
                 continue;
             }
             // Layer 3: Memory banned pubkey & remote bridge policy
             if trust.is_banned(&ev.author) {
                 stats.rejected += 1;
+                self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics.rejected_banned_author.fetch_add(1, Ordering::Relaxed);
                 stats.errors.push(format!("{}: author banned", ev.event_id));
                 continue;
             }
             if from_remote && ev.origin == EventOrigin::Bridge && !accept_remote_bridges {
                 stats.rejected += 1;
+                self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics.rejected_bridge_policy.fetch_add(1, Ordering::Relaxed);
                 stats
                     .errors
                     .push(format!("{}: remote bridge events disabled", ev.event_id));
@@ -418,6 +533,10 @@ impl AppState {
                 Ok(ok) => ok,
                 Err(e) => {
                     stats.rejected += 1;
+                    self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rejected_bad_payload_or_hash
+                        .fetch_add(1, Ordering::Relaxed);
                     stats.errors.push(format!("{}: {e}", ev.event_id));
                     continue;
                 }
@@ -439,6 +558,8 @@ impl AppState {
             };
             if let Err(e) = ev.check_pow(&hash32, req_pow) {
                 stats.rejected += 1;
+                self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics.rejected_low_pow.fetch_add(1, Ordering::Relaxed);
                 stats.errors.push(format!("{}: {e}", ev.event_id));
                 continue;
             }
@@ -471,6 +592,8 @@ impl AppState {
                     };
                     if cur >= limit {
                         stats.rejected += 1;
+                        self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                        self.metrics.rejected_quota.fetch_add(1, Ordering::Relaxed);
                         stats.errors.push(format!(
                             "{}: untrusted author exceeded daily quota ({limit})",
                             ev.event_id
@@ -485,6 +608,10 @@ impl AppState {
                 Ok(v) => v,
                 Err(_) => {
                     stats.rejected += 1;
+                    self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rejected_bad_payload_or_hash
+                        .fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             };
@@ -492,6 +619,8 @@ impl AppState {
                 Ok(v) => v,
                 Err(_) => {
                     stats.rejected += 1;
+                    self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.rejected_bad_sig.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             };
@@ -518,6 +647,8 @@ impl AppState {
                         good.push(ev);
                     } else {
                         stats.rejected += 1;
+                        self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                        self.metrics.rejected_bad_sig.fetch_add(1, Ordering::Relaxed);
                         stats
                             .errors
                             .push(format!("{}: invalid ed25519 signature", ev.event_id));
@@ -533,6 +664,12 @@ impl AppState {
         let outcome = self.db.ingest_events(valid_events).await?;
         stats.accepted = outcome.inserted;
         stats.duplicates += outcome.duplicates;
+        self.metrics
+            .ingress_accepted
+            .fetch_add(outcome.inserted as u64, Ordering::Relaxed);
+        self.metrics
+            .ingress_duplicates
+            .fetch_add(outcome.duplicates as u64, Ordering::Relaxed);
         stats.new_event_ids = outcome.new_event_ids;
 
         // Trigger asynchronous lightweight announce to peers when new local/received events arrive

@@ -48,6 +48,9 @@
 ## 3. Federation Endpoints (`/fed/v1/*`)
 
 - `GET /fed/v1/info` — Node pubkey, protocol version, `genesis_hash`, `event_count`, `latest_seq`, and healthy `known_peers`.
+- `GET /fed/v1/network` — Full decentralized network telemetry: `reconcile.root_xor_hash` (set-convergence fingerprint), per-peer RTT/lag/health/genesis match, 5-layer security funnel rejection breakdown, and Web-of-Trust source health.
+- `GET /metrics` — Prometheus / OpenMetrics text exposition.
+- `GET /dashboard` (and `/`) — Embedded zero-dependency live monitoring dashboard.
 - `GET /fed/v1/reconcile?prefix=<0..4 hex>` — Returns up to 16 child prefix buckets `{ prefix, count, xor_hash }` from the in-memory 65,536-bucket index.
 - `GET /fed/v1/events?since_seq=<u64>&limit=<1..500>` or `?prefix=<2..64 hex>&after_id=<hex>&limit=<1..500>` — Returns signed events.
 - `POST /fed/v1/events` — Batch ingest (max 256 KB / 100 events). Verified strictly in order: dedup → time window → banned pubkey → SHA-256 + PoW → Ed25519 `verify_batch`.

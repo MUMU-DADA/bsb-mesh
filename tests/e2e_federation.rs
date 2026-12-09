@@ -464,6 +464,64 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         .unwrap();
     assert!(stats_a["viewCount"].as_u64().unwrap() >= 101);
 
+    // 9. Distributed network observability: sync Node B with Node A's new votes, verify identical root_xor_hash,
+    //    security funnel counters, Prometheus /metrics, and built-in /dashboard HTML!
+    state_b.peers.add_discovered(&url_a);
+    let _ = sync_one_peer_fast(&state_b, &url_a).await.unwrap();
+    let _ = reconcile_with_peer(&state_a, &url_b).await.unwrap();
+
+    let net_a: Value = http
+        .get(format!("{url_a}/fed/v1/network"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let net_b: Value = http
+        .get(format!("{url_b}/fed/v1/network"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Mathematical proof of full event-set convergence across federated peers:
+    assert_eq!(
+        net_a["reconcile"]["root_xor_hash"],
+        net_b["reconcile"]["root_xor_hash"],
+        "Both nodes must have identical root_xor_hash after federation convergence"
+    );
+    assert!(net_a["security"]["rejected_future_skew"].as_u64().unwrap() >= 1);
+    assert!(net_a["security"]["rejected_bad_payload_or_hash"].as_u64().unwrap() >= 1);
+    assert!(net_b["security"]["ingress_duplicates"].as_u64().unwrap() >= 1);
+    assert_eq!(net_b["peers"]["healthy"].as_u64().unwrap(), 1);
+    assert_eq!(net_b["peers"]["list"][0]["genesis_match"], true);
+    assert_eq!(net_b["peers"]["list"][0]["lag_events"], 0);
+
+    let prom = http
+        .get(format!("{url_a}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom.contains("bsb_mesh_events_total"));
+    assert!(prom.contains("bsb_mesh_ingress_rejected_by_reason"));
+
+    let dash = http
+        .get(format!("{url_a}/dashboard"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dash.contains("BSB-Mesh"));
+    assert!(dash.contains("/fed/v1/network"));
+
     h_a.abort();
     h_b.abort();
     let _ = std::fs::remove_dir_all(&root);

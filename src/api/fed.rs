@@ -29,6 +29,10 @@ pub async fn get_fed_reconcile(
     State(state): State<AppState>,
     Query(q): Query<ReconcileQuery>,
 ) -> Response {
+    state
+        .metrics
+        .reconcile_queries_served
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let res = state
         .db
         .reconcile_index
@@ -66,9 +70,17 @@ pub async fn get_fed_events(
         &ip_key,
         state.config.federation.max_outbound_pulls_per_ip_per_min,
     ) {
+        state
+            .metrics
+            .egress_rate_limited
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return (StatusCode::TOO_MANY_REQUESTS, "Federation egress rate limit exceeded")
             .into_response();
     }
+    state
+        .metrics
+        .egress_pulls_served
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let limit = q.limit.clamp(1, 500);
 
@@ -186,6 +198,10 @@ pub async fn post_fed_announce(
     State(state): State<AppState>,
     Json(req): Json<FedAnnounceRequest>,
 ) -> impl IntoResponse {
+    state
+        .metrics
+        .announces_received
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if req.node_pubkey == state.node_kp.pubkey_hex() {
         return StatusCode::OK;
     }

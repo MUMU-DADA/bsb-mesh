@@ -34,8 +34,13 @@ cargo build --release
 # 3. （可选）流式导入原版 2026-12-04 database.zip 创世历史快照
 ./target/release/bsb-mesh import-genesis --config config.toml /path/to/database.zip
 
-# 4. 启动节点（同时提供 /api/* 兼容网关与 /fed/v1/* 联邦同步）
+# 4. 启动节点（同时提供 /api/* 兼容网关、/fed/v1/* 联邦同步与 /dashboard 监控看板）
 ./target/release/bsb-mesh serve --config config.toml
+
+# 5. 查看分布式网络状况统计（浏览器打开 /dashboard 或命令行查询）
+./target/release/bsb-mesh status --url http://127.0.0.1:9876
+# Prometheus 指标导出：GET http://127.0.0.1:9876/metrics
+# 完整遥测 JSON：GET http://127.0.0.1:9876/fed/v1/network
 ```
 
 ### 常用签名工具命令

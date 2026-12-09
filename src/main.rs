@@ -46,6 +46,13 @@ enum Commands {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
     },
+    /// Query and display distributed network topology, convergence hash, and security stats from a running node
+    Status {
+        #[arg(short, long, default_value = "http://127.0.0.1:9876")]
+        url: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Generate a standalone Ed25519 keypair for a native author or trust-list moderator
     Keygen {
         #[arg(short, long)]
@@ -175,6 +182,25 @@ async fn main() -> Result<()> {
             state.flush_view_buffer().await;
             info!("bsb-mesh stopped cleanly");
         }
+        Commands::Status { url, json } => {
+            let base = url.trim_end_matches('/');
+            let endpoint = format!("{base}/fed/v1/network");
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()?;
+            let v: serde_json::Value = client
+                .get(&endpoint)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print_pretty_network_status(&v);
+            }
+        }
         Commands::Keygen { out } => {
             let kp = NodeKeyPair::generate();
             if let Some(p) = out {
@@ -302,6 +328,88 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_pretty_network_status(v: &serde_json::Value) {
+    let sn = &v["self_node"];
+    let rec = &v["reconcile"];
+    let data = &v["data"];
+    let sec = &v["security"];
+    let peers = &v["peers"];
+    let trust = &v["trust"];
+
+    println!(
+        "BSB-Mesh Network Status ({} v{})",
+        sn["protocol"].as_str().unwrap_or("?"),
+        sn["version"].as_str().unwrap_or("?")
+    );
+    println!("==============================================================");
+    println!("Node Pubkey  : {}", sn["node_pubkey"].as_str().unwrap_or("?"));
+    println!("Genesis Hash : {}", sn["genesis_hash"].as_str().unwrap_or("?"));
+    println!("Root XOR     : {}", rec["root_xor_hash"].as_str().unwrap_or("?"));
+    println!(
+        "Uptime       : {}s | latest_seq={} | buckets={}/{}",
+        sn["uptime_secs"].as_u64().unwrap_or(0),
+        sn["latest_seq"].as_u64().unwrap_or(0),
+        rec["non_empty_buckets"].as_u64().unwrap_or(0),
+        rec["total_buckets"].as_u64().unwrap_or(65536),
+    );
+    println!(
+        "Data         : segments={} (genesis={}, federated={}, hidden={}) | events={} | views={}",
+        data["visible_segments"].as_u64().unwrap_or(0),
+        data["genesis_segments"].as_u64().unwrap_or(0),
+        data["federated_segments"].as_u64().unwrap_or(0),
+        data["hidden_segments"].as_u64().unwrap_or(0),
+        sn["total_events"].as_u64().unwrap_or(0),
+        data["total_views"].as_u64().unwrap_or(0),
+    );
+    println!(
+        "Security     : accepted={} dup={} rejected={} (bad_sig={} low_pow={} banned={} future={} quota={}) | adaptive_pow={}",
+        sec["ingress_accepted"].as_u64().unwrap_or(0),
+        sec["ingress_duplicates"].as_u64().unwrap_or(0),
+        sec["ingress_rejected"].as_u64().unwrap_or(0),
+        sec["rejected_bad_sig"].as_u64().unwrap_or(0),
+        sec["rejected_low_pow"].as_u64().unwrap_or(0),
+        sec["rejected_banned_author"].as_u64().unwrap_or(0),
+        sec["rejected_future_skew"].as_u64().unwrap_or(0),
+        sec["rejected_quota"].as_u64().unwrap_or(0),
+        sec["adaptive_pow_active"].as_bool().unwrap_or(false),
+    );
+    println!(
+        "Trust Rules  : trusted_pk={} banned_pk={} banned_legacy={} hidden_seg={} sources={}",
+        trust["trusted_pubkeys"].as_u64().unwrap_or(0),
+        trust["banned_pubkeys"].as_u64().unwrap_or(0),
+        trust["banned_legacy_users"].as_u64().unwrap_or(0),
+        trust["hidden_segments"].as_u64().unwrap_or(0),
+        trust["sources"].as_array().map(|a| a.len()).unwrap_or(0),
+    );
+    println!(
+        "\nPeers        : total={} healthy={} degraded={} quarantined={} (pinned={}, discovered={})",
+        peers["total"].as_u64().unwrap_or(0),
+        peers["healthy"].as_u64().unwrap_or(0),
+        peers["degraded"].as_u64().unwrap_or(0),
+        peers["quarantined"].as_u64().unwrap_or(0),
+        peers["pinned"].as_u64().unwrap_or(0),
+        peers["discovered"].as_u64().unwrap_or(0),
+    );
+    if let Some(list) = peers["list"].as_array() {
+        for p in list {
+            let rtt = p["rtt_ms"]
+                .as_u64()
+                .map(|m| format!("{m}ms"))
+                .unwrap_or_else(|| "-".into());
+            println!(
+                "  - {:36} [{:11}] rtt={:<6} lag={:<4} events={} fail={}/bad={}",
+                p["url"].as_str().unwrap_or("?"),
+                p["state"].as_str().unwrap_or("?"),
+                rtt,
+                p["lag_events"].as_u64().unwrap_or(0),
+                p["remote_event_count"].as_u64().unwrap_or(0),
+                p["fail_count"].as_u64().unwrap_or(0),
+                p["bad_score"].as_u64().unwrap_or(0),
+            );
+        }
+    }
 }
 
 async fn shutdown_signal() {

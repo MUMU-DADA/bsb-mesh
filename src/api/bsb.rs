@@ -143,6 +143,10 @@ pub async fn get_skip_segments_by_hash(
     Path(prefix): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    state
+        .metrics
+        .bsb_queries_served
+        .fetch_add(1, Ordering::Relaxed);
     let prefix = prefix.to_ascii_lowercase();
     if prefix.len() < 4
         || prefix.len() > 32
@@ -193,6 +197,10 @@ pub async fn get_skip_segments(
     State(state): State<AppState>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    state
+        .metrics
+        .bsb_queries_served
+        .fetch_add(1, Ordering::Relaxed);
     let filters = match parse_raw_segment_query(raw_query.as_deref()) {
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -335,6 +343,10 @@ pub async fn post_skip_segments(
         .bridge_submit_limiter
         .allow(&ip_key, state.config.legacy_bridge.max_submits_per_ip_per_min)
     {
+        state
+            .metrics
+            .bridge_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (StatusCode::TOO_MANY_REQUESTS, "Bridge submission rate limit exceeded")
             .into_response();
     }
@@ -505,6 +517,10 @@ pub async fn post_vote_on_sponsor_time(
         .bridge_vote_limiter
         .allow(&ip_key, state.config.legacy_bridge.max_votes_per_ip_per_min)
     {
+        state
+            .metrics
+            .bridge_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (StatusCode::TOO_MANY_REQUESTS, "Bridge vote rate limit exceeded").into_response();
     }
 
