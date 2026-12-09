@@ -1,0 +1,414 @@
+use crate::db::repo;
+use crate::protocol::{now_unix_ms, ReconcileBucket, SignedEvent};
+use crate::state::AppState;
+use crate::trust::fetch_signed_trust_list;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+const MAX_RECONCILE_DEPTH: usize = 4;
+const MAX_RECONCILE_REQUESTS: usize = 32;
+const LEAF_PULL_THRESHOLD: u32 = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedInfoResponse {
+    pub protocol: String,
+    pub node_pubkey: String,
+    pub bridge_pubkey: String,
+    pub genesis_hash: String,
+    pub event_count: u64,
+    pub latest_seq: u64,
+    pub known_peers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedEventsPage {
+    pub events: Vec<SignedEvent>,
+    pub last_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedAnnounceRequest {
+    pub node_pubkey: String,
+    #[serde(default)]
+    pub public_url: String,
+    pub latest_seq: u64,
+    #[serde(default)]
+    pub event_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedIngestResponse {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+pub fn spawn_background_loops(state: AppState) {
+    // 1. Periodic async view counter flush (prevents SQLite write contention)
+    {
+        let st = state.clone();
+        let interval = Duration::from_secs(st.config.bsb_api.view_flush_interval_secs.max(5));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                st.flush_view_buffer().await;
+            }
+        });
+    }
+
+    // 2. Trust source polling loop (persisted locally; survives upstream 404/outage)
+    if !state.config.trust_sources.is_empty() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            // Immediate pull on startup
+            poll_all_trust_sources(&st).await;
+            let min_poll = st
+                .config
+                .trust_sources
+                .iter()
+                .map(|s| s.poll_interval_secs)
+                .min()
+                .unwrap_or(300)
+                .max(5);
+            let mut ticker = tokio::time::interval(Duration::from_secs(min_poll));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                poll_all_trust_sources(&st).await;
+            }
+        });
+    }
+
+    if !state.config.federation.enabled {
+        return;
+    }
+
+    // 3. Fast-path incremental cursor sync loop
+    {
+        let st = state.clone();
+        let interval = Duration::from_secs(st.config.federation.sync_interval_secs.max(2));
+        tokio::spawn(async move {
+            // Brief startup jitter
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            loop {
+                sync_all_peers_fast(&st).await;
+                tokio::time::sleep(interval).await;
+            }
+        });
+    }
+
+    // 4. Slow-path 65,536-bucket prefix-split reconciliation loop (partition healing & offline catchup)
+    {
+        let st = state.clone();
+        let interval = Duration::from_secs(st.config.federation.reconcile_interval_secs.max(10));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loop {
+                reconcile_all_peers(&st).await;
+                tokio::time::sleep(interval).await;
+            }
+        });
+    }
+}
+
+pub async fn poll_all_trust_sources(state: &AppState) {
+    let active_names: HashSet<String> = state
+        .config
+        .trust_sources
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    let _ = state.db.sync_configured_trust_sources(active_names).await;
+
+    for src in &state.config.trust_sources {
+        match fetch_signed_trust_list(&state.http, src).await {
+            Ok(list) => {
+                match state
+                    .db
+                    .update_trust_source(src.name.clone(), src.weight, list)
+                    .await
+                {
+                    Ok(remat) => {
+                        info!(
+                            "Trust source '{}' refreshed (weight={}); rematerialized {} dirty segments",
+                            src.name, src.weight, remat
+                        );
+                    }
+                    Err(e) => warn!("Failed applying trust source '{}': {e}", src.name),
+                }
+            }
+            Err(e) => {
+                // Keep last persisted verified snapshot on network/404 failure!
+                warn!(
+                    "Failed fetching trust source '{}' ({}): {e} — keeping persisted snapshot",
+                    src.name, src.url
+                );
+            }
+        }
+    }
+}
+
+pub async fn sync_all_peers_fast(state: &AppState) {
+    let peers = state.peers.list_active_due(now_unix_ms());
+    for peer in peers {
+        if let Err(e) = sync_one_peer_fast(state, &peer.url).await {
+            let fails = state.peers.mark_fail(&peer.url);
+            debug!("Fast sync failed for {} (fail #{}): {e}", peer.url, fails);
+        } else {
+            state.peers.mark_ok(&peer.url);
+        }
+    }
+}
+
+pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usize> {
+    // 1. Fetch peer info for peer discovery & genesis check
+    let info_url = format!("{peer_url}/fed/v1/info");
+    let info: FedInfoResponse = state
+        .http
+        .get(&info_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    if info.node_pubkey == state.node_kp.pubkey_hex() {
+        return Ok(0);
+    }
+
+    if state.config.federation.enable_peer_discovery {
+        for discovered in &info.known_peers {
+            state.peers.add_discovered(discovered);
+        }
+    }
+
+    // 2. Load persisted cursor and pull up to 4 pages of incremental events
+    let purl = peer_url.to_string();
+    let (mut cursor, _fails, bad_score) = state
+        .db
+        .reader
+        .with_conn(move |conn| repo::load_peer_cursor(conn, &purl))
+        .await?;
+
+    if info.latest_seq <= cursor {
+        return Ok(0);
+    }
+
+    let mut total_accepted = 0usize;
+    for _ in 0..4 {
+        let url = format!("{peer_url}/fed/v1/events?since_seq={cursor}&limit=500");
+        let page: FedEventsPage = state
+            .http
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        if page.events.is_empty() {
+            break;
+        }
+        let fetched_len = page.events.len();
+        let res = state.verify_and_ingest_batch(page.events, true).await?;
+        total_accepted += res.accepted;
+
+        if res.rejected > 0 && res.accepted == 0 && res.duplicates == 0 {
+            let bs = state.peers.penalize(peer_url, 2);
+            warn!(
+                "Peer {} sent {} rejected events (bad_score={})",
+                peer_url, res.rejected, bs
+            );
+            let _ = state
+                .db
+                .update_peer_cursor(peer_url.to_string(), cursor, 0, bs)
+                .await;
+            break;
+        }
+
+        if page.last_seq > cursor {
+            cursor = page.last_seq;
+        } else {
+            break;
+        }
+        if fetched_len < 500 {
+            break;
+        }
+    }
+
+    state
+        .db
+        .update_peer_cursor(peer_url.to_string(), cursor, 0, bad_score)
+        .await?;
+    Ok(total_accepted)
+}
+
+pub async fn reconcile_all_peers(state: &AppState) {
+    let peers = state.peers.list_active_due(now_unix_ms());
+    for peer in peers {
+        match reconcile_with_peer(state, &peer.url).await {
+            Ok(n) => {
+                state.peers.mark_ok(&peer.url);
+                if n > 0 {
+                    info!("Prefix-split reconcile with {} healed {} missing events", peer.url, n);
+                }
+            }
+            Err(e) => {
+                let fails = state.peers.mark_fail(&peer.url);
+                debug!("Reconcile failed for {} (fail #{}): {e}", peer.url, fails);
+            }
+        }
+    }
+}
+
+/// Adaptive 16-way prefix-split set reconciliation against a remote peer.
+/// Strictly bounded by MAX_RECONCILE_DEPTH (4) and MAX_RECONCILE_REQUESTS (32) to prevent DoS.
+pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usize> {
+    let mut queue: Vec<String> = vec![String::new()];
+    let mut requests_used = 0usize;
+    let mut total_accepted = 0usize;
+
+    while let Some(prefix) = queue.pop() {
+        if requests_used >= MAX_RECONCILE_REQUESTS {
+            break;
+        }
+        requests_used += 1;
+
+        let url = format!("{peer_url}/fed/v1/reconcile?prefix={prefix}");
+        let remote_buckets: Vec<ReconcileBucket> = state
+            .http
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let local_buckets = state
+            .db
+            .reconcile_index
+            .read()
+            .unwrap()
+            .query_children(&prefix)?;
+
+        for rb in remote_buckets {
+            let lb = local_buckets.iter().find(|b| b.prefix == rb.prefix);
+            let same = lb
+                .map(|l| l.count == rb.count && l.xor_hash == rb.xor_hash)
+                .unwrap_or(false);
+            if same || rb.count == 0 {
+                continue;
+            }
+            let local_cnt = lb.map(|l| l.count).unwrap_or(0);
+            let depth = rb.prefix.len();
+
+            if depth >= MAX_RECONCILE_DEPTH || (rb.count + local_cnt) <= LEAF_PULL_THRESHOLD {
+                // Pull leaf bucket events
+                if requests_used >= MAX_RECONCILE_REQUESTS {
+                    break;
+                }
+                requests_used += 1;
+                let ev_url = format!("{peer_url}/fed/v1/events?prefix={}&limit=500", rb.prefix);
+                let page: FedEventsPage = state
+                    .http
+                    .get(&ev_url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+
+                // Fraud check: remote claimed non-zero count in this prefix but returned 0
+                if rb.count > 0 && page.events.is_empty() {
+                    let bs = state.peers.penalize(peer_url, 3);
+                    warn!(
+                        "Peer {} returned fraudulent empty leaf for prefix '{}' (claimed count={}, bad_score={})",
+                        peer_url, rb.prefix, rb.count, bs
+                    );
+                    break;
+                }
+
+                let res = state.verify_and_ingest_batch(page.events, true).await?;
+                total_accepted += res.accepted;
+                if res.rejected > 0 && res.accepted == 0 && res.duplicates == 0 {
+                    state.peers.penalize(peer_url, 3);
+                    break;
+                }
+            } else {
+                queue.push(rb.prefix);
+            }
+        }
+    }
+    Ok(total_accepted)
+}
+
+/// Lightweight announce push: sends at most 64 event_ids so peers fetch only missing IDs.
+pub async fn broadcast_announce(state: &AppState, latest_seq: u64, event_ids: Vec<String>) {
+    let ids: Vec<String> = event_ids.into_iter().take(64).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let payload = FedAnnounceRequest {
+        node_pubkey: state.node_kp.pubkey_hex(),
+        public_url: state.config.node.public_url.clone(),
+        latest_seq,
+        event_ids: ids,
+    };
+    let peers = state.peers.list_active_due(now_unix_ms());
+    for peer in peers {
+        let url = format!("{}/fed/v1/announce", peer.url);
+        let http = state.http.clone();
+        let body = payload.clone();
+        tokio::spawn(async move {
+            let _ = http.post(&url).json(&body).send().await;
+        });
+    }
+}
+
+/// Trigger immediate targeted pull of specific missing event_ids from an announcing peer.
+pub async fn pull_specific_events(state: AppState, peer_url: String, missing_ids: Vec<String>) {
+    if missing_ids.is_empty() {
+        return;
+    }
+    let csv_ids = missing_ids
+        .into_iter()
+        .take(64)
+        .collect::<Vec<_>>()
+        .join(",");
+    let url = format!("{peer_url}/fed/v1/events?ids={csv_ids}");
+    match state.http.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(page) = resp.json::<FedEventsPage>().await {
+                if let Ok(res) = state.verify_and_ingest_batch(page.events, true).await {
+                    if res.accepted > 0 {
+                        debug!("Pulled {} announced events from {}", res.accepted, peer_url);
+                    }
+                }
+            }
+        }
+        _ => {
+            // Fallback to normal fast sync on next tick
+            let _ = sync_one_peer_fast(&state, &peer_url).await;
+        }
+    }
+}
+
+pub fn build_fed_info(state: &AppState) -> FedInfoResponse {
+    FedInfoResponse {
+        protocol: "bsb-mesh/v1".to_string(),
+        node_pubkey: state.node_kp.pubkey_hex(),
+        bridge_pubkey: state.bridge_kp.pubkey_hex(),
+        genesis_hash: state.db.genesis_hash.as_ref().clone(),
+        event_count: state.db.reconcile_index.read().unwrap().total_count(),
+        latest_seq: state.db.latest_seq.load(Ordering::Relaxed),
+        known_peers: state.peers.healthy_urls(16),
+    }
+}

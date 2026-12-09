@@ -1,0 +1,8 @@
+/target
+/data
+*.db
+*.db-shm
+*.db-wal
+*.key
+config.toml
+.DS_Store

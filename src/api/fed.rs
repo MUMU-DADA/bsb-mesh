@@ -1,0 +1,235 @@
+use crate::api::bsb::client_ip_key;
+use crate::db::repo;
+use crate::federation::{
+    build_fed_info, pull_specific_events, FedAnnounceRequest, FedEventsPage, FedIngestResponse,
+};
+use crate::protocol::{now_unix_ms, SignedEvent, SignedTrustList};
+use crate::state::AppState;
+use axum::{
+    extract::{ConnectInfo, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Deserialize;
+use std::net::SocketAddr;
+
+pub async fn get_fed_info(State(state): State<AppState>) -> impl IntoResponse {
+    Json(build_fed_info(&state))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReconcileQuery {
+    #[serde(default)]
+    pub prefix: String,
+}
+
+/// Zero-DB-I/O in-memory 65,536-bucket 16-way prefix-split reconciliation endpoint.
+pub async fn get_fed_reconcile(
+    State(state): State<AppState>,
+    Query(q): Query<ReconcileQuery>,
+) -> Response {
+    let res = state
+        .db
+        .reconcile_index
+        .read()
+        .unwrap()
+        .query_children(&q.prefix);
+    match res {
+        Ok(buckets) => Json(buckets).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FedEventsQuery {
+    pub since_seq: Option<u64>,
+    pub prefix: Option<String>,
+    pub after_id: Option<String>,
+    pub ids: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    500
+}
+
+pub async fn get_fed_events(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<FedEventsQuery>,
+) -> Response {
+    let ip_key = client_ip_key(&headers, addr);
+    if !state.fed_egress_limiter.allow(
+        &ip_key,
+        state.config.federation.max_outbound_pulls_per_ip_per_min,
+    ) {
+        return (StatusCode::TOO_MANY_REQUESTS, "Federation egress rate limit exceeded")
+            .into_response();
+    }
+
+    let limit = q.limit.clamp(1, 500);
+
+    if let Some(ids_csv) = q.ids {
+        let ids: Vec<String> = ids_csv
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64)
+            .take(100)
+            .collect();
+        let res = state
+            .db
+            .reader
+            .with_conn(move |conn| repo::query_events_by_ids(conn, &ids))
+            .await;
+        return match res {
+            Ok(events) => Json(FedEventsPage {
+                events,
+                last_seq: 0,
+            })
+            .into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
+
+    if let Some(prefix) = q.prefix {
+        let prefix = prefix.to_ascii_lowercase();
+        if prefix.is_empty()
+            || prefix.len() > 64
+            || !prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return (StatusCode::BAD_REQUEST, "invalid hex prefix").into_response();
+        }
+        let after_id = q.after_id;
+        let res = state
+            .db
+            .reader
+            .with_conn(move |conn| {
+                repo::query_events_by_prefix(conn, &prefix, after_id.as_deref(), limit)
+            })
+            .await;
+        return match res {
+            Ok(events) => Json(FedEventsPage {
+                events,
+                last_seq: 0,
+            })
+            .into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
+
+    let since = q.since_seq.unwrap_or(0);
+    let res = state
+        .db
+        .reader
+        .with_conn(move |conn| repo::query_events_since_seq(conn, since, limit))
+        .await;
+    match res {
+        Ok((events, last_seq)) => Json(FedEventsPage { events, last_seq }).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum IngestEventsPayload {
+    Single(SignedEvent),
+    Batch { events: Vec<SignedEvent> },
+    Array(Vec<SignedEvent>),
+}
+
+/// Zero-trust batch ingestion endpoint for both native decentralized clients and federation peers.
+/// Enforces max 100 events per call (combined with 256 KB body limit middleware).
+pub async fn post_fed_events(
+    State(state): State<AppState>,
+    Json(payload): Json<IngestEventsPayload>,
+) -> Response {
+    let events = match payload {
+        IngestEventsPayload::Single(e) => vec![e],
+        IngestEventsPayload::Batch { events } => events,
+        IngestEventsPayload::Array(events) => events,
+    };
+    if events.is_empty() || events.len() > 100 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Batch must contain between 1 and 100 signed events",
+        )
+            .into_response();
+    }
+
+    match state.verify_and_ingest_batch(events, true).await {
+        Ok(stats) => {
+            let status = if stats.accepted > 0 || stats.duplicates > 0 {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(FedIngestResponse {
+                    accepted: stats.accepted,
+                    duplicates: stats.duplicates,
+                    rejected: stats.rejected,
+                    errors: stats.errors,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Lightweight announce endpoint: receives up to 64 event IDs and asynchronously pulls only missing ones.
+pub async fn post_fed_announce(
+    State(state): State<AppState>,
+    Json(req): Json<FedAnnounceRequest>,
+) -> impl IntoResponse {
+    if req.node_pubkey == state.node_kp.pubkey_hex() {
+        return StatusCode::OK;
+    }
+    if state.config.federation.enable_peer_discovery && !req.public_url.is_empty() {
+        state.peers.add_discovered(&req.public_url);
+    }
+
+    let missing: Vec<String> = req
+        .event_ids
+        .into_iter()
+        .take(64)
+        .filter(|id| id.len() == 64 && !state.db.has_event(id))
+        .collect();
+
+    if !missing.is_empty() && !req.public_url.is_empty() {
+        if let Some(norm) = crate::state::normalize_peer_url(&req.public_url) {
+            if crate::state::is_allowed_peer_url(
+                &norm,
+                state.config.federation.reject_private_peers,
+            ) {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    pull_specific_events(st, norm, missing).await;
+                });
+            }
+        }
+    }
+    StatusCode::ACCEPTED
+}
+
+/// Export this node's local `trust.attest` rules as a signed TrustList (can be subscribed by other nodes).
+pub async fn get_fed_trust_list(State(state): State<AppState>) -> Response {
+    let pk = state.node_kp.pubkey_hex();
+    let rules = match state
+        .db
+        .reader
+        .with_conn(move |conn| repo::load_local_trust_rules_ro(conn, &pk))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    match SignedTrustList::build_and_sign(&state.node_kp, now_unix_ms(), rules) {
+        Ok(tl) => Json(tl).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
