@@ -13,6 +13,14 @@ node_key_path = "./data/node.key"
 bridge_key_path = "./data/bridge.key"
 # Number of read-only SQLite connections
 read_pool_size = 8
+# Reverse proxies whose forwarding headers are believed (exact IPs or CIDRs). The node speaks plain
+# HTTP, so in production it sits behind one; list it here or every user shares one rate-limit bucket.
+trusted_proxies = [
+  # "127.0.0.1",
+]
+# Header carrying the real client IP when the request comes from a trusted proxy, e.g.
+# "cf-connecting-ip" or "x-real-ip". Empty: use X-Forwarded-For, read from the right.
+client_ip_header = ""
 
 [bsb_api]
 # Empty query HTTP status: 200 (default, matches BilibiliSponsorBlock) or 404 (YouTube SB style)
@@ -33,18 +41,34 @@ max_votes_per_ip_per_min = 30
 untrusted_bridge_vote_weight = 0.3
 # Whether to accept events with origin="bridge" from remote peers
 accept_remote_bridges = true
+# Concurrent proof-of-work jobs for bridge writes, and how long a request may wait for a slot (then 503)
+max_pow_concurrency = 4
+pow_wait_timeout_secs = 10
+# Mainline voting rules for bridge users: a vote only takes effect if the user already has a visible
+# submission in the same category, and only one user per client IP may vote on a segment.
+enforce_mainline_vote_rules = true
 
 [pow]
 # Required leading zero bits on SHA-256(event_id) for untrusted authors (0 disables PoW for local dev)
 submit_bits = 18
 vote_bits = 14
-# Adaptive PoW surge protection: raise PoW by +4 bits if untrusted ingest rate exceeds this threshold/sec
+# Adaptive PoW surge protection: raise PoW by +4 bits for direct posts while more than this many
+# properly mined untrusted events per second are being pushed at this node (0 disables)
 adaptive_surge_per_sec = 50
-# Maximum daily events accepted per untrusted author pubkey
+# Maximum daily events one untrusted author may PUSH to this node directly (POST /fed/v1/events).
+# Events pulled from peers are not counted: every node would count differently and reject history.
 max_daily_submits_per_untrusted = 50
 max_daily_votes_per_untrusted = 200
 # Maximum allowed future clock skew in seconds (default 5 minutes)
 max_future_skew_secs = 300
+
+[votes]
+# Votes from identities nobody vouches for are capped per segment. A segment stops being served at -2.
+# Combined net effect of THIS node's own bridge users (0.3 each, see untrusted_bridge_vote_weight):
+local_bridge_cap = 2.0
+# Combined net effect of everyone else who is not trusted (unknown signing keys, untrusted remote
+# bridges). Keys are free to create, so at 1.0 they can never hide a segment or change its category alone:
+untrusted_remote_cap = 1.0
 
 [federation]
 enabled = true
@@ -64,6 +88,18 @@ sync_interval_secs = 15
 reconcile_interval_secs = 300
 # Outbound /fed/v1/events rate limit per client IP per minute
 max_outbound_pulls_per_ip_per_min = 60
+# Only exchange data with peers that imported the same genesis snapshot
+require_genesis_match = true
+# One peer's share of a sync round; peers are synced concurrently, a slow one cannot hold up the rest
+peer_round_timeout_secs = 60
+
+[stats]
+enabled = true
+# Count only rollups from this node and from trusted keys (default). With false, any node may add
+# numbers to totals and leaderboards up to the untrusted caps.
+trusted_nodes_only = true
+# Minimum seconds between two signed rollups for the same day
+rollup_sign_interval_secs = 300
 
 # Subscribed signed trust / moderation lists (uBlock-style Web of Trust)
 # [[trust_sources]]

@@ -9,9 +9,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Format version of `SignedStatsRollup` (its `v` field). Version 2 hashes a fixed-size header that
+/// commits to the entry list; version 1 hashed the whole list. A node only signs, verifies, stores
+/// and serves the current version; any other is "unsupported", never "forged".
+pub const ROLLUP_FORMAT_VERSION: u32 = 2;
 pub const MAX_VOTE_REV: u32 = 32;
 pub const MAX_DESCRIPTION_LEN: usize = 256;
 pub const MAX_REASON_LEN: usize = 256;
+/// Hard protocol cap on the canonical (JCS) size of one unsigned event envelope. Every honest node
+/// applies the same limit, so an accepted event can always be relayed inside one bounded page.
+pub const MAX_EVENT_CANONICAL_BYTES: usize = 4096;
+pub const MAX_SERVICE_LEN: usize = 32;
+pub const MAX_ID_FIELD_LEN: usize = 64;
 
 pub const VALID_CATEGORIES: &[&str] = &[
     "sponsor",
@@ -27,6 +36,11 @@ pub const VALID_CATEGORIES: &[&str] = &[
     "jumpscare",
     "music_offtopic",
     "chapter",
+    // Mainline BilibiliSponsorBlock full-video AIGC labels
+    "aigc_voiceover",
+    "aigc_script",
+    "aigc_video",
+    "aigc_overall",
 ];
 
 pub const VALID_ACTION_TYPES: &[&str] = &["skip", "mute", "full", "poi", "chapter"];
@@ -41,6 +55,8 @@ pub enum ProtocolError {
     EventIdMismatch { computed: String, got: String },
     #[error("insufficient PoW: got {got} leading zero bits, required {required}")]
     InsufficientPow { got: u32, required: u32 },
+    #[error("event too large: canonical size {size} bytes exceeds protocol maximum {max}")]
+    EventTooLarge { size: usize, max: usize },
     #[error("future timestamp exceeds max skew ({skew_ms}ms > {max_ms}ms)")]
     FutureTimestamp { skew_ms: u64, max_ms: u64 },
     #[error("crypto error: {0}")]
@@ -206,6 +222,8 @@ impl SignedEvent {
         created_at: u64,
         min_pow_bits: u32,
     ) -> Result<Self, ProtocolError> {
+        // Validate BEFORE mining so an invalid or oversized payload never costs proof-of-work.
+        validate_payload(kind, origin, &payload)?;
         let author = kp.pubkey_hex();
         let mut nonce: u64 = 0;
         let (event_id_bytes, event_id_hex) = loop {
@@ -219,6 +237,13 @@ impl SignedEvent {
                 "pow_nonce": nonce,
             });
             let canon = canonical_json(&unsigned)?;
+            // Checked once, before any work: the nonce is one digit now and can grow to 20.
+            if nonce == 0 && canon.len() + 19 > MAX_EVENT_CANONICAL_BYTES {
+                return Err(ProtocolError::EventTooLarge {
+                    size: canon.len(),
+                    max: MAX_EVENT_CANONICAL_BYTES,
+                });
+            }
             let hash = sha256_bytes(canon.as_bytes());
             if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
                 break (hash, hex::encode(hash));
@@ -238,23 +263,17 @@ impl SignedEvent {
             event_id: event_id_hex,
             sig,
         };
-        // Sanity check our own payload rules
-        ev.parse_and_validate_payload()?;
         Ok(ev)
     }
 
-    /// Recompute canonical JCS SHA-256 and validate payload semantics & author/sig hex shapes.
-    /// Does NOT run Ed25519 signature verification (call `verify_signature` or batch verify separately).
-    pub fn verify_hash_and_payload(&self) -> Result<([u8; 32], ParsedPayload), ProtocolError> {
-        if self.v != PROTOCOL_VERSION {
-            return Err(ProtocolError::UnsupportedVersion(self.v));
-        }
-        // Validate hex shapes upfront
+    /// Check that `event_id` is the SHA-256 of this envelope's canonical form (plus hex shapes and
+    /// the protocol size cap). This is the part every honest node agrees on regardless of its
+    /// configuration: a mismatch means whoever relayed the event relayed something forged.
+    /// Only meaningful for `v == PROTOCOL_VERSION` (a newer envelope may hash differently).
+    pub fn verify_event_id(&self) -> Result<[u8; 32], ProtocolError> {
         let _ = parse_hex_32(&self.author)?;
         let _ = parse_hex_64(&self.sig)?;
         let _ = parse_hex_32(&self.event_id)?;
-
-        let parsed = self.parse_and_validate_payload()?;
 
         let unsigned = json!({
             "v": self.v,
@@ -266,6 +285,12 @@ impl SignedEvent {
             "pow_nonce": self.pow_nonce,
         });
         let canon = canonical_json(&unsigned)?;
+        if canon.len() > MAX_EVENT_CANONICAL_BYTES {
+            return Err(ProtocolError::EventTooLarge {
+                size: canon.len(),
+                max: MAX_EVENT_CANONICAL_BYTES,
+            });
+        }
         let computed_bytes = sha256_bytes(canon.as_bytes());
         let computed_hex = hex::encode(computed_bytes);
         if computed_hex != self.event_id {
@@ -274,6 +299,17 @@ impl SignedEvent {
                 got: self.event_id.clone(),
             });
         }
+        Ok(computed_bytes)
+    }
+
+    /// Version check, `verify_event_id`, then payload rules.
+    /// Does NOT run Ed25519 signature verification (call `verify_signature` or batch verify separately).
+    pub fn verify_hash_and_payload(&self) -> Result<([u8; 32], ParsedPayload), ProtocolError> {
+        if self.v != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(self.v));
+        }
+        let computed_bytes = self.verify_event_id()?;
+        let parsed = self.parse_and_validate_payload()?;
         Ok((computed_bytes, parsed))
     }
 
@@ -310,114 +346,7 @@ impl SignedEvent {
     }
 
     pub fn parse_and_validate_payload(&self) -> Result<ParsedPayload, ProtocolError> {
-        let kind_str = self.kind.as_str().to_string();
-        match self.kind {
-            EventKind::SegmentSubmit => {
-                let p: SegmentSubmitPayload = serde_json::from_value(self.payload.clone())
-                    .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
-                if p.video_id.is_empty() || p.video_id.len() > 64 {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "invalid video_id".into()));
-                }
-                if p.cid.len() > 64 {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "cid too long".into()));
-                }
-                if p.end_ms < p.start_ms {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "end_ms < start_ms".into()));
-                }
-                if !VALID_CATEGORIES.contains(&p.category.as_str()) {
-                    return Err(ProtocolError::InvalidPayload(
-                        kind_str,
-                        format!("unknown category '{}'", p.category),
-                    ));
-                }
-                if !VALID_ACTION_TYPES.contains(&p.action_type.as_str()) {
-                    return Err(ProtocolError::InvalidPayload(
-                        kind_str,
-                        format!("unknown action_type '{}'", p.action_type),
-                    ));
-                }
-                if p.action_type != "full" && p.action_type != "poi" && p.end_ms == p.start_ms {
-                    return Err(ProtocolError::InvalidPayload(
-                        kind_str,
-                        "zero-length segment only allowed for full/poi".into(),
-                    ));
-                }
-                if p.description.len() > MAX_DESCRIPTION_LEN {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "description too long".into()));
-                }
-                if self.origin == EventOrigin::Native && p.legacy_user_hash.is_some() {
-                    return Err(ProtocolError::InvalidPayload(
-                        kind_str,
-                        "native events must not carry legacy_user_hash".into(),
-                    ));
-                }
-                if let Some(ref lh) = p.legacy_user_hash {
-                    if lh.is_empty() || lh.len() > 128 {
-                        return Err(ProtocolError::InvalidPayload(
-                            kind_str,
-                            "invalid legacy_user_hash".into(),
-                        ));
-                    }
-                }
-                Ok(ParsedPayload::SegmentSubmit(p))
-            }
-            EventKind::SegmentVote => {
-                let p: SegmentVotePayload = serde_json::from_value(self.payload.clone())
-                    .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
-                if p.target_uuid.is_empty() || p.target_uuid.len() > 128 {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "invalid target_uuid".into()));
-                }
-                if p.rev == 0 || p.rev > MAX_VOTE_REV {
-                    return Err(ProtocolError::InvalidPayload(
-                        kind_str,
-                        format!("rev must be 1..={MAX_VOTE_REV}"),
-                    ));
-                }
-                if p.vote_type == VoteType::Category {
-                    match &p.category {
-                        Some(cat) if VALID_CATEGORIES.contains(&cat.as_str()) => {}
-                        _ => {
-                            return Err(ProtocolError::InvalidPayload(
-                                kind_str,
-                                "category vote requires valid category".into(),
-                            ))
-                        }
-                    }
-                }
-                if self.origin == EventOrigin::Native && p.legacy_user_hash.is_some() {
-                    return Err(ProtocolError::InvalidPayload(
-                        kind_str,
-                        "native events must not carry legacy_user_hash".into(),
-                    ));
-                }
-                if let Some(ref lh) = p.legacy_user_hash {
-                    if lh.is_empty() || lh.len() > 128 {
-                        return Err(ProtocolError::InvalidPayload(
-                            kind_str,
-                            "invalid legacy_user_hash".into(),
-                        ));
-                    }
-                }
-                Ok(ParsedPayload::SegmentVote(p))
-            }
-            EventKind::SegmentCidMigrate => {
-                let p: CidMigratePayload = serde_json::from_value(self.payload.clone())
-                    .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
-                if p.video_id.is_empty() || p.old_cid.is_empty() || p.new_cid.is_empty() || p.old_cid == p.new_cid {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "invalid cid_migrate fields".into()));
-                }
-                if p.reason.len() > MAX_REASON_LEN {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "reason too long".into()));
-                }
-                Ok(ParsedPayload::SegmentCidMigrate(p))
-            }
-            EventKind::TrustAttest => {
-                let p: TrustAttestPayload = serde_json::from_value(self.payload.clone())
-                    .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
-                p.validate(&kind_str)?;
-                Ok(ParsedPayload::TrustAttest(p))
-            }
-        }
+        validate_payload(self.kind, self.origin, &self.payload)
     }
 
     pub fn target_uuid_for_index(&self, parsed: &ParsedPayload) -> Option<String> {
@@ -430,6 +359,150 @@ impl SignedEvent {
             _ => None,
         }
     }
+}
+
+/// Validate a payload against the rules of its event kind. Pure function of `(kind, origin, payload)`
+/// so it can run before proof-of-work mining as well as on receipt.
+pub fn validate_payload(
+    kind: EventKind,
+    origin: EventOrigin,
+    payload: &Value,
+) -> Result<ParsedPayload, ProtocolError> {
+    let kind_str = kind.as_str().to_string();
+    match kind {
+        EventKind::SegmentSubmit => {
+            let p: SegmentSubmitPayload = serde_json::from_value(payload.clone())
+                .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
+            if p.video_id.is_empty() || p.video_id.len() > 64 {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid video_id".into()));
+            }
+            if p.cid.len() > 64 {
+                return Err(ProtocolError::InvalidPayload(kind_str, "cid too long".into()));
+            }
+            if p.end_ms < p.start_ms {
+                return Err(ProtocolError::InvalidPayload(kind_str, "end_ms < start_ms".into()));
+            }
+            if !VALID_CATEGORIES.contains(&p.category.as_str()) {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("unknown category '{}'", p.category),
+                ));
+            }
+            if !VALID_ACTION_TYPES.contains(&p.action_type.as_str()) {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("unknown action_type '{}'", p.action_type),
+                ));
+            }
+            if p.action_type != "full" && p.action_type != "poi" && p.end_ms == p.start_ms {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "zero-length segment only allowed for full/poi".into(),
+                ));
+            }
+            if p.description.len() > MAX_DESCRIPTION_LEN {
+                return Err(ProtocolError::InvalidPayload(kind_str, "description too long".into()));
+            }
+            if !is_valid_service(&p.service) {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid service".into()));
+            }
+            if origin == EventOrigin::Native && p.legacy_user_hash.is_some() {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "native events must not carry legacy_user_hash".into(),
+                ));
+            }
+            if let Some(ref lh) = p.legacy_user_hash {
+                if !is_valid_legacy_user_hash(lh) {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        "legacy_user_hash must be 64 lowercase hex characters".into(),
+                    ));
+                }
+            }
+            Ok(ParsedPayload::SegmentSubmit(p))
+        }
+        EventKind::SegmentVote => {
+            let p: SegmentVotePayload = serde_json::from_value(payload.clone())
+                .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
+            if p.target_uuid.is_empty() || p.target_uuid.len() > 128 {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid target_uuid".into()));
+            }
+            if p.rev == 0 || p.rev > MAX_VOTE_REV {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("rev must be 1..={MAX_VOTE_REV}"),
+                ));
+            }
+            if p.vote_type == VoteType::Category {
+                match &p.category {
+                    Some(cat) if VALID_CATEGORIES.contains(&cat.as_str()) => {}
+                    _ => {
+                        return Err(ProtocolError::InvalidPayload(
+                            kind_str,
+                            "category vote requires valid category".into(),
+                        ))
+                    }
+                }
+            } else if p.category.is_some() {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "category is only allowed on category votes".into(),
+                ));
+            }
+            if origin == EventOrigin::Native && p.legacy_user_hash.is_some() {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "native events must not carry legacy_user_hash".into(),
+                ));
+            }
+            if let Some(ref lh) = p.legacy_user_hash {
+                if !is_valid_legacy_user_hash(lh) {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        "legacy_user_hash must be 64 lowercase hex characters".into(),
+                    ));
+                }
+            }
+            Ok(ParsedPayload::SegmentVote(p))
+        }
+        EventKind::SegmentCidMigrate => {
+            let p: CidMigratePayload = serde_json::from_value(payload.clone())
+                .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
+            if p.video_id.is_empty() || p.old_cid.is_empty() || p.new_cid.is_empty() || p.old_cid == p.new_cid {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid cid_migrate fields".into()));
+            }
+            if p.video_id.len() > MAX_ID_FIELD_LEN
+                || p.old_cid.len() > MAX_ID_FIELD_LEN
+                || p.new_cid.len() > MAX_ID_FIELD_LEN
+            {
+                return Err(ProtocolError::InvalidPayload(kind_str, "cid_migrate field too long".into()));
+            }
+            if p.reason.len() > MAX_REASON_LEN {
+                return Err(ProtocolError::InvalidPayload(kind_str, "reason too long".into()));
+            }
+            Ok(ParsedPayload::SegmentCidMigrate(p))
+        }
+        EventKind::TrustAttest => {
+            let p: TrustAttestPayload = serde_json::from_value(payload.clone())
+                .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
+            p.validate(&kind_str)?;
+            Ok(ParsedPayload::TrustAttest(p))
+        }
+    }
+}
+
+
+/// `service` is a short ASCII label ("Bilibili", "YouTube", ...), never free text.
+pub fn is_valid_service(service: &str) -> bool {
+    !service.is_empty()
+        && service.len() <= MAX_SERVICE_LEN
+        && service.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Legacy public user IDs are the 64-char lowercase hex output of mainline `getHash(userID, 5000)`.
+pub fn is_valid_legacy_user_hash(lh: &str) -> bool {
+    lh.len() == 64 && lh.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl TrustAttestPayload {
@@ -458,6 +531,15 @@ impl TrustAttestPayload {
                         "video_category trust rule requires valid category".into(),
                     ))
                 }
+            }
+        } else if let Some(cat) = &self.category {
+            // Not interpreted for these rule types; only bounded, so a list written for a newer
+            // category set is not rejected as a whole by older nodes.
+            if cat.len() > MAX_ID_FIELD_LEN {
+                return Err(ProtocolError::InvalidPayload(
+                    ctx.into(),
+                    "category too long in trust rule".into(),
+                ));
             }
         }
         Ok(())
@@ -602,18 +684,21 @@ impl SignedStatsRollup {
         });
 
         let node_pubkey = kp.pubkey_hex();
+        // The entry list is hashed ONCE; proof-of-work then iterates over a small fixed-size header,
+        // so signing cost no longer grows with the number of entries.
+        let entries_hash = rollup_entries_hash(&entries)?;
         let mut nonce: u64 = 0;
         let (hash_bytes, hash_hex) = loop {
-            let unsigned = json!({
-                "v": PROTOCOL_VERSION,
-                "node_pubkey": node_pubkey,
-                "stat_date": stat_date,
-                "rev": rev,
-                "updated_at": updated_at,
-                "entries": entries,
-                "pow_nonce": nonce,
-            });
-            let canon = canonical_json(&unsigned)?;
+            let canon = rollup_header_canon(
+                ROLLUP_FORMAT_VERSION,
+                &node_pubkey,
+                &stat_date,
+                rev,
+                updated_at,
+                entries.len(),
+                &entries_hash,
+                nonce,
+            )?;
             let hash = sha256_bytes(canon.as_bytes());
             if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
                 break (hash, hex::encode(hash));
@@ -623,7 +708,7 @@ impl SignedStatsRollup {
 
         let sig = kp.sign_domain(DOMAIN_STATS_ROLLUP_V1, &hash_bytes);
         let rollup = Self {
-            v: PROTOCOL_VERSION,
+            v: ROLLUP_FORMAT_VERSION,
             node_pubkey,
             stat_date,
             rev,
@@ -642,7 +727,7 @@ impl SignedStatsRollup {
         &self,
         max_entries: usize,
     ) -> Result<[u8; 32], ProtocolError> {
-        if self.v != PROTOCOL_VERSION {
+        if self.v != ROLLUP_FORMAT_VERSION {
             return Err(ProtocolError::UnsupportedVersion(self.v));
         }
         let _ = parse_hex_32(&self.node_pubkey)?;
@@ -691,16 +776,17 @@ impl SignedStatsRollup {
             prev_id = Some(&e.segment_id);
         }
 
-        let unsigned = json!({
-            "v": self.v,
-            "node_pubkey": self.node_pubkey,
-            "stat_date": self.stat_date,
-            "rev": self.rev,
-            "updated_at": self.updated_at,
-            "entries": self.entries,
-            "pow_nonce": self.pow_nonce,
-        });
-        let canon = canonical_json(&unsigned)?;
+        let entries_hash = rollup_entries_hash(&self.entries)?;
+        let canon = rollup_header_canon(
+            self.v,
+            &self.node_pubkey,
+            &self.stat_date,
+            self.rev,
+            self.updated_at,
+            self.entries.len(),
+            &entries_hash,
+            self.pow_nonce,
+        )?;
         let computed = sha256_bytes(canon.as_bytes());
         let computed_hex = hex::encode(computed);
         if computed_hex != self.rollup_hash {
@@ -778,6 +864,38 @@ impl SignedStatsRollup {
     pub fn max_entry_skips(&self) -> u64 {
         self.entries.iter().map(|e| e.skips).max().unwrap_or(0)
     }
+}
+
+/// SHA-256 (hex) over the canonical JSON of the sorted entry list.
+fn rollup_entries_hash(entries: &[DailySkipEntry]) -> Result<String, ProtocolError> {
+    let canon = canonical_json(&json!(entries))?;
+    Ok(hex::encode(sha256_bytes(canon.as_bytes())))
+}
+
+/// Canonical signed header of a stats rollup:
+/// `rollup_hash = SHA-256(JCS({v, node_pubkey, stat_date, rev, updated_at, entries_count, entries_hash, pow_nonce}))`.
+#[allow(clippy::too_many_arguments)]
+fn rollup_header_canon(
+    v: u32,
+    node_pubkey: &str,
+    stat_date: &str,
+    rev: u64,
+    updated_at: u64,
+    entries_count: usize,
+    entries_hash: &str,
+    pow_nonce: u64,
+) -> Result<String, ProtocolError> {
+    let unsigned = json!({
+        "v": v,
+        "node_pubkey": node_pubkey,
+        "stat_date": stat_date,
+        "rev": rev,
+        "updated_at": updated_at,
+        "entries_count": entries_count as u64,
+        "entries_hash": entries_hash,
+        "pow_nonce": pow_nonce,
+    });
+    Ok(canonical_json(&unsigned)?)
 }
 
 pub const CST_OFFSET_MS: i64 = 8 * 3600 * 1000;

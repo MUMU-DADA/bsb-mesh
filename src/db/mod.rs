@@ -100,7 +100,8 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             pow_nonce INTEGER NOT NULL,
             sig TEXT NOT NULL,
             target_uuid TEXT,
-            video_id TEXT
+            video_id TEXT,
+            legacy_user_hash TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_ev_author ON events(author);
         CREATE INDEX IF NOT EXISTS idx_ev_target ON events(target_uuid);
@@ -159,6 +160,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             updated_at INTEGER NOT NULL,
             rollup_hash TEXT NOT NULL,
             raw_json TEXT NOT NULL,
+            recv_seq INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (stat_date, node_pubkey)
         );
         CREATE INDEX IF NOT EXISTS idx_rollups_date ON stats_rollups(stat_date);
@@ -225,6 +227,35 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    if !table_has_col("events", "legacy_user_hash")? {
+        conn.execute("ALTER TABLE events ADD COLUMN legacy_user_hash TEXT", [])?;
+    }
+    if !table_has_col("stats_rollups", "recv_seq")? {
+        conn.execute(
+            "ALTER TABLE stats_rollups ADD COLUMN recv_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // Backfills are idempotent and run on every start, so a crash between adding a column and
+    // filling it cannot leave the new column empty for good.
+    conn.execute(
+        "UPDATE events SET legacy_user_hash = json_extract(payload_json, '$.legacy_user_hash')
+         WHERE origin = 'bridge' AND legacy_user_hash IS NULL
+           AND json_extract(payload_json, '$.legacy_user_hash') IS NOT NULL",
+        [],
+    )?;
+    conn.execute("UPDATE stats_rollups SET recv_seq = rowid WHERE recv_seq = 0", [])?;
+    // Rollups signed in an older format can no longer be verified by anyone. Mark them stale so
+    // this node re-signs its own days (see `RecoverUnsignedLocalDrafts`) and any current-format
+    // rollup replaces a remote one; they are never served (`query_eligible_rollups_page`).
+    conn.execute(
+        &format!(
+            "UPDATE stats_rollups SET updated_at = 0
+             WHERE updated_at != 0 AND json_extract(raw_json, '$.v') != {}",
+            crate::protocol::ROLLUP_FORMAT_VERSION
+        ),
+        [],
+    )?;
     if !table_has_col("segments_view", "contributor_id")? {
         conn.execute(
             "ALTER TABLE segments_view ADD COLUMN contributor_id TEXT NOT NULL DEFAULT ''",
@@ -251,6 +282,15 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             ON segments_view(category) WHERE hidden = 0 AND votes > -2;
         CREATE INDEX IF NOT EXISTS idx_seg_submitted
             ON segments_view(time_submitted_ms) WHERE hidden = 0 AND votes > -2;
+        -- Full (non-partial) indexes: lookups that must also see hidden/downvoted rows
+        -- (per-user pages, trust-change rematerialization, CID migration) cannot use the partial ones.
+        CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id);
+        CREATE INDEX IF NOT EXISTS idx_seg_author_all ON segments_view(author);
+        CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid);
+        CREATE INDEX IF NOT EXISTS idx_ev_target_author ON events(target_uuid, author);
+        CREATE INDEX IF NOT EXISTS idx_ev_legacy_user
+            ON events(legacy_user_hash) WHERE legacy_user_hash IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_rollups_recv_seq ON stats_rollups(recv_seq);
         "#,
     )?;
     Ok(())
@@ -258,8 +298,36 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Lightweight zero-dependency pool of read-only SQLite connections.
 pub struct ReadPool {
-    conns: Mutex<Vec<Connection>>,
-    sem: Semaphore,
+    path: PathBuf,
+    conns: Arc<Mutex<Vec<Connection>>>,
+    sem: Arc<Semaphore>,
+}
+
+fn open_read_conn(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("failed to open read-only sqlite at {}", path.display()))?;
+    apply_pragmas(&conn, true)?;
+    Ok(conn)
+}
+
+/// Returns its connection to the pool when dropped, including during a panic unwind.
+struct PooledConn {
+    conn: Option<Connection>,
+    pool: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(conn);
+        }
+    }
 }
 
 impl ReadPool {
@@ -267,45 +335,68 @@ impl ReadPool {
         let size = size.max(2);
         let mut conns = Vec::with_capacity(size);
         for _ in 0..size {
-            let conn = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .with_context(|| format!("failed to open read-only sqlite at {}", path.display()))?;
-            apply_pragmas(&conn, true)?;
-            conns.push(conn);
+            conns.push(open_read_conn(path)?);
         }
         Ok(Self {
-            conns: Mutex::new(conns),
-            sem: Semaphore::new(size),
+            path: path.to_path_buf(),
+            conns: Arc::new(Mutex::new(conns)),
+            sem: Arc::new(Semaphore::new(size)),
         })
     }
 
+    /// Run `f` on a pooled read-only connection inside a blocking task.
+    ///
+    /// The semaphore permit and the connection are both owned by the blocking task itself, so a
+    /// caller that goes away mid-query (client disconnect, timeout, cancelled future) can no longer
+    /// strand a connection outside the pool.
     pub async fn with_conn<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&Connection) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
-        let _permit = self.sem.acquire().await?;
-        let conn = {
-            let mut guard = self.conns.lock().unwrap();
-            guard.pop().expect("semaphore matches pool size")
-        };
+        let permit = self.sem.clone().acquire_owned().await?;
+        let pool = self.conns.clone();
+        let path = self.path.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let out = f(&conn);
-            (conn, out)
+            let _permit = permit;
+            let existing = pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop();
+            let conn = match existing {
+                Some(c) => c,
+                // Only reachable if a connection was lost to a hard failure; reopen instead of failing.
+                None => open_read_conn(&path)?,
+            };
+            let guard = PooledConn {
+                conn: Some(conn),
+                pool,
+            };
+            match guard.conn.as_ref() {
+                Some(c) => f(c),
+                None => Err(anyhow::anyhow!("read connection unavailable")),
+            }
         })
         .await;
 
         match res {
-            Ok((conn, out)) => {
-                let mut guard = self.conns.lock().unwrap();
-                guard.push(conn);
-                out
-            }
+            Ok(out) => out,
             Err(join_err) => Err(anyhow::anyhow!("blocking sqlite task panicked: {join_err}")),
         }
     }
+}
+
+/// Where a batch of events came from. Local policy (daily quotas, surge proof-of-work) is applied
+/// only to `DirectPost`; events we pull from a peer were already admitted by that peer and must not
+/// be re-judged by rules that depend on when or how fast *we* happen to receive them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestSource {
+    /// Created and signed by this node itself (its own bridge or admin actions).
+    Local,
+    /// Pushed to this node by an arbitrary client or peer (`POST /fed/v1/events`, `signed_event`).
+    DirectPost,
+    /// Pulled by this node from a federation peer (cursor sync, reconciliation, announce follow-up).
+    PeerPull,
 }
 
 #[derive(Debug, Clone)]
@@ -332,10 +423,22 @@ pub struct RollupMergeOutcome {
     pub equivocations: usize,
 }
 
+/// Upsert a signed rollup and stamp it with a fresh local `recv_seq`, the cursor peers page by.
+/// (A rollup's own `updated_at` is the author's clock and can arrive out of order over several hops.)
+const UPSERT_ROLLUP_SQL: &str =
+    "INSERT INTO stats_rollups (stat_date, node_pubkey, rev, updated_at, rollup_hash, raw_json, recv_seq)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(recv_seq), 0) + 1 FROM stats_rollups))
+     ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
+       rev = excluded.rev,
+       updated_at = excluded.updated_at,
+       rollup_hash = excluded.rollup_hash,
+       raw_json = excluded.raw_json,
+       recv_seq = excluded.recv_seq";
+
 pub enum WriteCommand {
     IngestEvents {
         events: Vec<SignedEvent>,
-        from_remote: bool,
+        source: IngestSource,
         reply: oneshot::Sender<Result<IngestOutcome>>,
     },
     UpdateTrustSource {
@@ -474,8 +577,13 @@ impl DbHandle {
             [&started_date],
         )?;
 
-        let bridge_weight_milli =
-            (cfg.legacy_bridge.untrusted_bridge_vote_weight.clamp(0.0, 1.0) * 1000.0).round() as i64;
+        let to_milli = |v: f64, max: f64| (v.clamp(0.0, max) * 1000.0).round() as i64;
+        let mat = repo::MaterializeParams {
+            local_bridge_pubkey: bridge_pubkey,
+            bridge_weight_milli: to_milli(cfg.legacy_bridge.untrusted_bridge_vote_weight, 1.0),
+            local_crowd_cap_milli: to_milli(cfg.votes.local_bridge_cap, 1000.0),
+            remote_crowd_cap_milli: to_milli(cfg.votes.untrusted_remote_cap, 1000.0),
+        };
 
         // Compile pre-prune snapshot (with now_ms=0 so rules that expired during downtime are detected too!),
         // then prune removed trust_sources and immediately rematerialize any affected segments on startup.
@@ -496,13 +604,60 @@ impl DbHandle {
                 &mut conn,
                 &startup_diff,
                 &trust_snap,
-                &bridge_pubkey,
-                bridge_weight_milli,
+                &mat,
             )?;
             info!(
                 "Startup trust reconciliation complete (removed_sources={}): rematerialized {} segments",
                 removed_any, remat
             );
+        }
+
+        // Every segment touched by an event is recomputed once whenever the inputs of
+        // materialization other than events and trust changed: a different vote-weight config, a
+        // different bridge key, a newer materialization rule set, or a genesis re-import (which
+        // rewrites `segments_view` without knowing this node's trust rules).
+        let mat_fingerprint = format!(
+            "rules=2|bridge={}|bw={}|lc={}|rc={}",
+            mat.local_bridge_pubkey,
+            mat.bridge_weight_milli,
+            mat.local_crowd_cap_milli,
+            mat.remote_crowd_cap_milli
+        );
+        let stored_fingerprint: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'materialize_fingerprint'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let import_pending: bool = conn
+            .query_row(
+                "SELECT 1 FROM meta WHERE key = 'rematerialize_all_on_start'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if import_pending || stored_fingerprint.as_deref() != Some(mat_fingerprint.as_str()) {
+            let mut remat = repo::rematerialize_all_event_targets(&mut conn, &trust_snap, &mat)?;
+            // ...and everything any current trust rule is about (banned users' and hidden genesis
+            // segments, locked videos), which no event necessarily points at.
+            let all_rule_subjects = TrustSnapshot::default().diff_affected(&trust_snap);
+            remat += repo::rematerialize_dirty_from_trust_diff(
+                &mut conn,
+                &all_rule_subjects,
+                &trust_snap,
+                &mat,
+            )?;
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('materialize_fingerprint', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [&mat_fingerprint],
+            )?;
+            conn.execute("DELETE FROM meta WHERE key = 'rematerialize_all_on_start'", [])?;
+            if remat > 0 {
+                info!("Materialization inputs changed: recomputed {} event-touched segments", remat);
+            }
         }
 
         let reader = Arc::new(ReadPool::open(db_path, cfg.node.read_pool_size)?);
@@ -526,29 +681,36 @@ impl DbHandle {
         let w_epoch = stats_epoch.clone();
         let w_started = stats_collection_started_date.clone();
         let w_node_pk = node_pubkey;
-        let w_bridge_pk = bridge_pubkey;
+        let w_mat = mat;
         let w_db_path = PathBuf::from(db_path);
 
         std::thread::Builder::new()
             .name("bsb-mesh-writer".into())
             .spawn(move || {
-                writer_loop(
-                    conn,
-                    w_db_path,
-                    rx,
-                    w_reconcile,
-                    w_trust,
-                    w_known,
-                    w_known_segs,
-                    w_seq,
-                    w_epoch,
-                    w_started,
-                    w_node_pk,
-                    w_bridge_pk,
-                    bridge_weight_milli,
-                    max_daily_submits,
-                    max_daily_votes,
-                );
+                let run = std::panic::AssertUnwindSafe(|| {
+                    writer_loop(
+                        conn,
+                        w_db_path,
+                        rx,
+                        w_reconcile,
+                        w_trust,
+                        w_known,
+                        w_known_segs,
+                        w_seq,
+                        w_epoch,
+                        w_started,
+                        w_node_pk,
+                        w_mat,
+                        max_daily_submits,
+                        max_daily_votes,
+                    );
+                });
+                if std::panic::catch_unwind(run).is_err() {
+                    // Without its single writer the node would keep serving reads while silently
+                    // failing every write. Stop the whole process so a supervisor can restart it.
+                    error!("bsb-mesh writer thread panicked; aborting the process");
+                    std::process::abort();
+                }
             })?;
 
         Ok(Self {
@@ -568,13 +730,13 @@ impl DbHandle {
     pub async fn ingest_events(
         &self,
         events: Vec<SignedEvent>,
-        from_remote: bool,
+        source: IngestSource,
     ) -> Result<IngestOutcome> {
         let (tx, rx) = oneshot::channel();
         self.writer_tx
             .send(WriteCommand::IngestEvents {
                 events,
-                from_remote,
+                source,
                 reply: tx,
             })
             .await
@@ -806,8 +968,7 @@ fn writer_loop(
     stats_epoch: Arc<AtomicU64>,
     stats_collection_started_date: Arc<RwLock<String>>,
     node_pubkey: String,
-    bridge_pubkey: String,
-    bridge_weight_milli: i64,
+    mat: repo::MaterializeParams,
     max_daily_submits: u32,
     max_daily_votes: u32,
 ) {
@@ -815,21 +976,20 @@ fn writer_loop(
         match cmd {
             WriteCommand::IngestEvents {
                 events,
-                from_remote,
+                source,
                 reply,
             } => {
                 let res = repo::ingest_batch_tx(
                     &mut conn,
                     &events,
-                    from_remote,
+                    source,
                     &reconcile_index,
                     &trust_snapshot,
                     &known_event_ids,
                     &known_segment_ids,
                     &latest_seq,
                     &node_pubkey,
-                    &bridge_pubkey,
-                    bridge_weight_milli,
+                    &mat,
                     max_daily_submits,
                     max_daily_votes,
                 );
@@ -848,14 +1008,14 @@ fn writer_loop(
             } => {
                 let res = (|| -> Result<usize> {
                     // Rollback protection: reject older `updated_at` for the same issuer pubkey
-                    let existing: Option<(String, i64, String)> = conn
+                    let existing: Option<(String, i64, String, f64)> = conn
                         .query_row(
-                            "SELECT source_pubkey, updated_at, raw_json FROM trust_source_snapshots WHERE source_name = ?1",
+                            "SELECT source_pubkey, updated_at, raw_json, weight FROM trust_source_snapshots WHERE source_name = ?1",
                             [&name],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                         )
                         .optional()?;
-                    if let Some((ex_pk, ex_ts, ex_raw)) = existing {
+                    if let Some((ex_pk, ex_ts, ex_raw, ex_weight)) = existing {
                         if ex_pk == list.issuer {
                             if (list.updated_at as i64) < ex_ts {
                                 anyhow::bail!(
@@ -869,14 +1029,18 @@ fn writer_loop(
                                 if let Ok(prev_list) =
                                     serde_json::from_str::<SignedTrustList>(&ex_raw)
                                 {
-                                    if prev_list.list_hash == list.list_hash {
+                                    if prev_list.list_hash != list.list_hash {
+                                        anyhow::bail!(
+                                            "trust source '{}' equivocation rejected at same updated_at={}",
+                                            name,
+                                            list.updated_at
+                                        );
+                                    }
+                                    if (ex_weight - weight).abs() < f64::EPSILON {
                                         return Ok(0);
                                     }
-                                    anyhow::bail!(
-                                        "trust source '{}' equivocation rejected at same updated_at={}",
-                                        name,
-                                        list.updated_at
-                                    );
+                                    // Same list, but the operator changed this subscription's
+                                    // weight in the config: fall through so it takes effect.
                                 }
                             }
                         }
@@ -907,8 +1071,7 @@ fn writer_loop(
                         &mut conn,
                         &diff,
                         &new_snap,
-                        &bridge_pubkey,
-                        bridge_weight_milli,
+                        &mat,
                     )?;
                     Ok(count)
                 })();
@@ -932,8 +1095,7 @@ fn writer_loop(
                         &mut conn,
                         &diff,
                         &new_snap,
-                        &bridge_pubkey,
-                        bridge_weight_milli,
+                        &mat,
                     )
                 })();
                 let _ = reply.send(res);
@@ -954,8 +1116,7 @@ fn writer_loop(
                         &mut conn,
                         &diff,
                         &new_snap,
-                        &bridge_pubkey,
-                        bridge_weight_milli,
+                        &mat,
                     )
                 })();
                 let _ = reply.send(res);
@@ -1074,13 +1235,7 @@ fn writer_loop(
                     }
                     let raw = serde_json::to_string(&rollup)?;
                     conn.execute(
-                        "INSERT INTO stats_rollups (stat_date, node_pubkey, rev, updated_at, rollup_hash, raw_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
-                           rev = excluded.rev,
-                           updated_at = excluded.updated_at,
-                           rollup_hash = excluded.rollup_hash,
-                           raw_json = excluded.raw_json",
+                        UPSERT_ROLLUP_SQL,
                         rusqlite::params![
                             rollup.stat_date,
                             rollup.node_pubkey,
@@ -1128,42 +1283,41 @@ fn writer_loop(
                                 out.duplicates += 1;
                                 continue;
                             }
-                            // Also detect non-monotonic counter shrinkage across revisions
-                            let mut prev_map: HashMap<String, u64> = HashMap::new();
-                            {
-                                let mut stmt = tx.prepare(
-                                    "SELECT segment_id, skip_count FROM daily_skip_counters
-                                     WHERE stat_date = ?1 AND node_pubkey = ?2",
-                                )?;
-                                let mut rows = stmt
-                                    .query(rusqlite::params![rollup.stat_date, rollup.node_pubkey])?;
-                                while let Some(r) = rows.next()? {
-                                    prev_map.insert(r.get(0)?, r.get::<_, i64>(1)? as u64);
+                            // A newer revision that LOWERS the counter of a segment it still lists
+                            // is not something an honest node produces. (A segment that merely
+                            // drops out of the list is normal: only the most-skipped entries are
+                            // published.) Counted as author-side misbehaviour; relays are not blamed.
+                            if er as u64 != rollup.rev {
+                                let mut prev_map: HashMap<String, u64> = HashMap::new();
+                                {
+                                    let mut stmt = tx.prepare(
+                                        "SELECT segment_id, skip_count FROM daily_skip_counters
+                                         WHERE stat_date = ?1 AND node_pubkey = ?2",
+                                    )?;
+                                    let mut rows = stmt.query(rusqlite::params![
+                                        rollup.stat_date,
+                                        rollup.node_pubkey
+                                    ])?;
+                                    while let Some(r) = rows.next()? {
+                                        prev_map.insert(r.get(0)?, r.get::<_, i64>(1)? as u64);
+                                    }
                                 }
-                            }
-                            let new_map: HashMap<&str, u64> = rollup
-                                .entries
-                                .iter()
-                                .map(|e| (e.segment_id.as_str(), e.skips))
-                                .collect();
-                            let shrunk = prev_map.iter().any(|(seg, &old_cnt)| {
-                                new_map.get(seg.as_str()).copied().unwrap_or(0) < old_cnt
-                            });
-                            if shrunk && er as u64 != rollup.rev {
-                                out.equivocations += 1;
+                                let lowered = rollup.entries.iter().any(|e| {
+                                    prev_map
+                                        .get(&e.segment_id)
+                                        .map(|&old_cnt| e.skips < old_cnt)
+                                        .unwrap_or(false)
+                                });
+                                if lowered {
+                                    out.equivocations += 1;
+                                }
                             }
                         }
 
                         // Deterministic LWW-CRDT replacement for (stat_date, node_pubkey)
                         let raw = serde_json::to_string(&rollup)?;
                         tx.execute(
-                            "INSERT INTO stats_rollups (stat_date, node_pubkey, rev, updated_at, rollup_hash, raw_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                             ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
-                               rev = excluded.rev,
-                               updated_at = excluded.updated_at,
-                               rollup_hash = excluded.rollup_hash,
-                               raw_json = excluded.raw_json",
+                            UPSERT_ROLLUP_SQL,
                             rusqlite::params![
                                 rollup.stat_date,
                                 rollup.node_pubkey,
@@ -1248,8 +1402,8 @@ fn writer_loop(
     }
 }
 
-/// Read local `daily_skip_counters` for `(stat_date, node_pubkey)`, align truncation to `max_entries`
-/// so local DB and published signed rollup NEVER diverge, and return the next monotonic draft.
+/// Read local `daily_skip_counters` for `(stat_date, node_pubkey)` and return the next monotonic draft
+/// (capped to the `max_entries` most-skipped segments for publication).
 fn build_local_rollup_draft_tx(
     tx: &rusqlite::Transaction<'_>,
     stat_date: &str,
@@ -1284,15 +1438,11 @@ fn build_local_rollup_draft_tx(
     }
 
     if entries.len() > max_entries {
+        // Publish only the `max_entries` most-skipped segments. The local counters are kept intact
+        // (they used to be deleted here, which permanently lost the long tail of this node's own
+        // statistics); peers simply see the top of the list.
         entries.sort_by(|a, b| b.skips.cmp(&a.skips).then(a.segment_id.cmp(&b.segment_id)));
-        let dropped = entries.split_off(max_entries);
-        let mut del = tx.prepare(
-            "DELETE FROM daily_skip_counters
-             WHERE stat_date = ?1 AND node_pubkey = ?2 AND segment_id = ?3",
-        )?;
-        for d in dropped {
-            del.execute(rusqlite::params![stat_date, node_pubkey, d.segment_id])?;
-        }
+        entries.truncate(max_entries);
         entries.sort_by(|a, b| a.segment_id.cmp(&b.segment_id));
     }
 

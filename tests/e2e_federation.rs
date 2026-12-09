@@ -2,6 +2,7 @@ use bsb_mesh::api::build_router;
 use bsb_mesh::config::{Config, TrustSourceConfig};
 use bsb_mesh::crypto::{bsb_public_user_id, video_id_sha256_hex, NodeKeyPair};
 use bsb_mesh::db::genesis::import_database_zip;
+use bsb_mesh::db::IngestSource;
 use bsb_mesh::federation::{
     poll_all_trust_sources, reconcile_with_peer, sync_one_peer_fast, sync_one_peer_stats_rollups,
     FedIngestResponse, FedRollupIngestResponse,
@@ -70,6 +71,8 @@ fn make_node_cfg(dir: &PathBuf, name: &str) -> Config {
     cfg.node.bridge_key_path = d.join("bridge.key");
     cfg.node.read_pool_size = 4;
     cfg.federation.reject_private_peers = false;
+    // These tests exercise the open statistics mode; the shipped default is now trusted-only.
+    cfg.stats.trusted_nodes_only = false;
     cfg
 }
 
@@ -310,11 +313,11 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
 
     // Ingest rev=2 first, then late rev=1
     state_a
-        .verify_and_ingest_batch(vec![v_rev2_down], true)
+        .verify_and_ingest_batch(vec![v_rev2_down], IngestSource::DirectPost)
         .await
         .unwrap();
     state_a
-        .verify_and_ingest_batch(vec![v_rev1_up], true)
+        .verify_and_ingest_batch(vec![v_rev1_up], IngestSource::DirectPost)
         .await
         .unwrap();
 
@@ -333,7 +336,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     let mut bad_sig = alice_ev.clone();
     bad_sig.event_id = "0".repeat(64);
     let r_bad = state_a
-        .verify_and_ingest_batch(vec![bad_sig], true)
+        .verify_and_ingest_batch(vec![bad_sig], IngestSource::DirectPost)
         .await
         .unwrap();
     assert_eq!(r_bad.rejected, 1);
@@ -385,7 +388,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     )
     .unwrap();
     let r_fut = state_a
-        .verify_and_ingest_batch(vec![future_ev], true)
+        .verify_and_ingest_batch(vec![future_ev], IngestSource::DirectPost)
         .await
         .unwrap();
     assert_eq!(r_fut.rejected, 1);
@@ -988,7 +991,7 @@ async fn e2e_stats_multihop_gossip_low_pow_and_trusted_only_sybil_defense() {
     )
     .unwrap();
     state_a
-        .verify_and_ingest_batch(vec![seg_ev.clone()], false)
+        .verify_and_ingest_batch(vec![seg_ev.clone()], IngestSource::Local)
         .await
         .unwrap();
     let _ = sync_one_peer_fast(&state_b, &url_a).await.unwrap();
@@ -1203,6 +1206,26 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
     assert_eq!(segs.as_array().unwrap().len(), 1);
     assert_eq!(segs[0]["UUID"], "gen-yt-uuid-01");
 
+    // 4a. `sponsor` is locked for this video in lockCategories.csv: like mainline, a new
+    //     submission into a locked category is refused with 403.
+    let locked_res = http
+        .post(format!("{url}/api/skipSegments"))
+        .json(&json!({
+            "videoID": "BV1YTCompat01",
+            "cid": "555001",
+            "userID": priv_uid,
+            "segments": [{
+                "segment": [60.0, 90.0],
+                "category": "sponsor",
+                "actionType": "skip",
+                "description": ""
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked_res.status(), reqwest::StatusCode::FORBIDDEN);
+
     // 4. Legacy user submits new segment via bridge -> aligns 1:1 with genesis `expected_pub_uid`!
     let sub_res: Value = http
         .post(format!("{url}/api/skipSegments"))
@@ -1212,7 +1235,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
             "userID": priv_uid,
             "segments": [{
                 "segment": [60.0, 90.0],
-                "category": "sponsor",
+                "category": "selfpromo",
                 "actionType": "skip",
                 "description": ""
             }]
@@ -1329,7 +1352,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
                     action_type: "skip".into(),
                     description: "".into(),
                     service: "Bilibili".into(),
-                    legacy_user_hash: Some(format!("fake-user-{i}")),
+                    legacy_user_hash: Some(format!("{:064x}", 0xfa4e_0000u64 + i as u64)),
                 })
                 .unwrap(),
                 i, // backdated created_at near epoch 0!
@@ -1339,7 +1362,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
         );
     }
     let att_res = state
-        .verify_and_ingest_batch(attack_submits, true)
+        .verify_and_ingest_batch(attack_submits, IngestSource::DirectPost)
         .await
         .unwrap();
     assert_eq!(att_res.accepted, 2, "Only 2 submits allowed by daily quota");
@@ -1361,7 +1384,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
                     rev: 1,
                     vote_type: VoteType::Up,
                     category: None,
-                    legacy_user_hash: Some(format!("sockpuppet-{i}")),
+                    legacy_user_hash: Some(format!("{:064x}", 0x50c4_0000u64 + i as u64)),
                 })
                 .unwrap(),
                 now_unix_ms(),
@@ -1371,7 +1394,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
         );
     }
     state
-        .verify_and_ingest_batch(stuffed_votes, true)
+        .verify_and_ingest_batch(stuffed_votes, IngestSource::DirectPost)
         .await
         .unwrap();
     // Base votes=2; 3 untrusted bridge votes (3 * 0.3 = 0.9 <= 1.0 -> rounds to 3, never exceeds +1)

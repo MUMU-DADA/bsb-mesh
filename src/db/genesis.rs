@@ -132,16 +132,25 @@ pub fn import_database_zip(db_path: &Path, zip_path: &Path) -> Result<GenesisImp
         set
     };
     if !existing_targets.is_empty() {
+        // The importer has no node identity or trust rules, so this pass is only provisional:
+        // the flag below makes the node recompute these segments with its real trust snapshot and
+        // vote-weight configuration the next time it starts.
         let empty_trust = crate::trust::TrustSnapshot::default();
+        let mat = crate::db::repo::MaterializeParams::offline_defaults();
         let list: Vec<String> = existing_targets.into_iter().collect();
         for chunk in list.chunks(200) {
             let tx = conn.transaction()?;
             for seg_id in chunk {
-                crate::db::repo::materialize_one_segment(&tx, seg_id, &empty_trust, "", 300)?;
+                crate::db::repo::materialize_one_segment(&tx, seg_id, &empty_trust, &mat)?;
             }
             tx.commit()?;
         }
     }
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [],
+    )?;
 
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 

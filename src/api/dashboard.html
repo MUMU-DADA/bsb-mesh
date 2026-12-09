@@ -443,13 +443,13 @@ async function refreshCommunity() {
   </tr>`).join('') : '<tr><td colspan="4" style="color:var(--muted)">今日暂无跳过记录</td></tr>';
 
   $('tb-top-saved').innerHTML = (d.topSaved || []).length ? d.topSaved.map(u => `<tr>
-    <td><span class="uid-link mono" onclick="inspectUser('${esc(u.publicUserID)}')">${esc(shortId(u.userName))}</span></td>
+    <td><span class="uid-link mono" data-uid="${esc(u.publicUserID)}">${esc(shortId(u.userName))}</span></td>
     <td>${u.skips.toLocaleString()}</td>
     <td>${fmtDurationMs(u.savedMs)}</td>
   </tr>`).join('') : '<tr><td colspan="3" style="color:var(--muted)">暂无数据</td></tr>';
 
   $('tb-top-subs').innerHTML = (d.topSubmissions || []).length ? d.topSubmissions.map(u => `<tr>
-    <td><span class="uid-link mono" onclick="inspectUser('${esc(u.publicUserID)}')">${esc(shortId(u.userName))}</span></td>
+    <td><span class="uid-link mono" data-uid="${esc(u.publicUserID)}">${esc(shortId(u.userName))}</span></td>
     <td>${u.submissions.toLocaleString()}</td>
     <td>${u.videos.toLocaleString()}</td>
   </tr>`).join('') : '<tr><td colspan="3" style="color:var(--muted)">暂无数据</td></tr>';
@@ -479,7 +479,7 @@ async function refreshLeaderboard() {
   $('lb-next').disabled = lbPage >= lbTotalPages;
   $('tb-lb').innerHTML = (d.rows || []).length ? d.rows.map(row => `<tr>
     <td>${row.rank}</td>
-    <td><span class="uid-link mono" onclick="inspectUser('${esc(row.publicUserID)}')">${esc(shortId(row.userName))}</span></td>
+    <td><span class="uid-link mono" data-uid="${esc(row.publicUserID)}">${esc(shortId(row.userName))}</span></td>
     <td>${row.submissions.toLocaleString()}</td>
     <td>${row.skips.toLocaleString()}</td>
     <td>${fmtDurationMs(row.savedMs)}</td>
@@ -519,6 +519,12 @@ function initFromPath() {
   else if (p === '/stats') switchTab('community');
   else switchTab('network');
 }
+// User IDs come from the network. They are only ever placed in a data attribute and read back as
+// plain text here, never spliced into script.
+document.addEventListener('click', (ev) => {
+  const el = ev.target instanceof Element ? ev.target.closest('.uid-link[data-uid]') : null;
+  if (el) inspectUser(el.dataset.uid);
+});
 window.addEventListener('popstate', initFromPath);
 initFromPath();
 setInterval(refreshActive, 5000);

@@ -1,4 +1,4 @@
-use crate::db::{repo, stats as db_stats};
+use crate::db::{repo, stats as db_stats, IngestSource};
 use crate::protocol::{
     day_index_to_cst_date, now_unix_ms, unix_ms_to_cst_day_index, ReconcileBucket, SignedEvent,
     SignedStatsRollup,
@@ -6,6 +6,7 @@ use crate::protocol::{
 use crate::state::AppState;
 use crate::trust::fetch_signed_trust_list;
 use anyhow::Result;
+use rand::seq::SliceRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
@@ -15,6 +16,9 @@ use tracing::{debug, info, warn};
 const MAX_RECONCILE_DEPTH: usize = 4;
 const MAX_RECONCILE_REQUESTS: usize = 64;
 const LEAF_PULL_THRESHOLD: u32 = 128;
+const MAX_FAST_SYNC_PAGES: usize = 8;
+const MAX_ROLLUP_SYNC_PAGES: usize = 8;
+const ROLLUP_RESCAN_MIN_GAP_MS: u64 = 30 * 60 * 1000;
 const MAX_OUTBOUND_JSON_BYTES: usize = 2 * 1024 * 1024; // 2 MB Gzip-bomb cap
 
 async fn read_json_bounded<T: DeserializeOwned>(
@@ -46,6 +50,13 @@ pub struct FedInfoResponse {
 pub struct FedEventsPage {
     pub events: Vec<SignedEvent>,
     pub last_seq: u64,
+    /// More matching events exist beyond this page (pages are capped by bytes as well as count).
+    #[serde(default)]
+    pub has_more: bool,
+    /// For `prefix` paging: pass this as `after_id` to get the next page (the last row the server
+    /// looked at, whether or not it could be returned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +82,14 @@ pub struct FedIngestResponse {
 pub struct FedStatsRollupsPage {
     pub stats_root_hash: String,
     pub rollups: Vec<SignedStatsRollup>,
+    /// `recv_seq` of the last rollup row covered by this page (cursor for the next request).
+    #[serde(default)]
+    pub last_seq: u64,
+    /// Highest `recv_seq` the serving node has; lower than the caller's cursor means it was rebuilt.
+    #[serde(default)]
+    pub latest_seq: u64,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,7 +113,21 @@ pub fn spawn_background_loops(state: AppState) {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                st.flush_view_buffer().await;
+                st.flush_view_buffer_periodic().await;
+            }
+        });
+    }
+
+    // 1a. Sign whatever the periodic flush left unsigned (signing is spaced out per day)
+    {
+        let st = state.clone();
+        let every = Duration::from_secs(st.config.stats.rollup_sign_interval_secs.max(30));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                st.recover_unsigned_local_rollups().await;
             }
         });
     }
@@ -256,15 +289,87 @@ pub async fn poll_all_trust_sources(state: &AppState) {
     }
 }
 
+/// Run `job` for every given peer concurrently, each bounded by the per-peer round timeout, so one
+/// slow or stalling peer can no longer delay everybody else's sync.
+///
+/// `affects_health`: whether success/failure of this job feeds the peer's reachability backoff.
+/// (A peer that cannot serve statistics must not be backed off for event sync.)
+async fn run_for_peers<F, Fut>(
+    state: &AppState,
+    peers: Vec<String>,
+    what: &'static str,
+    affects_health: bool,
+    job: F,
+) where
+    F: Fn(AppState, String) -> Fut,
+    Fut: std::future::Future<Output = Result<usize>> + Send + 'static,
+{
+    let round = Duration::from_secs(state.config.federation.peer_round_timeout_secs.max(5));
+    let mut set = tokio::task::JoinSet::new();
+    for url in peers {
+        let st = state.clone();
+        let fut = job(state.clone(), url.clone());
+        set.spawn(async move {
+            match tokio::time::timeout(round, fut).await {
+                Ok(Ok(n)) => {
+                    if affects_health {
+                        st.peers.mark_ok(&url);
+                    }
+                    if n > 0 {
+                        debug!("{what} with {url}: {n} new");
+                    }
+                }
+                Ok(Err(e)) => {
+                    let fails = if affects_health { st.peers.mark_fail(&url) } else { 0 };
+                    debug!("{what} failed for {url} (fail #{fails}): {e}");
+                }
+                Err(_) => {
+                    let fails = if affects_health { st.peers.mark_fail(&url) } else { 0 };
+                    debug!("{what} timed out for {url} (fail #{fails})");
+                }
+            }
+        });
+    }
+    while set.join_next().await.is_some() {}
+}
+
 pub async fn sync_all_peers_fast(state: &AppState) {
-    let peers = state.peers.list_active_due(now_unix_ms());
-    for peer in peers {
-        if let Err(e) = sync_one_peer_fast(state, &peer.url).await {
-            let fails = state.peers.mark_fail(&peer.url);
-            debug!("Fast sync failed for {} (fail #{}): {e}", peer.url, fails);
-        } else {
-            state.peers.mark_ok(&peer.url);
-        }
+    let peers = state
+        .peers
+        .list_active_due(now_unix_ms())
+        .into_iter()
+        .map(|p| p.url)
+        .collect();
+    run_for_peers(state, peers, "fast sync", true, |st, url| async move {
+        sync_one_peer_fast(&st, &url).await
+    })
+    .await;
+}
+
+/// Peers we exchange data with: reachable, not quarantined, and on the same genesis snapshot.
+fn data_peer_urls(state: &AppState) -> Vec<String> {
+    state
+        .peers
+        .list_active_due(now_unix_ms())
+        .into_iter()
+        // `node_pubkey` is set by the first successful `/fed/v1/info` exchange, which is also
+        // where the genesis snapshot is compared.
+        .filter(|p| !p.genesis_mismatch && p.node_pubkey.is_some())
+        .map(|p| p.url)
+        .collect()
+}
+
+/// Only provable misbehaviour counts against a peer: it relayed events whose hash or signature does
+/// not verify. Events this node merely declined (ban, quota, proof-of-work level, clock, bridge
+/// policy) say nothing about the peer and never stop the cursor.
+fn penalize_if_invalid(state: &AppState, peer_url: &str, invalid: usize) {
+    if invalid > 0 {
+        let penalty = if invalid >= 10 { 3 } else { 2 };
+        let bs = state.peers.penalize(peer_url, penalty);
+        warn!(
+            "Peer {} relayed {} events with a bad hash or signature (bad_score={})",
+            peer_url, invalid, bs
+        );
     }
 }
 
@@ -281,7 +386,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
     }
 
     if state.config.federation.enable_peer_discovery {
-        for discovered in &info.known_peers {
+        for discovered in info.known_peers.iter().take(32) {
             state.peers.add_discovered(discovered);
         }
     }
@@ -294,6 +399,28 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         .reader
         .with_conn(move |conn| repo::load_peer_cursor(conn, &purl))
         .await?;
+
+    // Nodes that imported different genesis snapshots would show different results for the same
+    // segment IDs without any hint to the user, so by default they do not exchange data.
+    let genesis_mismatch = state.config.federation.require_genesis_match
+        && info.genesis_hash != *state.db.genesis_hash;
+    state.peers.set_genesis_mismatch(peer_url, genesis_mismatch);
+    if genesis_mismatch {
+        debug!(
+            "Peer {} has a different genesis snapshot ({} vs ours {}); not syncing",
+            peer_url, info.genesis_hash, state.db.genesis_hash
+        );
+        state.peers.record_handshake_telemetry(
+            peer_url,
+            info.node_pubkey,
+            info.genesis_hash,
+            info.event_count,
+            info.latest_seq,
+            cursor,
+            rtt_ms,
+        );
+        return Ok(0);
+    }
 
     if info.latest_seq < cursor || (!stored_pk.is_empty() && stored_pk != info.node_pubkey) {
         info!(
@@ -317,54 +444,47 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
     }
 
     let mut total_accepted = 0usize;
-    for _ in 0..4 {
+    let mut round_fetched = 0usize;
+    let mut round_useful = 0usize;
+    for _ in 0..MAX_FAST_SYNC_PAGES {
         let url = format!("{peer_url}/fed/v1/events?since_seq={cursor}&limit=500");
         let resp = state.http.get(&url).send().await?.error_for_status()?;
         let page: FedEventsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
 
-        if page.events.is_empty() {
-            break;
-        }
         let fetched_len = page.events.len();
-        let res = state.verify_and_ingest_batch(page.events, true).await?;
-        total_accepted += res.accepted;
-
-        // Penalize ANY rejected events (prevents "1 dup + 499 forged" penalty bypass!)
-        if res.rejected > 0 {
-            let penalty = if res.rejected >= 10 { 3 } else { 2 };
-            let bs = state.peers.penalize(peer_url, penalty);
-            warn!(
-                "Peer {} sent {} rejected events (bad_score={})",
-                peer_url, res.rejected, bs
-            );
-            let _ = state
-                .db
-                .update_peer_cursor(peer_url.to_string(), info.node_pubkey.clone(), cursor, 0, bs)
-                .await;
-            break;
+        if fetched_len > 0 {
+            let res = state
+                .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
+                .await?;
+            total_accepted += res.accepted;
+            round_fetched += fetched_len;
+            round_useful += res.accepted + res.duplicates;
+            penalize_if_invalid(state, peer_url, res.invalid);
         }
 
+        // The cursor always moves past what was offered, whatever this node decided to keep, and
+        // is saved after every page: if this round is cut short (per-peer time limit, shutdown),
+        // the next one continues from here instead of downloading the same pages again.
         if page.last_seq > cursor {
             cursor = page.last_seq;
+            state
+                .db
+                .update_peer_cursor(
+                    peer_url.to_string(),
+                    info.node_pubkey.clone(),
+                    cursor,
+                    0,
+                    state.peers.current_bad_score(peer_url),
+                )
+                .await?;
         } else {
             break;
         }
-        if fetched_len < 500 {
+        if !(page.has_more || fetched_len >= 500) {
             break;
         }
     }
 
-    let latest_bad = state.peers.current_bad_score(peer_url);
-    state
-        .db
-        .update_peer_cursor(
-            peer_url.to_string(),
-            info.node_pubkey.clone(),
-            cursor,
-            0,
-            latest_bad,
-        )
-        .await?;
     state.peers.record_handshake_telemetry(
         peer_url,
         info.node_pubkey,
@@ -374,25 +494,25 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         cursor,
         rtt_ms,
     );
+    // Nothing in a whole page or more was of any use to this node. That is not an offence, but it
+    // is not worth fetching every few seconds either: report it as a failed round so the ordinary
+    // exponential backoff applies (the cursor has already moved on).
+    if round_fetched >= 500 && round_useful == 0 {
+        anyhow::bail!("peer served {round_fetched} events, none of which this node keeps");
+    }
     Ok(total_accepted)
 }
 
 pub async fn reconcile_all_peers(state: &AppState) {
-    let peers = state.peers.list_active_due(now_unix_ms());
-    for peer in peers {
-        match reconcile_with_peer(state, &peer.url).await {
-            Ok(n) => {
-                state.peers.mark_ok(&peer.url);
-                if n > 0 {
-                    info!("Bucket-split reconcile with {} healed {} missing events", peer.url, n);
-                }
-            }
-            Err(e) => {
-                let fails = state.peers.mark_fail(&peer.url);
-                debug!("Reconcile failed for {} (fail #{}): {e}", peer.url, fails);
-            }
+    let peers = data_peer_urls(state);
+    run_for_peers(state, peers, "bucket-split reconcile", true, |st, url| async move {
+        let n = reconcile_with_peer(&st, &url).await?;
+        if n > 0 {
+            info!("Bucket-split reconcile with {} healed {} missing events", url, n);
         }
-    }
+        Ok(n)
+    })
+    .await;
 }
 
 fn is_valid_child_bucket_prefix(parent: &str, child: &str) -> bool {
@@ -411,6 +531,10 @@ fn is_valid_child_bucket_prefix(parent: &str, child: &str) -> bool {
 /// Adaptive 16-way BFS bucket-split set reconciliation against a remote peer.
 /// Uses trailing 2-byte buckets (immune to leading-zero PoW collapse), strict remote bucket validation,
 /// and paginated `after_id` leaf pulls bounded by `MAX_RECONCILE_REQUESTS`.
+///
+/// Buckets are visited in a different random order every round. Some buckets differ for good
+/// (events one side declines to store); with a fixed order those would use up the request budget
+/// first on every round and the buckets behind them would never be reached.
 pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usize> {
     let mut queue: VecDeque<String> = VecDeque::new();
     queue.push_back(String::new());
@@ -425,7 +549,7 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
 
         let url = format!("{peer_url}/fed/v1/reconcile?prefix={prefix}");
         let resp = state.http.get(&url).send().await?.error_for_status()?;
-        let remote_buckets: Vec<ReconcileBucket> =
+        let mut remote_buckets: Vec<ReconcileBucket> =
             read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
 
         if remote_buckets.len() > 16 {
@@ -438,6 +562,7 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
             );
             break;
         }
+        remote_buckets.shuffle(&mut rand::thread_rng());
 
         let local_buckets = state
             .db
@@ -469,8 +594,8 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
             let local_cnt = lb.map(|l| l.count).unwrap_or(0);
             let depth = rb.prefix.len();
 
-            if depth >= MAX_RECONCILE_DEPTH || (rb.count + local_cnt) <= LEAF_PULL_THRESHOLD {
-                // Paginate leaf bucket pulls using `after_id` so buckets > 500 events still converge 100%
+            if depth >= MAX_RECONCILE_DEPTH || rb.count.saturating_add(local_cnt) <= LEAF_PULL_THRESHOLD {
+                // Paginate leaf bucket pulls using `after_id` so large buckets still converge
                 let mut after_id: Option<String> = None;
                 let mut pulled_any_in_leaf = false;
                 loop {
@@ -490,6 +615,14 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                         read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
 
                     if page.events.is_empty() {
+                        // Rows the peer could not decode: step over them and keep going.
+                        if page.has_more
+                            && page.next_after_id.is_some()
+                            && page.next_after_id != after_id
+                        {
+                            after_id = page.next_after_id;
+                            continue;
+                        }
                         if !pulled_any_in_leaf && rb.count > 0 {
                             let bs = state.peers.penalize(peer_url, 3);
                             warn!(
@@ -502,15 +635,21 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                     }
                     pulled_any_in_leaf = true;
                     let page_len = page.events.len();
-                    let last_id = page.events.last().map(|e| e.event_id.clone());
+                    let has_more = page.has_more || page_len >= 500;
+                    let last_id = page
+                        .next_after_id
+                        .clone()
+                        .or_else(|| page.events.last().map(|e| e.event_id.clone()));
 
-                    let res = state.verify_and_ingest_batch(page.events, true).await?;
+                    let res = state
+                        .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
+                        .await?;
                     total_accepted += res.accepted;
-                    if res.rejected > 0 {
-                        state.peers.penalize(peer_url, 3);
+                    if res.invalid > 0 {
+                        penalize_if_invalid(state, peer_url, res.invalid);
                         return Ok(total_accepted);
                     }
-                    if page_len < 500 {
+                    if !has_more {
                         break;
                     }
                     match last_id {
@@ -540,15 +679,43 @@ pub async fn broadcast_announce(state: &AppState, latest_seq: u64, event_ids: Ve
         latest_seq,
         event_ids: ids,
     };
-    let peers = state.peers.list_active_due(now_unix_ms());
-    for peer in peers {
-        let url = format!("{}/fed/v1/announce", peer.url);
+    for url in data_peer_urls(state) {
+        let url = format!("{url}/fed/v1/announce");
         let http = state.http.clone();
         let body = payload.clone();
         tokio::spawn(async move {
             let _ = http.post(&url).json(&body).send().await;
         });
     }
+}
+
+/// An announce is unauthenticated, so before an unknown URL becomes a peer it has to answer
+/// `/fed/v1/info` as a node that claims the announced public key. This keeps third parties from
+/// pointing our sync loops at arbitrary web servers.
+pub async fn handshake_and_add_peer(state: &AppState, peer_url: &str, claimed_pubkey: &str) -> bool {
+    let info_url = format!("{peer_url}/fed/v1/info");
+    let Ok(resp) = state.http.get(&info_url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(info) = read_json_bounded::<FedInfoResponse>(resp, MAX_OUTBOUND_JSON_BYTES).await else {
+        return false;
+    };
+    if info.protocol != "bsb-mesh/v1"
+        || info.node_pubkey != claimed_pubkey
+        || info.node_pubkey == state.node_kp.pubkey_hex()
+    {
+        return false;
+    }
+    if state.config.federation.require_genesis_match
+        && info.genesis_hash != *state.db.genesis_hash
+    {
+        return false;
+    }
+    state.peers.add_discovered(peer_url);
+    true
 }
 
 /// Trigger immediate targeted pull of specific missing event_ids from an announcing peer.
@@ -562,105 +729,106 @@ pub async fn pull_specific_events(state: AppState, peer_url: String, missing_ids
         .collect::<Vec<_>>()
         .join(",");
     let url = format!("{peer_url}/fed/v1/events?ids={csv_ids}");
-    match state.http.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(page) = read_json_bounded::<FedEventsPage>(resp, MAX_OUTBOUND_JSON_BYTES).await {
-                if let Ok(res) = state.verify_and_ingest_batch(page.events, true).await {
-                    if res.rejected > 0 {
-                        state.peers.penalize(&peer_url, 2);
-                    }
-                    if res.accepted > 0 {
-                        debug!("Pulled {} announced events from {}", res.accepted, peer_url);
-                    }
+    if let Ok(resp) = state.http.get(&url).send().await {
+        if !resp.status().is_success() {
+            return;
+        }
+        if let Ok(page) = read_json_bounded::<FedEventsPage>(resp, MAX_OUTBOUND_JSON_BYTES).await {
+            if let Ok(res) = state
+                .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
+                .await
+            {
+                penalize_if_invalid(&state, &peer_url, res.invalid);
+                if res.accepted > 0 {
+                    debug!("Pulled {} announced events from {}", res.accepted, peer_url);
                 }
             }
-        }
-        _ => {
-            let _ = sync_one_peer_fast(&state, &peer_url).await;
         }
     }
 }
 
 pub async fn sync_all_peers_stats_rollups(state: &AppState) {
-    let peers = state.peers.list_active_due(now_unix_ms());
-    for peer in peers {
-        match sync_one_peer_stats_rollups(state, &peer.url).await {
-            Ok(n) => {
-                if n > 0 {
-                    debug!("Synced {} signed stats rollups from {}", n, peer.url);
-                }
-            }
-            Err(e) => {
-                debug!("Stats rollup sync failed for {}: {e}", peer.url);
-            }
-        }
-    }
+    let peers = data_peer_urls(state);
+    run_for_peers(state, peers, "stats rollup sync", false, |st, url| async move {
+        sync_one_peer_stats_rollups(&st, &url).await
+    })
+    .await;
 }
 
-/// Pull signed daily stats rollups from a peer (using incremental `since_updated_at` when available),
-/// run the 6-layer Byzantine defense funnel, and merge deterministically via LWW-CRDT.
+/// Pull signed daily stats rollups from a peer, page by page along the peer's `recv_seq` cursor,
+/// run the Byzantine defense funnel, and merge deterministically via LWW-CRDT.
 pub async fn sync_one_peer_stats_rollups(state: &AppState, peer_url: &str) -> Result<usize> {
     let age = state.config.stats.max_rollup_age_days.max(1) as i64;
     let since_idx = unix_ms_to_cst_day_index(now_unix_ms()) - age;
     let since_date = day_index_to_cst_date(since_idx);
-    let last_upd = state.peers.last_rollup_sync_ms(peer_url);
+    let mut cursor = state.peers.rollup_cursor(peer_url);
+    let mut total_accepted = 0usize;
+    let mut caught_up = false;
 
-    let url = if last_upd > 0 {
-        format!("{peer_url}/fed/v1/stats/rollups?since_date={since_date}&since_updated_at={last_upd}")
-    } else {
-        format!("{peer_url}/fed/v1/stats/rollups?since_date={since_date}")
-    };
+    for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
+        let url =
+            format!("{peer_url}/fed/v1/stats/rollups?since_date={since_date}&since_seq={cursor}");
+        let resp = state.http.get(&url).send().await?.error_for_status()?;
+        let page: FedStatsRollupsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
 
-    let resp = state.http.get(&url).send().await?.error_for_status()?;
-    let mut page: FedStatsRollupsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+        if page.latest_seq < cursor {
+            // The peer rebuilt its database: start over from the beginning.
+            cursor = 0;
+            state.peers.set_rollup_cursor(peer_url, 0);
+            continue;
+        }
 
-    let policy = state.stats_policy();
-    let local_summary = state
-        .db
-        .reader
-        .with_conn(move |conn| db_stats::query_stats_rollup_summary(conn, &policy))
-        .await?;
-    if !page.stats_root_hash.is_empty() && page.stats_root_hash == local_summary.stats_root_hash {
-        return Ok(0);
+        if page_no == 0 && !page.stats_root_hash.is_empty() {
+            let policy = state.stats_policy();
+            let local_root = state
+                .db
+                .reader
+                .with_conn(move |conn| db_stats::query_stats_root_hash(conn, &policy))
+                .await?;
+            if page.stats_root_hash == local_root {
+                return Ok(0);
+            }
+        }
+
+        if !page.rollups.is_empty() {
+            let res = state.verify_and_merge_rollups(page.rollups).await?;
+            total_accepted += res.accepted;
+            if res.invalid > 0 {
+                let bs = state.peers.penalize(peer_url, 2);
+                warn!(
+                    "Peer {} relayed {} stats rollups with a bad hash or signature (bad_score={})",
+                    peer_url, res.invalid, bs
+                );
+            }
+            // Two different rollups with the same revision are the *authoring* node's doing; the
+            // peer that relays one of them is not at fault and is not penalized.
+            if res.equivocations > 0 {
+                debug!(
+                    "{} equivocating stats rollups seen via {} (author-side, relay not penalized)",
+                    res.equivocations, peer_url
+                );
+            }
+        }
+
+        if page.last_seq > cursor {
+            cursor = page.last_seq;
+            state.peers.set_rollup_cursor(peer_url, cursor);
+        }
+        if !page.has_more {
+            caught_up = true;
+            break;
+        }
     }
 
-    // If incremental pull returned empty yet root hashes still diverge (e.g., trust policy change or missed peer),
-    // fall back once to full active-window pull.
-    if page.rollups.is_empty() && last_upd > 0 {
-        let full_url = format!("{peer_url}/fed/v1/stats/rollups?since_date={since_date}");
-        let resp2 = state.http.get(&full_url).send().await?.error_for_status()?;
-        page = read_json_bounded(resp2, MAX_OUTBOUND_JSON_BYTES).await?;
+    // The cursor has passed everything the peer has, this pass brought nothing, and yet the two
+    // sides do not agree (otherwise the root-hash shortcut above would have returned). What this
+    // node accepts can change after the cursor moved on (a trust list arrived, a node became
+    // trusted, a clock was fixed), so every so often the window is read again from the start.
+    // Duplicates are free, and the rewind is rate-limited per peer.
+    if caught_up && total_accepted == 0 && state.peers.rewind_rollup_cursor(peer_url, ROLLUP_RESCAN_MIN_GAP_MS) {
+        debug!("Stats roots still differ with {peer_url}; next round re-reads its rollup window");
     }
-
-    if page.rollups.is_empty() {
-        return Ok(0);
-    }
-
-    let max_seen_upd = page
-        .rollups
-        .iter()
-        .map(|r| r.updated_at)
-        .max()
-        .unwrap_or(0);
-
-    let res = state.verify_and_merge_rollups(page.rollups).await?;
-    if res.rejected > 0 {
-        let bs = state.peers.penalize(peer_url, 2);
-        warn!(
-            "Peer {} served {} rejected stats rollups (bad_score={})",
-            peer_url, res.rejected, bs
-        );
-    } else if max_seen_upd > 0 {
-        state.peers.set_last_rollup_sync_ms(peer_url, max_seen_upd);
-    }
-    if res.equivocations > 0 {
-        let bs = state.peers.penalize(peer_url, 2);
-        warn!(
-            "Peer {} served {} equivocating/shrinking stats rollups (bad_score={})",
-            peer_url, res.equivocations, bs
-        );
-    }
-    Ok(res.accepted)
+    Ok(total_accepted)
 }
 
 pub fn build_fed_info(state: &AppState) -> FedInfoResponse {

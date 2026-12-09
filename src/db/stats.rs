@@ -381,45 +381,55 @@ fn display_name(user_names: &HashMap<String, String>, public_user_id: &str) -> S
         .unwrap_or_else(|| public_user_id.to_string())
 }
 
-/// Compute deterministic `stats_root_hash` over all policy-eligible rollups inside the active
-/// sync window (`stat_date >= policy.active_since_date`) so newly joined nodes always converge
-/// identically with veteran nodes after Day 30.
+/// Deterministic `stats_root_hash` over all policy-eligible rollups inside the active sync window
+/// (`stat_date >= policy.active_since_date`), plus the reporting nodes and rollup count.
+/// Reads only the small `stats_rollups` table, so it is cheap enough for every sync request.
+fn scan_stats_root(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+) -> Result<(String, HashSet<String>, usize)> {
+    let mut hasher = Sha256::new();
+    let mut nodes: HashSet<String> = HashSet::new();
+    let mut total_rollups = 0usize;
+    let mut stmt = conn.prepare(
+        "SELECT stat_date, node_pubkey, rev, rollup_hash
+         FROM stats_rollups
+         WHERE stat_date >= ?1
+         ORDER BY stat_date ASC, node_pubkey ASC",
+    )?;
+    let mut rows = stmt.query([&policy.active_since_date])?;
+    while let Some(r) = rows.next()? {
+        let stat_date: String = r.get(0)?;
+        let node_pk: String = r.get(1)?;
+        let rev: i64 = r.get(2)?;
+        let rhash: String = r.get(3)?;
+        if !policy.is_node_eligible(&node_pk) {
+            continue;
+        }
+        nodes.insert(node_pk.clone());
+        total_rollups += 1;
+        hasher.update(stat_date.as_bytes());
+        hasher.update(b"|");
+        hasher.update(node_pk.as_bytes());
+        hasher.update(b"|");
+        hasher.update(rev.to_le_bytes());
+        hasher.update(b"|");
+        hasher.update(rhash.as_bytes());
+        hasher.update(b"\n");
+    }
+    Ok((hex::encode(hasher.finalize()), nodes, total_rollups))
+}
+
+pub fn query_stats_root_hash(conn: &Connection, policy: &StatsPolicyFilter) -> Result<String> {
+    Ok(scan_stats_root(conn, policy)?.0)
+}
+
+/// Root hash plus local/federated skip totals (telemetry; scans the skip counters).
 pub fn query_stats_rollup_summary(
     conn: &Connection,
     policy: &StatsPolicyFilter,
 ) -> Result<StatsRollupSummary> {
-    let mut hasher = Sha256::new();
-    let mut nodes: HashSet<String> = HashSet::new();
-    let mut total_rollups = 0usize;
-
-    {
-        let mut stmt = conn.prepare(
-            "SELECT stat_date, node_pubkey, rev, rollup_hash
-             FROM stats_rollups
-             WHERE stat_date >= ?1
-             ORDER BY stat_date ASC, node_pubkey ASC",
-        )?;
-        let mut rows = stmt.query([&policy.active_since_date])?;
-        while let Some(r) = rows.next()? {
-            let stat_date: String = r.get(0)?;
-            let node_pk: String = r.get(1)?;
-            let rev: i64 = r.get(2)?;
-            let rhash: String = r.get(3)?;
-            if !policy.is_node_eligible(&node_pk) {
-                continue;
-            }
-            nodes.insert(node_pk.clone());
-            total_rollups += 1;
-            hasher.update(stat_date.as_bytes());
-            hasher.update(b"|");
-            hasher.update(node_pk.as_bytes());
-            hasher.update(b"|");
-            hasher.update(rev.to_le_bytes());
-            hasher.update(b"|");
-            hasher.update(rhash.as_bytes());
-            hasher.update(b"\n");
-        }
-    }
+    let (stats_root_hash, mut nodes, total_rollups) = scan_stats_root(conn, policy)?;
 
     let mut local_skips = 0u64;
     let mut federated_skips = 0u64;
@@ -465,7 +475,7 @@ pub fn query_stats_rollup_summary(
         total_rollups,
         local_skips,
         federated_skips,
-        stats_root_hash: hex::encode(hasher.finalize()),
+        stats_root_hash,
     })
 }
 
@@ -502,39 +512,70 @@ fn apply_daily_budgets(
     cnt
 }
 
-/// Export all policy-eligible signed rollups with `stat_date >= since_date`
-/// and optional `updated_at > since_updated_at` incremental filter (supports multi-hop gossip).
-pub fn query_eligible_rollups_since(
+/// Soft byte budget for one page of rollups served to a peer (the pulling side accepts 2 MB).
+pub const ROLLUP_PAGE_BYTE_BUDGET: usize = 1_000_000;
+
+pub struct RollupPage {
+    pub stats_root_hash: String,
+    pub rollups: Vec<SignedStatsRollup>,
+    /// `recv_seq` of the last row this page covered (eligible or not).
+    pub last_seq: u64,
+    /// Highest `recv_seq` in the table.
+    pub latest_seq: u64,
+    pub has_more: bool,
+}
+
+/// One page of policy-eligible signed rollups with `stat_date >= since_date`, ordered by the local
+/// receive sequence so a peer can resume exactly where it stopped, however large the window is.
+pub fn query_eligible_rollups_page(
     conn: &Connection,
     since_date: &str,
-    since_updated_at: Option<u64>,
+    since_seq: u64,
     policy: &StatsPolicyFilter,
     limit: usize,
-) -> Result<(String, Vec<SignedStatsRollup>)> {
-    let summary = query_stats_rollup_summary(conn, policy)?;
-    let mut out = Vec::new();
-    let min_upd = since_updated_at.unwrap_or(0) as i64;
+) -> Result<RollupPage> {
+    let stats_root_hash = query_stats_root_hash(conn, policy)?;
+    let latest_seq: i64 =
+        conn.query_row("SELECT COALESCE(MAX(recv_seq), 0) FROM stats_rollups", [], |r| r.get(0))?;
+    let limit = limit.clamp(1, 500);
+    let mut rollups = Vec::new();
+    let mut last_seq = since_seq;
+    let mut bytes = 0usize;
+    let mut has_more = false;
     let mut stmt = conn.prepare(
-        "SELECT node_pubkey, raw_json
+        "SELECT recv_seq, node_pubkey, raw_json
          FROM stats_rollups
-         WHERE stat_date >= ?1 AND updated_at > ?2
-         ORDER BY stat_date DESC, node_pubkey ASC",
+         WHERE recv_seq > ?1 AND stat_date >= ?2
+         ORDER BY recv_seq ASC",
     )?;
-    let mut rows = stmt.query(rusqlite::params![since_date, min_upd])?;
+    let mut rows = stmt.query(rusqlite::params![since_seq as i64, since_date])?;
     while let Some(r) = rows.next()? {
-        if out.len() >= limit {
+        if rollups.len() >= limit || (!rollups.is_empty() && bytes >= ROLLUP_PAGE_BYTE_BUDGET) {
+            has_more = true;
             break;
         }
-        let node_pk: String = r.get(0)?;
+        last_seq = r.get::<_, i64>(0)?.max(0) as u64;
+        let node_pk: String = r.get(1)?;
         if !policy.is_node_eligible(&node_pk) {
             continue;
         }
-        let raw: String = r.get(1)?;
+        let raw: String = r.get(2)?;
         if let Ok(rollup) = serde_json::from_str::<SignedStatsRollup>(&raw) {
-            out.push(rollup);
+            // Never hand out a rollup in a format the receiver cannot verify.
+            if rollup.v != crate::protocol::ROLLUP_FORMAT_VERSION {
+                continue;
+            }
+            bytes += raw.len();
+            rollups.push(rollup);
         }
     }
-    Ok((summary.stats_root_hash, out))
+    Ok(RollupPage {
+        stats_root_hash,
+        rollups,
+        last_seq,
+        latest_seq: latest_seq.max(0) as u64,
+        has_more,
+    })
 }
 
 /// Aggregate eligible federated daily skips grouped by `segment_id` -> total_skips
@@ -1253,6 +1294,17 @@ pub struct BsbUserInfoSummary {
     pub vip: bool,
     pub banned: bool,
     pub last_segment_id: Option<String>,
+}
+
+pub fn is_genesis_vip(conn: &Connection, public_user_id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM genesis_vip_users WHERE legacy_user_id = ?1 LIMIT 1",
+            [public_user_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// Mainline-compatible user profile query backing `GET /api/userInfo` & `GET /api/getUsername`.

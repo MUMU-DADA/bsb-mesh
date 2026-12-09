@@ -1,6 +1,6 @@
 # bsb-mesh
 
-**天然去中心化、100% 兼容现有 BilibiliSponsorBlock（空降助手）数据格式与 REST API 的联邦节点**（Rust 单二进制）。
+**天然去中心化、兼容现有 BilibiliSponsorBlock（空降助手）数据格式与主要 REST API 的联邦节点**（Rust 单二进制）。兼容范围见下文“[与主线的兼容范围](#与主线的兼容范围)”。
 
 ## 核心特性
 
@@ -10,7 +10,7 @@
    - **防时钟锁死 LWW-CRDT 投票**：每对 `(author, target_uuid)` 引入显式单调版本号 `rev`（`1..=32`），乱序到达严格按 `max(rev) > max(created_at) > lex_max(event_id)` 收敛，并拒收未来偏移超 5 分钟的事件。
 2. **千万级可扩展双通道 HTTP 联邦同步（`/fed/v1/*`）**
    - **快通道**：`GET /fed/v1/events?since_seq=...` 游标追平 + 轻量 `POST /fed/v1/announce`（仅推最多 64 个 ID 触发按需拉取，杜绝广播风暴）。
-   - **慢通道对账**：内存中维护 **65,536 桶 2-byte XOR 索引（仅 2.3 MB RAM）**，通过 `GET /fed/v1/reconcile?prefix=...` 做 16 叉自适应前缀分裂对账（深度 `<= 4`、单轮 `<= 32` 请求），离线数周重连几秒自动愈合。
+   - **慢通道对账**：内存中维护 **65,536 桶 2-byte XOR 索引（仅 2.3 MB RAM）**，通过 `GET /fed/v1/reconcile?prefix=...` 做 16 叉自适应前缀分裂对账（深度 `<= 4`、单轮 `<= 64` 请求、每轮随机顺序），离线数周重连几秒自动愈合。
 3. **uBlock 式可订阅签名审核源（Web of Trust）+ 5 层防 DoS 漏斗**
    - 非对称信任仲裁 `Score(P) = Σ W_s * (+1 trust, -2 ban)`，本地规则优先；审核源本地持久化容灾（上游 404 不清空），变更时仅对受影响脏集合增量微批重算，读写零阻塞。
    - 5 层入站漏斗：256 KB / 100 条硬截断 → 内存去重 → 时间窗 → 内存黑名单 → SHA-256 + 动态 PoW（提交 18 bits / 投票 14 bits，信任公钥免检）→ `ed25519-dalek` 批量验签。
@@ -68,6 +68,25 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 bsb-mesh sign-trust-list --key ./mod.key --subject-type segment \
   --subject-id <UUID> --action hide --reason "false positive" --out trust-list.json
 ```
+
+## 入库、投票与对端评分的规则（重要）
+
+- **入库只看客观条件，本地策略不怪别人。** 事件被拒有两类：*无效*（事件哈希或签名对不上，任何诚实节点结论都一样；先于一切本地策略检查）和*未收*（本地封禁、每日配额、PoW 等级、时间窗、桥策略、不认识的载荷）。只有转发*无效*数据的对端才会被扣分；扣分每 10 分钟减半，达到 10 分隔离 30 分钟后自动恢复。无论本节点收不收，同步游标都会前进。
+- **配额和浪涌加难只针对直接投递**（`POST /fed/v1/events`）。从对端拉来的历史不计配额、不触发也不受浪涌影响；没做 PoW 的垃圾事件不会触发浪涌。
+- **单个事件规范化后不超过 4096 字节**（协议常量），各字段都有长度和取值限制；`legacy_user_hash` 必须是 64 位小写十六进制。分页同时按条数和字节数封顶，并带 `has_more`。
+- **没人担保的身份，票是封顶的。** 受信任公钥 2 票、受信任桥背后的旧用户 1 票，照常计算。本节点自己桥上的旧用户每人 0.3 票，合计对单个片段最多 ±`votes.local_bridge_cap`（默认 2）。其余所有未受信任者（陌生签名密钥、未受信任的远端桥）合计最多 ±`votes.untrusted_remote_cap`（默认 1）：密钥可以无限生成，所以他们单独永远无法隐藏片段或改分类。一旦“快照分数 + 受信任票”已经让片段下线（≤ -2），未受信任的票不能把它拉回来。已锁定的片段只有受信任票能拉低或改分类，提交者本人也不行。
+- **锁定分类的含义与主线一致**：被锁定的（视频，分类）不接受新提交。除创世快照里已有的片段和受信任公钥的原生提交外，该分类下的片段一律不下发（不论提交时间）；片段自身的 `locked` 标记只来自创世数据。
+- **桥按主线规则收票**（`legacy_bridge.enforce_mainline_vote_rules`）：目标片段不存在回 404；普通用户必须在同分类已有可见提交、且同一客户端地址对同一片段只算一个用户，否则回 200 但不生效；提交者踩自己的片段即撤回，撤销投票可恢复；重复提交回 409；锁定分类的新提交回 403。
+- **统计默认只计受信任节点**（`stats.trusted_nodes_only = true`）。
+- **默认只和创世快照相同的节点同步**（`federation.require_genesis_match`）。
+
+## 与主线的兼容范围
+
+已对照主线服务端与当前插件源码核对：按哈希前缀拉取片段、提交、投票、上报跳过、`/api/ready`、`/api/userInfo`、`/api/getUsername`、`/api/lockCategories?videoID=`，以及用户 ID / 视频哈希算法。
+
+尚未实现（插件调用时会得到 404 或空结果）：`/api/capabilities`、`/api/cidReplacement`、`/api/portVideo`、`/api/votePort`、`/api/updatePortedSegments`、`/api/segmentInfo`、`/api/userStats`、`/api/setUsername`、`/api/chapterNames`、`/api/ota`；`/api/lockCategories/<前缀>` 与 `/api/videoLabels/<前缀>` 目前恒返回空数组。
+
+部署提示：节点只监听明文 HTTP，生产环境请放在 HTTPS 反向代理之后，并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；代理同时负责连接数与慢连接超时。
 
 详细协议规范见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 

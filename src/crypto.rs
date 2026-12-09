@@ -70,11 +70,24 @@ impl NodeKeyPair {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        std::fs::write(path, format!("{}\n", self.secret_hex()))?;
+        let contents = format!("{}\n", self.secret_hex());
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Owner-only from the moment the file exists (no window in which it is world-readable).
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            f.write_all(contents.as_bytes())?;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, contents)?;
         }
         Ok(())
     }

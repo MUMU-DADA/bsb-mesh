@@ -13,6 +13,8 @@ pub struct Config {
     #[serde(default)]
     pub pow: PowConfig,
     #[serde(default)]
+    pub votes: VotesConfig,
+    #[serde(default)]
     pub federation: FederationConfig,
     #[serde(default)]
     pub stats: StatsConfig,
@@ -27,6 +29,7 @@ impl Default for Config {
             bsb_api: BsbApiConfig::default(),
             legacy_bridge: LegacyBridgeConfig::default(),
             pow: PowConfig::default(),
+            votes: VotesConfig::default(),
             federation: FederationConfig::default(),
             stats: StatsConfig::default(),
             trust_sources: Vec::new(),
@@ -56,6 +59,11 @@ pub struct NodeConfig {
     /// Optional extra allowed browser Origin values for cross-origin write endpoints.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// Header that carries the real client IP when the direct TCP peer is a trusted proxy, e.g.
+    /// "cf-connecting-ip" or "x-real-ip". Empty (default): use `X-Forwarded-For`, read from the
+    /// right and skipping trusted proxies (the left-most entries are client-controlled).
+    #[serde(default)]
+    pub client_ip_header: String,
 }
 
 impl Default for NodeConfig {
@@ -69,6 +77,7 @@ impl Default for NodeConfig {
             read_pool_size: default_read_pool_size(),
             trusted_proxies: Vec::new(),
             allowed_origins: Vec::new(),
+            client_ip_header: String::new(),
         }
     }
 }
@@ -111,6 +120,13 @@ pub struct LegacyBridgeConfig {
     /// Cap concurrent CPU-bound PoW mining tasks for legacy bridge writes.
     #[serde(default = "default_bridge_pow_concurrency")]
     pub max_pow_concurrency: usize,
+    /// How long a bridge write may wait for a PoW slot before answering 503.
+    #[serde(default = "default_bridge_pow_wait")]
+    pub pow_wait_timeout_secs: u64,
+    /// Mainline voting rules for bridge users: a vote only counts if the user already has a visible
+    /// submission in the same category, and only one user per client IP may vote on a segment.
+    #[serde(default = "default_true")]
+    pub enforce_mainline_vote_rules: bool,
 }
 
 impl Default for LegacyBridgeConfig {
@@ -122,6 +138,8 @@ impl Default for LegacyBridgeConfig {
             untrusted_bridge_vote_weight: default_bridge_weight(),
             accept_remote_bridges: true,
             max_pow_concurrency: default_bridge_pow_concurrency(),
+            pow_wait_timeout_secs: default_bridge_pow_wait(),
+            enforce_mainline_vote_rules: true,
         }
     }
 }
@@ -155,6 +173,29 @@ impl Default for PowConfig {
     }
 }
 
+/// How much votes from identities nobody vouches for may move a segment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VotesConfig {
+    /// Cap (in votes) on the combined net effect of this node's own bridge users on one segment.
+    /// A segment stops being served at -2, so the default lets a local crowd hide a segment.
+    #[serde(default = "default_local_bridge_cap")]
+    pub local_bridge_cap: f64,
+    /// Cap (in votes) on the combined net effect of all other untrusted voters (unknown signing keys,
+    /// untrusted remote bridges) on one segment. Keys are free to create, so with the default of 1.0
+    /// such voters can nudge a score but can never hide a segment or change its category by themselves.
+    #[serde(default = "default_untrusted_remote_cap")]
+    pub untrusted_remote_cap: f64,
+}
+
+impl Default for VotesConfig {
+    fn default() -> Self {
+        Self {
+            local_bridge_cap: default_local_bridge_cap(),
+            untrusted_remote_cap: default_untrusted_remote_cap(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederationConfig {
     #[serde(default = "default_true")]
@@ -173,6 +214,12 @@ pub struct FederationConfig {
     pub reconcile_interval_secs: u64,
     #[serde(default = "default_max_outbound_pulls")]
     pub max_outbound_pulls_per_ip_per_min: u32,
+    /// Only exchange data with peers that imported the same genesis snapshot.
+    #[serde(default = "default_true")]
+    pub require_genesis_match: bool,
+    /// Upper bound for one peer's share of a sync round; a slow peer cannot hold up the others.
+    #[serde(default = "default_peer_round_timeout")]
+    pub peer_round_timeout_secs: u64,
 }
 
 impl Default for FederationConfig {
@@ -186,6 +233,8 @@ impl Default for FederationConfig {
             sync_interval_secs: default_sync_interval(),
             reconcile_interval_secs: default_reconcile_interval(),
             max_outbound_pulls_per_ip_per_min: default_max_outbound_pulls(),
+            require_genesis_match: true,
+            peer_round_timeout_secs: default_peer_round_timeout(),
         }
     }
 }
@@ -198,9 +247,10 @@ pub struct StatsConfig {
     /// Optional explicit Asia/Shanghai start date ("YYYY-MM-DD"). Auto-initialized if empty.
     #[serde(default)]
     pub collection_started_date: String,
-    /// When true, only count rollups from self + trusted Web-of-Trust pubkeys (100% Sybil-proof).
-    /// When false, untrusted non-banned peers are also counted subject to PoW and strict daily caps.
-    #[serde(default)]
+    /// When true (default), only count rollups from self + trusted Web-of-Trust pubkeys.
+    /// When false, untrusted non-banned peers are also counted subject to PoW and daily caps; anyone
+    /// can then put numbers on the leaderboards up to those caps.
+    #[serde(default = "default_true")]
     pub trusted_nodes_only: bool,
     /// Required PoW leading-zero bits for rollups authored by non-trusted reporting nodes.
     #[serde(default = "default_rollup_pow_bits")]
@@ -229,6 +279,10 @@ pub struct StatsConfig {
     /// Periodic rollup sync interval across peers (seconds).
     #[serde(default = "default_rollup_sync_interval")]
     pub rollup_sync_interval_secs: u64,
+    /// Minimum time between two signed rollups for the same day. Counters are still written to the
+    /// local database on every flush; only signing and publishing are spaced out.
+    #[serde(default = "default_rollup_sign_interval")]
+    pub rollup_sign_interval_secs: u64,
     /// Local client anti-spam: max POST /api/viewedVideoSponsorTime requests per IP per minute.
     #[serde(default = "default_max_views_per_ip_per_min")]
     pub max_views_per_ip_per_min: u32,
@@ -242,7 +296,7 @@ impl Default for StatsConfig {
         Self {
             enabled: true,
             collection_started_date: String::new(),
-            trusted_nodes_only: false,
+            trusted_nodes_only: true,
             untrusted_rollup_pow_bits: default_rollup_pow_bits(),
             max_untrusted_skips_per_segment_per_day: default_max_untrusted_seg_skips(),
             max_untrusted_total_skips_per_day: default_max_untrusted_total_skips(),
@@ -252,6 +306,7 @@ impl Default for StatsConfig {
             max_entries_per_rollup: default_max_rollup_entries(),
             max_rollup_age_days: default_max_rollup_age_days(),
             rollup_sync_interval_secs: default_rollup_sync_interval(),
+            rollup_sign_interval_secs: default_rollup_sign_interval(),
             max_views_per_ip_per_min: default_max_views_per_ip_per_min(),
             view_dedup_window_secs: default_view_dedup_window(),
         }
@@ -331,6 +386,21 @@ fn default_bridge_weight() -> f64 {
 }
 fn default_bridge_pow_concurrency() -> usize {
     4
+}
+fn default_bridge_pow_wait() -> u64 {
+    10
+}
+fn default_local_bridge_cap() -> f64 {
+    2.0
+}
+fn default_untrusted_remote_cap() -> f64 {
+    1.0
+}
+fn default_peer_round_timeout() -> u64 {
+    60
+}
+fn default_rollup_sign_interval() -> u64 {
+    300
 }
 fn default_submit_bits() -> u32 {
     18

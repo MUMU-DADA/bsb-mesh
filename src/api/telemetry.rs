@@ -203,6 +203,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let mut pinned = 0usize;
     let mut discovered = 0usize;
 
+    let now_ms = crate::protocol::now_unix_ms();
     let mut peer_dtos = Vec::with_capacity(raw_peers.len());
     for p in raw_peers {
         let st = p.health_state();
@@ -219,6 +220,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
         }
         let genesis_match = p.genesis_hash.as_ref().map(|gh| gh == self_genesis);
         let lag_events = p.remote_latest_seq.saturating_sub(p.local_cursor_seq);
+        let bad_score = p.effective_bad_score(now_ms);
         peer_dtos.push(PeerStatusDto {
             url: p.url,
             pinned: p.pinned,
@@ -232,7 +234,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             rtt_ms: p.rtt_ms,
             last_ok_ms: p.last_ok_ms,
             fail_count: p.fail_count,
-            bad_score: p.bad_score,
+            bad_score,
         });
     }
     peer_dtos.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(a.url.cmp(&b.url)));
@@ -241,7 +243,14 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let mut sources: Vec<TrustSourceRuntimeStatus> = state
         .trust_source_status
         .iter()
-        .map(|e| e.value().clone())
+        .map(|e| {
+            let mut s = e.value().clone();
+            // This endpoint is public: do not disclose local filesystem paths.
+            if s.url.starts_with("file://") {
+                s.url = "file://<local file>".to_string();
+            }
+            s
+        })
         .collect();
     sources.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -459,6 +468,20 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-pub async fn get_dashboard() -> Html<&'static str> {
-    Html(include_str!("dashboard.html"))
+pub async fn get_dashboard() -> Response {
+    (
+        [
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
+                     img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+                ),
+            ),
+        ],
+        Html(include_str!("dashboard.html")),
+    )
+        .into_response()
 }

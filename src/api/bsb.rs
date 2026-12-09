@@ -1,5 +1,5 @@
 use crate::crypto::{ip_matches_trusted_proxies, sha256_hex};
-use crate::db::{repo, stats as db_stats};
+use crate::db::{repo, stats as db_stats, IngestSource};
 use crate::protocol::{
     now_unix_ms, EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
     VoteType, VALID_ACTION_TYPES, VALID_CATEGORIES,
@@ -14,7 +14,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use tracing::error;
 
@@ -45,9 +45,10 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
     let reqs = state.status_requests.fetch_add(1, Ordering::Relaxed) + 1;
     let uptime = state.started_at.elapsed().as_secs_f64();
     let peers = state.peers.list_all();
+    let now_ms = now_unix_ms();
     let healthy_peers = peers
         .iter()
-        .filter(|p| p.fail_count == 0 && p.bad_score < 5)
+        .filter(|p| p.fail_count == 0 && p.effective_bad_score(now_ms) < 5)
         .count();
 
     let summary = cached_total_stats_summary(&state).await;
@@ -317,10 +318,61 @@ struct PostSkipBody {
     signed_event: Option<SignedEvent>,
 }
 
+/// Which actions mainline BilibiliSponsorBlock allows for each category
+/// (`server/src/config/categoryDefinitions.ts`), plus this project's `chapter`.
+fn action_allowed_for_category(category: &str, action: &str) -> bool {
+    match category {
+        "sponsor" | "selfpromo" => matches!(action, "skip" | "mute" | "full"),
+        "exclusive_access" | "aigc_voiceover" | "aigc_script" | "aigc_video" | "aigc_overall" => {
+            action == "full"
+        }
+        "interaction" | "intro" | "outro" | "preview" | "filler" => {
+            matches!(action, "skip" | "mute")
+        }
+        "music_offtopic" | "padding" => action == "skip",
+        "poi_highlight" => action == "poi",
+        "jumpscare" => action == "mute",
+        "chapter" => action == "chapter",
+        _ => false,
+    }
+}
+
+/// The legacy extension only ever talks about Bilibili videos; the historical database labels some
+/// rows "YouTube". Anything else is refused instead of being stored as free text.
+fn normalize_bridge_service(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(|s| s.trim()) {
+        None | Some("") => Some("Bilibili"),
+        Some(s) if s.eq_ignore_ascii_case("bilibili") || s.eq_ignore_ascii_case("youtube") => {
+            Some("Bilibili")
+        }
+        _ => None,
+    }
+}
+
+fn is_plain_id(s: &str, max: usize) -> bool {
+    s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+enum SubmitCheck {
+    New,
+    Duplicate(String),
+    Locked(String),
+}
+
+async fn acquire_pow_slot(state: &AppState) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let wait = std::time::Duration::from_secs(state.config.legacy_bridge.pow_wait_timeout_secs.max(1));
+    match tokio::time::timeout(wait, state.bridge_pow_sem.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Some(permit),
+        _ => None,
+    }
+}
+
 /// Drop-in compatible `POST /api/skipSegments`:
 /// - Supports native signed event (if `signed_event` is supplied)
 /// - Supports both legacy query-string single submission and JSON body `segments[]` batch submission
 ///   via isolated `bridge_keypair` with IP Token Bucket rate limiting.
+///
+/// Everything about a legacy submission is validated BEFORE any proof-of-work is mined.
 pub async fn post_skip_segments(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -340,9 +392,12 @@ pub async fn post_skip_segments(
         }
     };
 
-    // Native signed event fast-path
+    // Native signed event fast-path. It was signed elsewhere, so it is judged like any direct post.
     if let Some(ev) = body.signed_event {
-        return match state.verify_and_ingest_batch(vec![ev.clone()], false).await {
+        return match state
+            .verify_and_ingest_batch(vec![ev.clone()], IngestSource::DirectPost)
+            .await
+        {
             Ok(stats) if stats.accepted > 0 || stats.duplicates > 0 => {
                 Json(vec![json!({ "UUID": ev.event_id })]).into_response()
             }
@@ -369,21 +424,27 @@ pub async fn post_skip_segments(
     if video_id.is_empty() {
         return (StatusCode::BAD_REQUEST, "videoID is required").into_response();
     }
+    if !is_plain_id(&video_id, 64) {
+        return (StatusCode::BAD_REQUEST, "invalid videoID").into_response();
+    }
     let cid = body
         .cid
         .or_else(|| q.get("cid").cloned())
         .unwrap_or_default();
+    if !is_plain_id(&cid, 64) {
+        return (StatusCode::BAD_REQUEST, "invalid cid").into_response();
+    }
     let user_id = body
         .user_id
         .or_else(|| q.get("userID").cloned())
         .unwrap_or_default();
-    if user_id.len() < 8 {
-        return (StatusCode::BAD_REQUEST, "userID must be at least 8 characters").into_response();
+    if user_id.len() < 8 || user_id.len() > 256 {
+        return (StatusCode::BAD_REQUEST, "userID must be 8..=256 characters").into_response();
     }
-    let service = body
-        .service
-        .or_else(|| q.get("service").cloned())
-        .unwrap_or_else(|| "Bilibili".to_string());
+    let raw_service = body.service.or_else(|| q.get("service").cloned());
+    let Some(service) = normalize_bridge_service(raw_service.as_deref()) else {
+        return (StatusCode::BAD_REQUEST, "unsupported service").into_response();
+    };
     let video_duration_s = body
         .video_duration
         .or_else(|| q.get("videoDuration").and_then(|v| v.parse().ok()))
@@ -427,11 +488,56 @@ pub async fn post_skip_segments(
         return (StatusCode::BAD_REQUEST, "segments count must be 1..=20").into_response();
     }
 
-    // Charge rate limiter proportional to `items.len()` (prevents 20x PoW CPU amplification!)
+    // Validate every segment before spending a rate-limit token or any CPU on it.
+    struct Checked {
+        start_ms: u64,
+        end_ms: u64,
+        category: String,
+        action_type: String,
+        description: String,
+    }
+    let mut checked: Vec<Checked> = Vec::with_capacity(items.len());
+    for item in items {
+        let [s, e] = item.segment;
+        if !s.is_finite() || !e.is_finite() || s < 0.0 || e < s || e > 86_400.0 * 7.0 {
+            return (StatusCode::BAD_REQUEST, "invalid segment start/end times").into_response();
+        }
+        if !VALID_CATEGORIES.contains(&item.category.as_str())
+            || !VALID_ACTION_TYPES.contains(&item.action_type.as_str())
+            || !action_allowed_for_category(&item.category, &item.action_type)
+        {
+            return (StatusCode::BAD_REQUEST, "invalid category or actionType").into_response();
+        }
+        if item.description.len() > crate::protocol::MAX_DESCRIPTION_LEN {
+            return (StatusCode::BAD_REQUEST, "description too long").into_response();
+        }
+        let start_ms = (s * 1000.0).round() as u64;
+        let end_ms = (e * 1000.0).round() as u64;
+        let shape_ok = match item.action_type.as_str() {
+            "full" => start_ms == 0 && end_ms == 0,
+            "poi" => start_ms == end_ms,
+            _ => end_ms > start_ms,
+        };
+        if !shape_ok {
+            return (StatusCode::BAD_REQUEST, "segment times do not fit the actionType").into_response();
+        }
+        if video_duration_ms > 0 && end_ms > video_duration_ms.saturating_add(1000) {
+            return (StatusCode::BAD_REQUEST, "segment ends after the end of the video").into_response();
+        }
+        checked.push(Checked {
+            start_ms,
+            end_ms,
+            category: item.category,
+            action_type: item.action_type,
+            description: item.description,
+        });
+    }
+
+    // Charge rate limiter proportional to the number of segments (each one costs a proof-of-work).
     let ip_key = client_ip_key(&state, &headers, addr);
     if !state.bridge_submit_limiter.allow_n(
         &ip_key,
-        items.len() as u32,
+        checked.len() as u32,
         state.config.legacy_bridge.max_submits_per_ip_per_min,
     ) {
         state
@@ -442,81 +548,147 @@ pub async fn post_skip_segments(
             .into_response();
     }
 
+    // Locked categories and exact duplicates (mainline: 403 / 409).
+    let trust = state.db.current_trust();
+    let probe: Vec<(u64, u64, String, String)> = checked
+        .iter()
+        .map(|c| (c.start_ms, c.end_ms, c.category.clone(), c.action_type.clone()))
+        .collect();
+    let (vid_q, cid_q) = (video_id.clone(), cid.clone());
+    let checks = match state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            let mut out = Vec::with_capacity(probe.len());
+            for (start_ms, end_ms, category, action_type) in &probe {
+                if let Some(reason) =
+                    repo::category_lock_reason(conn, &trust, &vid_q, category, action_type)?
+                {
+                    out.push(SubmitCheck::Locked(reason));
+                } else if let Some(uuid) = repo::find_duplicate_segment(
+                    conn, &vid_q, &cid_q, *start_ms, *end_ms, category, action_type,
+                )? {
+                    out.push(SubmitCheck::Duplicate(uuid));
+                } else {
+                    out.push(SubmitCheck::New);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            error!("post_skip_segments pre-check db error: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+    for (c, check) in checked.iter().zip(&checks) {
+        if let SubmitCheck::Locked(reason) = check {
+            let why = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({reason})")
+            };
+            return (
+                StatusCode::FORBIDDEN,
+                format!(
+                    "Moderators locked the category '{}' for this video{why}; new submissions are not accepted.",
+                    c.category
+                ),
+            )
+                .into_response();
+        }
+    }
+    if checks.iter().all(|c| matches!(c, SubmitCheck::Duplicate(_))) {
+        return (StatusCode::CONFLICT, "该片段已经被提交！").into_response();
+    }
+
     // Mainline BSB 5,000-round SHA-256 `publicUserID` (aligns 1:1 with database.zip & extension!)
     let legacy_user_hash = state.cached_public_user_id(&user_id);
-    let pow_bits = state
-        .required_pow_bits(EventKind::SegmentSubmit, &state.bridge_kp.pubkey_hex(), false);
+    let pow_bits = state.bridge_pow_bits(EventKind::SegmentSubmit);
     let now = now_unix_ms();
 
-    let mut events_to_ingest = Vec::with_capacity(items.len());
-    let mut created_dtos = Vec::with_capacity(items.len());
-
-    let Ok(_pow_permit) = state.bridge_pow_sem.acquire().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "bridge busy").into_response();
-    };
-
-    for (idx, item) in items.into_iter().enumerate() {
-        let [s, e] = item.segment;
-        if !s.is_finite() || !e.is_finite() || s < 0.0 || e < s {
-            return (StatusCode::BAD_REQUEST, "invalid segment start/end times").into_response();
+    // Payloads of the segments that are actually new, in submission order.
+    let mut jobs: Vec<(u64, Value)> = Vec::new();
+    for (idx, (item, check)) in checked.iter().zip(&checks).enumerate() {
+        if matches!(check, SubmitCheck::Duplicate(_)) {
+            continue;
         }
-        if !VALID_CATEGORIES.contains(&item.category.as_str())
-            || !VALID_ACTION_TYPES.contains(&item.action_type.as_str())
-        {
-            return (StatusCode::BAD_REQUEST, "invalid category or actionType").into_response();
-        }
-        let start_ms = (s * 1000.0).round() as u64;
-        let end_ms = (e * 1000.0).round() as u64;
         let payload = SegmentSubmitPayload {
             video_id: video_id.clone(),
             cid: cid.clone(),
-            start_ms,
-            end_ms,
+            start_ms: item.start_ms,
+            end_ms: item.end_ms,
             video_duration_ms,
             category: item.category.clone(),
             action_type: item.action_type.clone(),
             description: item.description.clone(),
-            service: service.clone(),
+            service: service.to_string(),
             legacy_user_hash: Some(legacy_user_hash.clone()),
         };
-        let payload_val = serde_json::to_value(&payload).unwrap();
-        let kp = state.bridge_kp.clone();
-        let ev_res = tokio::task::spawn_blocking(move || {
-            SignedEvent::build_and_sign(
-                &kp,
-                EventOrigin::Bridge,
-                EventKind::SegmentSubmit,
-                payload_val,
-                now + idx as u64,
-                pow_bits,
-            )
-        })
-        .await;
+        match serde_json::to_value(&payload) {
+            Ok(v) => jobs.push((now + idx as u64, v)),
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid segment").into_response(),
+        }
+    }
 
-        let ev = match ev_res {
-            Ok(Ok(e)) => e,
-            Ok(Err(e)) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-            Err(e) => {
-                error!("bridge PoW task panic: {e}");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
-            }
+    let Some(pow_permit) = acquire_pow_slot(&state).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "bridge busy, try again shortly").into_response();
+    };
+    let kp = state.bridge_kp.clone();
+    // The proof-of-work slot is owned by the mining task itself: if the client disconnects, the
+    // slot stays taken until the mining it started has actually finished.
+    let mined = tokio::task::spawn_blocking(move || {
+        let _permit = pow_permit;
+        jobs.into_iter()
+            .map(|(created_at, payload_val)| {
+                SignedEvent::build_and_sign(
+                    &kp,
+                    EventOrigin::Bridge,
+                    EventKind::SegmentSubmit,
+                    payload_val,
+                    created_at,
+                    pow_bits,
+                )
+            })
+            .collect::<Result<Vec<SignedEvent>, _>>()
+    })
+    .await;
+    let events_to_ingest: Vec<SignedEvent> = match mined {
+        Ok(Ok(evs)) => evs,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => {
+            error!("bridge PoW task panic: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+
+    let mut new_ids = events_to_ingest.iter().map(|ev| ev.event_id.clone());
+    let mut created_dtos = Vec::with_capacity(checked.len());
+    for (item, check) in checked.into_iter().zip(checks) {
+        let uuid = match check {
+            SubmitCheck::Duplicate(existing) => existing,
+            _ => new_ids.next().unwrap_or_default(),
         };
-
         created_dtos.push(repo::BsbSegmentDto {
             cid: cid.clone(),
             category: item.category,
             action_type: item.action_type,
-            segment: [start_ms as f64 / 1000.0, end_ms as f64 / 1000.0],
-            uuid: ev.event_id.clone(),
+            segment: [item.start_ms as f64 / 1000.0, item.end_ms as f64 / 1000.0],
+            uuid,
             video_duration: video_duration_ms as f64 / 1000.0,
             locked: 0,
             votes: 0,
             description: item.description,
         });
-        events_to_ingest.push(ev);
     }
+    drop(new_ids);
 
-    match state.verify_and_ingest_batch(events_to_ingest, false).await {
+    match state
+        .verify_and_ingest_batch(events_to_ingest, IngestSource::Local)
+        .await
+    {
         Ok(stats) if stats.rejected == 0 => (StatusCode::OK, Json(created_dtos)).into_response(),
         Ok(stats) => (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
         Err(e) => {
@@ -537,7 +709,21 @@ struct VoteBody {
     category: Option<String>,
 }
 
+/// What the bridge needs to know before turning a legacy vote into a signed event.
+struct VoteContext {
+    voter: repo::VoterState,
+    is_own_segment: bool,
+    has_submission_in_category: bool,
+    is_genesis_vip: bool,
+}
+
 /// Drop-in compatible `GET/POST /api/voteOnSponsorTime`: merges Query String + JSON Body.
+///
+/// Local admission follows mainline (`server/src/service/vote/voteService.ts`): an unknown segment
+/// is 404; an ordinary user's vote only takes effect if they already have a visible submission in
+/// the same category and nobody else has voted on this segment from the same client address;
+/// otherwise the request is answered 200 without any effect. Repeating the vote already on record
+/// creates nothing.
 pub async fn post_vote_on_sponsor_time(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -566,10 +752,7 @@ pub async fn post_vote_on_sponsor_time(
     let body: VoteBody = if body_bytes.is_empty() {
         VoteBody::default()
     } else {
-        match serde_json::from_slice(&body_bytes) {
-            Ok(b) => b,
-            Err(_) => VoteBody::default(),
-        }
+        serde_json::from_slice(&body_bytes).unwrap_or_default()
     };
 
     let target_uuid = body
@@ -588,7 +771,11 @@ pub async fn post_vote_on_sponsor_time(
         .or_else(|| q.get("category").cloned())
         .filter(|s| !s.is_empty());
 
-    if target_uuid.is_empty() || user_id.len() < 8 {
+    if target_uuid.is_empty()
+        || target_uuid.len() > 128
+        || user_id.len() < 8
+        || user_id.len() > 256
+    {
         return (StatusCode::BAD_REQUEST, "UUID and userID are required").into_response();
     }
 
@@ -602,41 +789,93 @@ pub async fn post_vote_on_sponsor_time(
         _ => return (StatusCode::BAD_REQUEST, "invalid vote type or category").into_response(),
     };
 
+    // Unknown segment: nothing is mined or stored (mainline answers 404).
+    if !state.db.has_segment(&target_uuid) {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+
     let legacy_user_hash = state.cached_public_user_id(&user_id);
     let bridge_pk = state.bridge_kp.pubkey_hex();
     let t_clone = target_uuid.clone();
     let lh_clone = legacy_user_hash.clone();
-    let rev = match state
+    let ctx = match state
         .db
         .reader
-        .with_conn(move |conn| repo::next_vote_rev(conn, &bridge_pk, &t_clone, Some(&lh_clone)))
+        .with_conn(move |conn| {
+            let Some(brief) = repo::segment_brief(conn, &t_clone)? else {
+                return Ok(None);
+            };
+            let voter = repo::voter_state(conn, &bridge_pk, &t_clone, Some(&lh_clone))?;
+            Ok(Some(VoteContext {
+                voter,
+                is_own_segment: brief.contributor_id == lh_clone,
+                has_submission_in_category: repo::user_has_visible_submission(
+                    conn,
+                    &lh_clone,
+                    &brief.category,
+                )?,
+                is_genesis_vip: db_stats::is_genesis_vip(conn, &lh_clone)?,
+            }))
+        })
         .await
     {
-        Ok(r) => r,
+        Ok(Some(c)) => c,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Not Found").into_response(),
         Err(e) => {
-            error!("post_vote_on_sponsor_time rev db error: {e}");
+            error!("post_vote_on_sponsor_time db error: {e}");
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
         }
     };
 
+    if state.config.legacy_bridge.enforce_mainline_vote_rules
+        && !ctx.is_own_segment
+        && !ctx.is_genesis_vip
+    {
+        if !ctx.has_submission_in_category {
+            return (StatusCode::OK, "OK").into_response();
+        }
+        let guard_key = format!("{ip_key}|{target_uuid}");
+        let now = std::time::Instant::now();
+        let taken_by_other = state
+            .vote_ip_guard
+            .get(&guard_key)
+            .map(|e| e.value().0 != legacy_user_hash && now.duration_since(e.value().1).as_secs() < 3600)
+            .unwrap_or(false);
+        if taken_by_other {
+            return (StatusCode::OK, "OK").into_response();
+        }
+        if state.vote_ip_guard.len() < 200_000 {
+            state
+                .vote_ip_guard
+                .insert(guard_key, (legacy_user_hash.clone(), now));
+        }
+    }
+
+    // Same vote as the one already on record: nothing to add.
+    if ctx.voter.current.as_ref() == Some(&(vote_type, category.clone())) {
+        return (StatusCode::OK, "OK").into_response();
+    }
+
     let payload = SegmentVotePayload {
         target_uuid,
-        rev,
+        rev: ctx.voter.next_rev,
         vote_type,
         category,
         legacy_user_hash: Some(legacy_user_hash),
     };
-    let payload_val = serde_json::to_value(&payload).unwrap();
+    let Ok(payload_val) = serde_json::to_value(&payload) else {
+        return (StatusCode::BAD_REQUEST, "invalid vote").into_response();
+    };
     let kp = state.bridge_kp.clone();
-    let pow_bits =
-        state.required_pow_bits(EventKind::SegmentVote, &state.bridge_kp.pubkey_hex(), false);
+    let pow_bits = state.bridge_pow_bits(EventKind::SegmentVote);
     let now = now_unix_ms();
 
-    let Ok(_pow_permit) = state.bridge_pow_sem.acquire().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "bridge busy").into_response();
+    let Some(pow_permit) = acquire_pow_slot(&state).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "bridge busy, try again shortly").into_response();
     };
 
     let ev = match tokio::task::spawn_blocking(move || {
+        let _permit = pow_permit;
         SignedEvent::build_and_sign(
             &kp,
             EventOrigin::Bridge,
@@ -656,7 +895,10 @@ pub async fn post_vote_on_sponsor_time(
         }
     };
 
-    match state.verify_and_ingest_batch(vec![ev], false).await {
+    match state
+        .verify_and_ingest_batch(vec![ev], IngestSource::Local)
+        .await
+    {
         Ok(stats) if stats.rejected == 0 => (StatusCode::OK, "OK").into_response(),
         Ok(stats) => (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
         Err(e) => {
@@ -902,31 +1144,71 @@ pub async fn get_empty_list_stub(Path(prefix): Path<String>) -> Response {
     Json(Vec::<Value>::new()).into_response()
 }
 
-/// Extract client IP safely: ONLY honors `CF-Connecting-IP` / `X-Forwarded-For` when the direct TCP
-/// peer matches `config.node.trusted_proxies` (prevents arbitrary header spoofing of rate limiters).
-pub fn client_ip_key(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
-    if ip_matches_trusted_proxies(addr.ip(), &state.config.node.trusted_proxies) {
-        if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
-            let trimmed = cf.trim();
-            if !trimmed.is_empty() && trimmed.len() <= 64 {
-                return trimmed.to_string();
+/// Rate-limit key for an address: IPv4 as-is, IPv6 by its /64 (one subscriber owns a whole /64, so
+/// per-address keys would give every IPv6 user an unlimited number of buckets).
+fn rate_limit_key_for_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
             }
-        }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff.split(',').next() {
-                let trimmed = first.trim();
-                if !trimmed.is_empty() && trimmed.len() <= 64 {
-                    return trimmed.to_string();
+        },
+    }
+}
+
+/// Client address used for rate limiting.
+///
+/// Forwarding headers are honoured only when the direct TCP peer is listed in
+/// `node.trusted_proxies`. If `node.client_ip_header` names a header (e.g. `cf-connecting-ip`), that
+/// header is used. Otherwise `X-Forwarded-For` is read from the RIGHT, skipping our own proxies:
+/// every proxy appends the address it saw, so only the right-most entries are trustworthy, while
+/// the left-most entry is whatever the client chose to send.
+pub fn client_ip_key(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
+    let proxies = &state.config.node.trusted_proxies;
+    let mut ip = addr.ip();
+    if ip_matches_trusted_proxies(ip, proxies) {
+        let custom = state.config.node.client_ip_header.trim().to_ascii_lowercase();
+        if !custom.is_empty() {
+            if let Some(parsed) = headers
+                .get(custom.as_str())
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<IpAddr>().ok())
+            {
+                ip = parsed;
+            }
+        } else {
+            let mut chain: Vec<IpAddr> = Vec::new();
+            for value in headers.get_all("x-forwarded-for") {
+                let Ok(text) = value.to_str() else {
+                    chain.clear();
+                    continue;
+                };
+                for part in text.split(',') {
+                    match part.trim().parse::<IpAddr>() {
+                        Ok(hop) => chain.push(hop),
+                        // An unreadable hop makes everything to its left unverifiable.
+                        Err(_) => chain.clear(),
+                    }
+                }
+            }
+            for hop in chain.into_iter().rev() {
+                ip = hop;
+                if !ip_matches_trusted_proxies(hop, proxies) {
+                    break;
                 }
             }
         }
     }
-    addr.ip().to_string()
+    rate_limit_key_for_ip(ip)
 }
 
 /// Mitigate Drive-by Localhost CSRF: requests without an `Origin` header (curl, CLI, peers) are allowed;
 /// browser requests carrying an `Origin` header on write routes must originate from Bilibili, browser
-/// extensions, localhost, or a configured `node.allowed_origins` prefix.
+/// extensions, localhost, or a configured `node.allowed_origins` entry. Hosts are compared exactly
+/// after parsing (a prefix test would also accept `http://localhost.evil.example`).
 pub fn check_write_origin(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
@@ -935,23 +1217,50 @@ pub fn check_write_origin(state: &AppState, headers: &HeaderMap) -> bool {
     if o.is_empty() || o == "null" {
         return false;
     }
-    if o == "https://www.bilibili.com"
-        || o == "https://m.bilibili.com"
-        || o == "https://bilibili.com"
-        || o.starts_with("moz-extension://")
-        || o.starts_with("chrome-extension://")
-        || o.starts_with("safari-web-extension://")
-        || o.starts_with("http://127.0.0.1")
-        || o.starts_with("http://localhost")
-        || o.starts_with("https://127.0.0.1")
-        || o.starts_with("https://localhost")
-    {
-        return true;
+    if let Ok(u) = url::Url::parse(&o) {
+        let host = u.host_str().unwrap_or("");
+        let allowed = match u.scheme() {
+            "moz-extension" | "chrome-extension" | "safari-web-extension" => true,
+            "https" if host == "bilibili.com" || host.ends_with(".bilibili.com") => true,
+            "http" | "https" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
+            _ => false,
+        };
+        if allowed {
+            return true;
+        }
     }
     state
         .config
         .node
         .allowed_origins
         .iter()
-        .any(|allowed| o == allowed.trim().to_ascii_lowercase())
+        .any(|allowed| o == allowed.trim().trim_end_matches('/').to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_clients_are_keyed_by_their_slash_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff:ffff:ffff:ffff".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(rate_limit_key_for_ip(a), rate_limit_key_for_ip(b));
+        assert_ne!(rate_limit_key_for_ip(a), rate_limit_key_for_ip(other));
+        let mapped: IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+        assert_eq!(rate_limit_key_for_ip(mapped), "203.0.113.9");
+    }
+
+    #[test]
+    fn category_action_pairs_follow_mainline() {
+        assert!(action_allowed_for_category("sponsor", "full"));
+        assert!(!action_allowed_for_category("intro", "full"));
+        assert!(action_allowed_for_category("aigc_video", "full"));
+        assert!(!action_allowed_for_category("aigc_video", "skip"));
+        assert!(action_allowed_for_category("poi_highlight", "poi"));
+        assert!(!action_allowed_for_category("music_offtopic", "mute"));
+        assert_eq!(normalize_bridge_service(Some("youtube")), Some("Bilibili"));
+        assert_eq!(normalize_bridge_service(Some("anything else")), None);
+    }
 }

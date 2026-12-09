@@ -1,8 +1,8 @@
 use crate::api::bsb::{check_write_origin, client_ip_key};
-use crate::db::{repo, stats as db_stats};
+use crate::db::{repo, stats as db_stats, IngestSource};
 use crate::federation::{
-    build_fed_info, pull_specific_events, FedAnnounceRequest, FedEventsPage, FedIngestResponse,
-    FedRollupIngestResponse, FedStatsRollupsPage,
+    build_fed_info, handshake_and_add_peer, pull_specific_events, FedAnnounceRequest,
+    FedEventsPage, FedIngestResponse, FedRollupIngestResponse, FedStatsRollupsPage,
 };
 use crate::protocol::{
     day_index_to_cst_date, now_unix_ms, parse_cst_date, unix_ms_to_cst_day_index, SignedEvent,
@@ -105,6 +105,8 @@ pub async fn get_fed_events(
             Ok(events) => Json(FedEventsPage {
                 events,
                 last_seq: 0,
+                has_more: false,
+                next_after_id: None,
             })
             .into_response(),
             Err(e) => {
@@ -132,9 +134,11 @@ pub async fn get_fed_events(
             })
             .await;
         return match res {
-            Ok(events) => Json(FedEventsPage {
-                events,
+            Ok(page) => Json(FedEventsPage {
+                events: page.events,
                 last_seq: 0,
+                has_more: page.has_more,
+                next_after_id: page.last_id,
             })
             .into_response(),
             Err(e) => {
@@ -151,7 +155,13 @@ pub async fn get_fed_events(
         .with_conn(move |conn| repo::query_events_since_seq(conn, since, limit))
         .await;
     match res {
-        Ok((events, last_seq)) => Json(FedEventsPage { events, last_seq }).into_response(),
+        Ok(page) => Json(FedEventsPage {
+            events: page.events,
+            last_seq: page.last_seq,
+            has_more: page.has_more,
+            next_after_id: None,
+        })
+        .into_response(),
         Err(e) => {
             error!("get_fed_events(seq) db error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -190,7 +200,10 @@ pub async fn post_fed_events(
             .into_response();
     }
 
-    match state.verify_and_ingest_batch(events, true).await {
+    match state
+        .verify_and_ingest_batch(events, IngestSource::DirectPost)
+        .await
+    {
         Ok(stats) => {
             let status = if stats.accepted > 0 || stats.duplicates > 0 {
                 StatusCode::OK
@@ -236,10 +249,6 @@ pub async fn post_fed_announce(
     if req.node_pubkey == state.node_kp.pubkey_hex() {
         return StatusCode::OK;
     }
-    if state.config.federation.enable_peer_discovery && !req.public_url.is_empty() {
-        state.peers.add_discovered(&req.public_url);
-    }
-
     let missing: Vec<String> = req
         .event_ids
         .into_iter()
@@ -247,21 +256,42 @@ pub async fn post_fed_announce(
         .filter(|id| id.len() == 64 && !state.db.has_event(id))
         .collect();
 
-    if !missing.is_empty() && !req.public_url.is_empty() {
-        if let Some(norm) = crate::state::normalize_peer_url(&req.public_url) {
-            if crate::state::is_allowed_peer_url(
-                &norm,
-                state.config.federation.reject_private_peers,
-            ) {
-                if let Ok(permit) = state.announce_pull_sem.clone().try_acquire_owned() {
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        pull_specific_events(st, norm, missing).await;
-                    });
-                }
+    // The announce itself proves nothing about its sender. An unknown `public_url` is contacted at
+    // most once per announce, has to answer the node handshake under the claimed key before it is
+    // added as a peer, and only then is asked for the announced events.
+    let Some(norm) = crate::state::normalize_peer_url(&req.public_url) else {
+        return StatusCode::ACCEPTED;
+    };
+    if !crate::state::is_allowed_peer_url(&norm, state.config.federation.reject_private_peers) {
+        return StatusCode::ACCEPTED;
+    }
+    let now_ms = now_unix_ms();
+    let existing = state.peers.list_all().into_iter().find(|p| p.url == norm);
+    let known = existing.is_some();
+    // A peer we are deliberately not exchanging data with stays that way, whatever it announces.
+    if existing
+        .as_ref()
+        .map(|p| p.genesis_mismatch || p.is_quarantined(now_ms))
+        .unwrap_or(false)
+    {
+        return StatusCode::ACCEPTED;
+    }
+    let may_add = state.config.federation.enable_peer_discovery;
+    if (known && missing.is_empty()) || (!known && !may_add) {
+        return StatusCode::ACCEPTED;
+    }
+    if let Ok(permit) = state.announce_pull_sem.clone().try_acquire_owned() {
+        let st = state.clone();
+        let claimed = req.node_pubkey;
+        tokio::spawn(async move {
+            let _permit = permit;
+            if !known && !handshake_and_add_peer(&st, &norm, &claimed).await {
+                return;
             }
-        }
+            if !missing.is_empty() {
+                pull_specific_events(st, norm, missing).await;
+            }
+        });
     }
     StatusCode::ACCEPTED
 }
@@ -293,7 +323,8 @@ pub async fn get_fed_trust_list(State(state): State<AppState>) -> Response {
 #[derive(Debug, Deserialize)]
 pub struct FedRollupsQuery {
     pub since_date: Option<String>,
-    pub since_updated_at: Option<u64>,
+    /// Resume after this `recv_seq` (from the previous page's `last_seq`).
+    pub since_seq: Option<u64>,
     #[serde(default = "default_rollup_limit")]
     pub limit: usize,
 }
@@ -302,8 +333,8 @@ fn default_rollup_limit() -> usize {
     200
 }
 
-/// Export all policy-eligible signed stats rollups (`since_date` in `Asia/Shanghai` `YYYY-MM-DD`,
-/// optional `since_updated_at` incremental watermark). Rate-limited by `fed_egress_limiter`.
+/// Export policy-eligible signed stats rollups (`since_date` in `Asia/Shanghai` `YYYY-MM-DD`), one
+/// byte-capped page at a time along the local `recv_seq` cursor. Rate-limited by `fed_egress_limiter`.
 pub async fn get_fed_stats_rollups(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -340,7 +371,7 @@ pub async fn get_fed_stats_rollups(
             day_index_to_cst_date(idx)
         }
     };
-    let since_updated_at = q.since_updated_at;
+    let since_seq = q.since_seq.unwrap_or(0);
     let limit = q.limit.clamp(1, 500);
     let policy = state.stats_policy();
 
@@ -348,20 +379,17 @@ pub async fn get_fed_stats_rollups(
         .db
         .reader
         .with_conn(move |conn| {
-            db_stats::query_eligible_rollups_since(
-                conn,
-                &since_date,
-                since_updated_at,
-                &policy,
-                limit,
-            )
+            db_stats::query_eligible_rollups_page(conn, &since_date, since_seq, &policy, limit)
         })
         .await;
 
     match res {
-        Ok((stats_root_hash, rollups)) => Json(FedStatsRollupsPage {
-            stats_root_hash,
-            rollups,
+        Ok(page) => Json(FedStatsRollupsPage {
+            stats_root_hash: page.stats_root_hash,
+            rollups: page.rollups,
+            last_seq: page.last_seq,
+            latest_seq: page.latest_seq,
+            has_more: page.has_more,
         })
         .into_response(),
         Err(e) => {
