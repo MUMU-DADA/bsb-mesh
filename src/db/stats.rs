@@ -1,12 +1,12 @@
 use crate::config::StatsConfig;
 use crate::protocol::{
-    cst_date_bounds_ms, last_n_cst_dates, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc,
-    SignedStatsRollup,
+    cst_date_bounds_ms, day_index_to_cst_date, last_n_cst_dates, now_unix_ms, unix_ms_to_cst_date,
+    unix_ms_to_cst_day_index, unix_ms_to_rfc3339_utc, SignedStatsRollup,
 };
 use crate::trust::TrustSnapshot;
 use anyhow::Result;
-use rusqlite::Connection;
-use serde::Serialize;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -14,24 +14,37 @@ const MAX_VALID_SEG_DURATION_MS: i64 = 86_400_000;
 
 /// Policy context applied consistently across all decentralized stats queries.
 /// Enforces Web-of-Trust exclusion (banned nodes immediately vanish retroactively),
-/// optional `trusted_nodes_only` mode, and deterministic per-node daily sanity bounds.
+/// optional `trusted_nodes_only` mode, active window `stats_root_hash` alignment,
+/// and deterministic per-node & global untrusted daily caps.
 #[derive(Clone)]
 pub struct StatsPolicyFilter {
     pub self_pubkey: String,
     pub trusted_only: bool,
     pub trust: TrustSnapshot,
     pub max_untrusted_seg_skips: u64,
+    pub max_untrusted_total_skips: u64,
+    pub max_global_untrusted_skips: u64,
     pub max_trusted_seg_skips: u64,
+    pub max_trusted_total_skips: u64,
+    /// Active sync window start date (`today_cst - max_rollup_age_days`) for `stats_root_hash` convergence
+    pub active_since_date: String,
 }
 
 impl StatsPolicyFilter {
     pub fn new(self_pubkey: String, cfg: &StatsConfig, trust: TrustSnapshot) -> Self {
+        let age = cfg.max_rollup_age_days.max(1) as i64;
+        let active_since_date =
+            day_index_to_cst_date(unix_ms_to_cst_day_index(now_unix_ms()) - age);
         Self {
             self_pubkey,
             trusted_only: cfg.trusted_nodes_only,
             trust,
             max_untrusted_seg_skips: cfg.max_untrusted_skips_per_segment_per_day,
+            max_untrusted_total_skips: cfg.max_untrusted_total_skips_per_day,
+            max_global_untrusted_skips: cfg.max_global_untrusted_skips_per_day,
             max_trusted_seg_skips: cfg.max_trusted_skips_per_segment_per_day,
+            max_trusted_total_skips: cfg.max_trusted_total_skips_per_day,
+            active_since_date,
         }
     }
 
@@ -60,6 +73,14 @@ impl StatsPolicyFilter {
         }
     }
 
+    pub fn effective_node_daily_cap(&self, node_pubkey: &str) -> u64 {
+        if self.is_node_trusted(node_pubkey) {
+            self.max_trusted_total_skips
+        } else {
+            self.max_untrusted_total_skips
+        }
+    }
+
     pub fn clamp_skips(&self, node_pubkey: &str, raw_skips: u64) -> u64 {
         let cap = self.effective_entry_cap(node_pubkey);
         if cap == 0 {
@@ -70,7 +91,7 @@ impl StatsPolicyFilter {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatsRollupSummary {
     pub reporting_nodes: usize,
     pub total_rollups: usize,
@@ -79,7 +100,7 @@ pub struct StatsRollupSummary {
     pub stats_root_hash: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TotalStatsSummary {
     pub contributors: u64,
     pub segments: u64,
@@ -360,8 +381,9 @@ fn display_name(user_names: &HashMap<String, String>, public_user_id: &str) -> S
         .unwrap_or_else(|| public_user_id.to_string())
 }
 
-/// Compute deterministic `stats_root_hash` and summary over all policy-eligible stored rollups.
-/// Two peers with the same eligible rollup set produce the exact same `stats_root_hash`.
+/// Compute deterministic `stats_root_hash` over all policy-eligible rollups inside the active
+/// sync window (`stat_date >= policy.active_since_date`) so newly joined nodes always converge
+/// identically with veteran nodes after Day 30.
 pub fn query_stats_rollup_summary(
     conn: &Connection,
     policy: &StatsPolicyFilter,
@@ -374,9 +396,10 @@ pub fn query_stats_rollup_summary(
         let mut stmt = conn.prepare(
             "SELECT stat_date, node_pubkey, rev, rollup_hash
              FROM stats_rollups
+             WHERE stat_date >= ?1
              ORDER BY stat_date ASC, node_pubkey ASC",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([&policy.active_since_date])?;
         while let Some(r) = rows.next()? {
             let stat_date: String = r.get(0)?;
             let node_pk: String = r.get(1)?;
@@ -400,20 +423,34 @@ pub fn query_stats_rollup_summary(
 
     let mut local_skips = 0u64;
     let mut federated_skips = 0u64;
+    let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
+    let mut untrusted_day_total: HashMap<String, u64> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT d.node_pubkey, d.skip_count
+            "SELECT d.stat_date, d.node_pubkey, d.segment_id, d.skip_count
              FROM daily_skip_counters d
              INNER JOIN segments_view s ON s.segment_id = d.segment_id
-             WHERE s.hidden = 0 AND s.votes > -2",
+             WHERE s.hidden = 0 AND s.votes > -2
+             ORDER BY d.stat_date ASC, d.node_pubkey ASC, d.segment_id ASC",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            let node_pk: String = r.get(0)?;
+            let stat_date: String = r.get(0)?;
+            let node_pk: String = r.get(1)?;
             if !policy.is_node_eligible(&node_pk) {
                 continue;
             }
-            let cnt = policy.clamp_skips(&node_pk, r.get::<_, i64>(1)?.max(0) as u64);
+            let cnt = apply_daily_budgets(
+                policy,
+                &stat_date,
+                &node_pk,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                &mut per_node_day,
+                &mut untrusted_day_total,
+            );
+            if cnt == 0 {
+                continue;
+            }
             if node_pk == policy.self_pubkey {
                 local_skips = local_skips.saturating_add(cnt);
             } else {
@@ -432,22 +469,58 @@ pub fn query_stats_rollup_summary(
     })
 }
 
-/// Export all policy-eligible signed rollups with `stat_date >= since_date` (supports transitive multi-hop gossip).
+/// Apply deterministic per-entry, per-node-daily, and global-untrusted-daily Sybil budgets.
+fn apply_daily_budgets(
+    policy: &StatsPolicyFilter,
+    stat_date: &str,
+    node_pk: &str,
+    raw_skips: u64,
+    per_node_day: &mut HashMap<(String, String), u64>,
+    untrusted_day_total: &mut HashMap<String, u64>,
+) -> u64 {
+    let mut cnt = policy.clamp_skips(node_pk, raw_skips);
+    if cnt == 0 {
+        return 0;
+    }
+    let node_cap = policy.effective_node_daily_cap(node_pk);
+    if node_cap > 0 {
+        let used = per_node_day
+            .entry((stat_date.to_string(), node_pk.to_string()))
+            .or_insert(0);
+        let rem = node_cap.saturating_sub(*used);
+        cnt = cnt.min(rem);
+        *used = used.saturating_add(cnt);
+    }
+    if cnt > 0 && !policy.is_node_trusted(node_pk) && policy.max_global_untrusted_skips > 0 {
+        let used_g = untrusted_day_total
+            .entry(stat_date.to_string())
+            .or_insert(0);
+        let rem_g = policy.max_global_untrusted_skips.saturating_sub(*used_g);
+        cnt = cnt.min(rem_g);
+        *used_g = used_g.saturating_add(cnt);
+    }
+    cnt
+}
+
+/// Export all policy-eligible signed rollups with `stat_date >= since_date`
+/// and optional `updated_at > since_updated_at` incremental filter (supports multi-hop gossip).
 pub fn query_eligible_rollups_since(
     conn: &Connection,
     since_date: &str,
+    since_updated_at: Option<u64>,
     policy: &StatsPolicyFilter,
     limit: usize,
 ) -> Result<(String, Vec<SignedStatsRollup>)> {
     let summary = query_stats_rollup_summary(conn, policy)?;
     let mut out = Vec::new();
+    let min_upd = since_updated_at.unwrap_or(0) as i64;
     let mut stmt = conn.prepare(
         "SELECT node_pubkey, raw_json
          FROM stats_rollups
-         WHERE stat_date >= ?1
+         WHERE stat_date >= ?1 AND updated_at > ?2
          ORDER BY stat_date DESC, node_pubkey ASC",
     )?;
-    let mut rows = stmt.query([since_date])?;
+    let mut rows = stmt.query(rusqlite::params![since_date, min_upd])?;
     while let Some(r) = rows.next()? {
         if out.len() >= limit {
             break;
@@ -464,25 +537,37 @@ pub fn query_eligible_rollups_since(
     Ok((summary.stats_root_hash, out))
 }
 
-/// Aggregate eligible federated daily skips grouped by `segment_id` -> total_skips.
+/// Aggregate eligible federated daily skips grouped by `segment_id` -> total_skips
+/// (enforcing deterministic per-entry, per-node-day, and global-untrusted-day budgets).
 fn load_eligible_skips_by_segment(
     conn: &Connection,
     policy: &StatsPolicyFilter,
 ) -> Result<HashMap<String, u64>> {
     let mut by_seg: HashMap<String, u64> = HashMap::new();
+    let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
+    let mut untrusted_day_total: HashMap<String, u64> = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT node_pubkey, segment_id, skip_count
+        "SELECT stat_date, node_pubkey, segment_id, skip_count
          FROM daily_skip_counters
-         WHERE skip_count > 0",
+         WHERE skip_count > 0
+         ORDER BY stat_date ASC, node_pubkey ASC, segment_id ASC",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        let node_pk: String = r.get(0)?;
+        let stat_date: String = r.get(0)?;
+        let node_pk: String = r.get(1)?;
         if !policy.is_node_eligible(&node_pk) {
             continue;
         }
-        let seg_id: String = r.get(1)?;
-        let cnt = policy.clamp_skips(&node_pk, r.get::<_, i64>(2)?.max(0) as u64);
+        let seg_id: String = r.get(2)?;
+        let cnt = apply_daily_budgets(
+            policy,
+            &stat_date,
+            &node_pk,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            &mut per_node_day,
+            &mut untrusted_day_total,
+        );
         if cnt > 0 {
             let e = by_seg.entry(seg_id).or_insert(0);
             *e = e.saturating_add(cnt);
@@ -1015,7 +1100,33 @@ pub fn query_bsb_community_stats(
     })
 }
 
+/// Query eligible federated skips strictly for ONE segment_id via `idx_daily_skips_seg`
+/// (avoids full-table scans on single-user endpoints like `/api/contributionStats` & `/api/userInfo`).
+fn query_eligible_skips_for_one_segment(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    segment_id: &str,
+) -> Result<u64> {
+    let mut stmt = conn.prepare(
+        "SELECT node_pubkey, skip_count
+         FROM daily_skip_counters
+         WHERE segment_id = ?1 AND skip_count > 0",
+    )?;
+    let mut total = 0u64;
+    let mut rows = stmt.query([segment_id])?;
+    while let Some(r) = rows.next()? {
+        let node_pk: String = r.get(0)?;
+        if !policy.is_node_eligible(&node_pk) {
+            continue;
+        }
+        let cnt = policy.clamp_skips(&node_pk, r.get::<_, i64>(1)?.max(0) as u64);
+        total = total.saturating_add(cnt);
+    }
+    Ok(total)
+}
+
 /// Mainline-compatible `GET /api/contributionStats?publicUserID=<id>`.
+/// Uses indexed `UNION` + per-segment skip lookups so single-user queries stay O(user_segments).
 pub fn query_bsb_contribution_stats(
     conn: &Connection,
     policy: &StatsPolicyFilter,
@@ -1024,14 +1135,24 @@ pub fn query_bsb_contribution_stats(
 ) -> Result<BsbContributionStatsResponse> {
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
-    let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
 
     let legacy_prefixed = format!("genesis:{public_user_id}");
     let mut stmt = conn.prepare(
         "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
                 votes, hidden, views, time_submitted_ms
-         FROM segments_view
-         WHERE contributor_id = ?1 OR author = ?1 OR author = ?2
+         FROM (
+             SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                    votes, hidden, views, time_submitted_ms
+             FROM segments_view WHERE contributor_id = ?1
+             UNION
+             SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                    votes, hidden, views, time_submitted_ms
+             FROM segments_view WHERE author = ?1
+             UNION
+             SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                    votes, hidden, views, time_submitted_ms
+             FROM segments_view WHERE author = ?2
+         )
          ORDER BY time_submitted_ms DESC, segment_id ASC",
     )?;
 
@@ -1061,7 +1182,8 @@ pub fn query_bsb_contribution_stats(
         let time_submitted: i64 = r.get(10)?;
 
         let visible = hidden == 0 && votes > -2;
-        let eff_skips = base_views.saturating_add(daily_by_seg.get(&uuid).copied().unwrap_or(0));
+        let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &uuid)?;
+        let eff_skips = base_views.saturating_add(fed_skips);
         let dur = skip_duration_ms(&action_type, start_ms, end_ms);
 
         if visible {
@@ -1114,4 +1236,157 @@ pub fn query_bsb_contribution_stats(
         lifetime,
         recent_submissions,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbUserInfoSummary {
+    pub user_id: String,
+    pub user_name: String,
+    pub minutes_saved: f64,
+    pub segment_count: u64,
+    pub ignored_segment_count: u64,
+    pub view_count: u64,
+    pub ignored_view_count: u64,
+    pub warnings: u64,
+    pub warning_reason: String,
+    pub reputation: f64,
+    pub vip: bool,
+    pub banned: bool,
+    pub last_segment_id: Option<String>,
+}
+
+/// Mainline-compatible user profile query backing `GET /api/userInfo` & `GET /api/getUsername`.
+pub fn query_bsb_username(conn: &Connection, public_user_id: &str) -> Result<String> {
+    let uname: Option<String> = conn
+        .query_row(
+            "SELECT user_name FROM user_names WHERE public_user_id = ?1",
+            [public_user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(uname.unwrap_or_else(|| public_user_id.to_string()))
+}
+
+pub fn query_bsb_user_info(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    public_user_id: &str,
+) -> Result<BsbUserInfoSummary> {
+    let user_name = query_bsb_username(conn, public_user_id)?;
+    let is_genesis_vip: bool = conn
+        .query_row(
+            "SELECT 1 FROM genesis_vip_users WHERE legacy_user_id = ?1 LIMIT 1",
+            [public_user_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let vip = is_genesis_vip || policy.trust.is_trusted(public_user_id);
+    let banned =
+        policy.trust.is_banned(public_user_id) || policy.trust.is_legacy_user_banned(public_user_id);
+
+    let legacy_prefixed = format!("genesis:{public_user_id}");
+    let mut stmt = conn.prepare(
+        "SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
+         FROM (
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
+             FROM segments_view WHERE contributor_id = ?1
+             UNION
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
+             FROM segments_view WHERE author = ?1
+             UNION
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
+             FROM segments_view WHERE author = ?2
+         )
+         ORDER BY time_submitted_ms DESC, segment_id ASC",
+    )?;
+
+    let mut segment_count = 0u64;
+    let mut ignored_segment_count = 0u64;
+    let mut view_count = 0u64;
+    let mut ignored_view_count = 0u64;
+    let mut saved_ms = 0u64;
+    let mut last_segment_id: Option<String> = None;
+
+    let mut rows = stmt.query(rusqlite::params![public_user_id, legacy_prefixed])?;
+    while let Some(r) = rows.next()? {
+        let seg_id: String = r.get(0)?;
+        if last_segment_id.is_none() {
+            last_segment_id = Some(seg_id.clone());
+        }
+        let start_ms: i64 = r.get(1)?;
+        let end_ms: i64 = r.get(2)?;
+        let action_type: String = r.get(3)?;
+        let votes: i64 = r.get(4)?;
+        let hidden: i64 = r.get(5)?;
+        let base_views = r.get::<_, i64>(6)?.max(0) as u64;
+        let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &seg_id)?;
+        let eff_skips = base_views.saturating_add(fed_skips);
+
+        if hidden == 0 && votes > -2 {
+            segment_count += 1;
+            view_count = view_count.saturating_add(eff_skips);
+            let dur = skip_duration_ms(&action_type, start_ms, end_ms);
+            saved_ms = saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+        } else {
+            ignored_segment_count += 1;
+            ignored_view_count = ignored_view_count.saturating_add(eff_skips);
+        }
+    }
+
+    Ok(BsbUserInfoSummary {
+        user_id: public_user_id.to_string(),
+        user_name,
+        minutes_saved: saved_ms as f64 / 60_000.0,
+        segment_count,
+        ignored_segment_count,
+        view_count,
+        ignored_view_count,
+        warnings: 0,
+        warning_reason: String::new(),
+        reputation: if vip { 10.0 } else { 0.0 },
+        vip,
+        banned,
+        last_segment_id,
+    })
+}
+
+/// Mainline-compatible `GET /api/lockCategories?videoID=<vid>` merging genesis locks + Web-of-Trust locks.
+pub fn query_lock_categories(
+    conn: &Connection,
+    trust: &TrustSnapshot,
+    video_id: &str,
+    action_types: &[String],
+) -> Result<(String, Vec<String>)> {
+    let mut cats: HashSet<String> = HashSet::new();
+    let mut best_reason = String::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT category, action_type, reason FROM genesis_lock_categories WHERE video_id = ?1",
+        )?;
+        let mut rows = stmt.query([video_id])?;
+        while let Some(r) = rows.next()? {
+            let cat: String = r.get(0)?;
+            let act: String = r.get(1)?;
+            let reason: String = r.get(2)?;
+            if !action_types.is_empty() && !action_types.iter().any(|a| a == &act) {
+                continue;
+            }
+            cats.insert(cat);
+            if reason.len() > best_reason.len() {
+                best_reason = reason;
+            }
+        }
+    }
+
+    for ((vid, cat), &locked) in &trust.locked_video_categories {
+        if locked && vid == video_id {
+            cats.insert(cat.clone());
+        }
+    }
+
+    let mut out: Vec<String> = cats.into_iter().collect();
+    out.sort();
+    Ok((best_reason, out))
 }

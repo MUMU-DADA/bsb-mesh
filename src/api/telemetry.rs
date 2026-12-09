@@ -7,7 +7,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Json,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Serialize)]
@@ -131,29 +131,48 @@ pub struct TrustSummaryStats {
     pub sources: Vec<TrustSourceRuntimeStatus>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CachedNetworkDbSnapshot {
+    data: DbNetworkBreakdown,
+    rollup_summary: db_stats::StatsRollupSummary,
+    total_summary: db_stats::TotalStatsSummary,
+}
+
 pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let (total_events, non_empty_buckets, root_xor_hash) =
         state.db.reconcile_index.read().unwrap().summary();
 
-    let mut data = state
-        .db
-        .reader
-        .with_conn(repo::query_network_breakdown)
-        .await
-        .unwrap_or_default();
-
-    let policy = state.stats_policy();
-    let policy_for_totals = policy.clone();
-    let (rollup_summary, total_summary) = state
-        .db
-        .reader
-        .with_conn(move |conn| {
-            let rs = db_stats::query_stats_rollup_summary(conn, &policy)?;
-            let ts = db_stats::query_total_stats_with_policy(conn, &policy_for_totals)?;
-            Ok((rs, ts))
+    // Cache heavy DB breakdown via Singleflight + `stats_epoch` so /fed/v1/network and /metrics
+    // never starve the SQLite read pool on 480k-row databases!
+    let st_clone = state.clone();
+    let cached_db = state
+        .get_or_compute_cached_json("internal:network_db_snapshot", 10, true, move || async move {
+            let policy = st_clone.stats_policy();
+            let policy2 = policy.clone();
+            let snap = st_clone
+                .db
+                .reader
+                .with_conn(move |conn| {
+                    let data = repo::query_network_breakdown(conn)?;
+                    let rollup_summary = db_stats::query_stats_rollup_summary(conn, &policy)?;
+                    let total_summary = db_stats::query_total_stats_with_policy(conn, &policy2)?;
+                    Ok(CachedNetworkDbSnapshot {
+                        data,
+                        rollup_summary,
+                        total_summary,
+                    })
+                })
+                .await?;
+            Ok(serde_json::to_vec(&snap)?)
         })
         .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CachedNetworkDbSnapshot>(&b).ok())
         .unwrap_or_default();
+
+    let mut data = cached_db.data;
+    let rollup_summary = cached_db.rollup_summary;
+    let total_summary = cached_db.total_summary;
     data.total_views = total_summary.skips;
 
     let m = &state.metrics;

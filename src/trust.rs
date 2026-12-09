@@ -64,7 +64,7 @@ impl TrustSnapshot {
                     local_pk.insert(r.subject_id.clone(), r.action);
                 }
                 TrustSubjectType::LegacyUser => {
-                    local_legacy.insert(r.subject_id.clone(), r.action);
+                    local_legacy.insert(normalize_legacy_user_id(&r.subject_id), r.action);
                 }
                 TrustSubjectType::Segment => {
                     local_seg.insert(r.subject_id.clone(), r.action);
@@ -102,7 +102,7 @@ impl TrustSnapshot {
                         src_pk.insert(r.subject_id.clone(), r.action);
                     }
                     TrustSubjectType::LegacyUser => {
-                        src_legacy.insert(r.subject_id.clone(), r.action);
+                        src_legacy.insert(normalize_legacy_user_id(&r.subject_id), r.action);
                     }
                     TrustSubjectType::Segment => {
                         src_seg.insert(r.subject_id.clone(), r.action);
@@ -331,18 +331,40 @@ fn is_expired(r: &TrustAttestPayload, now_ms: u64) -> bool {
     matches!(r.expires_at, Some(exp) if exp > 0 && exp <= now_ms)
 }
 
+pub fn normalize_legacy_user_id(raw: &str) -> String {
+    raw.strip_prefix("genesis:").unwrap_or(raw).to_string()
+}
+
+pub const MAX_TRUST_LIST_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_TRUST_LIST_RULES: usize = 50_000;
+
 /// Fetch and verify a signed trust list from an HTTP(S) URL or local `file://` path.
+/// Enforces a hard 2 MB streaming cap to prevent Gzip-bomb OOM attacks.
 pub async fn fetch_signed_trust_list(
     http: &reqwest::Client,
     src: &TrustSourceConfig,
 ) -> anyhow::Result<SignedTrustList> {
     let raw = if let Some(path) = src.url.strip_prefix("file://") {
-        tokio::fs::read_to_string(path).await?
+        let bytes = tokio::fs::read(path).await?;
+        if bytes.len() > MAX_TRUST_LIST_BYTES {
+            anyhow::bail!("trust list file exceeds max size ({MAX_TRUST_LIST_BYTES} bytes)");
+        }
+        String::from_utf8(bytes)?
     } else {
-        let resp = http.get(&src.url).send().await?.error_for_status()?;
-        resp.text().await?
+        let mut resp = http.get(&src.url).send().await?.error_for_status()?;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > MAX_TRUST_LIST_BYTES {
+                anyhow::bail!("trust list HTTP response exceeds max size ({MAX_TRUST_LIST_BYTES} bytes)");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        String::from_utf8(buf)?
     };
     let list: SignedTrustList = serde_json::from_str(&raw)?;
+    if list.rules.len() > MAX_TRUST_LIST_RULES {
+        anyhow::bail!("trust list exceeds max rules ({MAX_TRUST_LIST_RULES})");
+    }
     list.verify(&src.pubkey)?;
     // Basic sanity: reject lists claiming updated_at absurdly far in future (> 1 day)
     let now = now_unix_ms();

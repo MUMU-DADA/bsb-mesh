@@ -94,6 +94,8 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             origin TEXT NOT NULL,
             author TEXT NOT NULL,
             created_at INTEGER NOT NULL,
+            received_at INTEGER NOT NULL DEFAULT 0,
+            bucket4 TEXT NOT NULL DEFAULT '',
             payload_json TEXT NOT NULL,
             pow_nonce INTEGER NOT NULL,
             sig TEXT NOT NULL,
@@ -176,6 +178,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         -- Federation peer sync cursor & health state
         CREATE TABLE IF NOT EXISTS peer_cursors (
             peer_url TEXT PRIMARY KEY,
+            peer_pubkey TEXT NOT NULL DEFAULT '',
             last_seq INTEGER NOT NULL DEFAULT 0,
             last_sync_ms INTEGER NOT NULL DEFAULT 0,
             fail_count INTEGER NOT NULL DEFAULT 0,
@@ -184,21 +187,45 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         "#,
     )?;
 
-    // Backward-compatible migration for existing v0.1 databases lacking `contributor_id`
-    let has_contributor_col = {
-        let mut stmt = conn.prepare("PRAGMA table_info(segments_view)")?;
+    // Backward-compatible column migrations for existing v0.1 databases
+    let table_has_col = |table: &str, col: &str| -> rusqlite::Result<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let mut rows = stmt.query([])?;
-        let mut found = false;
         while let Some(r) = rows.next()? {
-            let col_name: String = r.get(1)?;
-            if col_name == "contributor_id" {
-                found = true;
-                break;
+            if r.get::<_, String>(1)? == col {
+                return Ok(true);
             }
         }
-        found
+        Ok(false)
     };
-    if !has_contributor_col {
+
+    if !table_has_col("events", "received_at")? {
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE events SET received_at = created_at WHERE received_at = 0",
+            [],
+        )?;
+    }
+    if !table_has_col("events", "bucket4")? {
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN bucket4 TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE events SET bucket4 = substr(event_id, 61, 4) WHERE bucket4 = '' AND length(event_id) = 64",
+            [],
+        )?;
+    }
+    if !table_has_col("peer_cursors", "peer_pubkey")? {
+        conn.execute(
+            "ALTER TABLE peer_cursors ADD COLUMN peer_pubkey TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !table_has_col("segments_view", "contributor_id")? {
         conn.execute(
             "ALTER TABLE segments_view ADD COLUMN contributor_id TEXT NOT NULL DEFAULT ''",
             [],
@@ -214,6 +241,10 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 
     conn.execute_batch(
         r#"
+        CREATE INDEX IF NOT EXISTS idx_ev_author_kind_recv
+            ON events(author, kind, received_at);
+        CREATE INDEX IF NOT EXISTS idx_ev_bucket_eid
+            ON events(bucket4, event_id);
         CREATE INDEX IF NOT EXISTS idx_seg_contributor
             ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
         CREATE INDEX IF NOT EXISTS idx_seg_category
@@ -281,6 +312,8 @@ impl ReadPool {
 pub struct IngestOutcome {
     pub inserted: usize,
     pub duplicates: usize,
+    pub quota_rejected: usize,
+    pub quota_errors: Vec<String>,
     pub new_event_ids: Vec<String>,
     pub latest_seq: u64,
 }
@@ -302,6 +335,7 @@ pub struct RollupMergeOutcome {
 pub enum WriteCommand {
     IngestEvents {
         events: Vec<SignedEvent>,
+        from_remote: bool,
         reply: oneshot::Sender<Result<IngestOutcome>>,
     },
     UpdateTrustSource {
@@ -314,10 +348,18 @@ pub enum WriteCommand {
         active_names: HashSet<String>,
         reply: oneshot::Sender<Result<usize>>,
     },
+    RefreshTrustExpiry {
+        reply: oneshot::Sender<Result<usize>>,
+    },
     FlushViews {
-        stat_date: String,
-        counts: Vec<(String, u64)>,
-        reply: oneshot::Sender<Result<Option<LocalRollupDraft>>>,
+        /// `(stat_date_cst, segment_id, delta)`
+        items: Vec<(String, String, u64)>,
+        max_entries: usize,
+        reply: oneshot::Sender<Result<Vec<LocalRollupDraft>>>,
+    },
+    RecoverUnsignedLocalDrafts {
+        max_entries: usize,
+        reply: oneshot::Sender<Result<Vec<LocalRollupDraft>>>,
     },
     StoreLocalRollup {
         rollup: SignedStatsRollup,
@@ -329,6 +371,7 @@ pub enum WriteCommand {
     },
     UpdatePeerCursor {
         peer_url: String,
+        peer_pubkey: String,
         last_seq: u64,
         fail_count: u32,
         bad_score: u32,
@@ -345,6 +388,7 @@ pub struct DbHandle {
     pub reconcile_index: Arc<RwLock<ReconcileIndex>>,
     pub trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     pub known_event_ids: Arc<RwLock<HashSet<String>>>,
+    pub known_segment_ids: Arc<RwLock<HashSet<String>>>,
     pub latest_seq: Arc<AtomicU64>,
     pub stats_epoch: Arc<AtomicU64>,
     pub stats_collection_started_date: Arc<RwLock<String>>,
@@ -352,18 +396,18 @@ pub struct DbHandle {
 }
 
 impl DbHandle {
-    pub fn open(cfg: &Config, node_pubkey: String) -> Result<Self> {
+    pub fn open(cfg: &Config, node_pubkey: String, bridge_pubkey: String) -> Result<Self> {
         let db_path: &Path = &cfg.node.db_path;
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(db_path)
+        let mut conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
         init_schema(&conn)?;
 
-        // Hydrate in-memory reconcile index, known event IDs, latest_seq, genesis_hash & trust snapshot
+        // Hydrate in-memory reconcile index, known event IDs, known segment IDs, latest_seq & genesis_hash
         let mut reconcile = ReconcileIndex::new();
         let mut known_ids = HashSet::new();
         let mut max_seq: u64 = 0;
@@ -380,6 +424,15 @@ impl DbHandle {
                     reconcile.insert(&arr);
                 }
                 known_ids.insert(eid);
+            }
+        }
+
+        let mut known_segs = HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT segment_id FROM segments_view")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                known_segs.insert(row.get::<_, String>(0)?);
             }
         }
 
@@ -407,8 +460,8 @@ impl DbHandle {
             .unwrap_or_else(|| default_today.clone())
         };
         if let Ok(Some(min_date)) = conn.query_row::<Option<String>, _, _>(
-            "SELECT MIN(stat_date) FROM stats_rollups",
-            [],
+            "SELECT MIN(stat_date) FROM stats_rollups WHERE node_pubkey = ?1",
+            [&node_pubkey],
             |r| r.get(0),
         ) {
             if parse_cst_date(&min_date).is_some() && min_date < started_date {
@@ -421,7 +474,15 @@ impl DbHandle {
             [&started_date],
         )?;
 
-        // Prune persisted trust sources no longer in config.toml so removing a source reverts cleanly
+        let bridge_weight_milli =
+            (cfg.legacy_bridge.untrusted_bridge_vote_weight.clamp(0.0, 1.0) * 1000.0).round() as i64;
+
+        // Compile pre-prune snapshot (with now_ms=0 so rules that expired during downtime are detected too!),
+        // then prune removed trust_sources and immediately rematerialize any affected segments on startup.
+        let pre_local = load_local_trust_rules(&conn, &node_pubkey)?;
+        let pre_sources = load_persisted_trust_sources(&conn)?;
+        let pre_snap = TrustSnapshot::compile(&node_pubkey, &pre_local, &pre_sources, 0);
+
         let active_names: HashSet<String> = cfg
             .trust_sources
             .iter()
@@ -429,29 +490,43 @@ impl DbHandle {
             .collect();
         let (trust_snap, removed_any) =
             rebuild_trust_snapshot_with_prune(&conn, &node_pubkey, &active_names)?;
-        if removed_any {
-            // Re-materialize dirty segments synchronously on startup if config dropped a source
-            info!("trust source configuration changed; ensuring materialized views are consistent");
+        let startup_diff = pre_snap.diff_affected(&trust_snap);
+        if removed_any || !startup_diff.is_empty() {
+            let remat = repo::rematerialize_dirty_from_trust_diff(
+                &mut conn,
+                &startup_diff,
+                &trust_snap,
+                &bridge_pubkey,
+                bridge_weight_milli,
+            )?;
+            info!(
+                "Startup trust reconciliation complete (removed_sources={}): rematerialized {} segments",
+                removed_any, remat
+            );
         }
 
         let reader = Arc::new(ReadPool::open(db_path, cfg.node.read_pool_size)?);
         let reconcile_index = Arc::new(RwLock::new(reconcile));
         let trust_snapshot = Arc::new(RwLock::new(trust_snap));
         let known_event_ids = Arc::new(RwLock::new(known_ids));
+        let known_segment_ids = Arc::new(RwLock::new(known_segs));
         let latest_seq = Arc::new(AtomicU64::new(max_seq));
         let stats_epoch = Arc::new(AtomicU64::new(1));
         let stats_collection_started_date = Arc::new(RwLock::new(started_date));
 
         let (tx, rx) = mpsc::channel::<WriteCommand>(512);
-        let bridge_weight = cfg.legacy_bridge.untrusted_bridge_vote_weight;
+        let max_daily_submits = cfg.pow.max_daily_submits_per_untrusted;
+        let max_daily_votes = cfg.pow.max_daily_votes_per_untrusted;
 
         let w_reconcile = reconcile_index.clone();
         let w_trust = trust_snapshot.clone();
         let w_known = known_event_ids.clone();
+        let w_known_segs = known_segment_ids.clone();
         let w_seq = latest_seq.clone();
         let w_epoch = stats_epoch.clone();
         let w_started = stats_collection_started_date.clone();
         let w_node_pk = node_pubkey;
+        let w_bridge_pk = bridge_pubkey;
         let w_db_path = PathBuf::from(db_path);
 
         std::thread::Builder::new()
@@ -464,11 +539,15 @@ impl DbHandle {
                     w_reconcile,
                     w_trust,
                     w_known,
+                    w_known_segs,
                     w_seq,
                     w_epoch,
                     w_started,
                     w_node_pk,
-                    bridge_weight,
+                    w_bridge_pk,
+                    bridge_weight_milli,
+                    max_daily_submits,
+                    max_daily_votes,
                 );
             })?;
 
@@ -478,6 +557,7 @@ impl DbHandle {
             reconcile_index,
             trust_snapshot,
             known_event_ids,
+            known_segment_ids,
             latest_seq,
             stats_epoch,
             stats_collection_started_date,
@@ -485,10 +565,18 @@ impl DbHandle {
         })
     }
 
-    pub async fn ingest_events(&self, events: Vec<SignedEvent>) -> Result<IngestOutcome> {
+    pub async fn ingest_events(
+        &self,
+        events: Vec<SignedEvent>,
+        from_remote: bool,
+    ) -> Result<IngestOutcome> {
         let (tx, rx) = oneshot::channel();
         self.writer_tx
-            .send(WriteCommand::IngestEvents { events, reply: tx })
+            .send(WriteCommand::IngestEvents {
+                events,
+                from_remote,
+                reply: tx,
+            })
             .await
             .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
         rx.await?
@@ -528,19 +616,43 @@ impl DbHandle {
         rx.await?
     }
 
+    pub async fn refresh_trust_expiry(&self) -> Result<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriteCommand::RefreshTrustExpiry { reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
     pub async fn flush_views(
         &self,
-        stat_date: String,
-        counts: Vec<(String, u64)>,
-    ) -> Result<Option<LocalRollupDraft>> {
-        if counts.is_empty() {
-            return Ok(None);
+        items: Vec<(String, String, u64)>,
+        max_entries: usize,
+    ) -> Result<Vec<LocalRollupDraft>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
         let (tx, rx) = oneshot::channel();
         self.writer_tx
             .send(WriteCommand::FlushViews {
-                stat_date,
-                counts,
+                items,
+                max_entries,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
+    pub async fn recover_unsigned_local_drafts(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<LocalRollupDraft>> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriteCommand::RecoverUnsignedLocalDrafts {
+                max_entries,
                 reply: tx,
             })
             .await
@@ -579,6 +691,7 @@ impl DbHandle {
     pub async fn update_peer_cursor(
         &self,
         peer_url: String,
+        peer_pubkey: String,
         last_seq: u64,
         fail_count: u32,
         bad_score: u32,
@@ -587,6 +700,7 @@ impl DbHandle {
         self.writer_tx
             .send(WriteCommand::UpdatePeerCursor {
                 peer_url,
+                peer_pubkey,
                 last_seq,
                 fail_count,
                 bad_score,
@@ -599,6 +713,10 @@ impl DbHandle {
 
     pub fn has_event(&self, event_id: &str) -> bool {
         self.known_event_ids.read().unwrap().contains(event_id)
+    }
+
+    pub fn has_segment(&self, segment_id: &str) -> bool {
+        self.known_segment_ids.read().unwrap().contains(segment_id)
     }
 
     pub fn current_trust(&self) -> TrustSnapshot {
@@ -683,24 +801,37 @@ fn writer_loop(
     reconcile_index: Arc<RwLock<ReconcileIndex>>,
     trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     known_event_ids: Arc<RwLock<HashSet<String>>>,
+    known_segment_ids: Arc<RwLock<HashSet<String>>>,
     latest_seq: Arc<AtomicU64>,
     stats_epoch: Arc<AtomicU64>,
     stats_collection_started_date: Arc<RwLock<String>>,
     node_pubkey: String,
-    bridge_weight: f64,
+    bridge_pubkey: String,
+    bridge_weight_milli: i64,
+    max_daily_submits: u32,
+    max_daily_votes: u32,
 ) {
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
-            WriteCommand::IngestEvents { events, reply } => {
+            WriteCommand::IngestEvents {
+                events,
+                from_remote,
+                reply,
+            } => {
                 let res = repo::ingest_batch_tx(
                     &mut conn,
                     &events,
+                    from_remote,
                     &reconcile_index,
                     &trust_snapshot,
                     &known_event_ids,
+                    &known_segment_ids,
                     &latest_seq,
                     &node_pubkey,
-                    bridge_weight,
+                    &bridge_pubkey,
+                    bridge_weight_milli,
+                    max_daily_submits,
+                    max_daily_votes,
                 );
                 if let Ok(ref out) = res {
                     if out.inserted > 0 {
@@ -716,6 +847,41 @@ fn writer_loop(
                 reply,
             } => {
                 let res = (|| -> Result<usize> {
+                    // Rollback protection: reject older `updated_at` for the same issuer pubkey
+                    let existing: Option<(String, i64, String)> = conn
+                        .query_row(
+                            "SELECT source_pubkey, updated_at, raw_json FROM trust_source_snapshots WHERE source_name = ?1",
+                            [&name],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    if let Some((ex_pk, ex_ts, ex_raw)) = existing {
+                        if ex_pk == list.issuer {
+                            if (list.updated_at as i64) < ex_ts {
+                                anyhow::bail!(
+                                    "trust source '{}' rollback rejected (got updated_at={} < stored {})",
+                                    name,
+                                    list.updated_at,
+                                    ex_ts
+                                );
+                            }
+                            if (list.updated_at as i64) == ex_ts {
+                                if let Ok(prev_list) =
+                                    serde_json::from_str::<SignedTrustList>(&ex_raw)
+                                {
+                                    if prev_list.list_hash == list.list_hash {
+                                        return Ok(0);
+                                    }
+                                    anyhow::bail!(
+                                        "trust source '{}' equivocation rejected at same updated_at={}",
+                                        name,
+                                        list.updated_at
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     let old_snap = trust_snapshot.read().unwrap().clone();
                     let raw = serde_json::to_string(&list)?;
                     conn.execute(
@@ -741,7 +907,8 @@ fn writer_loop(
                         &mut conn,
                         &diff,
                         &new_snap,
-                        bridge_weight,
+                        &bridge_pubkey,
+                        bridge_weight_milli,
                     )?;
                     Ok(count)
                 })();
@@ -765,20 +932,44 @@ fn writer_loop(
                         &mut conn,
                         &diff,
                         &new_snap,
-                        bridge_weight,
+                        &bridge_pubkey,
+                        bridge_weight_milli,
+                    )
+                })();
+                let _ = reply.send(res);
+            }
+            WriteCommand::RefreshTrustExpiry { reply } => {
+                let res = (|| -> Result<usize> {
+                    let old_snap = trust_snapshot.read().unwrap().clone();
+                    let local = load_local_trust_rules(&conn, &node_pubkey)?;
+                    let sources = load_persisted_trust_sources(&conn)?;
+                    let new_snap = TrustSnapshot::compile(&node_pubkey, &local, &sources, now_unix_ms());
+                    let diff = old_snap.diff_affected(&new_snap);
+                    if diff.is_empty() {
+                        return Ok(0);
+                    }
+                    *trust_snapshot.write().unwrap() = new_snap.clone();
+                    stats_epoch.fetch_add(1, Ordering::Relaxed);
+                    repo::rematerialize_dirty_from_trust_diff(
+                        &mut conn,
+                        &diff,
+                        &new_snap,
+                        &bridge_pubkey,
+                        bridge_weight_milli,
                     )
                 })();
                 let _ = reply.send(res);
             }
             WriteCommand::FlushViews {
-                stat_date,
-                counts,
+                items,
+                max_entries,
                 reply,
             } => {
-                let res = (|| -> Result<Option<LocalRollupDraft>> {
+                let res = (|| -> Result<Vec<LocalRollupDraft>> {
                     let now = now_unix_ms() as i64;
+                    let max_entries = max_entries.max(1);
+                    let mut touched_dates: HashSet<String> = HashSet::new();
                     let tx = conn.transaction()?;
-                    let mut touched = 0usize;
                     {
                         let mut upsert = tx.prepare(
                             "INSERT INTO daily_skip_counters (stat_date, node_pubkey, segment_id, skip_count, updated_at)
@@ -787,8 +978,12 @@ fn writer_loop(
                                skip_count = daily_skip_counters.skip_count + excluded.skip_count,
                                updated_at = MAX(daily_skip_counters.updated_at, excluded.updated_at)",
                         )?;
-                        for (uuid, delta) in counts {
-                            if delta > 0 && !uuid.is_empty() && uuid.len() <= 128 {
+                        for (stat_date, uuid, delta) in items {
+                            if delta > 0
+                                && !uuid.is_empty()
+                                && uuid.len() <= 128
+                                && parse_cst_date(&stat_date).is_some()
+                            {
                                 upsert.execute(rusqlite::params![
                                     stat_date,
                                     node_pubkey,
@@ -796,53 +991,68 @@ fn writer_loop(
                                     delta as i64,
                                     now
                                 ])?;
-                                touched += 1;
+                                touched_dates.insert(stat_date);
                             }
                         }
                     }
-                    if touched == 0 {
+                    if touched_dates.is_empty() {
                         tx.commit()?;
-                        return Ok(None);
+                        return Ok(Vec::new());
                     }
 
-                    let prev_rev: i64 = tx
-                        .query_row(
-                            "SELECT rev FROM stats_rollups WHERE stat_date = ?1 AND node_pubkey = ?2",
-                            rusqlite::params![stat_date, node_pubkey],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .unwrap_or(0);
+                    let mut sorted_dates: Vec<String> = touched_dates.into_iter().collect();
+                    sorted_dates.sort();
 
-                    let mut entries = Vec::new();
-                    {
-                        let mut stmt = tx.prepare(
-                            "SELECT segment_id, skip_count
-                             FROM daily_skip_counters
-                             WHERE stat_date = ?1 AND node_pubkey = ?2 AND skip_count > 0
-                             ORDER BY segment_id ASC",
+                    let mut drafts = Vec::with_capacity(sorted_dates.len());
+                    for stat_date in sorted_dates {
+                        let draft = build_local_rollup_draft_tx(
+                            &tx,
+                            &stat_date,
+                            &node_pubkey,
+                            max_entries,
+                            &stats_collection_started_date,
                         )?;
-                        let mut rows = stmt.query(rusqlite::params![stat_date, node_pubkey])?;
-                        while let Some(r) = rows.next()? {
-                            entries.push(DailySkipEntry {
-                                segment_id: r.get(0)?,
-                                skips: r.get::<_, i64>(1)? as u64,
-                            });
-                        }
+                        drafts.push(draft);
                     }
-
-                    maybe_lower_collection_started_date(
-                        &tx,
-                        &stat_date,
-                        &stats_collection_started_date,
-                    )?;
                     tx.commit()?;
                     stats_epoch.fetch_add(1, Ordering::Relaxed);
-                    Ok(Some(LocalRollupDraft {
-                        stat_date,
-                        rev: (prev_rev as u64).saturating_add(1),
-                        entries,
-                    }))
+                    Ok(drafts)
+                })();
+                let _ = reply.send(res);
+            }
+            WriteCommand::RecoverUnsignedLocalDrafts { max_entries, reply } => {
+                let res = (|| -> Result<Vec<LocalRollupDraft>> {
+                    let max_entries = max_entries.max(1);
+                    let tx = conn.transaction()?;
+                    let mut dirty_dates = Vec::new();
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT d.stat_date, MAX(d.updated_at), COALESCE(r.updated_at, 0)
+                             FROM daily_skip_counters d
+                             LEFT JOIN stats_rollups r
+                               ON r.stat_date = d.stat_date AND r.node_pubkey = d.node_pubkey
+                             WHERE d.node_pubkey = ?1 AND d.skip_count > 0
+                             GROUP BY d.stat_date
+                             HAVING r.updated_at IS NULL OR MAX(d.updated_at) > r.updated_at",
+                        )?;
+                        let mut rows = stmt.query([&node_pubkey])?;
+                        while let Some(r) = rows.next()? {
+                            dirty_dates.push(r.get::<_, String>(0)?);
+                        }
+                    }
+                    let mut drafts = Vec::new();
+                    for stat_date in dirty_dates {
+                        let draft = build_local_rollup_draft_tx(
+                            &tx,
+                            &stat_date,
+                            &node_pubkey,
+                            max_entries,
+                            &stats_collection_started_date,
+                        )?;
+                        drafts.push(draft);
+                    }
+                    tx.commit()?;
+                    Ok(drafts)
                 })();
                 let _ = reply.send(res);
             }
@@ -888,6 +1098,7 @@ fn writer_loop(
             WriteCommand::MergeStatsRollups { rollups, reply } => {
                 let res = (|| -> Result<RollupMergeOutcome> {
                     let mut out = RollupMergeOutcome::default();
+                    let cur_trust = trust_snapshot.read().unwrap().clone();
                     let tx = conn.transaction()?;
                     for rollup in rollups {
                         // Never let remote gossip overwrite our own local node's counters
@@ -909,11 +1120,15 @@ fn writer_loop(
                             rollup.rollup_hash.as_str(),
                         );
                         if let Some((er, eu, eh)) = existing {
+                            // Detect same-revision equivocation (two different rollup hashes for identical rev)
+                            if er as u64 == rollup.rev && eh != rollup.rollup_hash {
+                                out.equivocations += 1;
+                            }
                             if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
                                 out.duplicates += 1;
                                 continue;
                             }
-                            // Detect non-monotonic shrinkage / equivocation from remote node
+                            // Also detect non-monotonic counter shrinkage across revisions
                             let mut prev_map: HashMap<String, u64> = HashMap::new();
                             {
                                 let mut stmt = tx.prepare(
@@ -934,7 +1149,7 @@ fn writer_loop(
                             let shrunk = prev_map.iter().any(|(seg, &old_cnt)| {
                                 new_map.get(seg.as_str()).copied().unwrap_or(0) < old_cnt
                             });
-                            if shrunk {
+                            if shrunk && er as u64 != rollup.rev {
                                 out.equivocations += 1;
                             }
                         }
@@ -977,11 +1192,14 @@ fn writer_loop(
                                 ])?;
                             }
                         }
-                        maybe_lower_collection_started_date(
-                            &tx,
-                            &rollup.stat_date,
-                            &stats_collection_started_date,
-                        )?;
+                        // Only allow trusted nodes (or self) to lower `stats_collection_started_date`
+                        if cur_trust.is_trusted(&rollup.node_pubkey) {
+                            maybe_lower_collection_started_date(
+                                &tx,
+                                &rollup.stat_date,
+                                &stats_collection_started_date,
+                            )?;
+                        }
                         out.accepted += 1;
                     }
                     tx.commit()?;
@@ -994,6 +1212,7 @@ fn writer_loop(
             }
             WriteCommand::UpdatePeerCursor {
                 peer_url,
+                peer_pubkey,
                 last_seq,
                 fail_count,
                 bad_score,
@@ -1001,15 +1220,17 @@ fn writer_loop(
             } => {
                 let res = (|| -> Result<()> {
                     conn.execute(
-                        "INSERT INTO peer_cursors (peer_url, last_seq, last_sync_ms, fail_count, bad_score)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
+                        "INSERT INTO peer_cursors (peer_url, peer_pubkey, last_seq, last_sync_ms, fail_count, bad_score)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                          ON CONFLICT(peer_url) DO UPDATE SET
-                           last_seq = MAX(peer_cursors.last_seq, excluded.last_seq),
+                           peer_pubkey = excluded.peer_pubkey,
+                           last_seq = excluded.last_seq,
                            last_sync_ms = excluded.last_sync_ms,
                            fail_count = excluded.fail_count,
                            bad_score = excluded.bad_score",
                         rusqlite::params![
                             peer_url,
+                            peer_pubkey,
                             last_seq as i64,
                             now_unix_ms() as i64,
                             fail_count as i64,
@@ -1025,6 +1246,62 @@ fn writer_loop(
             }
         }
     }
+}
+
+/// Read local `daily_skip_counters` for `(stat_date, node_pubkey)`, align truncation to `max_entries`
+/// so local DB and published signed rollup NEVER diverge, and return the next monotonic draft.
+fn build_local_rollup_draft_tx(
+    tx: &rusqlite::Transaction<'_>,
+    stat_date: &str,
+    node_pubkey: &str,
+    max_entries: usize,
+    stats_collection_started_date: &Arc<RwLock<String>>,
+) -> Result<LocalRollupDraft> {
+    let prev_rev: i64 = tx
+        .query_row(
+            "SELECT rev FROM stats_rollups WHERE stat_date = ?1 AND node_pubkey = ?2",
+            rusqlite::params![stat_date, node_pubkey],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+
+    let mut entries = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE stat_date = ?1 AND node_pubkey = ?2 AND skip_count > 0
+             ORDER BY segment_id ASC",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![stat_date, node_pubkey])?;
+        while let Some(r) = rows.next()? {
+            entries.push(DailySkipEntry {
+                segment_id: r.get(0)?,
+                skips: r.get::<_, i64>(1)? as u64,
+            });
+        }
+    }
+
+    if entries.len() > max_entries {
+        entries.sort_by(|a, b| b.skips.cmp(&a.skips).then(a.segment_id.cmp(&b.segment_id)));
+        let dropped = entries.split_off(max_entries);
+        let mut del = tx.prepare(
+            "DELETE FROM daily_skip_counters
+             WHERE stat_date = ?1 AND node_pubkey = ?2 AND segment_id = ?3",
+        )?;
+        for d in dropped {
+            del.execute(rusqlite::params![stat_date, node_pubkey, d.segment_id])?;
+        }
+        entries.sort_by(|a, b| a.segment_id.cmp(&b.segment_id));
+    }
+
+    maybe_lower_collection_started_date(tx, stat_date, stats_collection_started_date)?;
+    Ok(LocalRollupDraft {
+        stat_date: stat_date.to_string(),
+        rev: (prev_rev as u64).saturating_add(1),
+        entries,
+    })
 }
 
 fn maybe_lower_collection_started_date(

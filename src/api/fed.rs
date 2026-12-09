@@ -1,4 +1,4 @@
-use crate::api::bsb::client_ip_key;
+use crate::api::bsb::{check_write_origin, client_ip_key};
 use crate::db::{repo, stats as db_stats};
 use crate::federation::{
     build_fed_info, pull_specific_events, FedAnnounceRequest, FedEventsPage, FedIngestResponse,
@@ -17,6 +17,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::net::SocketAddr;
+use tracing::error;
 
 pub async fn get_fed_info(State(state): State<AppState>) -> impl IntoResponse {
     Json(build_fed_info(&state))
@@ -69,7 +70,7 @@ pub async fn get_fed_events(
     headers: HeaderMap,
     Query(q): Query<FedEventsQuery>,
 ) -> Response {
-    let ip_key = client_ip_key(&headers, addr);
+    let ip_key = client_ip_key(&state, &headers, addr);
     if !state.fed_egress_limiter.allow(
         &ip_key,
         state.config.federation.max_outbound_pulls_per_ip_per_min,
@@ -106,24 +107,28 @@ pub async fn get_fed_events(
                 last_seq: 0,
             })
             .into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => {
+                error!("get_fed_events(ids) db error: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            }
         };
     }
 
     if let Some(prefix) = q.prefix {
         let prefix = prefix.to_ascii_lowercase();
         if prefix.is_empty()
-            || prefix.len() > 64
+            || prefix.len() > 4
             || !prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
-            return (StatusCode::BAD_REQUEST, "invalid hex prefix").into_response();
+            return (StatusCode::BAD_REQUEST, "invalid bucket hex prefix (1..=4 hex chars)")
+                .into_response();
         }
         let after_id = q.after_id;
         let res = state
             .db
             .reader
             .with_conn(move |conn| {
-                repo::query_events_by_prefix(conn, &prefix, after_id.as_deref(), limit)
+                repo::query_events_by_bucket(conn, &prefix, after_id.as_deref(), limit)
             })
             .await;
         return match res {
@@ -132,7 +137,10 @@ pub async fn get_fed_events(
                 last_seq: 0,
             })
             .into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => {
+                error!("get_fed_events(bucket) db error: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            }
         };
     }
 
@@ -144,7 +152,10 @@ pub async fn get_fed_events(
         .await;
     match res {
         Ok((events, last_seq)) => Json(FedEventsPage { events, last_seq }).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("get_fed_events(seq) db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -160,8 +171,12 @@ pub enum IngestEventsPayload {
 /// Enforces max 100 events per call (combined with 256 KB body limit middleware).
 pub async fn post_fed_events(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<IngestEventsPayload>,
 ) -> Response {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
+    }
     let events = match payload {
         IngestEventsPayload::Single(e) => vec![e],
         IngestEventsPayload::Batch { events } => events,
@@ -193,15 +208,27 @@ pub async fn post_fed_events(
             )
                 .into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("post_fed_events error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
-/// Lightweight announce endpoint: receives up to 64 event IDs and asynchronously pulls only missing ones.
+/// Lightweight announce endpoint: rate-limited & concurrency-capped to prevent SSRF reflection floods.
 pub async fn post_fed_announce(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<FedAnnounceRequest>,
 ) -> impl IntoResponse {
+    if !check_write_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN;
+    }
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.fed_announce_limiter.allow(&ip_key, 60) {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
     state
         .metrics
         .announces_received
@@ -226,10 +253,13 @@ pub async fn post_fed_announce(
                 &norm,
                 state.config.federation.reject_private_peers,
             ) {
-                let st = state.clone();
-                tokio::spawn(async move {
-                    pull_specific_events(st, norm, missing).await;
-                });
+                if let Ok(permit) = state.announce_pull_sem.clone().try_acquire_owned() {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        pull_specific_events(st, norm, missing).await;
+                    });
+                }
             }
         }
     }
@@ -246,17 +276,24 @@ pub async fn get_fed_trust_list(State(state): State<AppState>) -> Response {
         .await
     {
         Ok(r) => r,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("get_fed_trust_list db error: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
     };
     match SignedTrustList::build_and_sign(&state.node_kp, now_unix_ms(), rules) {
         Ok(tl) => Json(tl).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("get_fed_trust_list sign error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct FedRollupsQuery {
     pub since_date: Option<String>,
+    pub since_updated_at: Option<u64>,
     #[serde(default = "default_rollup_limit")]
     pub limit: usize,
 }
@@ -265,15 +302,15 @@ fn default_rollup_limit() -> usize {
     200
 }
 
-/// Export all policy-eligible signed stats rollups (`since_date` in `Asia/Shanghai` `YYYY-MM-DD`).
-/// Rate-limited by `fed_egress_limiter` to prevent bandwidth abuse.
+/// Export all policy-eligible signed stats rollups (`since_date` in `Asia/Shanghai` `YYYY-MM-DD`,
+/// optional `since_updated_at` incremental watermark). Rate-limited by `fed_egress_limiter`.
 pub async fn get_fed_stats_rollups(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<FedRollupsQuery>,
 ) -> Response {
-    let ip_key = client_ip_key(&headers, addr);
+    let ip_key = client_ip_key(&state, &headers, addr);
     if !state.fed_egress_limiter.allow(
         &ip_key,
         state.config.federation.max_outbound_pulls_per_ip_per_min,
@@ -303,6 +340,7 @@ pub async fn get_fed_stats_rollups(
             day_index_to_cst_date(idx)
         }
     };
+    let since_updated_at = q.since_updated_at;
     let limit = q.limit.clamp(1, 500);
     let policy = state.stats_policy();
 
@@ -310,7 +348,13 @@ pub async fn get_fed_stats_rollups(
         .db
         .reader
         .with_conn(move |conn| {
-            db_stats::query_eligible_rollups_since(conn, &since_date, &policy, limit)
+            db_stats::query_eligible_rollups_since(
+                conn,
+                &since_date,
+                since_updated_at,
+                &policy,
+                limit,
+            )
         })
         .await;
 
@@ -320,7 +364,10 @@ pub async fn get_fed_stats_rollups(
             rollups,
         })
         .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("get_fed_stats_rollups db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -335,8 +382,12 @@ pub enum IngestRollupsPayload {
 /// Zero-trust batch ingestion for `SignedStatsRollup`s (max 50 per request, 256 KB limit).
 pub async fn post_fed_stats_rollups(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<IngestRollupsPayload>,
 ) -> Response {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
+    }
     let rollups = match payload {
         IngestRollupsPayload::Single(r) => vec![r],
         IngestRollupsPayload::Batch { rollups } => rollups,
@@ -369,6 +420,9 @@ pub async fn post_fed_stats_rollups(
             )
                 .into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("post_fed_stats_rollups error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }

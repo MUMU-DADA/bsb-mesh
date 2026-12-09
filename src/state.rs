@@ -1,23 +1,32 @@
 use crate::config::Config;
 use crate::crypto::{
-    parse_hex_32, parse_hex_64, verify_domain_batch, NodeKeyPair, DOMAIN_EVENT_V1,
-    DOMAIN_STATS_ROLLUP_V1,
+    bsb_public_user_id, parse_hex_32, parse_hex_64, sha256_hex, verify_domain_batch, NodeKeyPair,
+    DOMAIN_EVENT_V1, DOMAIN_STATS_ROLLUP_V1,
 };
-use crate::db::{repo, stats::StatsPolicyFilter, DbHandle};
+use crate::db::{stats::StatsPolicyFilter, DbHandle, LocalRollupDraft};
 use crate::protocol::{
     now_unix_ms, unix_ms_to_cst_date, EventKind, EventOrigin, SignedEvent, SignedStatsRollup,
 };
 use anyhow::Result;
 use dashmap::DashMap;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::warn;
 use url::Url;
 
-/// Simple in-memory per-key token bucket for IP rate limiting (Ingress & Egress protection).
+const MAX_RATE_LIMIT_BUCKETS: usize = 100_000;
+const RATE_LIMIT_STALE_SECS: u64 = 120;
+const MAX_VIEW_BUFFER_ENTRIES: usize = 50_000;
+const MAX_USER_HASH_CACHE: usize = 10_000;
+const MAX_STATS_CACHE_ENTRIES: usize = 128;
+const SURGE_STICKY_COOLDOWN_SECS: u64 = 30;
+
+/// Bounded in-memory per-key token bucket for IP rate limiting (prevents OOM under random-IP floods).
 pub struct RateLimiter {
     buckets: DashMap<String, (f64, Instant)>,
 }
@@ -30,21 +39,36 @@ impl RateLimiter {
     }
 
     pub fn allow(&self, key: &str, max_per_min: u32) -> bool {
+        self.allow_n(key, 1, max_per_min)
+    }
+
+    pub fn allow_n(&self, key: &str, cost: u32, max_per_min: u32) -> bool {
         if max_per_min == 0 {
             return true;
         }
+        let cost_f = cost.max(1) as f64;
         let cap = max_per_min as f64;
+        if cost_f > cap {
+            return false;
+        }
         let refill_per_sec = cap / 60.0;
         let now = Instant::now();
-        let mut entry = self
-            .buckets
-            .entry(key.to_string())
-            .or_insert((cap, now));
+
+        if !self.buckets.contains_key(key) && self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+            self.buckets
+                .retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < RATE_LIMIT_STALE_SECS);
+            if self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+                // Under extreme distributed flood, deny new unknown keys rather than OOMing
+                return false;
+            }
+        }
+
+        let mut entry = self.buckets.entry(key.to_string()).or_insert((cap, now));
         let elapsed = now.duration_since(entry.1).as_secs_f64();
         entry.0 = (entry.0 + elapsed * refill_per_sec).min(cap);
         entry.1 = now;
-        if entry.0 >= 1.0 {
-            entry.0 -= 1.0;
+        if entry.0 >= cost_f {
+            entry.0 -= cost_f;
             true
         } else {
             false
@@ -52,17 +76,20 @@ impl RateLimiter {
     }
 }
 
-/// Sliding-window untrusted ingest rate monitor for Adaptive PoW surge defense.
+/// Atomic sliding-window + sticky-cooldown untrusted ingest monitor for Adaptive PoW surge defense.
+/// Packs `(window_sec: u32, count: u32)` in a single `AtomicU64` (zero reset race) and holds surge
+/// active for `SURGE_STICKY_COOLDOWN_SECS` once triggered so attackers cannot slip 50 events/sec past
+/// second boundaries.
 pub struct SurgeMonitor {
-    window_start_sec: AtomicU64,
-    window_count: AtomicU64,
+    packed_sec_count: AtomicU64,
+    surge_until_sec: AtomicU64,
 }
 
 impl SurgeMonitor {
     pub fn new() -> Self {
         Self {
-            window_start_sec: AtomicU64::new(0),
-            window_count: AtomicU64::new(0),
+            packed_sec_count: AtomicU64::new(0),
+            surge_until_sec: AtomicU64::new(0),
         }
     }
 
@@ -71,14 +98,33 @@ impl SurgeMonitor {
             return false;
         }
         let now_sec = now_unix_ms() / 1000;
-        let prev = self.window_start_sec.load(Ordering::Relaxed);
-        if now_sec != prev {
-            self.window_start_sec.store(now_sec, Ordering::Relaxed);
-            self.window_count.store(1, Ordering::Relaxed);
-            return false;
+        let now_sec32 = now_sec as u32;
+
+        let new_count = loop {
+            let cur = self.packed_sec_count.load(Ordering::Relaxed);
+            let cur_sec = (cur >> 32) as u32;
+            let cur_cnt = cur as u32;
+            let next_cnt = if cur_sec == now_sec32 {
+                cur_cnt.saturating_add(1)
+            } else {
+                1
+            };
+            let next = ((now_sec32 as u64) << 32) | (next_cnt as u64);
+            if self
+                .packed_sec_count
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break next_cnt;
+            }
+        };
+
+        if new_count > threshold_per_sec {
+            let until = now_sec.saturating_add(SURGE_STICKY_COOLDOWN_SECS);
+            self.surge_until_sec.fetch_max(until, Ordering::Relaxed);
+            return true;
         }
-        let c = self.window_count.fetch_add(1, Ordering::Relaxed) + 1;
-        c > threshold_per_sec as u64
+        now_sec <= self.surge_until_sec.load(Ordering::Relaxed)
     }
 
     pub fn is_currently_surging(&self, threshold_per_sec: u32) -> bool {
@@ -86,11 +132,40 @@ impl SurgeMonitor {
             return false;
         }
         let now_sec = now_unix_ms() / 1000;
-        let prev = self.window_start_sec.load(Ordering::Relaxed);
-        if now_sec != prev {
-            return false;
+        if now_sec <= self.surge_until_sec.load(Ordering::Relaxed) {
+            return true;
         }
-        self.window_count.load(Ordering::Relaxed) > threshold_per_sec as u64
+        let cur = self.packed_sec_count.load(Ordering::Relaxed);
+        let cur_sec = (cur >> 32) as u32;
+        let cur_cnt = cur as u32;
+        cur_sec == (now_sec as u32) && cur_cnt > threshold_per_sec
+    }
+}
+
+/// Custom DNS resolver enforcing SSRF private-network blocking AFTER DNS resolution
+/// (defeats DNS Rebinding and wildcard domains such as `127.0.0.1.nip.io`).
+struct SafeDnsResolver {
+    reject_private: bool,
+}
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let reject_private = self.reject_private;
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let filtered: Vec<SocketAddr> = addrs
+                .filter(|sa| !reject_private || !is_private_ip(sa.ip()))
+                .collect();
+            if filtered.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolved IP blocked by SSRF private-network policy",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(filtered.into_iter());
+            Ok(iter)
+        })
     }
 }
 
@@ -154,6 +229,7 @@ pub struct PeerEntry {
     pub remote_event_count: u64,
     pub remote_latest_seq: u64,
     pub local_cursor_seq: u64,
+    pub last_rollup_sync_ms: u64,
     pub rtt_ms: Option<u64>,
 }
 
@@ -171,6 +247,7 @@ impl PeerEntry {
             remote_event_count: 0,
             remote_latest_seq: 0,
             local_cursor_seq: 0,
+            last_rollup_sync_ms: 0,
             rtt_ms: None,
         }
     }
@@ -324,19 +401,52 @@ impl PeerRegistry {
         }
         0
     }
+
+    pub fn current_bad_score(&self, url: &str) -> u32 {
+        self.peers
+            .read()
+            .unwrap()
+            .get(url)
+            .map(|p| p.bad_score)
+            .unwrap_or(0)
+    }
+
+    pub fn last_rollup_sync_ms(&self, url: &str) -> u64 {
+        self.peers
+            .read()
+            .unwrap()
+            .get(url)
+            .map(|p| p.last_rollup_sync_ms)
+            .unwrap_or(0)
+    }
+
+    pub fn set_last_rollup_sync_ms(&self, url: &str, ts_ms: u64) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.last_rollup_sync_ms = p.last_rollup_sync_ms.max(ts_ms);
+        }
+    }
 }
 
+/// Strictly normalize peer URL to `scheme://host[:port]` (strips path, query, fragment, userinfo)
+/// so a single malicious host cannot eclipse `max_dynamic_peers` with `/1`, `/2`, ... paths.
 pub fn normalize_peer_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let u = Url::parse(trimmed).ok()?;
-    if u.scheme() != "http" && u.scheme() != "https" {
+    let scheme = u.scheme();
+    if scheme != "http" && scheme != "https" {
         return None;
     }
-    u.host_str()?;
-    Some(trimmed.to_string())
+    if !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    match u.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}")),
+        None => Some(format!("{scheme}://{host}")),
+    }
 }
 
 /// SSRF defense: block loopback, RFC1918 private, link-local / cloud metadata, and CGNAT hosts.
@@ -345,6 +455,9 @@ pub fn is_allowed_peer_url(raw: &str, reject_private: bool) -> bool {
         return false;
     };
     if u.scheme() != "http" && u.scheme() != "https" {
+        return false;
+    }
+    if !u.username().is_empty() || u.password().is_some() {
         return false;
     }
     if !reject_private {
@@ -381,6 +494,10 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
                 || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
         }
         IpAddr::V6(v6) => {
+            // Defeat IPv4-mapped IPv6 bypasses like `[::ffff:127.0.0.1]` or `[::ffff:169.254.169.254]`
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_ip(IpAddr::V4(v4));
+            }
             let s = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -419,11 +536,18 @@ pub struct AppState {
     pub bridge_submit_limiter: Arc<RateLimiter>,
     pub bridge_vote_limiter: Arc<RateLimiter>,
     pub fed_egress_limiter: Arc<RateLimiter>,
+    pub fed_announce_limiter: Arc<RateLimiter>,
     pub view_rate_limiter: Arc<RateLimiter>,
+    pub announce_pull_sem: Arc<Semaphore>,
+    pub bridge_pow_sem: Arc<Semaphore>,
     pub view_dedup: Arc<DashMap<String, Instant>>,
     pub stats_cache: Arc<DashMap<String, (u64, Instant, Vec<u8>)>>,
+    pub stats_singleflight: Arc<DashMap<String, Arc<AsyncMutex<()>>>>,
+    pub user_hash_cache: Arc<DashMap<String, String>>,
+    pub flush_lock: Arc<AsyncMutex<()>>,
     pub surge_monitor: Arc<SurgeMonitor>,
-    pub view_buffer: Arc<DashMap<String, u64>>,
+    /// Keyed by `(stat_date_cst, segment_uuid)` to eliminate CST midnight drift!
+    pub view_buffer: Arc<DashMap<(String, String), u64>>,
     pub peers: Arc<PeerRegistry>,
     pub status_requests: Arc<AtomicU64>,
     pub metrics: Arc<NodeMetrics>,
@@ -434,10 +558,14 @@ impl AppState {
     pub fn build(cfg: Config) -> Result<Self> {
         let node_kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path)?;
         let bridge_kp = NodeKeyPair::load_or_create(&cfg.node.bridge_key_path)?;
-        let db = DbHandle::open(&cfg, node_kp.pubkey_hex())?;
+        let db = DbHandle::open(&cfg, node_kp.pubkey_hex(), bridge_kp.pubkey_hex())?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SafeDnsResolver {
+                reject_private: cfg.federation.reject_private_peers,
+            }))
             .user_agent(format!("bsb-mesh/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         let peers = Arc::new(PeerRegistry::new(&cfg));
@@ -458,6 +586,7 @@ impl AppState {
                 },
             );
         }
+        let bridge_pow_concurrency = cfg.legacy_bridge.max_pow_concurrency.max(1);
 
         Ok(Self {
             config: Arc::new(cfg),
@@ -469,9 +598,15 @@ impl AppState {
             bridge_submit_limiter: Arc::new(RateLimiter::new()),
             bridge_vote_limiter: Arc::new(RateLimiter::new()),
             fed_egress_limiter: Arc::new(RateLimiter::new()),
+            fed_announce_limiter: Arc::new(RateLimiter::new()),
             view_rate_limiter: Arc::new(RateLimiter::new()),
+            announce_pull_sem: Arc::new(Semaphore::new(8)),
+            bridge_pow_sem: Arc::new(Semaphore::new(bridge_pow_concurrency)),
             view_dedup: Arc::new(DashMap::new()),
             stats_cache: Arc::new(DashMap::new()),
+            stats_singleflight: Arc::new(DashMap::new()),
+            user_hash_cache: Arc::new(DashMap::new()),
+            flush_lock: Arc::new(AsyncMutex::new(())),
             surge_monitor: Arc::new(SurgeMonitor::new()),
             view_buffer: Arc::new(DashMap::new()),
             peers,
@@ -525,7 +660,6 @@ impl AppState {
 
         let mut candidates: Vec<(SignedEvent, [u8; 32], [u8; 32], [u8; 64])> = Vec::new();
         let mut seen_in_batch: HashSet<String> = HashSet::new();
-        let mut daily_counts_cache: HashMap<(String, &'static str), u32> = HashMap::new();
 
         for ev in events {
             // Layer 1: O(1) dedup
@@ -595,46 +729,6 @@ impl AppState {
                 continue;
             }
 
-            // Daily quota per untrusted native author
-            if !is_trusted_or_local_bridge && ev.origin == EventOrigin::Native {
-                let limit = match ev.kind {
-                    EventKind::SegmentSubmit => self.config.pow.max_daily_submits_per_untrusted,
-                    EventKind::SegmentVote => self.config.pow.max_daily_votes_per_untrusted,
-                    _ => self.config.pow.max_daily_submits_per_untrusted,
-                };
-                if limit > 0 {
-                    let key = (ev.author.clone(), ev.kind.as_str());
-                    let cur = if let Some(&c) = daily_counts_cache.get(&key) {
-                        c
-                    } else {
-                        let a = ev.author.clone();
-                        let k = ev.kind;
-                        let since = now_ms.saturating_sub(86_400_000);
-                        let c = self
-                            .db
-                            .reader
-                            .with_conn(move |conn| {
-                                repo::count_recent_events_by_author(conn, &a, k, since)
-                            })
-                            .await
-                            .unwrap_or(0);
-                        daily_counts_cache.insert(key.clone(), c);
-                        c
-                    };
-                    if cur >= limit {
-                        stats.rejected += 1;
-                        self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
-                        self.metrics.rejected_quota.fetch_add(1, Ordering::Relaxed);
-                        stats.errors.push(format!(
-                            "{}: untrusted author exceeded daily quota ({limit})",
-                            ev.event_id
-                        ));
-                        continue;
-                    }
-                    *daily_counts_cache.entry(key).or_insert(0) += 1;
-                }
-            }
-
             let pk32 = match parse_hex_32(&ev.author) {
                 Ok(v) => v,
                 Err(_) => {
@@ -692,15 +786,25 @@ impl AppState {
             return Ok(stats);
         }
 
-        let outcome = self.db.ingest_events(valid_events).await?;
+        let outcome = self.db.ingest_events(valid_events, from_remote).await?;
         stats.accepted = outcome.inserted;
         stats.duplicates += outcome.duplicates;
+        stats.rejected += outcome.quota_rejected;
+        stats.errors.extend(outcome.quota_errors);
         self.metrics
             .ingress_accepted
             .fetch_add(outcome.inserted as u64, Ordering::Relaxed);
         self.metrics
             .ingress_duplicates
             .fetch_add(outcome.duplicates as u64, Ordering::Relaxed);
+        if outcome.quota_rejected > 0 {
+            self.metrics
+                .ingress_rejected
+                .fetch_add(outcome.quota_rejected as u64, Ordering::Relaxed);
+            self.metrics
+                .rejected_quota
+                .fetch_add(outcome.quota_rejected as u64, Ordering::Relaxed);
+        }
         stats.new_event_ids = outcome.new_event_ids;
 
         // Trigger asynchronous lightweight announce to peers when new local/received events arrive
@@ -716,6 +820,93 @@ impl AppState {
         Ok(stats)
     }
 
+    /// Cached 5,000-round BSB mainline `getHash(private_user_id, 5000)` matching `database.zip` & extension.
+    pub fn cached_public_user_id(&self, private_user_id: &str) -> String {
+        let key = sha256_hex(private_user_id.as_bytes());
+        if let Some(cached) = self.user_hash_cache.get(&key) {
+            return cached.value().clone();
+        }
+        let pub_id = bsb_public_user_id(private_user_id);
+        if self.user_hash_cache.len() >= MAX_USER_HASH_CACHE {
+            // Drop half the cache cleanly without unbounded growth
+            let to_remove: Vec<String> = self
+                .user_hash_cache
+                .iter()
+                .take(MAX_USER_HASH_CACHE / 2)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in to_remove {
+                self.user_hash_cache.remove(&k);
+            }
+        }
+        self.user_hash_cache.insert(key, pub_id.clone());
+        pub_id
+    }
+
+    /// Singleflight + epoch-invalidated + TTL-bounded JSON cache helper (eliminates 480k-row cache stampedes).
+    pub async fn get_or_compute_cached_json<F, Fut>(
+        &self,
+        cache_key: &str,
+        ttl_secs: u64,
+        allow_cache: bool,
+        compute: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
+        if !allow_cache {
+            return compute().await;
+        }
+        let epoch = self.db.stats_epoch.load(Ordering::Relaxed);
+        if let Some(entry) = self.stats_cache.get(cache_key) {
+            let (ce, cat, bytes) = entry.value();
+            if *ce == epoch && cat.elapsed().as_secs() < ttl_secs {
+                return Ok(bytes.clone());
+            }
+        }
+
+        // Singleflight mutex per cache_key so concurrent misses compute only ONCE
+        let lock = self
+            .stats_singleflight
+            .entry(cache_key.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone();
+        let _sf_guard = lock.lock().await;
+
+        // Re-check cache after acquiring singleflight lock
+        let epoch2 = self.db.stats_epoch.load(Ordering::Relaxed);
+        if let Some(entry) = self.stats_cache.get(cache_key) {
+            let (ce, cat, bytes) = entry.value();
+            if *ce == epoch2 && cat.elapsed().as_secs() < ttl_secs {
+                return Ok(bytes.clone());
+            }
+        }
+
+        let bytes = compute().await?;
+        let now = Instant::now();
+        if self.stats_cache.len() >= MAX_STATS_CACHE_ENTRIES {
+            self.stats_cache
+                .retain(|_, (_, cat, _)| now.duration_since(*cat).as_secs() < ttl_secs);
+            if self.stats_cache.len() >= MAX_STATS_CACHE_ENTRIES {
+                if let Some(oldest) = self
+                    .stats_cache
+                    .iter()
+                    .min_by_key(|e| e.value().1)
+                    .map(|e| e.key().clone())
+                {
+                    self.stats_cache.remove(&oldest);
+                }
+            }
+        }
+        self.stats_cache
+            .insert(cache_key.to_string(), (epoch2, now, bytes.clone()));
+        if self.stats_singleflight.len() > MAX_STATS_CACHE_ENTRIES * 2 {
+            self.stats_singleflight.retain(|k, _| self.stats_cache.contains_key(k));
+        }
+        Ok(bytes)
+    }
+
     pub fn stats_policy(&self) -> StatsPolicyFilter {
         StatsPolicyFilter::new(
             self.node_kp.pubkey_hex(),
@@ -725,10 +916,18 @@ impl AppState {
     }
 
     /// Record a local skip view with anti-spam protections:
-    /// 1. Per-IP token-bucket rate limit (`max_views_per_ip_per_min`)
-    /// 2. `(ip, uuid)` deduplication cooldown window (`view_dedup_window_secs`)
+    /// 1. Verify `uuid` exists in known segments set (blocks garbage UUID pollution at O(1))
+    /// 2. Per-IP token-bucket rate limit (`max_views_per_ip_per_min`)
+    /// 3. `(ip, uuid)` deduplication cooldown window (`view_dedup_window_secs`)
+    /// 4. Keyed by `(today_cst, uuid)` to prevent CST midnight drift + bounded `view_buffer`
     pub fn record_view(&self, client_ip: &str, uuid: &str) -> bool {
         if !self.config.stats.enabled || uuid.is_empty() || uuid.len() > 128 {
+            return false;
+        }
+        if !self.db.has_segment(uuid) {
+            self.metrics
+                .views_deduped_or_limited
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
         if !self
@@ -752,19 +951,69 @@ impl AppState {
                     return false;
                 }
             }
-            // Prevent unbounded memory under distributed IP floods
             if self.view_dedup.len() > 200_000 {
-                self.view_dedup.clear();
+                self.view_dedup
+                    .retain(|_, ts| now.duration_since(*ts).as_secs() < dedup_secs);
             }
             self.view_dedup.insert(dedup_key, now);
         }
-        *self.view_buffer.entry(uuid.to_string()).or_insert(0) += 1;
+        let today_cst = unix_ms_to_cst_date(now_unix_ms());
+        let buf_key = (today_cst, uuid.to_string());
+        if !self.view_buffer.contains_key(&buf_key)
+            && self.view_buffer.len() >= MAX_VIEW_BUFFER_ENTRIES
+        {
+            self.metrics
+                .views_deduped_or_limited
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        *self.view_buffer.entry(buf_key).or_insert(0) += 1;
         true
     }
 
-    /// Flush buffered local skip counts into `daily_skip_counters` and sign a new
-    /// monotonic `SignedStatsRollup` (with PoW mined off the writer thread).
+    async fn sign_and_store_local_drafts(&self, drafts: Vec<LocalRollupDraft>) {
+        let pow_bits = self.config.stats.untrusted_rollup_pow_bits;
+        for draft in drafts {
+            let kp = self.node_kp.clone();
+            let now = now_unix_ms();
+            let stat_date = draft.stat_date;
+            let rev = draft.rev;
+            let entries = draft.entries;
+            let signed = tokio::task::spawn_blocking(move || {
+                SignedStatsRollup::build_and_sign(&kp, stat_date, rev, now, entries, pow_bits)
+            })
+            .await;
+
+            match signed {
+                Ok(Ok(rollup)) => {
+                    if let Err(e) = self.db.store_local_rollup(rollup).await {
+                        warn!("failed storing signed local stats rollup: {e}");
+                    }
+                }
+                Ok(Err(e)) => warn!("failed signing local stats rollup: {e}"),
+                Err(e) => warn!("local stats rollup signing task panicked: {e}"),
+            }
+        }
+    }
+
+    /// Startup crash recovery: sign any local `daily_skip_counters` dates newer than stored `stats_rollups`.
+    pub async fn recover_unsigned_local_rollups(&self) {
+        let _guard = self.flush_lock.lock().await;
+        let max_entries = self.config.stats.max_entries_per_rollup.max(1);
+        match self.db.recover_unsigned_local_drafts(max_entries).await {
+            Ok(drafts) if !drafts.is_empty() => {
+                self.sign_and_store_local_drafts(drafts).await;
+            }
+            Ok(_) => {}
+            Err(e) => warn!("failed recovering unsigned local stats rollups: {e}"),
+        }
+    }
+
+    /// Serialized flush of buffered local skip counts into `daily_skip_counters` and monotonic
+    /// `SignedStatsRollup` signing (prevents concurrent flush races and CST midnight drift).
     pub async fn flush_view_buffer(&self) {
+        let _guard = self.flush_lock.lock().await;
+
         // Prune stale dedup entries periodically
         let dedup_secs = self.config.stats.view_dedup_window_secs;
         if dedup_secs > 0 && !self.view_dedup.is_empty() {
@@ -773,58 +1022,28 @@ impl AppState {
                 .retain(|_, ts| now.duration_since(*ts).as_secs() < dedup_secs);
         }
 
-        let keys: Vec<String> = self.view_buffer.iter().map(|e| e.key().clone()).collect();
+        let keys: Vec<(String, String)> = self.view_buffer.iter().map(|e| e.key().clone()).collect();
         let mut drained = Vec::new();
         for k in keys {
-            if let Some((id, count)) = self.view_buffer.remove(&k) {
+            if let Some(((stat_date, id), count)) = self.view_buffer.remove(&k) {
                 if count > 0 {
-                    drained.push((id, count));
+                    drained.push((stat_date, id, count));
                 }
             }
         }
         if drained.is_empty() {
             return;
         }
-        let today_cst = unix_ms_to_cst_date(now_unix_ms());
-        let draft = match self.db.flush_views(today_cst, drained).await {
+        let max_entries = self.config.stats.max_entries_per_rollup.max(1);
+        let drafts = match self.db.flush_views(drained, max_entries).await {
             Ok(d) => d,
             Err(e) => {
                 warn!("failed flushing async view counts: {e}");
                 return;
             }
         };
-
-        let Some(draft) = draft else {
-            return;
-        };
-
-        // Respect max_entries_per_rollup if local node has huge traffic
-        let max_entries = self.config.stats.max_entries_per_rollup.max(1);
-        let mut entries = draft.entries;
-        if entries.len() > max_entries {
-            entries.sort_by(|a, b| b.skips.cmp(&a.skips).then(a.segment_id.cmp(&b.segment_id)));
-            entries.truncate(max_entries);
-            entries.sort_by(|a, b| a.segment_id.cmp(&b.segment_id));
-        }
-
-        let kp = self.node_kp.clone();
-        let pow_bits = self.config.stats.untrusted_rollup_pow_bits;
-        let now = now_unix_ms();
-        let stat_date = draft.stat_date;
-        let rev = draft.rev;
-        let signed = tokio::task::spawn_blocking(move || {
-            SignedStatsRollup::build_and_sign(&kp, stat_date, rev, now, entries, pow_bits)
-        })
-        .await;
-
-        match signed {
-            Ok(Ok(rollup)) => {
-                if let Err(e) = self.db.store_local_rollup(rollup).await {
-                    warn!("failed storing signed local stats rollup: {e}");
-                }
-            }
-            Ok(Err(e)) => warn!("failed signing local stats rollup: {e}"),
-            Err(e) => warn!("local stats rollup signing task panicked: {e}"),
+        if !drafts.is_empty() {
+            self.sign_and_store_local_drafts(drafts).await;
         }
     }
 

@@ -8,31 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use std::sync::atomic::Ordering;
-use std::time::Instant;
+use tracing::error;
 
 const STATS_CACHE_TTL_SECS: u64 = 15;
-
-fn cached_json_response(state: &AppState, cache_key: &str) -> Option<Response> {
-    let epoch = state.db.stats_epoch.load(Ordering::Relaxed);
-    let entry = state.stats_cache.get(cache_key)?;
-    let (cached_epoch, cached_at, bytes) = entry.value();
-    if *cached_epoch == epoch && cached_at.elapsed().as_secs() < STATS_CACHE_TTL_SECS {
-        return Some(json_bytes_response(state, bytes.clone()));
-    }
-    None
-}
-
-fn store_and_respond(state: &AppState, cache_key: String, bytes: Vec<u8>) -> Response {
-    let epoch = state.db.stats_epoch.load(Ordering::Relaxed);
-    if state.stats_cache.len() > 256 {
-        state.stats_cache.clear();
-    }
-    state
-        .stats_cache
-        .insert(cache_key, (epoch, Instant::now(), bytes.clone()));
-    json_bytes_response(state, bytes)
-}
+const MAX_LEADERBOARD_PAGE: usize = 200;
 
 fn json_bytes_response(state: &AppState, serialized: Vec<u8>) -> Response {
     let etag = format!("\"{}\"", &sha256_hex(&serialized)[..16]);
@@ -66,44 +45,49 @@ fn default_overview_days() -> usize {
 }
 
 /// Mainline BSB compatible `GET /api/overview` (backs `/stats/overview/`).
+/// Uses Singleflight + epoch-invalidated bounded cache to prevent 480k-row cache stampedes.
 pub async fn get_overview(
     State(state): State<AppState>,
     Query(q): Query<OverviewQuery>,
 ) -> Response {
     let days = q.days.clamp(1, 90);
     let cache_key = format!("overview:{days}");
-    if let Some(resp) = cached_json_response(&state, &cache_key) {
-        return resp;
-    }
-
-    let policy = state.stats_policy();
-    let enabled = state.config.stats.enabled;
-    let started_date = state.db.collection_started_date();
-    let now_ms = now_unix_ms();
-    let (_, _, events_root_xor) = state.db.reconcile_index.read().unwrap().summary();
+    let allow_cache = matches!(days, 7 | 14 | 30 | 90);
+    let st = state.clone();
 
     let res = state
-        .db
-        .reader
-        .with_conn(move |conn| {
-            db_stats::query_bsb_overview(
-                conn,
-                &policy,
-                enabled,
-                &started_date,
-                now_ms,
-                days,
-                events_root_xor,
-            )
+        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
+            let policy = st.stats_policy();
+            let enabled = st.config.stats.enabled;
+            let started_date = st.db.collection_started_date();
+            let now_ms = now_unix_ms();
+            let (_, _, events_root_xor) = st.db.reconcile_index.read().unwrap().summary();
+
+            let overview = st
+                .db
+                .reader
+                .with_conn(move |conn| {
+                    db_stats::query_bsb_overview(
+                        conn,
+                        &policy,
+                        enabled,
+                        &started_date,
+                        now_ms,
+                        days,
+                        events_root_xor,
+                    )
+                })
+                .await?;
+            Ok(serde_json::to_vec(&overview)?)
         })
         .await;
 
     match res {
-        Ok(overview) => match serde_json::to_vec(&overview) {
-            Ok(bytes) => store_and_respond(&state, cache_key, bytes),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(bytes) => json_bytes_response(&state, bytes),
+        Err(e) => {
+            error!("get_overview error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -133,56 +117,63 @@ pub async fn get_leaderboard(
         Ok(s) => s,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let page = q.page.max(1);
+    let page = q.page.clamp(1, MAX_LEADERBOARD_PAGE);
     let limit = q.limit.clamp(1, 50);
+    // Only cache standard top pages so page-enumeration scans cannot evict hot cache entries
+    let allow_cache = page <= 10 && (limit == 20 || limit == 10 || limit == 50);
     let cache_key = format!("leaderboard:{}:{}:{}", sort.as_str(), page, limit);
-    if let Some(resp) = cached_json_response(&state, &cache_key) {
-        return resp;
-    }
+    let st = state.clone();
 
-    let policy = state.stats_policy();
-    let now_ms = now_unix_ms();
     let res = state
-        .db
-        .reader
-        .with_conn(move |conn| db_stats::query_bsb_leaderboard(conn, &policy, sort, page, limit, now_ms))
+        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
+            let policy = st.stats_policy();
+            let now_ms = now_unix_ms();
+            let lb = st
+                .db
+                .reader
+                .with_conn(move |conn| {
+                    db_stats::query_bsb_leaderboard(conn, &policy, sort, page, limit, now_ms)
+                })
+                .await?;
+            Ok(serde_json::to_vec(&lb)?)
+        })
         .await;
 
     match res {
-        Ok(lb) => match serde_json::to_vec(&lb) {
-            Ok(bytes) => store_and_respond(&state, cache_key, bytes),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(bytes) => json_bytes_response(&state, bytes),
+        Err(e) => {
+            error!("get_leaderboard error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
 /// Mainline BSB compatible `GET /api/communityStats` (today's community stats in `Asia/Shanghai`).
 pub async fn get_community_stats(State(state): State<AppState>) -> Response {
-    let cache_key = "communityStats".to_string();
-    if let Some(resp) = cached_json_response(&state, &cache_key) {
-        return resp;
-    }
-
-    let policy = state.stats_policy();
-    let enabled = state.config.stats.enabled;
-    let started_date = state.db.collection_started_date();
-    let now_ms = now_unix_ms();
-
+    let st = state.clone();
     let res = state
-        .db
-        .reader
-        .with_conn(move |conn| {
-            db_stats::query_bsb_community_stats(conn, &policy, enabled, &started_date, now_ms)
+        .get_or_compute_cached_json("communityStats", STATS_CACHE_TTL_SECS, true, move || async move {
+            let policy = st.stats_policy();
+            let enabled = st.config.stats.enabled;
+            let started_date = st.db.collection_started_date();
+            let now_ms = now_unix_ms();
+            let cs = st
+                .db
+                .reader
+                .with_conn(move |conn| {
+                    db_stats::query_bsb_community_stats(conn, &policy, enabled, &started_date, now_ms)
+                })
+                .await?;
+            Ok(serde_json::to_vec(&cs)?)
         })
         .await;
 
     match res {
-        Ok(cs) => match serde_json::to_vec(&cs) {
-            Ok(bytes) => store_and_respond(&state, cache_key, bytes),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(bytes) => json_bytes_response(&state, bytes),
+        Err(e) => {
+            error!("get_community_stats error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -216,8 +207,14 @@ pub async fn get_contribution_stats(
     match res {
         Ok(cs) => match serde_json::to_vec(&cs) {
             Ok(bytes) => json_bytes_response(&state, bytes),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => {
+                error!("get_contribution_stats serialize error: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            }
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("get_contribution_stats db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }

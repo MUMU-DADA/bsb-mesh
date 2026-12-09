@@ -33,6 +33,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ready", get(bsb::get_ready))
         .route("/api/status", get(bsb::get_status))
         .route("/api/getTotalStats", get(bsb::get_total_stats))
+        .route("/api/userInfo", get(bsb::get_user_info))
+        .route("/api/getUsername", get(bsb::get_username))
         .route("/api/overview", get(stats::get_overview))
         .route("/api/leaderboard", get(stats::get_leaderboard))
         .route("/api/communityStats", get(stats::get_community_stats))
@@ -42,11 +44,15 @@ pub fn build_router(state: AppState) -> Router {
             get(bsb::get_skip_segments).post(bsb::post_skip_segments),
         )
         .route("/api/skipSegments/{prefix}", get(bsb::get_skip_segments_by_hash))
-        .route("/api/voteOnSponsorTime", post(bsb::post_vote_on_sponsor_time))
+        .route(
+            "/api/voteOnSponsorTime",
+            get(bsb::post_vote_on_sponsor_time).post(bsb::post_vote_on_sponsor_time),
+        )
         .route(
             "/api/viewedVideoSponsorTime",
-            post(bsb::post_viewed_video_sponsor_time),
+            get(bsb::post_viewed_video_sponsor_time).post(bsb::post_viewed_video_sponsor_time),
         )
+        .route("/api/lockCategories", get(bsb::get_lock_categories))
         .route("/api/lockCategories/{prefix}", get(bsb::get_empty_list_stub))
         .route("/api/videoLabels/{prefix}", get(bsb::get_empty_list_stub))
         // Decentralized Federation Sync & Telemetry API (/fed/v1/*)

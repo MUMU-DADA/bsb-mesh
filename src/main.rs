@@ -224,7 +224,7 @@ async fn main() -> Result<()> {
             description,
             pow_bits,
         } => {
-            let kp = NodeKeyPair::load_or_create(&key)?;
+            let kp = NodeKeyPair::load(&key)?;
             let payload = serde_json::to_value(SegmentSubmitPayload {
                 video_id,
                 cid,
@@ -255,7 +255,7 @@ async fn main() -> Result<()> {
             category,
             pow_bits,
         } => {
-            let kp = NodeKeyPair::load_or_create(&key)?;
+            let kp = NodeKeyPair::load(&key)?;
             let vt = match vote_type.as_str() {
                 "up" => VoteType::Up,
                 "down" => VoteType::Down,
@@ -289,7 +289,7 @@ async fn main() -> Result<()> {
             reason,
             out,
         } => {
-            let kp = NodeKeyPair::load_or_create(&key)?;
+            let kp = NodeKeyPair::load(&key)?;
             let st = match subject_type.as_str() {
                 "pubkey" => TrustSubjectType::Pubkey,
                 "legacy_user" => TrustSubjectType::LegacyUser,

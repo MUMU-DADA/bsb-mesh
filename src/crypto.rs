@@ -1,7 +1,8 @@
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::path::Path;
 use thiserror::Error;
 
@@ -47,10 +48,15 @@ impl NodeKeyPair {
         })
     }
 
+    /// Load an existing secret key from disk (read-only; fails if missing instead of silently creating a new key).
+    pub fn load(path: &Path) -> Result<Self, CryptoError> {
+        let raw = std::fs::read_to_string(path)?;
+        Self::from_secret_hex(&raw)
+    }
+
     pub fn load_or_create(path: &Path) -> Result<Self, CryptoError> {
         if path.exists() {
-            let raw = std::fs::read_to_string(path)?;
-            Self::from_secret_hex(&raw)
+            Self::load(path)
         } else {
             let kp = Self::generate();
             kp.save_to_file(path)?;
@@ -90,6 +96,8 @@ impl NodeKeyPair {
     }
 }
 
+/// Strict Ed25519 domain-separated verification (`verify_strict`), rejecting small-order
+/// torsion points and weak public keys so single-item and batch verification share 100% identical consensus rules.
 pub fn verify_domain_signature(
     pubkey_hex: &str,
     domain: &[u8],
@@ -103,11 +111,12 @@ pub fn verify_domain_signature(
     let mut msg = Vec::with_capacity(domain.len() + 32);
     msg.extend_from_slice(domain);
     msg.extend_from_slice(hash32);
-    vk.verify(&msg, &sig)
+    vk.verify_strict(&msg, &sig)
         .map_err(|_| CryptoError::VerificationFailed)
 }
 
-/// Batch verify multiple domain-separated signatures. Returns true only if every signature is valid.
+/// Strictly verify a batch of domain-separated Ed25519 signatures using uniform `verify_strict`
+/// semantics (eliminates cofactor-8 discrepancy between `verify` and `verify_batch` across peers).
 pub fn verify_domain_batch(
     domain: &[u8],
     items: &[([u8; 32], [u8; 32], [u8; 64])], // (pubkey, hash32, sig)
@@ -115,33 +124,17 @@ pub fn verify_domain_batch(
     if items.is_empty() {
         return Ok(());
     }
-    if items.len() == 1 {
-        let (pk, h, sig) = &items[0];
-        let vk = VerifyingKey::from_bytes(pk).map_err(|_| CryptoError::VerificationFailed)?;
-        let s = Signature::from_bytes(sig);
-        let mut msg = Vec::with_capacity(domain.len() + 32);
-        msg.extend_from_slice(domain);
-        msg.extend_from_slice(h);
-        return vk
-            .verify(&msg, &s)
-            .map_err(|_| CryptoError::VerificationFailed);
-    }
-
-    let mut owned_msgs: Vec<Vec<u8>> = Vec::with_capacity(items.len());
-    let mut keys: Vec<VerifyingKey> = Vec::with_capacity(items.len());
-    let mut sigs: Vec<Signature> = Vec::with_capacity(items.len());
+    let mut msg = Vec::with_capacity(domain.len() + 32);
     for (pk, h, sig) in items {
         let vk = VerifyingKey::from_bytes(pk).map_err(|_| CryptoError::VerificationFailed)?;
-        let mut msg = Vec::with_capacity(domain.len() + 32);
+        let s = Signature::from_bytes(sig);
+        msg.clear();
         msg.extend_from_slice(domain);
         msg.extend_from_slice(h);
-        owned_msgs.push(msg);
-        keys.push(vk);
-        sigs.push(Signature::from_bytes(sig));
+        vk.verify_strict(&msg, &s)
+            .map_err(|_| CryptoError::VerificationFailed)?;
     }
-    let msg_slices: Vec<&[u8]> = owned_msgs.iter().map(|m| m.as_slice()).collect();
-    ed25519_dalek::verify_batch(&msg_slices, &sigs, &keys)
-        .map_err(|_| CryptoError::VerificationFailed)
+    Ok(())
 }
 
 pub fn parse_hex_32(s: &str) -> Result<[u8; 32], CryptoError> {
@@ -180,6 +173,67 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 pub fn video_id_sha256_hex(video_id: &str) -> String {
     sha256_hex(video_id.as_bytes())
+}
+
+/// Mainline SponsorBlock / BilibiliSponsorBlock compatible `getHash(value, times = 5000)`:
+/// iteratively hashes the lowercase hex digest string `times` times with SHA-256 (unsalted).
+/// Matches `BilibiliSponsorBlock/server/src/utils/HashCacheUtil.ts` and `database.zip` `userID` 1:1.
+pub fn bsb_iterated_hash(value: &str, times: usize) -> String {
+    if times == 0 {
+        return String::new();
+    }
+    let mut cur = sha256_hex(value.as_bytes());
+    for _ in 1..times {
+        cur = sha256_hex(cur.as_bytes());
+    }
+    cur
+}
+
+pub fn bsb_public_user_id(private_user_id: &str) -> String {
+    bsb_iterated_hash(private_user_id, 5000)
+}
+
+/// Check whether `ip` matches any exact IP or CIDR entry (e.g. `"127.0.0.1"`, `"10.0.0.0/8"`, `"::1/128"`).
+pub fn ip_matches_trusted_proxies(ip: IpAddr, proxies: &[String]) -> bool {
+    let norm_ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        other => other,
+    };
+    for raw in proxies {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((addr_s, prefix_s)) = entry.split_once('/') {
+            let (Ok(net_ip), Ok(prefix)) = (addr_s.parse::<IpAddr>(), prefix_s.parse::<u32>()) else {
+                continue;
+            };
+            match (norm_ip, net_ip) {
+                (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
+                    let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+                    if (u32::from(a) & mask) == (u32::from(b) & mask) {
+                        return true;
+                    }
+                }
+                (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
+                    let mask = if prefix == 0 { 0u128 } else { !0u128 << (128 - prefix) };
+                    if (u128::from(a) & mask) == (u128::from(b) & mask) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        } else if let Ok(exact) = entry.parse::<IpAddr>() {
+            let norm_exact = match exact {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(exact),
+                other => other,
+            };
+            if norm_ip == norm_exact {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
@@ -296,5 +350,24 @@ mod tests {
         h[1] = 0x00;
         h[2] = 0x3f; // 0011_1111 -> 2 leading zeros -> total 18
         assert_eq!(leading_zero_bits(&h), 18);
+    }
+
+    #[test]
+    fn bsb_public_user_id_matches_iterated_sha256() {
+        let once = sha256_hex(b"test-user");
+        let twice = sha256_hex(once.as_bytes());
+        assert_eq!(bsb_iterated_hash("test-user", 1), once);
+        assert_eq!(bsb_iterated_hash("test-user", 2), twice);
+        assert_eq!(bsb_public_user_id("test-user").len(), 64);
+    }
+
+    #[test]
+    fn trusted_proxy_cidr_matching_works() {
+        let proxies = vec!["127.0.0.1".into(), "10.0.0.0/8".into(), "::1/128".into()];
+        assert!(ip_matches_trusted_proxies("127.0.0.1".parse().unwrap(), &proxies));
+        assert!(ip_matches_trusted_proxies("::ffff:127.0.0.1".parse().unwrap(), &proxies));
+        assert!(ip_matches_trusted_proxies("10.23.45.67".parse().unwrap(), &proxies));
+        assert!(!ip_matches_trusted_proxies("203.0.113.5".parse().unwrap(), &proxies));
+        assert!(!ip_matches_trusted_proxies("127.0.0.1".parse().unwrap(), &[]));
     }
 }

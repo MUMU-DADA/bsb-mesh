@@ -1,4 +1,4 @@
-use crate::crypto::sha256_hex;
+use crate::crypto::{ip_matches_trusted_proxies, sha256_hex};
 use crate::db::{repo, stats as db_stats};
 use crate::protocol::{
     now_unix_ms, EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
@@ -16,6 +16,26 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
+use tracing::error;
+
+async fn cached_total_stats_summary(state: &AppState) -> db_stats::TotalStatsSummary {
+    let st = state.clone();
+    let res = state
+        .get_or_compute_cached_json("internal:total_stats_summary", 15, true, move || async move {
+            let policy = st.stats_policy();
+            let s = st
+                .db
+                .reader
+                .with_conn(move |conn| db_stats::query_total_stats_with_policy(conn, &policy))
+                .await?;
+            Ok(serde_json::to_vec(&s)?)
+        })
+        .await;
+    match res {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => db_stats::TotalStatsSummary::default(),
+    }
+}
 
 pub async fn get_ready() -> impl IntoResponse {
     (StatusCode::OK, "OK")
@@ -24,23 +44,13 @@ pub async fn get_ready() -> impl IntoResponse {
 pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
     let reqs = state.status_requests.fetch_add(1, Ordering::Relaxed) + 1;
     let uptime = state.started_at.elapsed().as_secs_f64();
-    let event_count = state.db.reconcile_index.read().unwrap().total_count();
     let peers = state.peers.list_all();
     let healthy_peers = peers
         .iter()
         .filter(|p| p.fail_count == 0 && p.bad_score < 5)
         .count();
 
-    let policy = state.stats_policy();
-    let summary = state
-        .db
-        .reader
-        .with_conn(move |conn| db_stats::query_total_stats_with_policy(conn, &policy))
-        .await
-        .unwrap_or_else(|_| db_stats::TotalStatsSummary {
-            total_events: event_count,
-            ..Default::default()
-        });
+    let summary = cached_total_stats_summary(&state).await;
 
     Json(json!({
         "uptime": uptime,
@@ -61,13 +71,7 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 pub async fn get_total_stats(State(state): State<AppState>) -> impl IntoResponse {
-    let policy = state.stats_policy();
-    let summary = state
-        .db
-        .reader
-        .with_conn(move |conn| db_stats::query_total_stats_with_policy(conn, &policy))
-        .await
-        .unwrap_or_default();
+    let summary = cached_total_stats_summary(&state).await;
 
     Json(json!({
         "userCount": summary.contributors,
@@ -197,7 +201,10 @@ pub async fn get_skip_segments_by_hash(
                 .collect();
             json_with_short_cache(&state, &payload)
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("get_skip_segments_by_hash db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -236,7 +243,10 @@ pub async fn get_skip_segments(
             }
             json_with_short_cache(&state, &segs)
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("get_skip_segments db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -318,6 +328,9 @@ pub async fn post_skip_segments(
     headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
+    }
     let body: PostSkipBody = if body_bytes.is_empty() {
         PostSkipBody::default()
     } else {
@@ -334,7 +347,10 @@ pub async fn post_skip_segments(
                 Json(vec![json!({ "UUID": ev.event_id })]).into_response()
             }
             Ok(stats) => (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => {
+                error!("post_skip_segments(native) error: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            }
         };
     }
 
@@ -343,19 +359,6 @@ pub async fn post_skip_segments(
             StatusCode::FORBIDDEN,
             "Legacy unsigned submission bridge is disabled on this node; submit Ed25519 SignedEvent via /fed/v1/events",
         )
-            .into_response();
-    }
-
-    let ip_key = client_ip_key(&headers, addr);
-    if !state
-        .bridge_submit_limiter
-        .allow(&ip_key, state.config.legacy_bridge.max_submits_per_ip_per_min)
-    {
-        state
-            .metrics
-            .bridge_rate_limited
-            .fetch_add(1, Ordering::Relaxed);
-        return (StatusCode::TOO_MANY_REQUESTS, "Bridge submission rate limit exceeded")
             .into_response();
     }
 
@@ -424,13 +427,33 @@ pub async fn post_skip_segments(
         return (StatusCode::BAD_REQUEST, "segments count must be 1..=20").into_response();
     }
 
-    let legacy_user_hash = sha256_hex(format!("legacy:{user_id}").as_bytes());
+    // Charge rate limiter proportional to `items.len()` (prevents 20x PoW CPU amplification!)
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.bridge_submit_limiter.allow_n(
+        &ip_key,
+        items.len() as u32,
+        state.config.legacy_bridge.max_submits_per_ip_per_min,
+    ) {
+        state
+            .metrics
+            .bridge_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+        return (StatusCode::TOO_MANY_REQUESTS, "Bridge submission rate limit exceeded")
+            .into_response();
+    }
+
+    // Mainline BSB 5,000-round SHA-256 `publicUserID` (aligns 1:1 with database.zip & extension!)
+    let legacy_user_hash = state.cached_public_user_id(&user_id);
     let pow_bits = state
         .required_pow_bits(EventKind::SegmentSubmit, &state.bridge_kp.pubkey_hex(), false);
     let now = now_unix_ms();
 
     let mut events_to_ingest = Vec::with_capacity(items.len());
     let mut created_dtos = Vec::with_capacity(items.len());
+
+    let Ok(_pow_permit) = state.bridge_pow_sem.acquire().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "bridge busy").into_response();
+    };
 
     for (idx, item) in items.into_iter().enumerate() {
         let [s, e] = item.segment;
@@ -458,7 +481,6 @@ pub async fn post_skip_segments(
         };
         let payload_val = serde_json::to_value(&payload).unwrap();
         let kp = state.bridge_kp.clone();
-        // Mine PoW off the async runtime thread
         let ev_res = tokio::task::spawn_blocking(move || {
             SignedEvent::build_and_sign(
                 &kp,
@@ -474,7 +496,10 @@ pub async fn post_skip_segments(
         let ev = match ev_res {
             Ok(Ok(e)) => e,
             Ok(Err(e)) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => {
+                error!("bridge PoW task panic: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+            }
         };
 
         created_dtos.push(repo::BsbSegmentDto {
@@ -494,7 +519,10 @@ pub async fn post_skip_segments(
     match state.verify_and_ingest_batch(events_to_ingest, false).await {
         Ok(stats) if stats.rejected == 0 => (StatusCode::OK, Json(created_dtos)).into_response(),
         Ok(stats) => (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("post_skip_segments ingest error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -509,7 +537,7 @@ struct VoteBody {
     category: Option<String>,
 }
 
-/// Drop-in compatible `POST /api/voteOnSponsorTime`: merges Query String + JSON Body.
+/// Drop-in compatible `GET/POST /api/voteOnSponsorTime`: merges Query String + JSON Body.
 pub async fn post_vote_on_sponsor_time(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -517,10 +545,13 @@ pub async fn post_vote_on_sponsor_time(
     headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
+    }
     if !state.config.legacy_bridge.enabled {
         return (StatusCode::FORBIDDEN, "Legacy bridge voting disabled").into_response();
     }
-    let ip_key = client_ip_key(&headers, addr);
+    let ip_key = client_ip_key(&state, &headers, addr);
     if !state
         .bridge_vote_limiter
         .allow(&ip_key, state.config.legacy_bridge.max_votes_per_ip_per_min)
@@ -552,7 +583,10 @@ pub async fn post_vote_on_sponsor_time(
     let raw_type = body
         .vote_type
         .or_else(|| q.get("type").and_then(|v| v.parse().ok()));
-    let raw_cat = body.category.or_else(|| q.get("category").cloned());
+    let raw_cat = body
+        .category
+        .or_else(|| q.get("category").cloned())
+        .filter(|s| !s.is_empty());
 
     if target_uuid.is_empty() || user_id.len() < 8 {
         return (StatusCode::BAD_REQUEST, "UUID and userID are required").into_response();
@@ -568,7 +602,7 @@ pub async fn post_vote_on_sponsor_time(
         _ => return (StatusCode::BAD_REQUEST, "invalid vote type or category").into_response(),
     };
 
-    let legacy_user_hash = sha256_hex(format!("legacy:{user_id}").as_bytes());
+    let legacy_user_hash = state.cached_public_user_id(&user_id);
     let bridge_pk = state.bridge_kp.pubkey_hex();
     let t_clone = target_uuid.clone();
     let lh_clone = legacy_user_hash.clone();
@@ -579,7 +613,10 @@ pub async fn post_vote_on_sponsor_time(
         .await
     {
         Ok(r) => r,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("post_vote_on_sponsor_time rev db error: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
     };
 
     let payload = SegmentVotePayload {
@@ -595,6 +632,10 @@ pub async fn post_vote_on_sponsor_time(
         state.required_pow_bits(EventKind::SegmentVote, &state.bridge_kp.pubkey_hex(), false);
     let now = now_unix_ms();
 
+    let Ok(_pow_permit) = state.bridge_pow_sem.acquire().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "bridge busy").into_response();
+    };
+
     let ev = match tokio::task::spawn_blocking(move || {
         SignedEvent::build_and_sign(
             &kp,
@@ -609,13 +650,19 @@ pub async fn post_vote_on_sponsor_time(
     {
         Ok(Ok(e)) => e,
         Ok(Err(e)) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("bridge vote PoW panic: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
     };
 
     match state.verify_and_ingest_batch(vec![ev], false).await {
         Ok(stats) if stats.rejected == 0 => (StatusCode::OK, "OK").into_response(),
         Ok(stats) => (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            error!("post_vote_on_sponsor_time ingest error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -632,6 +679,9 @@ pub async fn post_viewed_video_sponsor_time(
     headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden");
+    }
     let body: ViewBody = serde_json::from_slice(&body_bytes).unwrap_or_default();
     let uuid = body
         .uuid
@@ -640,12 +690,211 @@ pub async fn post_viewed_video_sponsor_time(
     if uuid.is_empty() {
         return (StatusCode::BAD_REQUEST, "UUID required");
     }
-    let ip_key = client_ip_key(&headers, addr);
+    let ip_key = client_ip_key(&state, &headers, addr);
     state.record_view(&ip_key, &uuid);
     (StatusCode::OK, "OK")
 }
 
-/// Minimal compatible stub for lockCategories & videoLabels (returns empty array / 200)
+/// Mainline BSB compatible `GET /api/userInfo?userID=...` or `?publicUserID=...`.
+pub async fn get_user_info(
+    State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let mut user_id: Option<String> = None;
+    let mut public_user_id: Option<String> = None;
+    let mut values: Vec<String> = Vec::new();
+    if let Some(qs) = raw_query.as_deref() {
+        for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+            match k.as_ref() {
+                "userID" if !v.is_empty() => user_id = Some(v.into_owned()),
+                "publicUserID" if !v.is_empty() => public_user_id = Some(v.into_owned()),
+                "value" if !v.is_empty() => values.push(v.into_owned()),
+                "values" => match serde_json::from_str::<Vec<String>>(&v) {
+                    Ok(arr) => values.extend(arr),
+                    Err(_) => return (StatusCode::BAD_REQUEST, "Invalid values JSON").into_response(),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    let resolved_uid = if let Some(priv_uid) = user_id {
+        state.cached_public_user_id(&priv_uid)
+    } else if let Some(pub_uid) = public_user_id {
+        pub_uid
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid userID or publicUserID parameter",
+        )
+            .into_response();
+    };
+
+    const DEFAULT_PROPS: &[&str] = &[
+        "userID",
+        "userName",
+        "minutesSaved",
+        "segmentCount",
+        "ignoredSegmentCount",
+        "viewCount",
+        "ignoredViewCount",
+        "warnings",
+        "warningReason",
+        "reputation",
+        "vip",
+        "lastSegmentID",
+    ];
+    let requested: Vec<String> = if values.is_empty() {
+        DEFAULT_PROPS.iter().map(|s| s.to_string()).collect()
+    } else {
+        values
+    };
+
+    let policy = state.stats_policy();
+    let uid_clone = resolved_uid.clone();
+    let res = state
+        .db
+        .reader
+        .with_conn(move |conn| db_stats::query_bsb_user_info(conn, &policy, &uid_clone))
+        .await;
+
+    let info = match res {
+        Ok(i) => i,
+        Err(e) => {
+            error!("get_user_info db error: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+
+    let mut obj = serde_json::Map::new();
+    for prop in requested {
+        match prop.as_str() {
+            "userID" => {
+                obj.insert("userID".into(), json!(info.user_id));
+            }
+            "userName" => {
+                obj.insert("userName".into(), json!(info.user_name));
+            }
+            "minutesSaved" => {
+                obj.insert("minutesSaved".into(), json!(info.minutes_saved));
+            }
+            "segmentCount" => {
+                obj.insert("segmentCount".into(), json!(info.segment_count));
+            }
+            "ignoredSegmentCount" => {
+                obj.insert("ignoredSegmentCount".into(), json!(info.ignored_segment_count));
+            }
+            "viewCount" => {
+                obj.insert("viewCount".into(), json!(info.view_count));
+            }
+            "ignoredViewCount" => {
+                obj.insert("ignoredViewCount".into(), json!(info.ignored_view_count));
+            }
+            "warnings" => {
+                obj.insert("warnings".into(), json!(info.warnings));
+            }
+            "warningReason" => {
+                obj.insert("warningReason".into(), json!(info.warning_reason));
+            }
+            "reputation" => {
+                obj.insert("reputation".into(), json!(info.reputation));
+            }
+            "vip" => {
+                obj.insert("vip".into(), json!(info.vip));
+            }
+            "banned" => {
+                obj.insert("banned".into(), json!(info.banned));
+            }
+            "lastSegmentID" => {
+                obj.insert("lastSegmentID".into(), json!(info.last_segment_id));
+            }
+            "permissions" => {
+                let mut perms = serde_json::Map::new();
+                for &cat in VALID_CATEGORIES {
+                    perms.insert(cat.to_string(), json!(!info.banned));
+                }
+                obj.insert("permissions".into(), Value::Object(perms));
+            }
+            _ => {}
+        }
+    }
+    if obj.is_empty() {
+        return (StatusCode::BAD_REQUEST, "No valid values specified").into_response();
+    }
+    Json(Value::Object(obj)).into_response()
+}
+
+/// Mainline BSB compatible `GET /api/getUsername?userID=...` or `?publicUserID=...`.
+pub async fn get_username(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let resolved = if let Some(uid) = q.get("userID").filter(|s| !s.is_empty()) {
+        state.cached_public_user_id(uid)
+    } else if let Some(puid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
+        puid.clone()
+    } else {
+        return (StatusCode::BAD_REQUEST, "userID required").into_response();
+    };
+
+    match state
+        .db
+        .reader
+        .with_conn(move |conn| db_stats::query_bsb_username(conn, &resolved))
+        .await
+    {
+        Ok(user_name) => Json(json!({ "userName": user_name })).into_response(),
+        Err(e) => {
+            error!("get_username db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline BSB compatible `GET /api/lockCategories?videoID=...` (returns 404 when none locked).
+pub async fn get_lock_categories(
+    State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let filters = match parse_raw_segment_query(raw_query.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "videoID required").into_response();
+    };
+    let action_types = if filters.action_types.is_empty() {
+        vec!["skip".to_string(), "mute".to_string()]
+    } else {
+        filters.action_types
+    };
+    let trust = state.db.current_trust();
+    let acts_clone = action_types.clone();
+    match state
+        .db
+        .reader
+        .with_conn(move |conn| db_stats::query_lock_categories(conn, &trust, &video_id, &acts_clone))
+        .await
+    {
+        Ok((reason, categories)) => {
+            if categories.is_empty() {
+                return (StatusCode::NOT_FOUND, "Not Found").into_response();
+            }
+            Json(json!({
+                "reason": reason,
+                "categories": categories,
+                "actionTypes": action_types
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            error!("get_lock_categories db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Minimal compatible stub for hash-prefix lockCategories & videoLabels (returns empty array / 200)
 pub async fn get_empty_list_stub(Path(prefix): Path<String>) -> Response {
     if prefix.len() < 4 || prefix.len() > 32 {
         return (StatusCode::BAD_REQUEST, "invalid hash prefix").into_response();
@@ -653,14 +902,56 @@ pub async fn get_empty_list_stub(Path(prefix): Path<String>) -> Response {
     Json(Vec::<Value>::new()).into_response()
 }
 
-pub fn client_ip_key(headers: &HeaderMap, addr: SocketAddr) -> String {
-    if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
-        return cf.trim().to_string();
-    }
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            return first.trim().to_string();
+/// Extract client IP safely: ONLY honors `CF-Connecting-IP` / `X-Forwarded-For` when the direct TCP
+/// peer matches `config.node.trusted_proxies` (prevents arbitrary header spoofing of rate limiters).
+pub fn client_ip_key(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
+    if ip_matches_trusted_proxies(addr.ip(), &state.config.node.trusted_proxies) {
+        if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+            let trimmed = cf.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 64 {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next() {
+                let trimmed = first.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 64 {
+                    return trimmed.to_string();
+                }
+            }
         }
     }
     addr.ip().to_string()
+}
+
+/// Mitigate Drive-by Localhost CSRF: requests without an `Origin` header (curl, CLI, peers) are allowed;
+/// browser requests carrying an `Origin` header on write routes must originate from Bilibili, browser
+/// extensions, localhost, or a configured `node.allowed_origins` prefix.
+pub fn check_write_origin(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let o = origin.trim().to_ascii_lowercase();
+    if o.is_empty() || o == "null" {
+        return false;
+    }
+    if o == "https://www.bilibili.com"
+        || o == "https://m.bilibili.com"
+        || o == "https://bilibili.com"
+        || o.starts_with("moz-extension://")
+        || o.starts_with("chrome-extension://")
+        || o.starts_with("safari-web-extension://")
+        || o.starts_with("http://127.0.0.1")
+        || o.starts_with("http://localhost")
+        || o.starts_with("https://127.0.0.1")
+        || o.starts_with("https://localhost")
+    {
+        return true;
+    }
+    state
+        .config
+        .node
+        .allowed_origins
+        .iter()
+        .any(|allowed| o == allowed.trim().to_ascii_lowercase())
 }

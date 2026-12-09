@@ -345,6 +345,20 @@ impl SignedEvent {
                 if p.description.len() > MAX_DESCRIPTION_LEN {
                     return Err(ProtocolError::InvalidPayload(kind_str, "description too long".into()));
                 }
+                if self.origin == EventOrigin::Native && p.legacy_user_hash.is_some() {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        "native events must not carry legacy_user_hash".into(),
+                    ));
+                }
+                if let Some(ref lh) = p.legacy_user_hash {
+                    if lh.is_empty() || lh.len() > 128 {
+                        return Err(ProtocolError::InvalidPayload(
+                            kind_str,
+                            "invalid legacy_user_hash".into(),
+                        ));
+                    }
+                }
                 Ok(ParsedPayload::SegmentSubmit(p))
             }
             EventKind::SegmentVote => {
@@ -370,6 +384,20 @@ impl SignedEvent {
                         }
                     }
                 }
+                if self.origin == EventOrigin::Native && p.legacy_user_hash.is_some() {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        "native events must not carry legacy_user_hash".into(),
+                    ));
+                }
+                if let Some(ref lh) = p.legacy_user_hash {
+                    if lh.is_empty() || lh.len() > 128 {
+                        return Err(ProtocolError::InvalidPayload(
+                            kind_str,
+                            "invalid legacy_user_hash".into(),
+                        ));
+                    }
+                }
                 Ok(ParsedPayload::SegmentVote(p))
             }
             EventKind::SegmentCidMigrate => {
@@ -386,15 +414,7 @@ impl SignedEvent {
             EventKind::TrustAttest => {
                 let p: TrustAttestPayload = serde_json::from_value(self.payload.clone())
                     .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
-                if p.subject_id.is_empty() || p.subject_id.len() > 128 {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "invalid subject_id".into()));
-                }
-                if p.reason.len() > MAX_REASON_LEN {
-                    return Err(ProtocolError::InvalidPayload(kind_str, "reason too long".into()));
-                }
-                if p.subject_type == TrustSubjectType::Pubkey {
-                    let _ = parse_hex_32(&p.subject_id)?;
-                }
+                p.validate(&kind_str)?;
                 Ok(ParsedPayload::TrustAttest(p))
             }
         }
@@ -409,6 +429,38 @@ impl SignedEvent {
             }
             _ => None,
         }
+    }
+}
+
+impl TrustAttestPayload {
+    pub fn validate(&self, ctx: &str) -> Result<(), ProtocolError> {
+        if self.subject_id.is_empty() || self.subject_id.len() > 128 {
+            return Err(ProtocolError::InvalidPayload(
+                ctx.into(),
+                "invalid subject_id".into(),
+            ));
+        }
+        if self.reason.len() > MAX_REASON_LEN {
+            return Err(ProtocolError::InvalidPayload(
+                ctx.into(),
+                "reason too long".into(),
+            ));
+        }
+        if self.subject_type == TrustSubjectType::Pubkey {
+            let _ = parse_hex_32(&self.subject_id)?;
+        }
+        if self.subject_type == TrustSubjectType::VideoCategory {
+            match &self.category {
+                Some(cat) if VALID_CATEGORIES.contains(&cat.as_str()) => {}
+                _ => {
+                    return Err(ProtocolError::InvalidPayload(
+                        ctx.into(),
+                        "video_category trust rule requires valid category".into(),
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -429,6 +481,9 @@ impl SignedTrustList {
         updated_at: u64,
         rules: Vec<TrustAttestPayload>,
     ) -> Result<Self, ProtocolError> {
+        for r in &rules {
+            r.validate("trust_list")?;
+        }
         let issuer = kp.pubkey_hex();
         let unsigned = json!({
             "v": PROTOCOL_VERSION,
@@ -459,6 +514,9 @@ impl SignedTrustList {
                 "trust_list".into(),
                 "issuer pubkey mismatch".into(),
             ));
+        }
+        for r in &self.rules {
+            r.validate("trust_list")?;
         }
         let unsigned = json!({
             "v": self.v,
@@ -815,10 +873,12 @@ pub fn unix_ms_to_rfc3339_utc(unix_ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hours:02}:{mins:02}:{secs:02}.{millis:03}Z")
 }
 
-/// 2.3 MB in-memory 65,536-bucket XOR index for O(1) 16-way prefix-split set reconciliation.
+/// 2.3 MB in-memory 65,536-bucket XOR index for O(1) 16-way bucket-split set reconciliation.
+/// Indexed by the LAST 2 bytes (`event_id[30..32]`, i.e. trailing 4 hex chars) so leading-zero
+/// PoW on `event_id[0..4]` never collapses events into bucket `0000`.
 #[derive(Debug, Clone)]
 pub struct ReconcileIndex {
-    buckets: Vec<(u32, [u8; 32])>, // len == 65536, indexed by first 2 bytes of event_id
+    buckets: Vec<(u32, [u8; 32])>, // len == 65536, indexed by last 2 bytes of event_id
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -826,6 +886,16 @@ pub struct ReconcileBucket {
     pub prefix: String,
     pub count: u32,
     pub xor_hash: String,
+}
+
+/// Extract the 4-char lowercase hex reconcile bucket key (last 4 hex chars of 64-hex `event_id`).
+#[inline]
+pub fn event_bucket4(event_id: &str) -> &str {
+    if event_id.len() == 64 && event_id.is_ascii() {
+        &event_id[60..64]
+    } else {
+        ""
+    }
 }
 
 impl ReconcileIndex {
@@ -836,7 +906,7 @@ impl ReconcileIndex {
     }
 
     pub fn insert(&mut self, event_id: &[u8; 32]) {
-        let idx = ((event_id[0] as usize) << 8) | (event_id[1] as usize);
+        let idx = ((event_id[30] as usize) << 8) | (event_id[31] as usize);
         let entry = &mut self.buckets[idx];
         entry.0 = entry.0.saturating_add(1);
         for (dst, &src) in entry.1.iter_mut().zip(event_id.iter()) {
@@ -980,16 +1050,18 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_index_aggregates_cleanly() {
+    fn reconcile_index_aggregates_cleanly_despite_leading_zero_pow() {
         let mut idx = ReconcileIndex::new();
+        // Both events have 16+ leading zero bits (PoW) in bytes [0..2],
+        // yet distribute cleanly into distinct buckets via trailing bytes [30..32]!
         let mut a = [0u8; 32];
-        a[0] = 0xab;
-        a[1] = 0xcd;
-        a[31] = 0x11;
+        a[30] = 0xab;
+        a[31] = 0xcd;
+        a[10] = 0x11;
         let mut b = [0u8; 32];
-        b[0] = 0xab;
-        b[1] = 0xce;
-        b[31] = 0x22;
+        b[30] = 0xab;
+        b[31] = 0xce;
+        b[10] = 0x22;
         idx.insert(&a);
         idx.insert(&b);
 

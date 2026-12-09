@@ -1,6 +1,6 @@
 use bsb_mesh::api::build_router;
 use bsb_mesh::config::{Config, TrustSourceConfig};
-use bsb_mesh::crypto::{video_id_sha256_hex, NodeKeyPair};
+use bsb_mesh::crypto::{bsb_public_user_id, video_id_sha256_hex, NodeKeyPair};
 use bsb_mesh::db::genesis::import_database_zip;
 use bsb_mesh::federation::{
     poll_all_trust_sources, reconcile_with_peer, sync_one_peer_fast, sync_one_peer_stats_rollups,
@@ -11,7 +11,7 @@ use bsb_mesh::protocol::{
     SegmentVotePayload, SignedEvent, SignedStatsRollup, SignedTrustList, TrustAction,
     TrustAttestPayload, TrustSubjectType, VoteType,
 };
-use bsb_mesh::state::{is_allowed_peer_url, AppState};
+use bsb_mesh::state::{is_allowed_peer_url, normalize_peer_url, AppState, SurgeMonitor};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::File;
@@ -39,6 +39,9 @@ async fn spawn_test_node(mut cfg: Config) -> (AppState, String, tokio::task::Joi
     let url = format!("http://{addr}");
     cfg.node.listen = addr.to_string();
     cfg.node.public_url = url.clone();
+    if cfg.node.trusted_proxies.is_empty() {
+        cfg.node.trusted_proxies = vec!["127.0.0.1".into()];
+    }
     cfg.federation.reject_private_peers = false;
     cfg.pow.submit_bits = 8; // fast deterministic PoW in tests
     cfg.pow.vote_bits = 6;
@@ -599,6 +602,44 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     assert_eq!(cs_a["topSegments"][0]["skips"], 3);
     assert_eq!(cs_a["topSegments"][0]["savedMs"], 105_000);
 
+    // Before trusting Node A's bridge_pubkey on Node B, Node B sandboxes untrusted remote bridge
+    // contributors under `bridge:<short_author>:<lh>` to prevent genesis VIP impersonation!
+    let lb_b_untrusted: Value = http
+        .get(format!("{url_b}/api/leaderboard?sort=submissions&page=1&limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        lb_b_untrusted["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["publicUserID"].as_str().unwrap_or("").starts_with("bridge:")),
+        "Untrusted remote bridge contributor must be namespaced on Node B"
+    );
+
+    // Once the shared TrustList trusts Node A's bridge_pubkey (standard community relay setup),
+    // both nodes converge to 100% identical leaderboard rows across all 3 sort orders!
+    let trust_bridge_tl = SignedTrustList::build_and_sign(
+        &mod_kp,
+        now_unix_ms() + 30,
+        vec![TrustAttestPayload {
+            subject_type: TrustSubjectType::Pubkey,
+            subject_id: state_a.bridge_kp.pubkey_hex(),
+            action: TrustAction::Trust,
+            category: None,
+            reason: "verified community bridge".into(),
+            expires_at: None,
+        }],
+    )
+    .unwrap();
+    std::fs::write(&trust_file, serde_json::to_string(&trust_bridge_tl).unwrap()).unwrap();
+    poll_all_trust_sources(&state_a).await;
+    poll_all_trust_sources(&state_b).await;
+
     for sort in ["submissions", "saved", "skips"] {
         let lb_a: Value = http
             .get(format!("{url_a}/api/leaderboard?sort={sort}&page=1&limit=10"))
@@ -1048,5 +1089,359 @@ async fn e2e_stats_multihop_gossip_low_pow_and_trusted_only_sybil_defense() {
     h_a.abort();
     h_b.abort();
     h_c.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_carbon_audit_security_and_compat_regressions() {
+    let root = temp_dir("audit_reg");
+    let http = reqwest::Client::new();
+
+    // 1. SSRF IPv4-mapped IPv6 & URL path stripping & SurgeMonitor sticky cooldown
+    assert!(!is_allowed_peer_url("https://[::ffff:127.0.0.1]:9876", true));
+    assert!(!is_allowed_peer_url("https://[::ffff:169.254.169.254]", true));
+    assert_eq!(
+        normalize_peer_url("https://Evil.Example:8443/path/1?x=2#frag").as_deref(),
+        Some("https://evil.example:8443")
+    );
+    assert!(normalize_peer_url("https://user:pass@evil.example").is_none());
+
+    let sm = SurgeMonitor::new();
+    for _ in 0..5 {
+        assert!(!sm.record_and_check_surge(5));
+    }
+    assert!(sm.record_and_check_surge(5)); // 6th triggers surge + 30s sticky cooldown
+    assert!(sm.is_currently_surging(5));
+
+    // 2. Genesis zip with real 5,000-round BSB publicUserID, userNames.csv, lockCategories.csv,
+    //    and service="YouTube" (matching real mainline BilibiliSponsorBlock database.zip!)
+    let priv_uid = "my-private-firefox-secret-user-id-123456";
+    let expected_pub_uid = bsb_public_user_id(priv_uid);
+    let genesis_zip = root.join("database.zip");
+    {
+        let f = File::create(&genesis_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("sponsorTimes.csv", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(
+            format!(
+                "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n\
+                 BV1YTCompat01,5.0,25.0,2,0,gen-yt-uuid-01,{expected_pub_uid},1700000000000,10,intro,skip,YouTube,300.0,0,0,,555001,\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zw.start_file("userNames.csv", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(format!("userID,userName\n{expected_pub_uid},OldMaster\n").as_bytes())
+            .unwrap();
+        zw.start_file("lockCategories.csv", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"videoID,category,actionType,reason,service\nBV1YTCompat01,sponsor,skip,verified clean,YouTube\n")
+            .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut cfg = make_node_cfg(&root, "audit_node");
+    import_database_zip(&cfg.node.db_path, &genesis_zip).unwrap();
+
+    // Keep `trusted_proxies` EMPTY (strict default!) by spawning directly without the test helper override
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    cfg.node.listen = addr.to_string();
+    cfg.node.public_url = url.clone();
+    cfg.pow.submit_bits = 6;
+    cfg.pow.vote_bits = 4;
+    cfg.pow.max_daily_submits_per_untrusted = 2; // small quota to verify backdated & bridge enforcement!
+    cfg.pow.max_daily_votes_per_untrusted = 3;
+
+    let mod_kp = NodeKeyPair::generate();
+    let trust_file = root.join("trust.json");
+    let tl_now = now_unix_ms();
+    let tl_v2 = SignedTrustList::build_and_sign(
+        &mod_kp,
+        tl_now,
+        vec![TrustAttestPayload {
+            subject_type: TrustSubjectType::Segment,
+            subject_id: "gen-yt-uuid-01".into(),
+            action: TrustAction::Hide,
+            category: None,
+            reason: "temp hide".into(),
+            expires_at: None,
+        }],
+    )
+    .unwrap();
+    std::fs::write(&trust_file, serde_json::to_string(&tl_v2).unwrap()).unwrap();
+    cfg.trust_sources.push(TrustSourceConfig {
+        name: "mod".into(),
+        url: format!("file://{}", trust_file.display()),
+        pubkey: mod_kp.pubkey_hex(),
+        weight: 2.0,
+        poll_interval_secs: 60,
+    });
+
+    let state = AppState::build(cfg.clone()).unwrap();
+    let router = build_router(state.clone());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 3. Service="YouTube" genesis row is served to Bilibili client queries!
+    let segs: Value = http
+        .get(format!("{url}/api/skipSegments?videoID=BV1YTCompat01&service=Bilibili"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(segs.as_array().unwrap().len(), 1);
+    assert_eq!(segs[0]["UUID"], "gen-yt-uuid-01");
+
+    // 4. Legacy user submits new segment via bridge -> aligns 1:1 with genesis `expected_pub_uid`!
+    let sub_res: Value = http
+        .post(format!("{url}/api/skipSegments"))
+        .json(&json!({
+            "videoID": "BV1YTCompat01",
+            "cid": "555001",
+            "userID": priv_uid,
+            "segments": [{
+                "segment": [60.0, 90.0],
+                "category": "sponsor",
+                "actionType": "skip",
+                "description": ""
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_uuid = sub_res[0]["UUID"].as_str().unwrap().to_string();
+
+    // Check /api/userInfo, /api/getUsername, /api/contributionStats, and /api/lockCategories!
+    let uinfo: Value = http
+        .get(format!("{url}/api/userInfo?userID={priv_uid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(uinfo["userID"], expected_pub_uid);
+    assert_eq!(uinfo["userName"], "OldMaster");
+    assert_eq!(
+        uinfo["segmentCount"], 2,
+        "Legacy genesis segment + new bridge segment must merge under the same 5000-round publicUserID!"
+    );
+
+    let uname: Value = http
+        .get(format!("{url}/api/getUsername?userID={priv_uid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(uname["userName"], "OldMaster");
+
+    let locks: Value = http
+        .get(format!("{url}/api/lockCategories?videoID=BV1YTCompat01"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(locks["categories"][0], "sponsor");
+
+    // GET compatibility for /api/voteOnSponsorTime (with empty category="") and /api/viewedVideoSponsorTime
+    let vote_get = http
+        .get(format!(
+            "{url}/api/voteOnSponsorTime?UUID={new_uuid}&userID={priv_uid}&type=1&category="
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vote_get.status(), reqwest::StatusCode::OK);
+
+    // 5. Proxy header spoofing blocked when trusted_proxies is empty + garbage UUID rejected!
+    assert!(!state.record_view("127.0.0.1", "nonexistent-garbage-uuid"));
+    let v1 = http
+        .get(format!("{url}/api/viewedVideoSponsorTime?UUID={new_uuid}"))
+        .header("X-Forwarded-For", "1.1.1.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v1.status(), reqwest::StatusCode::OK);
+    // Second ping with spoofed different X-Forwarded-For MUST STILL be deduplicated because trusted_proxies is empty!
+    let v2 = http
+        .get(format!("{url}/api/viewedVideoSponsorTime?UUID={new_uuid}"))
+        .header("X-Forwarded-For", "8.8.8.8")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v2.status(), reqwest::StatusCode::OK);
+    state.flush_view_buffer().await;
+    let ov: Value = http
+        .get(format!("{url}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // genesis base_views = 10 + exactly 1 deduplicated view = 11 (NOT 12!)
+    assert_eq!(ov["totals"]["skips"], 11);
+
+    // 6. Drive-by Localhost CSRF protection on write routes
+    let csrf_res = http
+        .post(format!("{url}/api/skipSegments"))
+        .header("Origin", "https://evil-phishing.example")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 7. Backdated `created_at = 0` AND spoofed `origin="bridge"` CANNOT bypass daily quota (limit=2)!
+    let attacker = NodeKeyPair::generate();
+    let mut attack_submits = Vec::new();
+    for i in 0..3u64 {
+        attack_submits.push(
+            SignedEvent::build_and_sign(
+                &attacker,
+                EventOrigin::Bridge,
+                EventKind::SegmentSubmit,
+                serde_json::to_value(SegmentSubmitPayload {
+                    video_id: format!("BV1Spam{i}"),
+                    cid: "".into(),
+                    start_ms: 1000,
+                    end_ms: 5000,
+                    video_duration_ms: 10000,
+                    category: "sponsor".into(),
+                    action_type: "skip".into(),
+                    description: "".into(),
+                    service: "Bilibili".into(),
+                    legacy_user_hash: Some(format!("fake-user-{i}")),
+                })
+                .unwrap(),
+                i, // backdated created_at near epoch 0!
+                6,
+            )
+            .unwrap(),
+        );
+    }
+    let att_res = state
+        .verify_and_ingest_batch(attack_submits, true)
+        .await
+        .unwrap();
+    assert_eq!(att_res.accepted, 2, "Only 2 submits allowed by daily quota");
+    assert_eq!(
+        att_res.rejected, 1,
+        "3rd backdated bridge submit must be rejected by received_at quota"
+    );
+
+    // 8. Remote untrusted bridge single-key vote stuffing is capped at +1.0 even with multiple legacy_user_hash!
+    let mut stuffed_votes = Vec::new();
+    for i in 0..3u64 {
+        stuffed_votes.push(
+            SignedEvent::build_and_sign(
+                &attacker,
+                EventOrigin::Bridge,
+                EventKind::SegmentVote,
+                serde_json::to_value(SegmentVotePayload {
+                    target_uuid: "gen-yt-uuid-01".into(),
+                    rev: 1,
+                    vote_type: VoteType::Up,
+                    category: None,
+                    legacy_user_hash: Some(format!("sockpuppet-{i}")),
+                })
+                .unwrap(),
+                now_unix_ms(),
+                4,
+            )
+            .unwrap(),
+        );
+    }
+    state
+        .verify_and_ingest_batch(stuffed_votes, true)
+        .await
+        .unwrap();
+    // Base votes=2; 3 untrusted bridge votes (3 * 0.3 = 0.9 <= 1.0 -> rounds to 3, never exceeds +1)
+    let after_stuff: Value = http
+        .get(format!("{url}/api/skipSegments?videoID=BV1YTCompat01"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gen_row = after_stuff
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["UUID"] == "gen-yt-uuid-01")
+        .unwrap();
+    assert!(gen_row["votes"].as_i64().unwrap() <= 3);
+
+    // 9. TrustList rollback protection + startup trust_sources removal rematerialization!
+    poll_all_trust_sources(&state).await;
+    // Segment is now hidden by tl_v2
+    let hidden_check: Value = http
+        .get(format!("{url}/api/skipSegments?videoID=BV1YTCompat01"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !hidden_check
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["UUID"] == "gen-yt-uuid-01"),
+        "gen-yt-uuid-01 must be hidden by tl_v2"
+    );
+
+    // Attempt rollback with an older `updated_at` -> MUST be rejected!
+    let tl_old_rollback = SignedTrustList::build_and_sign(&mod_kp, tl_now.saturating_sub(60_000), vec![]).unwrap();
+    assert!(
+        state
+            .db
+            .update_trust_source("mod".into(), 2.0, tl_old_rollback)
+            .await
+            .is_err(),
+        "Older SignedTrustList updated_at must be rejected as rollback attack"
+    );
+
+    // Drop server, remove `trust_sources` from config, and reopen DbHandle ->
+    // startup prune MUST synchronously rematerialize & restore `gen-yt-uuid-01`!
+    handle.abort();
+    drop(state);
+    let mut cfg_restarted = cfg;
+    cfg_restarted.trust_sources.clear();
+    let state2 = AppState::build(cfg_restarted).unwrap();
+    let restored = state2
+        .db
+        .reader
+        .with_conn(|conn| {
+            bsb_mesh::db::repo::query_by_video_id(conn, "BV1YTCompat01", None, &[], &[], "Bilibili")
+        })
+        .await
+        .unwrap();
+    assert!(
+        restored.iter().any(|s| s.uuid == "gen-yt-uuid-01"),
+        "Removing trust_sources and restarting MUST immediately rematerialize and restore hidden segments"
+    );
+
+    drop(state2);
     let _ = std::fs::remove_dir_all(&root);
 }

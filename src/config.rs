@@ -48,6 +48,14 @@ pub struct NodeConfig {
     pub bridge_key_path: PathBuf,
     #[serde(default = "default_read_pool_size")]
     pub read_pool_size: usize,
+    /// Trusted reverse-proxy IPs or CIDRs (e.g. "127.0.0.1", "10.0.0.0/8").
+    /// Empty by default: CF-Connecting-IP / X-Forwarded-For headers are ONLY trusted
+    /// when the direct TCP peer IP matches an entry in this list.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    /// Optional extra allowed browser Origin values for cross-origin write endpoints.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for NodeConfig {
@@ -59,6 +67,8 @@ impl Default for NodeConfig {
             node_key_path: default_node_key_path(),
             bridge_key_path: default_bridge_key_path(),
             read_pool_size: default_read_pool_size(),
+            trusted_proxies: Vec::new(),
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -98,6 +108,9 @@ pub struct LegacyBridgeConfig {
     pub untrusted_bridge_vote_weight: f64,
     #[serde(default = "default_true")]
     pub accept_remote_bridges: bool,
+    /// Cap concurrent CPU-bound PoW mining tasks for legacy bridge writes.
+    #[serde(default = "default_bridge_pow_concurrency")]
+    pub max_pow_concurrency: usize,
 }
 
 impl Default for LegacyBridgeConfig {
@@ -108,6 +121,7 @@ impl Default for LegacyBridgeConfig {
             max_votes_per_ip_per_min: default_bridge_votes_per_min(),
             untrusted_bridge_vote_weight: default_bridge_weight(),
             accept_remote_bridges: true,
+            max_pow_concurrency: default_bridge_pow_concurrency(),
         }
     }
 }
@@ -197,6 +211,9 @@ pub struct StatsConfig {
     /// Hard cap on total skips a single untrusted node may report across all segments in one day.
     #[serde(default = "default_max_untrusted_total_skips")]
     pub max_untrusted_total_skips_per_day: u64,
+    /// Aggregate daily cap across ALL untrusted nodes combined (Sybil fleet budget when trusted_nodes_only=false).
+    #[serde(default = "default_max_global_untrusted_skips")]
+    pub max_global_untrusted_skips_per_day: u64,
     /// Sanity cap on skips a single trusted node may report for one segment in one day.
     #[serde(default = "default_max_trusted_seg_skips")]
     pub max_trusted_skips_per_segment_per_day: u64,
@@ -229,6 +246,7 @@ impl Default for StatsConfig {
             untrusted_rollup_pow_bits: default_rollup_pow_bits(),
             max_untrusted_skips_per_segment_per_day: default_max_untrusted_seg_skips(),
             max_untrusted_total_skips_per_day: default_max_untrusted_total_skips(),
+            max_global_untrusted_skips_per_day: default_max_global_untrusted_skips(),
             max_trusted_skips_per_segment_per_day: default_max_trusted_seg_skips(),
             max_trusted_total_skips_per_day: default_max_trusted_total_skips(),
             max_entries_per_rollup: default_max_rollup_entries(),
@@ -311,6 +329,9 @@ fn default_bridge_votes_per_min() -> u32 {
 fn default_bridge_weight() -> f64 {
     0.3
 }
+fn default_bridge_pow_concurrency() -> usize {
+    4
+}
 fn default_submit_bits() -> u32 {
     18
 }
@@ -348,13 +369,16 @@ fn default_trust_poll() -> u64 {
     300
 }
 fn default_rollup_pow_bits() -> u32 {
-    14
+    18
 }
 fn default_max_untrusted_seg_skips() -> u64 {
     500
 }
 fn default_max_untrusted_total_skips() -> u64 {
     5_000
+}
+fn default_max_global_untrusted_skips() -> u64 {
+    25_000
 }
 fn default_max_trusted_seg_skips() -> u64 {
     50_000

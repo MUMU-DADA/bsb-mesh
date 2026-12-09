@@ -1,14 +1,15 @@
 use crate::crypto::{parse_hex_32, video_id_sha256_hex};
 use crate::db::IngestOutcome;
 use crate::protocol::{
-    now_unix_ms, CidMigratePayload, EventKind, EventOrigin, ParsedPayload, ReconcileIndex,
-    SegmentSubmitPayload, SegmentVotePayload, SignedEvent, TrustAttestPayload, VoteType,
+    event_bucket4, now_unix_ms, CidMigratePayload, EventKind, EventOrigin, ParsedPayload,
+    ReconcileIndex, SegmentSubmitPayload, SegmentVotePayload, SignedEvent, TrustAttestPayload,
+    VoteType,
 };
 use crate::trust::{AuthorStanding, LoadedTrustSource, TrustDiff, TrustSnapshot};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
-use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -62,40 +63,93 @@ impl ViewSegmentRow {
     }
 }
 
-/// Insert a batch of pre-verified events inside a single transaction, update the in-memory
-/// 65,536-bucket XOR index, and incrementally rematerialize all touched segments.
+/// Insert a batch of pre-verified events inside a single transaction, enforcing untrusted daily
+/// quotas atomically against local unforgeable `received_at`, updating the 65,536-bucket XOR index,
+/// and incrementally rematerializing all touched segments.
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_batch_tx(
     conn: &mut Connection,
     events: &[SignedEvent],
+    from_remote: bool,
     reconcile_index: &Arc<RwLock<ReconcileIndex>>,
     trust_snapshot: &Arc<RwLock<TrustSnapshot>>,
     known_event_ids: &Arc<RwLock<HashSet<String>>>,
+    known_segment_ids: &Arc<RwLock<HashSet<String>>>,
     latest_seq: &Arc<AtomicU64>,
     node_pubkey: &str,
-    bridge_weight: f64,
+    local_bridge_pubkey: &str,
+    bridge_weight_milli: i64,
+    max_daily_submits: u32,
+    max_daily_votes: u32,
 ) -> Result<IngestOutcome> {
     let mut inserted = 0usize;
     let mut duplicates = 0usize;
+    let mut quota_rejected = 0usize;
+    let mut quota_errors = Vec::new();
     let mut new_event_ids = Vec::new();
+    let mut new_segment_ids = Vec::new();
     let mut dirty_segments: HashSet<String> = HashSet::new();
     let mut dirty_cid_migrations: Vec<(String, CidMigratePayload)> = Vec::new();
     let mut local_trust_changed = false;
     let mut max_seq = latest_seq.load(Ordering::Relaxed);
 
+    let now_ms = now_unix_ms();
+    let since_24h = now_ms.saturating_sub(86_400_000) as i64;
     let mut trust_snap = trust_snapshot.read().unwrap().clone();
+    let mut daily_counts_cache: HashMap<(String, &'static str), u32> = HashMap::new();
 
     let tx = conn.transaction()?;
     {
         let mut ins = tx.prepare(
             "INSERT OR IGNORE INTO events (
-                event_id, v, kind, origin, author, created_at,
+                event_id, v, kind, origin, author, created_at, received_at, bucket4,
                 payload_json, pow_nonce, sig, target_uuid, video_id
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        )?;
+        let mut cnt_stmt = tx.prepare(
+            "SELECT COUNT(*) FROM events WHERE author = ?1 AND kind = ?2 AND received_at >= ?3",
         )?;
 
         for ev in events {
             let parsed = ev.parse_and_validate_payload()?;
+
+            // Atomic daily quota check inside single-writer transaction against unforgeable `received_at`.
+            // Applies to ALL untrusted authors regardless of `origin` (prevents both backdated `created_at=0`
+            // and spoofed `origin="bridge"` quota bypasses + concurrent TOCTOU races).
+            let is_trusted_or_local_bridge = trust_snap.is_trusted(&ev.author)
+                || ev.author == node_pubkey
+                || (!from_remote && ev.author == local_bridge_pubkey);
+            if !is_trusted_or_local_bridge {
+                let limit = match ev.kind {
+                    EventKind::SegmentSubmit => max_daily_submits,
+                    EventKind::SegmentVote => max_daily_votes,
+                    _ => max_daily_submits,
+                };
+                if limit > 0 {
+                    let key = (ev.author.clone(), ev.kind.as_str());
+                    let cur = if let Some(&c) = daily_counts_cache.get(&key) {
+                        c
+                    } else {
+                        let c: i64 = cnt_stmt.query_row(
+                            rusqlite::params![ev.author, ev.kind.as_str(), since_24h],
+                            |r| r.get(0),
+                        )?;
+                        let c_u32 = c as u32;
+                        daily_counts_cache.insert(key.clone(), c_u32);
+                        c_u32
+                    };
+                    if cur >= limit {
+                        quota_rejected += 1;
+                        quota_errors.push(format!(
+                            "{}: untrusted author exceeded daily quota ({limit})",
+                            ev.event_id
+                        ));
+                        continue;
+                    }
+                    *daily_counts_cache.entry(key).or_insert(0) += 1;
+                }
+            }
+
             let target_uuid = ev.target_uuid_for_index(&parsed);
             let video_id = match &parsed {
                 ParsedPayload::SegmentSubmit(p) => Some(p.video_id.clone()),
@@ -103,6 +157,7 @@ pub fn ingest_batch_tx(
                 _ => None,
             };
             let payload_json = serde_json::to_string(&ev.payload)?;
+            let bucket4 = event_bucket4(&ev.event_id);
 
             let changed = ins.execute(rusqlite::params![
                 ev.event_id,
@@ -111,6 +166,8 @@ pub fn ingest_batch_tx(
                 ev.origin.as_str(),
                 ev.author,
                 ev.created_at as i64,
+                now_ms as i64,
+                bucket4,
                 payload_json,
                 ev.pow_nonce as i64,
                 ev.sig,
@@ -133,6 +190,7 @@ pub fn ingest_batch_tx(
             match parsed {
                 ParsedPayload::SegmentSubmit(_) => {
                     dirty_segments.insert(ev.event_id.clone());
+                    new_segment_ids.push(ev.event_id.clone());
                 }
                 ParsedPayload::SegmentVote(v) => {
                     dirty_segments.insert(v.target_uuid);
@@ -174,7 +232,13 @@ pub fn ingest_batch_tx(
 
     // Materialize dirty segments inside same transaction (Read-Your-Own-Writes guarantee)
     for seg_id in &dirty_segments {
-        materialize_one_segment(&tx, seg_id, &trust_snap, bridge_weight)?;
+        materialize_one_segment(
+            &tx,
+            seg_id,
+            &trust_snap,
+            local_bridge_pubkey,
+            bridge_weight_milli,
+        )?;
     }
 
     tx.commit()?;
@@ -191,17 +255,31 @@ pub fn ingest_batch_tx(
         }
         latest_seq.store(max_seq, Ordering::Relaxed);
     }
+    if !new_segment_ids.is_empty() {
+        let mut k_segs = known_segment_ids.write().unwrap();
+        for sid in new_segment_ids {
+            k_segs.insert(sid);
+        }
+    }
 
     if local_trust_changed {
         *trust_snapshot.write().unwrap() = trust_snap.clone();
         if !trust_diff.is_empty() {
-            let _ = rematerialize_dirty_from_trust_diff(conn, &trust_diff, &trust_snap, bridge_weight)?;
+            let _ = rematerialize_dirty_from_trust_diff(
+                conn,
+                &trust_diff,
+                &trust_snap,
+                local_bridge_pubkey,
+                bridge_weight_milli,
+            )?;
         }
     }
 
     Ok(IngestOutcome {
         inserted,
         duplicates,
+        quota_rejected,
+        quota_errors,
         new_event_ids,
         latest_seq: max_seq,
     })
@@ -212,32 +290,60 @@ pub fn rematerialize_dirty_from_trust_diff(
     conn: &mut Connection,
     diff: &TrustDiff,
     trust: &TrustSnapshot,
-    bridge_weight: f64,
+    local_bridge_pubkey: &str,
+    bridge_weight_milli: i64,
 ) -> Result<usize> {
     let mut dirty: HashSet<String> = diff.changed_segments.clone();
+    let mut dirty_videos: HashSet<String> = diff.changed_videos.clone();
 
     for pk in &diff.changed_pubkeys {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT target_uuid FROM events WHERE author = ?1 AND target_uuid IS NOT NULL",
-        )?;
-        let mut rows = stmt.query([pk])?;
-        while let Some(r) = rows.next()? {
-            dirty.insert(r.get::<_, String>(0)?);
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT target_uuid FROM events WHERE author = ?1 AND target_uuid IS NOT NULL",
+            )?;
+            let mut rows = stmt.query([pk])?;
+            while let Some(r) = rows.next()? {
+                dirty.insert(r.get::<_, String>(0)?);
+            }
+        }
+        // Also capture any videos touched by this pubkey's `segment.cid_migrate` events!
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT video_id FROM events
+                 WHERE author = ?1 AND kind = 'segment.cid_migrate' AND video_id IS NOT NULL",
+            )?;
+            let mut rows = stmt.query([pk])?;
+            while let Some(r) = rows.next()? {
+                dirty_videos.insert(r.get::<_, String>(0)?);
+            }
         }
     }
 
     for lu in &diff.changed_legacy {
         let stripped = lu.strip_prefix("genesis:").unwrap_or(lu);
-        let mut stmt = conn.prepare(
-            "SELECT segment_id FROM genesis_segments WHERE legacy_user_id = ?1",
-        )?;
-        let mut rows = stmt.query([stripped])?;
-        while let Some(r) = rows.next()? {
-            dirty.insert(r.get::<_, String>(0)?);
+        {
+            let mut stmt = conn.prepare(
+                "SELECT segment_id FROM genesis_segments WHERE legacy_user_id = ?1",
+            )?;
+            let mut rows = stmt.query([stripped])?;
+            while let Some(r) = rows.next()? {
+                dirty.insert(r.get::<_, String>(0)?);
+            }
+        }
+        // Also rematerialize bridge-origin segments submitted or voted on by this legacy user
+        {
+            let mut stmt = conn.prepare(
+                "SELECT segment_id FROM segments_view
+                 WHERE contributor_id = ?1 OR contributor_id LIKE '%:' || ?1",
+            )?;
+            let mut rows = stmt.query([stripped])?;
+            while let Some(r) = rows.next()? {
+                dirty.insert(r.get::<_, String>(0)?);
+            }
         }
     }
 
-    for vid in &diff.changed_videos {
+    for vid in &dirty_videos {
         let mut stmt = conn.prepare("SELECT segment_id FROM segments_view WHERE video_id = ?1")?;
         let mut rows = stmt.query([vid])?;
         while let Some(r) = rows.next()? {
@@ -250,7 +356,7 @@ pub fn rematerialize_dirty_from_trust_diff(
     for chunk in list.chunks(200) {
         let tx = conn.transaction()?;
         for seg_id in chunk {
-            materialize_one_segment(&tx, seg_id, trust, bridge_weight)?;
+            materialize_one_segment(&tx, seg_id, trust, local_bridge_pubkey, bridge_weight_milli)?;
         }
         tx.commit()?;
     }
@@ -258,11 +364,13 @@ pub fn rematerialize_dirty_from_trust_diff(
 }
 
 /// Deterministic reduction: `genesis_segments + events(submit/vote/cid_migrate) + TrustSnapshot -> segments_view`.
+/// Uses `BTreeMap` + fixed-point milli-units (`i64`) so every peer converges identically with zero float drift.
 pub fn materialize_one_segment(
     tx: &rusqlite::Transaction<'_>,
     segment_id: &str,
     trust: &TrustSnapshot,
-    bridge_weight: f64,
+    local_bridge_pubkey: &str,
+    bridge_weight_milli: i64,
 ) -> Result<()> {
     // 1. Load base segment either from genesis_segments or from segment.submit event
     struct BaseSeg {
@@ -279,6 +387,7 @@ pub fn materialize_one_segment(
         service: String,
         author: String,
         contributor_id: String,
+        legacy_user_hash: Option<String>,
         origin: String,
         base_votes: i64,
         base_locked: i64,
@@ -312,7 +421,8 @@ pub fn materialize_one_segment(
                     description: r.get(9)?,
                     service: r.get(10)?,
                     author: format!("genesis:{luid}"),
-                    contributor_id: luid,
+                    contributor_id: luid.clone(),
+                    legacy_user_hash: Some(luid),
                     origin: "genesis".to_string(),
                     base_votes: r.get(12)?,
                     base_locked: r.get(13)?,
@@ -344,8 +454,15 @@ pub fn materialize_one_segment(
                 let p: SegmentSubmitPayload = serde_json::from_str(&payload_json).ok()?;
                 let hash_full = video_id_sha256_hex(&p.video_id);
                 let hash_prefix4 = hash_full[..4].to_string();
+                let is_trusted_bridge =
+                    author == local_bridge_pubkey || trust.is_trusted(&author);
                 let contributor_id = match (&origin[..], p.legacy_user_hash.as_deref()) {
-                    ("bridge", Some(lh)) if !lh.is_empty() => lh.to_string(),
+                    ("bridge", Some(lh)) if !lh.is_empty() && is_trusted_bridge => lh.to_string(),
+                    // Untrusted remote bridges are namespaced so they cannot impersonate genesis VIPs
+                    ("bridge", Some(lh)) if !lh.is_empty() => {
+                        let short_a = &author[..author.len().min(12)];
+                        format!("bridge:{short_a}:{lh}")
+                    }
                     _ => author.clone(),
                 };
                 Some(BaseSeg {
@@ -362,6 +479,7 @@ pub fn materialize_one_segment(
                     service: p.service,
                     author,
                     contributor_id,
+                    legacy_user_hash: p.legacy_user_hash,
                     origin,
                     base_votes: 0,
                     base_locked: 0,
@@ -378,9 +496,6 @@ pub fn materialize_one_segment(
         return Ok(());
     };
 
-    // `segments_view.views` stores only the immutable genesis baseline (`base_views`);
-    // all post-genesis local and federated skip counts are stored in `daily_skip_counters`
-    // so there is never any double-counting and banned nodes can be excluded retroactively.
     let base_views = seg.base_views;
 
     // 2. Apply trusted CID migrations for this video_id
@@ -405,7 +520,7 @@ pub fn materialize_one_segment(
         }
     }
 
-    // 3. Collect all segment.vote events for this segment_id and apply deterministic LWW-CRDT per author:
+    // 3. Deterministic LWW-CRDT per voter using `BTreeMap` + fixed-point milli-units (`i64`)
     //    Precedence: max(rev) > max(created_at) > lex_max(event_id)
     #[derive(Clone)]
     struct VoteWin {
@@ -415,7 +530,7 @@ pub fn materialize_one_segment(
         origin: EventOrigin,
         payload: SegmentVotePayload,
     }
-    let mut winners: HashMap<String, VoteWin> = HashMap::new();
+    let mut winners: BTreeMap<String, VoteWin> = BTreeMap::new();
     {
         let mut stmt = tx.prepare(
             "SELECT event_id, origin, author, created_at, payload_json
@@ -436,7 +551,6 @@ pub fn materialize_one_segment(
             } else {
                 EventOrigin::Native
             };
-            // For bridge votes carrying a legacy_user_hash, scope vote uniqueness by (bridge_pubkey + legacy_user_hash)
             let voter_key = match (&origin, &payload.legacy_user_hash) {
                 (EventOrigin::Bridge, Some(lh)) if !lh.is_empty() => format!("{author}:legacy:{lh}"),
                 _ => author.clone(),
@@ -461,9 +575,16 @@ pub fn materialize_one_segment(
         }
     }
 
-    let mut vote_score = seg.base_votes as f64;
-    let mut cat_scores: HashMap<String, f64> = HashMap::new();
-    *cat_scores.entry(seg.category.clone()).or_insert(0.0) += 1.0;
+    // Fixed-point milli-votes: 1000 = 1.0 vote, 2000 = 2.0 (trusted), bridge_weight_milli (e.g. 300)
+    let mut vote_score_milli: i64 = seg.base_votes.saturating_mul(1000);
+    let mut cat_scores_milli: BTreeMap<String, i64> = BTreeMap::new();
+    *cat_scores_milli.entry(seg.category.clone()).or_insert(0) += 1000;
+
+    // Anti-stuffing guard: cap total net vote delta & per-category delta of any untrusted remote bridge pubkey
+    // on a single segment to [-1000, +1000] milli-votes (prevents single-key infinite fake-legacy_user_hash voting).
+    let mut untrusted_bridge_net_milli: BTreeMap<String, i64> = BTreeMap::new();
+    let mut untrusted_bridge_cat_milli: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let bw = bridge_weight_milli.clamp(0, 1000);
 
     for (voter_key, win) in winners {
         let base_author = voter_key.split(":legacy:").next().unwrap_or(&voter_key);
@@ -471,36 +592,95 @@ pub fn materialize_one_segment(
         if standing == AuthorStanding::Banned {
             continue;
         }
-        let weight = match (standing, win.origin) {
-            (AuthorStanding::Trusted, _) => 2.0,
-            (_, EventOrigin::Bridge) => bridge_weight.clamp(0.0, 1.0),
-            (_, EventOrigin::Native) => 1.0,
+        // Check legacy user ban on Bridge votes as well!
+        if win.origin == EventOrigin::Bridge {
+            if let Some(ref lh) = win.payload.legacy_user_hash {
+                if trust.is_legacy_user_banned(lh) {
+                    continue;
+                }
+            }
+        }
+
+        let is_untrusted_remote_bridge = win.origin == EventOrigin::Bridge
+            && standing != AuthorStanding::Trusted
+            && base_author != local_bridge_pubkey;
+
+        let weight_milli: i64 = match (standing, win.origin) {
+            (AuthorStanding::Trusted, EventOrigin::Native) => 2000,
+            (AuthorStanding::Trusted, EventOrigin::Bridge) => 1000,
+            (_, EventOrigin::Bridge) => bw,
+            (_, EventOrigin::Native) => 1000,
         };
+
         match win.payload.vote_type {
-            VoteType::Up => vote_score += weight,
-            VoteType::Down => vote_score -= weight,
+            VoteType::Up => {
+                if is_untrusted_remote_bridge {
+                    let e = untrusted_bridge_net_milli
+                        .entry(base_author.to_string())
+                        .or_insert(0);
+                    *e = e.saturating_add(weight_milli);
+                } else {
+                    vote_score_milli = vote_score_milli.saturating_add(weight_milli);
+                }
+            }
+            VoteType::Down => {
+                if is_untrusted_remote_bridge {
+                    let e = untrusted_bridge_net_milli
+                        .entry(base_author.to_string())
+                        .or_insert(0);
+                    *e = e.saturating_sub(weight_milli);
+                } else {
+                    vote_score_milli = vote_score_milli.saturating_sub(weight_milli);
+                }
+            }
             VoteType::Undo => {}
             VoteType::Category => {
                 if let Some(cat) = win.payload.category {
-                    *cat_scores.entry(cat).or_insert(0.0) += weight;
+                    if is_untrusted_remote_bridge {
+                        let e = untrusted_bridge_cat_milli
+                            .entry((base_author.to_string(), cat))
+                            .or_insert(0);
+                        *e = e.saturating_add(weight_milli);
+                    } else {
+                        let e = cat_scores_milli.entry(cat).or_insert(0);
+                        *e = e.saturating_add(weight_milli);
+                    }
                 }
             }
         }
     }
 
-    // Determine winning category (deterministic tie-break by category name, keeping original on tie)
+    for (_bridge_pk, net) in untrusted_bridge_net_milli {
+        vote_score_milli = vote_score_milli.saturating_add(net.clamp(-1000, 1000));
+    }
+    for ((_bridge_pk, cat), sc) in untrusted_bridge_cat_milli {
+        let e = cat_scores_milli.entry(cat).or_insert(0);
+        *e = e.saturating_add(sc.clamp(0, 1000));
+    }
+
+    // Strict deterministic category resolution: highest score wins; on tie keep original category,
+    // otherwise lexicographically smaller category name wins unconditionally.
     let mut final_category = seg.category.clone();
-    let mut best_cat_score = *cat_scores.get(&final_category).unwrap_or(&1.0);
-    for (cat, sc) in cat_scores {
-        if sc > best_cat_score {
+    let mut best_cat_score = *cat_scores_milli.get(&final_category).unwrap_or(&1000);
+    for (cat, sc) in cat_scores_milli {
+        if sc > best_cat_score
+            || (sc == best_cat_score && final_category != seg.category && cat < final_category)
+        {
             best_cat_score = sc;
             final_category = cat;
         }
     }
 
-    // 4. Visibility & lock arbitration from TrustSnapshot
+    // 4. Visibility & lock arbitration from TrustSnapshot + genesis_lock_categories
     let author_banned = if seg.is_genesis {
         trust.is_legacy_user_banned(&seg.author)
+    } else if seg.origin == "bridge" {
+        trust.is_banned(&seg.author)
+            || seg
+                .legacy_user_hash
+                .as_deref()
+                .map(|lh| trust.is_legacy_user_banned(lh))
+                .unwrap_or(false)
     } else {
         trust.is_banned(&seg.author)
     };
@@ -509,14 +689,30 @@ pub fn materialize_one_segment(
     } else {
         0
     };
+    let genesis_locked: bool = tx
+        .query_row(
+            "SELECT 1 FROM genesis_lock_categories WHERE video_id = ?1 AND category = ?2 LIMIT 1",
+            rusqlite::params![seg.video_id, final_category],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
     let locked = if seg.base_locked != 0
+        || genesis_locked
         || trust.is_category_locked(&seg.video_id, &final_category)
     {
         1
     } else {
         0
     };
-    let votes_int = vote_score.round() as i64;
+
+    // Deterministic integer half-away-from-zero rounding from milli-votes
+    let votes_int = if vote_score_milli >= 0 {
+        (vote_score_milli + 500) / 1000
+    } else {
+        (vote_score_milli - 500) / 1000
+    };
+    let vote_score = vote_score_milli as f64 / 1000.0;
 
     tx.execute(
         "INSERT OR REPLACE INTO segments_view (
@@ -553,6 +749,20 @@ pub fn materialize_one_segment(
     Ok(())
 }
 
+fn service_matches(seg_service: &str, req_service: &str) -> bool {
+    if seg_service.eq_ignore_ascii_case(req_service) {
+        return true;
+    }
+    // Upstream BilibiliSponsorBlock database.zip stores `"YouTube"` in sponsorTimes.csv for legacy
+    // compatibility while B站 extensions query `"Bilibili"` (or omit `service`).
+    let is_bsb_default = |s: &str| {
+        s.is_empty()
+            || s.eq_ignore_ascii_case("bilibili")
+            || s.eq_ignore_ascii_case("youtube")
+    };
+    is_bsb_default(seg_service) && is_bsb_default(req_service)
+}
+
 /// Query segments by 4..=32 hex hash prefix (k-anonymity), grouped by videoID.
 pub fn query_by_hash_prefix(
     conn: &Connection,
@@ -564,14 +774,18 @@ pub fn query_by_hash_prefix(
     let prefix4 = &prefix[..4];
     let mut stmt = conn.prepare(
         "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked
+                category, action_type, description, votes, vote_score, locked, service
          FROM segments_view
-         WHERE hash_prefix4 = ?1 AND hidden = 0 AND votes > -2 AND service = ?2",
+         WHERE hash_prefix4 = ?1 AND hidden = 0 AND votes > -2",
     )?;
 
     let mut by_video: HashMap<String, (String, Vec<ViewSegmentRow>)> = HashMap::new();
-    let mut rows = stmt.query(rusqlite::params![prefix4, service])?;
+    let mut rows = stmt.query([prefix4])?;
     while let Some(r) = rows.next()? {
+        let seg_service: String = r.get(13)?;
+        if !service_matches(&seg_service, service) {
+            continue;
+        }
         let hash_full: String = r.get(3)?;
         if !hash_full.starts_with(prefix) {
             continue;
@@ -607,7 +821,7 @@ pub fn query_by_hash_prefix(
 
     let mut out = Vec::with_capacity(by_video.len());
     for (vid, (h, segs)) in by_video {
-        let chosen = select_best_overlapping(segs);
+        let chosen = select_best_overlapping(segs, false);
         let dtos: Vec<BsbSegmentDto> = chosen.into_iter().map(|s| s.to_dto()).collect();
         if !dtos.is_empty() {
             out.push((vid, h, dtos));
@@ -628,13 +842,17 @@ pub fn query_by_video_id(
 ) -> Result<Vec<BsbSegmentDto>> {
     let mut stmt = conn.prepare(
         "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked
+                category, action_type, description, votes, vote_score, locked, service
          FROM segments_view
-         WHERE video_id = ?1 AND hidden = 0 AND votes > -2 AND service = ?2",
+         WHERE video_id = ?1 AND hidden = 0 AND votes > -2",
     )?;
     let mut segs = Vec::new();
-    let mut rows = stmt.query(rusqlite::params![video_id, service])?;
+    let mut rows = stmt.query([video_id])?;
     while let Some(r) = rows.next()? {
+        let seg_service: String = r.get(13)?;
+        if !service_matches(&seg_service, service) {
+            continue;
+        }
         let seg_cid: String = r.get(2)?;
         if let Some(req_cid) = cid {
             if !seg_cid.is_empty() && seg_cid != req_cid {
@@ -665,20 +883,27 @@ pub fn query_by_video_id(
             locked: r.get(12)?,
         });
     }
-    let chosen = select_best_overlapping(segs);
+    // When a single cid was requested, merge empty-cid genesis segments with that cid into one overlap group
+    let chosen = select_best_overlapping(segs, cid.is_some());
     Ok(chosen.into_iter().map(|s| s.to_dto()).collect())
 }
 
 /// Deterministic overlap selection: group overlapping segments of the same (cid, category, action_type)
 /// and pick the highest-ranked segment (locked > vote_score > segment_id).
-fn select_best_overlapping(mut segs: Vec<ViewSegmentRow>) -> Vec<ViewSegmentRow> {
+fn select_best_overlapping(
+    mut segs: Vec<ViewSegmentRow>,
+    single_cid_scope: bool,
+) -> Vec<ViewSegmentRow> {
     if segs.len() <= 1 {
         return segs;
     }
-    // Sort by (cid, category, action_type, locked DESC, vote_score DESC, segment_id ASC)
     segs.sort_by(|a, b| {
-        a.cid
-            .cmp(&b.cid)
+        let cid_ord = if single_cid_scope {
+            std::cmp::Ordering::Equal
+        } else {
+            a.cid.cmp(&b.cid)
+        };
+        cid_ord
             .then(a.category.cmp(&b.category))
             .then(a.action_type.cmp(&b.action_type))
             .then(b.locked.cmp(&a.locked))
@@ -698,7 +923,7 @@ fn select_best_overlapping(mut segs: Vec<ViewSegmentRow>) -> Vec<ViewSegmentRow>
             continue;
         }
         let overlaps_existing = chosen.iter().any(|ex| {
-            ex.cid == cand.cid
+            (single_cid_scope || ex.cid == cand.cid)
                 && ex.category == cand.category
                 && ex.action_type == cand.action_type
                 && overlap_ratio(ex.start_ms, ex.end_ms, cand.start_ms, cand.end_ms) >= 0.25
@@ -743,42 +968,49 @@ pub fn query_events_since_seq(
     Ok((out, last_seq))
 }
 
-pub fn query_events_by_prefix(
+/// Query events matching a 1..=4 hex `bucket4` prefix (last 2 bytes of `event_id`),
+/// with deterministic `(bucket4, event_id)` keyset pagination via `after_id`.
+pub fn query_events_by_bucket(
     conn: &Connection,
-    prefix: &str,
+    bucket_prefix: &str,
     after_id: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SignedEvent>> {
     let limit = limit.clamp(1, 500) as i64;
-    let lo = format!("{prefix}{}", "0".repeat(64 - prefix.len()));
-    let hi = format!("{prefix}{}", "f".repeat(64 - prefix.len()));
-    let start = match after_id {
-        Some(a) if a >= lo.as_str() => a.to_string(),
-        _ => String::new(),
-    };
-    let mut stmt = if start.is_empty() {
-        conn.prepare(
-            "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
-             FROM events
-             WHERE event_id >= ?1 AND event_id <= ?2
-             ORDER BY event_id ASC
-             LIMIT ?3",
-        )?
-    } else {
-        conn.prepare(
-            "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
-             FROM events
-             WHERE event_id > ?1 AND event_id <= ?2
-             ORDER BY event_id ASC
-             LIMIT ?3",
-        )?
-    };
-    let bound_lo = if start.is_empty() { &lo } else { &start };
-    let mut rows = stmt.query(rusqlite::params![bound_lo, hi, limit])?;
+    let bp = &bucket_prefix[..bucket_prefix.len().min(4)];
+    let lo = format!("{bp}{}", "0".repeat(4 - bp.len()));
+    let hi = format!("{bp}{}", "f".repeat(4 - bp.len()));
+
     let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        if let Some(ev) = row_to_event(r)? {
-            out.push(ev);
+    if let Some(aid) = after_id.filter(|s| s.len() == 64 && s.is_ascii()) {
+        let ab4 = event_bucket4(aid);
+        let mut stmt = conn.prepare(
+            "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
+             FROM events
+             WHERE bucket4 >= ?1 AND bucket4 <= ?2
+               AND (bucket4 > ?3 OR (bucket4 = ?3 AND event_id > ?4))
+             ORDER BY bucket4 ASC, event_id ASC
+             LIMIT ?5",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![lo, hi, ab4, aid, limit])?;
+        while let Some(r) = rows.next()? {
+            if let Some(ev) = row_to_event(r)? {
+                out.push(ev);
+            }
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
+             FROM events
+             WHERE bucket4 >= ?1 AND bucket4 <= ?2
+             ORDER BY bucket4 ASC, event_id ASC
+             LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![lo, hi, limit])?;
+        while let Some(r) = rows.next()? {
+            if let Some(ev) = row_to_event(r)? {
+                out.push(ev);
+            }
         }
     }
     Ok(out)
@@ -821,6 +1053,7 @@ pub fn next_vote_rev(
     Ok(max_rev + 1)
 }
 
+#[allow(dead_code)]
 pub fn count_recent_events_by_author(
     conn: &Connection,
     author: &str,
@@ -828,14 +1061,14 @@ pub fn count_recent_events_by_author(
     since_ms: u64,
 ) -> Result<u32> {
     let cnt: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM events WHERE author = ?1 AND kind = ?2 AND created_at >= ?3",
+        "SELECT COUNT(*) FROM events WHERE author = ?1 AND kind = ?2 AND received_at >= ?3",
         rusqlite::params![author, kind.as_str(), since_ms as i64],
         |r| r.get(0),
     )?;
     Ok(cnt as u32)
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DbNetworkBreakdown {
     pub visible_segments: u64,
     pub hidden_segments: u64,
@@ -928,21 +1161,22 @@ pub fn load_local_trust_rules_ro(
     Ok(out)
 }
 
-pub fn load_peer_cursor(conn: &Connection, peer_url: &str) -> Result<(u64, u32, u32)> {
+pub fn load_peer_cursor(conn: &Connection, peer_url: &str) -> Result<(String, u64, u32, u32)> {
     let res = conn
         .query_row(
-            "SELECT last_seq, fail_count, bad_score FROM peer_cursors WHERE peer_url = ?1",
+            "SELECT peer_pubkey, last_seq, fail_count, bad_score FROM peer_cursors WHERE peer_url = ?1",
             [peer_url],
             |r| {
                 Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
                     r.get::<_, i64>(2)? as u32,
+                    r.get::<_, i64>(3)? as u32,
                 ))
             },
         )
         .optional()?;
-    Ok(res.unwrap_or((0, 0, 0)))
+    Ok(res.unwrap_or((String::new(), 0, 0, 0)))
 }
 
 fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SignedEvent>> {
