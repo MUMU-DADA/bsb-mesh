@@ -133,6 +133,20 @@
         <tbody id="tb-trust"><tr><td colspan="4" style="color:var(--muted)">-</td></tr></tbody>
       </table>
     </div>
+
+    <div class="card section">
+      <h2>议会独立决议与锚点履职统计 (Rule Set 7)</h2>
+      <div class="kpi-sub" id="council-gov-sum" style="margin-bottom:10px">-</div>
+      <table>
+        <thead><tr><th>决议 ID</th><th>变更内容 (+增 / -删)</th><th>理由</th><th>票数 (赞成/门槛 · 反对/弃权/缺席)</th><th>时间</th><th>状态</th></tr></thead>
+        <tbody id="tb-resolutions"><tr><td colspan="6" style="color:var(--muted)">暂无决议记录</td></tr></tbody>
+      </table>
+      <h2 style="margin-top:16px">锚点历史参投统计</h2>
+      <table>
+        <thead><tr><th>锚点公钥</th><th>发起</th><th>赞成</th><th>反对</th><th>弃权</th><th>超时缺席</th><th>参投率</th></tr></thead>
+        <tbody id="tb-gov-stats"><tr><td colspan="7" style="color:var(--muted)">-</td></tr></tbody>
+      </table>
+    </div>
   </div>
 
   <!-- TAB 2: OVERVIEW (/stats/overview) -->
@@ -396,6 +410,56 @@ async function refreshNetwork() {
       <td><span class="pill ok">有效</span></td>
     </tr>`).join('')).join('');
   }
+
+  try {
+    const cr = await fetch('/fed/v1/council?detail=1&include_closed=1');
+    if (cr.ok) {
+      const cd = await cr.json();
+      const tot = cd.totals || {};
+      $('council-gov-sum').textContent = `总决议 ${tot.total_resolutions || 0} · 投票中 ${tot.voting || 0} · 公示中 ${tot.notice || 0} · 确认中 ${tot.settling || 0} · 已通过 ${tot.passed || 0} · 已否决 ${tot.rejected || 0} · 超时未通过 ${tot.expired || 0} · 默认投票期 ${Math.round((cd.default_voting_secs || 604800) / 86400)} 天（允许 ${Math.round((cd.min_voting_secs || 0) / 86400)}–${Math.round((cd.max_voting_secs || 2592000) / 86400)} 天）`;
+      const stLabel = {
+        voting: '<span class="pill info">投票中</span>',
+        notice: '<span class="pill warn">公示中</span>',
+        settling: '<span class="pill warn">确认中</span>',
+        passed: '<span class="pill ok">已通过</span>',
+        rejected: '<span class="pill bad">已否决</span>',
+        expired: '<span class="pill">超时未通过</span>',
+        moot: '<span class="pill">已失效</span>',
+      };
+      const resList = cd.resolutions || [];
+      $('tb-resolutions').innerHTML = resList.length ? resList.slice(0, 30).map(x => {
+        const delta = [
+          ...(x.add || []).map(k => '+' + k.slice(0, 10) + '…'),
+          ...(x.remove || []).map(k => '-' + k.slice(0, 10) + '…'),
+        ].join(' ');
+        const nowMs = cd.now_ms || Date.now();
+        let timing = '-';
+        if (x.status === 'voting') timing = `截止剩 ${fmtDurationMs(Math.max(0, (x.deadline_ms || 0) - nowMs))}`;
+        else if (x.status === 'notice') timing = `公示剩 ${fmtDurationMs(Math.max(0, (x.ripe_at_ms || 0) - nowMs))}`;
+        else if (x.decided_at_ms) timing = `第 ${x.decided_seq || '-'} 步定案`;
+        else timing = `窗口 ${Math.round((x.voting_secs || 0) / 3600)}h`;
+        return `<tr>
+          <td class="mono">${esc((x.resolution_id || '').slice(0, 12))}…</td>
+          <td class="mono">${esc(delta)}</td>
+          <td>${esc(x.reason || '-')}</td>
+          <td class="mono">${x.approves_count}/${x.needed} · 反${x.rejects_count} 弃${x.abstains_count} 缺${x.missed_count}</td>
+          <td>${esc(timing)}</td>
+          <td>${stLabel[x.status] || esc(x.status)}</td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="6" style="color:var(--muted)">暂无决议记录</td></tr>';
+
+      const ms = cd.member_stats || [];
+      $('tb-gov-stats').innerHTML = ms.length ? ms.map(s => `<tr>
+        <td class="mono">${esc((s.member || '').slice(0, 16))}… ${s.currently_active ? '<span class="pill ok">在任</span>' : '<span class="pill">历史</span>'}</td>
+        <td>${s.proposals_created}</td>
+        <td>${s.approved}</td>
+        <td>${s.rejected}</td>
+        <td>${s.abstained}</td>
+        <td>${s.missed}</td>
+        <td class="mono">${(s.participation_rate_milli / 10).toFixed(1)}% (${s.closed_eligible - s.missed}/${s.closed_eligible})</td>
+      </tr>`).join('') : '<tr><td colspan="7" style="color:var(--muted)">暂无统计</td></tr>';
+    }
+  } catch (_) {}
 }
 
 async function refreshOverview() {

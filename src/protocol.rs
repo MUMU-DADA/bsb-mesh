@@ -91,9 +91,15 @@ pub enum EventKind {
     SegmentCidMigrate,
     #[serde(rename = "trust.attest")]
     TrustAttest,
-    /// A genesis key names the anchor nodes of its network (docs/ANCHORS.md).
+    /// A genesis key names the anchor nodes of its network (emergency epoch override, docs/ANCHORS.md).
     #[serde(rename = "council.appoint")]
     CouncilAppoint,
+    /// An independent anchor-council resolution proposing additions/removals with a voting window.
+    #[serde(rename = "council.propose")]
+    CouncilPropose,
+    /// An anchor node's explicit ballot (`approve` / `reject` / `abstain`) on an independent resolution.
+    #[serde(rename = "council.vote")]
+    CouncilVote,
 }
 
 impl EventKind {
@@ -104,6 +110,8 @@ impl EventKind {
             EventKind::SegmentCidMigrate => "segment.cid_migrate",
             EventKind::TrustAttest => "trust.attest",
             EventKind::CouncilAppoint => "council.appoint",
+            EventKind::CouncilPropose => "council.propose",
+            EventKind::CouncilVote => "council.vote",
         }
     }
 }
@@ -204,23 +212,79 @@ pub const MAX_ANCHORS: usize = 32;
 /// exactly (2^53 - 1), which matters for clients that check the anchor list themselves.
 pub const MAX_APPOINT_SEQ: u64 = (1 << 53) - 1;
 
-/// `council.appoint`: a signature under a list of anchor nodes for a network (docs/ANCHORS.md).
+/// Default voting window for an independent council resolution: 7 days.
+pub const DEFAULT_RESOLUTION_VOTING_SECS: u64 = 7 * 86_400;
+/// Minimum voting window on mainnet (with 3-day notice period): 3 days.
+pub const MIN_MAINNET_RESOLUTION_VOTING_SECS: u64 = 3 * 86_400;
+/// Maximum voting window for any council resolution: 30 days.
+pub const MAX_RESOLUTION_VOTING_SECS: u64 = 30 * 86_400;
+/// Maximum UTF-8 byte length of a council resolution reason.
+pub const MAX_COUNCIL_REASON_BYTES: usize = 512;
+/// Maximum UTF-8 byte length of a council vote rationale.
+pub const MAX_COUNCIL_VOTE_REASON_BYTES: usize = 256;
+
+/// `council.appoint`: an emergency appointment by a network's genesis key(s) (docs/ANCHORS.md).
 ///
-/// - `seq == 0`, signed by a genesis key of the network: the genesis appointment numbered
-///   `epoch` (from 1). It starts an epoch and overrides everything before it.
-/// - `seq >= 1`, signed by an anchor node: a signature on the proposal "after step `seq` of
-///   epoch `epoch` the anchor nodes are `anchors`" (epoch 0: the definition's own list).
+/// Must have `seq == 0` and `epoch >= 1`. It starts a new epoch and overrides everything before it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CouncilAppointPayload {
     /// The id of the network this is for. It is void anywhere else.
     pub network: String,
-    /// The number of the genesis appointment, or the epoch a proposal belongs to.
+    /// The number of the genesis appointment (from 1).
     pub epoch: u64,
-    /// 0: a genesis appointment. From 1: the step of the epoch.
+    /// Must be 0 (genesis appointment).
     pub seq: u64,
     /// The node keys of the anchor nodes: the complete list, lowercase hex, sorted, no duplicates.
     pub anchors: Vec<String>,
+}
+
+/// `council.propose`: an independent council resolution proposing additions and/or removals of
+/// anchor nodes within `epoch`, with a custom voting window `voting_secs`. Its `event_id` is the
+/// unique `resolution_id`. The proposer holds an implicit initial `approve` ballot (`rev = 0`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CouncilProposePayload {
+    /// Network id this resolution belongs to (64-hex).
+    pub network: String,
+    /// Epoch number this resolution belongs to (0 before any genesis appointment; >= 1 after).
+    pub epoch: u64,
+    /// Node keys to add (0..=MAX_ANCHORS, sorted, unique, lowercase 64-hex).
+    #[serde(default)]
+    pub add: Vec<String>,
+    /// Node keys to remove (0..=MAX_ANCHORS, sorted, unique, lowercase 64-hex).
+    #[serde(default)]
+    pub remove: Vec<String>,
+    /// Human-readable motivation / summary (UTF-8, max 512 bytes).
+    #[serde(default)]
+    pub reason: String,
+    /// Voting window duration in seconds (protocol hard cap 1..=30 days; network floor enforced in `council.rs`).
+    pub voting_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CouncilVoteChoice {
+    Approve,
+    Reject,
+    Abstain,
+}
+
+/// `council.vote`: an anchor node's explicit ballot on an independent resolution `resolution_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CouncilVotePayload {
+    /// Network id (64-hex).
+    pub network: String,
+    /// Target `council.propose` `event_id` (64-hex).
+    pub resolution_id: String,
+    /// Explicit ballot choice: `approve` | `reject` | `abstain`.
+    pub choice: CouncilVoteChoice,
+    /// Monotonic LWW revision per `(author, resolution_id)` (`1..=32`).
+    pub rev: u32,
+    /// Optional brief rationale (UTF-8, max 256 bytes).
+    #[serde(default)]
+    pub reason: String,
 }
 
 fn is_lower_hex(s: &str) -> bool {
@@ -288,6 +352,8 @@ pub enum ParsedPayload {
     SegmentCidMigrate(CidMigratePayload),
     TrustAttest(TrustAttestPayload),
     CouncilAppoint(CouncilAppointPayload),
+    CouncilPropose(CouncilProposePayload),
+    CouncilVote(CouncilVotePayload),
 }
 
 impl SignedEvent {
@@ -448,6 +514,7 @@ impl SignedEvent {
             ParsedPayload::TrustAttest(t) if t.subject_type == TrustSubjectType::Segment => {
                 Some(t.subject_id.clone())
             }
+            ParsedPayload::CouncilVote(v) => Some(v.resolution_id.clone()),
             _ => None,
         }
     }
@@ -590,11 +657,11 @@ pub fn validate_payload(
             if !is_hex_key(&p.network) {
                 return Err(ProtocolError::InvalidPayload(kind_str, "invalid network id".into()));
             }
-            if p.epoch > MAX_APPOINT_SEQ || p.seq > MAX_APPOINT_SEQ || (p.seq == 0 && p.epoch == 0) {
+            if p.seq != 0 || p.epoch == 0 || p.epoch > MAX_APPOINT_SEQ {
                 return Err(ProtocolError::InvalidPayload(
                     kind_str,
                     format!(
-                        "epoch and seq must be at most {MAX_APPOINT_SEQ}, and a genesis appointment (seq 0) is numbered from 1"
+                        "council.appoint is reserved for genesis appointments (seq must be 0 and epoch in 1..={MAX_APPOINT_SEQ})"
                     ),
                 ));
             }
@@ -609,6 +676,88 @@ pub fn validate_payload(
                 ));
             }
             Ok(ParsedPayload::CouncilAppoint(p))
+        }
+        EventKind::CouncilPropose => {
+            let p: CouncilProposePayload = serde_json::from_value(payload.clone())
+                .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
+            if origin != EventOrigin::Native {
+                return Err(ProtocolError::InvalidPayload(kind_str, "must be a native event".into()));
+            }
+            if !is_hex_key(&p.network) {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid network id".into()));
+            }
+            if p.epoch > MAX_APPOINT_SEQ {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("epoch must be at most {MAX_APPOINT_SEQ}"),
+                ));
+            }
+            if p.add.is_empty() && p.remove.is_empty() {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "resolution must specify at least one key to add or remove".into(),
+                ));
+            }
+            let valid_list = |xs: &[String]| {
+                xs.len() <= MAX_ANCHORS
+                    && xs.iter().all(|k| is_hex_key(k))
+                    && xs.windows(2).all(|w| w[0] < w[1])
+            };
+            if !valid_list(&p.add) || !valid_list(&p.remove) {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("add/remove must each be 0..={MAX_ANCHORS} sorted unique 64-hex keys"),
+                ));
+            }
+            if p.add.iter().any(|k| p.remove.contains(k)) {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "add and remove lists must be disjoint".into(),
+                ));
+            }
+            if p.voting_secs == 0 || p.voting_secs > MAX_RESOLUTION_VOTING_SECS {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("voting_secs must be in 1..={MAX_RESOLUTION_VOTING_SECS}"),
+                ));
+            }
+            if p.reason.len() > MAX_COUNCIL_REASON_BYTES
+                || p.reason.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+            {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("reason must be at most {MAX_COUNCIL_REASON_BYTES} bytes without control characters"),
+                ));
+            }
+            Ok(ParsedPayload::CouncilPropose(p))
+        }
+        EventKind::CouncilVote => {
+            let p: CouncilVotePayload = serde_json::from_value(payload.clone())
+                .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
+            if origin != EventOrigin::Native {
+                return Err(ProtocolError::InvalidPayload(kind_str, "must be a native event".into()));
+            }
+            if !is_hex_key(&p.network) {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid network id".into()));
+            }
+            if !is_hex_key(&p.resolution_id) {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid resolution_id".into()));
+            }
+            if p.rev == 0 || p.rev > MAX_VOTE_REV {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("rev must be 1..={MAX_VOTE_REV}"),
+                ));
+            }
+            if p.reason.len() > MAX_COUNCIL_VOTE_REASON_BYTES
+                || p.reason.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+            {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("reason must be at most {MAX_COUNCIL_VOTE_REASON_BYTES} bytes without control characters"),
+                ));
+            }
+            Ok(ParsedPayload::CouncilVote(p))
         }
     }
 }
@@ -1204,32 +1353,24 @@ mod tests {
         let kp = NodeKeyPair::generate();
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let build = |origin: EventOrigin, payload: serde_json::Value| {
-            // Signing refuses a payload that breaks the rules, and so does reading one.
             SignedEvent::build_and_sign(&kp, origin, EventKind::CouncilAppoint, payload, now_unix_ms(), 0)
                 .map_err(|e| e.to_string())
                 .and_then(|ev| ev.parse_and_validate_payload().map_err(|e| e.to_string()))
         };
-        // A genesis appointment (epoch 1, seq 0) ...
         let ok = json!({"network": "1".repeat(64), "epoch": 1, "seq": 0, "anchors": [a, b]});
         assert!(matches!(build(EventOrigin::Native, ok.clone()), Ok(ParsedPayload::CouncilAppoint(_))));
-        // Not through a bridge.
         assert!(build(EventOrigin::Bridge, ok.clone()).is_err());
         let with = |k: &str, v: serde_json::Value| {
             let mut p = ok.clone();
             p[k] = v;
             p
         };
-        // ... and an anchor node's signature for a step, also in epoch 0 (the definition's list).
-        for (epoch, seq) in [(0, 1), (1, 1), (MAX_APPOINT_SEQ, MAX_APPOINT_SEQ)] {
-            let step = with("epoch", json!(epoch));
-            let mut step = step.clone();
-            step["seq"] = json!(seq);
-            assert!(build(EventOrigin::Native, step).is_ok(), "epoch {epoch} step {seq}");
-        }
+        assert!(build(EventOrigin::Native, with("epoch", json!(MAX_APPOINT_SEQ))).is_ok());
         for bad in [
             with("epoch", json!(0)),
             with("epoch", json!(MAX_APPOINT_SEQ + 1)),
-            with("seq", json!(MAX_APPOINT_SEQ + 1)),
+            with("seq", json!(1)),
+            with("seq", json!(MAX_APPOINT_SEQ)),
             with("network", json!("net")),
             with("anchors", json!([])),
             with("anchors", json!([b, a])),
@@ -1240,7 +1381,82 @@ mod tests {
         ] {
             assert!(build(EventOrigin::Native, bad.clone()).is_err(), "{bad}");
         }
-        assert!(build(EventOrigin::Native, with("seq", json!(MAX_APPOINT_SEQ))).is_ok());
+    }
+
+    #[test]
+    fn council_propose_and_vote_payload_rules() {
+        let kp = NodeKeyPair::generate();
+        let (a, b, net, res) = ("a".repeat(64), "b".repeat(64), "1".repeat(64), "2".repeat(64));
+        let build_prop = |origin: EventOrigin, payload: serde_json::Value| {
+            SignedEvent::build_and_sign(&kp, origin, EventKind::CouncilPropose, payload, now_unix_ms(), 0)
+                .map_err(|e| e.to_string())
+                .and_then(|ev| ev.parse_and_validate_payload().map_err(|e| e.to_string()))
+        };
+        let ok_p = json!({
+            "network": net,
+            "epoch": 0,
+            "add": [a],
+            "remove": [b],
+            "reason": "replace inactive anchor",
+            "voting_secs": DEFAULT_RESOLUTION_VOTING_SECS
+        });
+        assert!(matches!(build_prop(EventOrigin::Native, ok_p.clone()), Ok(ParsedPayload::CouncilPropose(_))));
+        assert!(build_prop(EventOrigin::Bridge, ok_p.clone()).is_err());
+        let with_p = |k: &str, v: serde_json::Value| {
+            let mut p = ok_p.clone();
+            p[k] = v;
+            p
+        };
+        for bad in [
+            with_p("network", json!("bad")),
+            with_p("epoch", json!(MAX_APPOINT_SEQ + 1)),
+            json!({"network": "1".repeat(64), "epoch": 0, "add": [], "remove": [], "voting_secs": 3600}),
+            with_p("add", json!([b, a])),
+            with_p("add", json!([a, a])),
+            with_p("remove", json!([a])), // overlaps with add
+            with_p("voting_secs", json!(0)),
+            with_p("voting_secs", json!(MAX_RESOLUTION_VOTING_SECS + 1)),
+            with_p("reason", json!("x".repeat(MAX_COUNCIL_REASON_BYTES + 1))),
+            with_p("reason", json!("bad\u{0007}ctrl")),
+            with_p("extra", json!(1)),
+        ] {
+            assert!(build_prop(EventOrigin::Native, bad.clone()).is_err(), "{bad}");
+        }
+
+        let build_vote = |origin: EventOrigin, payload: serde_json::Value| {
+            SignedEvent::build_and_sign(&kp, origin, EventKind::CouncilVote, payload, now_unix_ms(), 0)
+                .map_err(|e| e.to_string())
+                .and_then(|ev| ev.parse_and_validate_payload().map_err(|e| e.to_string()))
+        };
+        let ok_v = json!({
+            "network": "1".repeat(64),
+            "resolution_id": res,
+            "choice": "approve",
+            "rev": 1,
+            "reason": "looks good"
+        });
+        assert!(matches!(build_vote(EventOrigin::Native, ok_v.clone()), Ok(ParsedPayload::CouncilVote(_))));
+        assert!(build_vote(EventOrigin::Bridge, ok_v.clone()).is_err());
+        let ev_v = SignedEvent::build_and_sign(&kp, EventOrigin::Native, EventKind::CouncilVote, ok_v.clone(), now_unix_ms(), 0).unwrap();
+        let parsed_v = ev_v.parse_and_validate_payload().unwrap();
+        assert_eq!(ev_v.target_uuid_for_index(&parsed_v).as_deref(), Some(res.as_str()));
+        let with_v = |k: &str, v: serde_json::Value| {
+            let mut p = ok_v.clone();
+            p[k] = v;
+            p
+        };
+        for bad in [
+            with_v("network", json!("bad")),
+            with_v("resolution_id", json!("short")),
+            with_v("choice", json!("maybe")),
+            with_v("rev", json!(0)),
+            with_v("rev", json!(MAX_VOTE_REV + 1)),
+            with_v("reason", json!("r".repeat(MAX_COUNCIL_VOTE_REASON_BYTES + 1))),
+            with_v("reason", json!("bad\u{0000}nul")),
+            with_v("extra", json!(1)),
+        ] {
+            assert!(build_vote(EventOrigin::Native, bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]

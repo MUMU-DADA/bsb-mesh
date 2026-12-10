@@ -374,14 +374,20 @@ pub async fn get_fed_network_definition(State(state): State<AppState>) -> Respon
 #[derive(Debug, Deserialize)]
 pub struct FedCouncilQuery {
     pub detail: Option<u8>,
-    /// With `detail`: also say which proposals for the step in progress this key signed.
-    pub signer: Option<String>,
-    /// With `detail`: list the proposals whose id starts with this first, whatever else there is.
-    pub proposal: Option<String>,
+    /// With `detail`: also report this key's current ballot/rev per resolution (`signer` accepted as alias).
+    #[serde(alias = "signer")]
+    pub voter: Option<String>,
+    /// With `detail`: prioritize resolutions whose id starts with this prefix (`proposal` accepted as alias).
+    #[serde(alias = "proposal")]
+    pub resolution: Option<String>,
+    /// With `detail`: include larger closed history list (up to 256 instead of 64).
+    pub include_closed: Option<u8>,
 }
 
-/// Most proposals listed for the step in progress.
-const MAX_LISTED_PROPOSALS: usize = 64;
+/// Default resolutions listed for `?detail=1`.
+const MAX_LISTED_RESOLUTIONS: usize = 64;
+/// Maximum resolutions listed when `?include_closed=1`.
+const MAX_LISTED_RESOLUTIONS_ALL: usize = 256;
 
 /// How this node's anchor list came about, in short: enough to compare two nodes and to see
 /// that something is pending or wrong. `/fed/v1/council` has the detail.
@@ -396,7 +402,7 @@ fn council_summary(state: &AppState, now_ms: u64) -> serde_json::Value {
         "step_in_progress": chain.step_in_progress(),
         "chain_digest": chain.digest(),
         "pending": chain.pending.iter().map(|(id, first)| serde_json::json!({
-            "proposal": id,
+            "resolution_id": id,
             "first_complete_at_ms": first,
             "ripe_at_ms": first.saturating_add(notice_ms),
         })).collect::<Vec<_>>(),
@@ -406,12 +412,8 @@ fn council_summary(state: &AppState, now_ms: u64) -> serde_json::Value {
     })
 }
 
-/// `GET /fed/v1/council`: this node's chain (what a pinned peer's quorum is built from: epoch,
-/// decided steps, the proposal that is ripe), and for people and the `council` commands the list
-/// in force, the step in progress and the proposals for it with their signers.
-///
-/// The proposals are read from the database and only given with `?detail=1`, under the same
-/// per-address limit as pulling events; without it the answer comes from memory.
+/// `GET /fed/v1/council`: this node's chain (`PeerReport`), rule parameters, and with `?detail=1`
+/// the full independent resolution views and per-anchor governance participation statistics.
 pub async fn get_fed_council(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -422,12 +424,15 @@ pub async fn get_fed_council(
     let now_ms = state.now_ms();
     let chain = m.chain.chain();
     let report = chain.report(&m.council, now_ms);
-    let (epoch, step, list) = (chain.epoch, chain.step_in_progress(), chain.tip_list());
+    let (step, list) = (chain.step_in_progress(), chain.tip_list());
     let notice_ms = m.council.notice_ms();
     let mut body = serde_json::to_value(&report).unwrap_or_default();
     let mut extra = serde_json::json!({
         "notice_secs": m.council.notice_secs,
         "grace_secs": m.council.grace_ms() / 1000,
+        "default_voting_secs": m.council.default_voting_secs(),
+        "min_voting_secs": m.council.min_voting_secs(),
+        "max_voting_secs": m.council.max_voting_secs(),
         "now_ms": now_ms,
         "step_in_progress": step,
         "list": list,
@@ -435,7 +440,7 @@ pub async fn get_fed_council(
         "anchors_in_force": chain.applied_list(),
         "chain_digest": chain.digest(),
         "pending": chain.pending.iter().map(|(id, first)| serde_json::json!({
-            "proposal": id,
+            "resolution_id": id,
             "first_complete_at_ms": first,
             "ripe_at_ms": first.saturating_add(notice_ms),
         })).collect::<Vec<_>>(),
@@ -454,59 +459,70 @@ pub async fn get_fed_council(
         {
             return (StatusCode::TOO_MANY_REQUESTS, "Federation egress rate limit exceeded").into_response();
         }
-        // The proposals for the step in progress, from the records of the current members.
         let rules = m.council.clone();
-        let members = list.clone();
-        let wanted = crate::council::Wanted {
-            epoch,
-            from_seq: step,
-            members: members.iter().cloned().collect(),
-            ..Default::default()
-        };
+        let chain_for_db = chain.clone();
+        let voter = q
+            .voter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let voter_for_db = voter.clone();
         let found = state
             .db
             .reader
             .with_conn(move |conn| {
-                let records = repo::load_council_wanted(conn, &wanted)?;
-                Ok(crate::council::proposals(&rules, &records, epoch, step, &members))
+                let events = repo::load_council_history(conn, &rules, &chain_for_db)?;
+                Ok(crate::council::inspect_governance(
+                    &rules,
+                    &chain_for_db,
+                    &events,
+                    now_ms,
+                    voter_for_db.as_deref(),
+                ))
             })
             .await;
-        let mut proposals = match found {
-            Ok(p) => p,
+        let mut overview = match found {
+            Ok(ov) => ov,
             Err(e) => {
-                error!("could not read the proposals for the step in progress: {e:#}");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "could not read the proposals").into_response();
+                error!("could not read council governance history: {e:#}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "could not read council governance history")
+                    .into_response();
             }
         };
-        // What matters first: the one asked for by id, the pending ones, then the best-signed.
-        // A member who signs many lists cannot push a pending change out of sight, nor a
-        // proposal somebody wants to sign.
-        let asked = q.proposal.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-        let is_asked = |p: &crate::council::Proposal| asked.as_deref().map(|a| p.id.starts_with(a)).unwrap_or(false);
-        proposals.sort_by(|a, b| {
-            (is_asked(b), chain.pending.contains_key(&b.id), b.complete, b.signers.len())
-                .cmp(&(is_asked(a), chain.pending.contains_key(&a.id), a.complete, a.signers.len()))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let signer = q.signer.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-        if let (Some(e), Some(key)) = (extra.as_object_mut(), &signer) {
-            let signed: Vec<&str> =
-                proposals.iter().filter(|p| p.signers.contains(key)).map(|p| p.id.as_str()).collect();
-            e.insert("signed_by_signer".into(), serde_json::json!(signed));
+        let asked = q
+            .resolution
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Some(ref prefix) = asked {
+            overview.resolutions.sort_by_key(|r| !r.resolution_id.starts_with(prefix.as_str()));
         }
-        // Listed: the first of that order, and for every member of the list the first proposal
-        // it signed, so that nobody's proposal can be pushed out of sight by others signing more.
-        let mut listed: Vec<&crate::council::Proposal> = proposals.iter().take(MAX_LISTED_PROPOSALS).collect();
+        let cap = if q.include_closed.unwrap_or(0) != 0 {
+            MAX_LISTED_RESOLUTIONS_ALL
+        } else {
+            MAX_LISTED_RESOLUTIONS
+        };
+        let mut listed: Vec<&crate::council::ResolutionView> =
+            overview.resolutions.iter().take(cap).collect();
+        // Anti-crowding-out: ensure every current anchor's newest open resolution stays visible
+        // regardless of how many dummy resolutions other members propose.
         for member in &list {
-            if !listed.iter().any(|p| p.signers.contains(member)) {
-                if let Some(p) = proposals.iter().find(|p| p.signers.contains(member)) {
-                    listed.push(p);
+            if !listed.iter().any(|r| r.proposer == *member && r.status.is_open()) {
+                if let Some(r) = overview
+                    .resolutions
+                    .iter()
+                    .find(|r| r.proposer == *member && r.status.is_open())
+                {
+                    listed.push(r);
                 }
             }
         }
         if let Some(e) = extra.as_object_mut() {
-            e.insert("proposals_total".into(), serde_json::json!(proposals.len()));
-            e.insert("proposals".into(), serde_json::json!(listed));
+            e.insert("resolutions_total".into(), serde_json::json!(overview.resolutions_total));
+            e.insert("resolutions".into(), serde_json::json!(listed));
+            e.insert("member_stats".into(), serde_json::json!(overview.member_stats));
+            e.insert("totals".into(), serde_json::json!(overview.totals));
+            if voter.is_some() {
+                e.insert("voter_ballots".into(), serde_json::json!(overview.voter_ballots));
+            }
         }
     }
     if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {

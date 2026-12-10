@@ -578,7 +578,7 @@ mod tests {
 
     /// A tiny in-memory log of attestations.
     #[derive(Default, Clone)]
-    struct Log(Vec<(String, Attestation)>, Vec<crate::council::Record>);
+    struct Log(Vec<(String, Attestation)>, Vec<crate::council::CouncilEvent>);
 
     impl Log {
         fn add_full(
@@ -776,12 +776,11 @@ mod tests {
         assert!(before.is_segment_hidden("by-a") && !before.is_segment_hidden("by-b"));
 
         // The genesis key appoints b in a's place.
-        log.1.push(crate::council::Record {
+        log.1.push(crate::council::CouncilEvent::Appoint {
             event_id: "e1".into(),
             author: key('9'),
             network: "net".into(),
             epoch: 1,
-            seq: 0,
             anchors: vec![key('b')],
         });
         let after = log.compile(&r);

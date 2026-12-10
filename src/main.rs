@@ -748,9 +748,13 @@ async fn main() -> Result<()> {
                 // number AND list; that is the one reuse there is.)
                 let rules = bsb_mesh::trust::MembershipRules::from_network(&net).council;
                 let in_force = bsb_mesh::council::epoch_start(&rules, &used);
-                let other_list_under_it = used
-                    .iter()
-                    .any(|r| r.network == net.network_id && r.seq == 0 && r.epoch == seq && r.anchors != list);
+                let other_list_under_it = used.iter().any(|r| {
+                    matches!(
+                        r,
+                        bsb_mesh::council::CouncilEvent::Appoint { network, epoch, anchors, .. }
+                            if network == &net.network_id && *epoch == seq && anchors != &list
+                    )
+                });
                 if seq > in_force.epoch + 1 {
                     eprintln!(
                         "WARNING: appointment no. {} is in force; the next one is no. {}, not {seq}. Numbers only \

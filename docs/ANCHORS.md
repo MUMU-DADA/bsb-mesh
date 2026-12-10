@@ -1,4 +1,4 @@
-# Who holds authority: the genesis key and the anchor nodes (rule set 5)
+# Who holds authority: the genesis key and the anchor nodes (rule set 7)
 
 This document is the complete rule by which a bsb-mesh network decides whose word counts. It is
 part of the network definition: every node of a network applies exactly this rule.
@@ -11,9 +11,13 @@ For a shorter introduction with pictures, in Chinese, see [GOVERNANCE.md](GOVERN
   network id. A deployment under another genesis key is another network that shares nothing with
   this one; anybody can start one (`bsb-mesh init --new-network`).
 - The **anchor nodes** are the nodes whose word counts in a network. The network definition names
-  the anchor nodes the network starts with. After that **the anchor nodes change their own list**:
-  a change that more than two thirds of them signed takes effect once it has been public for the
-  network's **notice period** (3 days by default) without a second complete proposal turning up.
+  the anchor nodes the network starts with. After that **the anchor nodes change their own list**
+  through **independent resolutions** (`council.propose` + `council.vote`): each proposal is a
+  standalone event with its own voting deadline (7 days by default, customizable within bounds)
+  and multiple resolutions can run in parallel without blocking or voiding each other. A resolution
+  that receives `approve` ballots from more than two thirds of the entire current anchor roster
+  before its deadline immediately enters the network's **notice period** (3 days by default) and
+  takes effect once that notice period and grace confirmation complete without losing quorum.
   Each node decides that together with the nodes its operator chose to trust (its pinned peers)
   and writes the outcome down; what it has written down nobody can rewrite later.
 - The **genesis key** can name the list outright, at once, overriding everything. That is all it
@@ -49,7 +53,7 @@ de-duplicated, comma separated):
 
 ```
 bsb-mesh-network-v2
-rules=6
+rules=7
 genesis=<genesis fingerprint, or "none">
 genesis_keys=<...>
 genesis_keys_required=<u32>
@@ -67,27 +71,67 @@ no anchor nodes and every voter is part of the anonymous crowd.
 
 ## 3. The list of anchor nodes
 
-### 3.1 The record
+### 3.1 The records
 
-`council.appoint` is an ordinary signed event (`origin = native`, proof-of-work as for a
-submission). Payload:
+Three signed event kinds (`origin = native`) govern the anchor list. All three carry `network` (the
+network id) and are void in every other network, though like every record they are stored and
+passed on by every node whether or not they count.
 
-```json
-{ "network": "<network id>", "epoch": 2, "seq": 0, "anchors": ["<node key>", "..."] }
-```
+1. **`council.appoint`** (proof-of-work as for a submission; emergency genesis appointments only):
 
-- `network`: the id of the network the record is for. It is void in every other network.
-- `anchors`: 1 to 32 node keys, lowercase hex, sorted, without duplicates. Always the complete
-  list that results.
-- `epoch`, `seq`: each `0 ..= 2^53 - 1`, not both 0.
-  - `seq = 0`: a **genesis appointment**, numbered `epoch` (from 1). It counts when its author is
-    a genesis key.
-  - `seq >= 1`: an **anchor node's signature** under the proposal "after step `seq` of epoch
-    `epoch` the anchor nodes are `anchors`". Epoch 0 is the time before any genesis appointment.
+   ```json
+   { "network": "<network id>", "epoch": 2, "seq": 0, "anchors": ["<node key>", "..."] }
+   ```
 
-A record's `created_at` plays no part in any of this, and a node never turns a `council.appoint`
-record away for its timestamp. Like every record it is stored and passed on by every node whether
-or not it counts.
+   - `anchors`: 1 to 32 node keys, lowercase hex, sorted, without duplicates (always the complete
+     list that starts the epoch).
+   - `seq` must be `0`, and `epoch` is `1 ..= 2^53 - 1`. It counts when its author is a genesis key.
+   - Its `created_at` plays no part in epoch calculation, and a node never declines a
+     `council.appoint` record for future timestamp skew.
+
+2. **`council.propose`** (proof-of-work as for a submission; normal future-skew check applies):
+
+   ```json
+   {
+     "network": "<network id>",
+     "epoch": 0,
+     "add": ["<node key>"],
+     "remove": [],
+     "reason": "admit community volunteer node",
+     "voting_secs": 604800
+   }
+   ```
+
+   - An independent resolution identified by `resolution_id = event_id`.
+   - `epoch`: `0 ..= 2^53 - 1`, naming the epoch the resolution belongs to.
+   - `add`, `remove`: disjoint sorted unique lists of 64-hex node keys (each at most 32 entries, at
+     least one non-empty). Applying the delta to a list `L` yields `(L ∪ add) \ remove`, valid when
+     the result has `1 ..= 32` keys and differs from `L`.
+   - `reason`: optional human-readable motivation, at most 512 UTF-8 bytes.
+   - `voting_secs`: voting duration in seconds. Default is **7 days** (`604800` s). Upper bound is
+     **30 days** (`2592000` s). Lower bound is `min(council_notice_secs, 259200)` when
+     `council_notice_secs > 0` (**3 days** on mainnet where `council_notice_secs = 259200`) and
+     `1` s when `council_notice_secs == 0`.
+   - Its voting deadline is `deadline_ms = created_at + voting_secs * 1000`.
+
+3. **`council.vote`** (proof-of-work as for a vote; normal future-skew check applies):
+
+   ```json
+   {
+     "network": "<network id>",
+     "resolution_id": "<64-hex council.propose event_id>",
+     "choice": "approve",
+     "rev": 1,
+     "reason": "verified uptime and HTTPS config"
+   }
+   ```
+
+   - `choice`: `"approve"`, `"reject"`, or `"abstain"`.
+   - `rev`: explicit monotonic revision `1 ..= 32` per `(author, resolution_id)`, resolved via
+     deterministic LWW order `(rev, created_at, event_id)`.
+   - `reason`: optional vote rationale, at most 256 UTF-8 bytes.
+   - The resolution's proposer holds an **implicit `approve` (`rev = 0`, timestamp `propose.created_at`)**
+     which they may override at any time with an explicit `council.vote` (`rev >= 1`).
 
 ### 3.2 Epochs: what the genesis key says
 
@@ -109,99 +153,121 @@ records, and never moves back. A second list under a used number therefore throw
 anchor nodes decided in that epoch; only the genesis key can do that, and `bsb-mesh appoint`
 refuses to.
 
-### 3.3 Steps: what the anchor nodes say
+### 3.3 Independent resolutions: what the anchor nodes say
 
-Inside an epoch the anchor nodes change the list in **steps**, numbered from 1. Let `L` be the
-list before a step (at step 1: the list the epoch started with).
+Inside an epoch the anchor nodes change the list through **independent resolutions**
+(`council.propose`), applied sequentially in finalized **steps** numbered from 1. Let `L` be the
+current anchor list at the step in progress (at step 1: the list the epoch started with).
 
-- A **proposal** for step `s` is a tuple `(network, epoch, s, anchors)`. Records with exactly
-  these four values sign the same proposal. Its id is the SHA-256, in hex, of
-  `"bsb-mesh:council:v1\n" + network + "\n" + epoch + "\n" + s + "\n" + anchors joined by ","`.
-- Only signatures of members of `L` count, whenever they were made (a member's signature made
-  before it became a member counts once it is one). Several records of one member under one
-  proposal count once.
-- A proposal is **complete** when at least `need(L) = floor(2 * |L| / 3) + 1` members of `L`
-  signed it: "more than two thirds".
+- **Parallel & non-blocking.** Multiple resolutions can be proposed and voted on simultaneously
+  without blocking each other or colliding into a void step. A resolution is eligible against `L`
+  when it belongs to the current epoch, was proposed by a member of `L`, has not already passed in
+  an earlier step, has `voting_secs` within the network's allowed bounds, and `apply_delta(L, add,
+  remove)` produces a valid non-empty change to `L`.
+- **Full-roster supermajority & non-voters.** Only ballots of members of `L` count. A resolution is
+  **live-complete** ("reaches quorum") against `L` when at least `need(L) = floor(2 * |L| / 3) + 1`
+  members of `L` currently hold an effective `approve` ballot whose timestamp is `<= deadline_ms`:
 
   | members | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
   |---|---|---|---|---|---|---|---|---|---|
-  | signatures needed | 1 | 2 | 3 | 3 | 4 | 5 | 5 | 6 | 7 |
+  | approvals needed | 1 | 2 | 3 | 3 | 4 | 5 | 5 | 6 | 7 |
 
-- A proposal whose `anchors` equal `L` is a proposal like any other. Settling it changes nothing
-  and uses the step's number up (section 6: `council close`, `council veto`).
-- A step ends in one of two ways: it is **settled** with one proposal `P` (the list becomes
-  `P.anchors`), or it is **void** (the list stays `L`). Either way the next step is `s + 1`, and
-  no signature for step `s` is of any use afterwards.
+  Non-voters and `abstain` voters do **not** shrink the denominator `|L|`; in the tally their effect
+  is identical to opposing (preventing DDoS or holiday takeovers).
+- **Early notice entry & mid-notice retraction.** As soon as a resolution reaches `>= need(L)`
+  approvals before `deadline_ms`, it immediately enters the notice period without waiting for
+  `deadline_ms` to elapse. New `approve` ballots are only accepted with `created_at <= deadline_ms`.
+  However, `reject` and `abstain` ballots (with higher `rev`) remain valid even past `deadline_ms`
+  while the resolution has not finalized, so anchors can still change their vote and cancel passage
+  during the notice or grace period.
+- **Historical proof for finalized steps.** Once a step is finalized, a resolution is **historically
+  borne out** against that step's list `L` if at least `need(L)` distinct members of `L` cast a
+  timely `approve` (`created_at <= deadline_ms`, including the proposer's implicit approve). Thus a
+  compromised key casting a `rev + 1` `reject` *after* finalization cannot brick newly joining nodes
+  that verify historical steps from pinned peers or `council adopt`.
+- **Audit states & participation statistics.** Every resolution in the current epoch has a
+  deterministic audit status (`voting`, `notice`, `settling`, `passed`, `rejected`, `expired`, or
+  `moot`). A resolution is `rejected` as soon as `reject + abstain` makes reaching `need(L)`
+  mathematically impossible (`|L| - (rejects + abstains) < need(L)`), `expired` when `now_ms >
+  deadline_ms` without reaching quorum/finalizing, and `moot` if another passing resolution makes
+  its delta invalid or a no-op. On every closed resolution (`passed`, `rejected`, `expired`),
+  anchors who did not cast a ballot are tracked separately as **`missed`** ("timed out / absent"),
+  distinct from explicit `reject` and `abstain`, and aggregated into per-anchor participation
+  statistics (`GET /fed/v1/council?detail=1`, `bsb-mesh council stats`, `/dashboard`).
 
-### 3.4 When a step is decided: the notice period
+### 3.4 When a resolution is decided: the notice period
 
-Which complete proposal settles is NOT decided by the records alone. If it were, anybody who later
-got hold of enough keys of an OLD list (stolen keys, members who were removed) could sign another
-outcome for an old step and rewrite the list from there. Instead every node decides each step
-once, with its pinned peers, by its own clock, and remembers.
+Which complete resolution settles at step `s` is NOT decided by the records alone. If it were,
+anybody who later got hold of enough keys of an OLD list (stolen keys, members who were removed)
+could sign another resolution for an old step and rewrite the list from there. Instead every node
+decides each step once, with its pinned peers, by its own clock, and remembers.
 
 Let `T` be `council_notice_secs` and `G = min(3600 s, T)` the **grace period**. A node keeps a
-**chain**: the epoch it is in, the outcome of every step it has decided (and whether that is
-final), and for the step in progress the moment it first held each complete proposal.
+**chain**: the epoch it is in, the finalized or confirming `resolution_id` of every step it has
+decided (and whether that is final), and a parallel `pending` map recording, for each open
+resolution currently live-complete against the tip list, the moment this node first observed it
+complete.
 
 **Who a node decides with.** Its **pinned peers**: the peers its operator named in
 `[federation] pinned_peers`. "More than half of the pinned peers" below always means more than
 half of ALL of them, whether or not they answer. Peers a node merely discovered play no part in
 any of this: nobody chose them. What a pinned peer says is its answer to `GET /fed/v1/council`
-(PROTOCOL.md): whether it is established, its epoch and epoch start, the outcome of each step it
-decided and whether that is final, and the proposal that is ripe for its step in progress. An
-answer counts for 10 minutes, and only from a peer that is established, on this network, and in
-the same epoch with the same epoch start as the node. An outcome a pinned peer reports is only
-ever taken if the records the node itself holds **bear it out**: for "settled `P`", `P` is
-complete with respect to the node's own list at that step; for "void", the node holds (or noted)
-two complete proposals for the step.
+(PROTOCOL.md): whether it is established, its epoch and epoch start, the `resolution_id` it decided
+for each step and whether that is final, and the set `ripe` of resolutions whose notice period has
+elapsed on that peer for its step in progress. An answer counts for 10 minutes, and only from a
+peer that is established, on this network, and in the same epoch with the same epoch start as the
+node. A step a pinned peer reports is only ever taken if the records the node itself holds **bear it
+out**: for a final step, the resolution is historically borne out against the node's own list at
+that step; for a non-final step, it is live-complete against that list.
 
 For a node that is *established* (section 3.5) and has pinned peers:
 
-a. **Pending.** When the node first holds a complete proposal `P` for the step in progress, it
-   notes the time (its own clock; never earlier than the moment that step came into progress,
-   whenever the signatures were made). `P` is pending. A pending proposal has no effect at all.
-   Once `T` has passed since then, `P` is **ripe** on this node (if it is the only one pending).
+a. **Pending & retraction.** When the node first observes an eligible resolution `R` live-complete
+   before its `deadline_ms`, it records `first_complete_at_ms` (its own clock; never earlier than
+   the moment that step came into progress). `R` is pending and has no effect yet. If `R` loses
+   live quorum before finalizing (because one or more anchors switched to `reject` or `abstain`), `R`
+   is immediately removed from `pending` (regaining quorum before `deadline_ms` restarts its notice
+   timer from zero). Once `T` has passed while `R` remains live-complete, `R` is in the node's
+   **`ripe`** set. Multiple resolutions can be pending and ripe in parallel.
 
-b. **Taking a step from the pinned peers.** If more than half of the pinned peers report the
-   same outcome for the step in progress (final or not), and it is borne out, the node decides
-   the same: as final if more than half call it final, else not final. (If it is not borne out
-   yet, the node waits for the records.)
+b. **Taking a step from the pinned peers.** If more than half of the pinned peers report the same
+   `resolution_id` for the step in progress (final or not), and the records bear it out, the node
+   decides the same: as final if more than half call it final, else not final. (If the records do
+   not bear it out yet, the node waits for the records.)
 
-c. **Deciding itself.** Otherwise:
-   - **Void.** Two or more complete proposals for the step (held now, or noted earlier), and
-     more than half of the pinned peers report this step as their step in progress or as
-     decided but not final: the step is void. Not final yet (d).
-   - **Settled.** Exactly one, `P`: the step settles with `P` when (1) `P` is ripe on this
-     node; (2) the node has completed a pull that began after that moment and reached
-     everything more than half of its pinned peers had to offer; (3) `P` is ripe or settled on
-     more than half of (its pinned peers and itself). Not final yet (d).
+c. **Deciding itself (canonical tie-breaker, no Void).** Otherwise, a resolution `R` is ready to
+   settle at the step in progress when (1) `R` is `ripe` on this node; (2) the node has completed a
+   pull that began after `R` became ripe and reached everything more than half of its pinned peers
+   had to offer; (3) `R` is `ripe` or decided for this step on more than half of (its pinned peers
+   and itself). If multiple resolutions are ready at the same moment, the node deterministically
+   picks the one with the smallest `(propose.created_at, resolution_id)`. The step settles with `R`
+   (not final yet, d); any other ready resolutions remain open and are evaluated against the updated
+   list at the next step.
 
 d. **Until a decision is final** the node goes on listening to its pinned peers:
-   - if more than half of them report an outcome for the step as final, and it is borne out,
-     the node takes that outcome, final (also when it is the outcome the node has already);
-   - else, if its own decision is "settled" and at least half of them report "void", and void
-     is borne out, it changes to void. (Among decisions that are not final, void wins, also in
-     an even division. A settled list wins only once it is final on more than half of them.)
-   - Otherwise a decision becomes final when the pinned peers **back** it deep enough. A
-     decision that is not final has a **count**, which the node reports with it: the highest
-     number n for which more than half of the pinned peers back the decision, each with a
-     count of at least n - 1 (no such n: 0). A void is backed by a pinned peer that reports
-     void for the step; a settled decision by one that reports the step as decided, whatever
-     the outcome. What a pinned peer reports as final counts as any number, and so does a void
-     for a settled decision. A **void** is final when its count is 8. A **settled** decision
-     is final when its count is 8 and it has stood for `G`.
+   - if more than half of them report a `resolution_id` for the step as final, and it is
+     historically borne out, the node takes that outcome as final (also when it is the outcome the
+     node already holds);
+   - else if `R` loses live quorum on this node (mid-grace retraction), the unfinalized decision is
+     dropped;
+   - else if more than half of the pinned peers have converged on a different live-complete
+     `resolution_id` for the step, the node switches to it;
+   - otherwise a settled decision `R` becomes final when the pinned peers **back** `R` deep enough
+     and it has stood for `G`. A decision that is not final has a **count**, which the node reports
+     with it: the highest number `n` for which more than half of the pinned peers report the
+     **same** `resolution_id = R` for that step, each with a count of at least `n - 1` (or as
+     `final`; no such `n`: 0). `R` becomes **final** when its count reaches 8, it has stood for `G`,
+     and it is still live-complete.
 
-   In plain words: a decision is final when it is backed eight levels deep. Nodes that back
-   each other (a clique, a ring, two nodes that pin each other) raise each other's count by
-   one with every exchange of answers and are there within minutes. A node that hangs on a
-   peer whose own decision nobody backs stays one above that peer: it makes nothing final,
-   and when that peer changes its decision, it follows. A decision the pinned peers do not
-   back stays open; a void changes nothing, a settled list that is not final is not applied.
+   In plain words: a decision is final when peers back the exact same resolution eight levels deep.
+   Nodes that back each other (a clique, a ring, two nodes that pin each other) raise each other's
+   count by one with every exchange of answers and are there within minutes. A node that hangs on a
+   peer whose own decision nobody backs stays one above that peer: it makes nothing final, and when
+   that peer changes its decision, it follows.
 
    No step is final before the steps in front of it. Whenever a step's outcome changes, what was
-   decided after it is dropped and decided again. **A settled list takes effect when its decision
-   is final**, not before, so no node applies a list and takes it back.
+   decided after it is dropped and decided again. **A settled resolution takes effect when its
+   decision is final**, not before, so no node applies a list and takes it back.
 
 e. **A node cut off from its pinned peers** (not more than half of them answering) decides
    nothing, makes nothing final, and keeps the list it has. The same holds while the pinned
@@ -209,12 +275,16 @@ e. **A node cut off from its pinned peers** (not more than half of them answerin
 
 f. **After that.** Once a step is final on a node, nothing that arrives later changes it there,
    whoever signed it, except a genesis appointment (3.2) or its operator (`council adopt`,
-   `council import`). A signature for a final step is looked at when it arrives: if the proposal
-   it belongs to is now complete with respect to that step's list, and is not the one the step
-   settled with, it is ignored and raises an **alarm**: more than two thirds of that step's keys
-   signed it, so some of them are in the wrong hands. At most 8 alarms are kept per step and 256
-   in all; they are shown in the log, `/fed/v1/council`, `/fed/v1/network-definition`, telemetry
-   and the dashboard, and cleared by the next genesis appointment.
+   `council import`). Incoming resolutions and ballots are checked for two **alarm** conditions:
+   - **`expired_backdated_quorum`**: an expired resolution that never passed yet accumulated
+     `>= need(L)` timely approvals (with timestamps `<= deadline_ms`) against the current roster
+     (indicating withheld/backdated approvals or clock tampering).
+   - **`former_roster_quorum`**: a resolution that did not pass at an earlier finalized step yet
+     accumulated `>= need(L_old)` timely approvals from that step's former roster (indicating stolen
+     old keys or removed members attempting to rewrite history).
+   At most 8 alarms are kept per step and 256 in all; they are shown in the log, `/fed/v1/council`,
+   `/fed/v1/network-definition`, telemetry and the dashboard, and cleared by the next genesis
+   appointment.
 
 **A node without pinned peers** has nobody whose word it could take, and no way to know whether
 the records it holds are all there are. So:
@@ -222,10 +292,10 @@ the records it holds are all there are. So:
 - It decides **by itself** only where nobody else can have a say: when it **does not federate**
   (`[federation] enabled = false`: no record reaches it but through its own door), or when it is
   **the only anchor node** (the list its step in progress is measured against is its own node
-  key and nothing else, so every complete proposal carries its own signature; the `council`
+  key and nothing else, so every complete resolution carries its own signature; the `council`
   commands sign through the signer's own node). It then goes by the records it holds and its own
-  clock: two complete proposals void the step at once; a single one settles after `T` and is
-  final, and takes effect, `G` later.
+  clock: a ripe resolution (earliest `(created_at, resolution_id)` if multiple) settles after `T`
+  and becomes final `G` later if still live-complete.
 - **Any other node without pinned peers decides nothing about the list.** It notes what it sees
   and reports it (so the nodes that pin it can count it under c.3), keeps the list it has, and
   says so in its log, `/fed/v1/council`, `council status` and the dashboard. This is the
@@ -272,11 +342,12 @@ no anchor nodes as far as it is concerned), serves no segments or statistics (`5
 ### 3.6 A network without notice period
 
 With `council_notice_secs = 0` there is no chain to speak of. The list is a function of the
-records alone: for each step in turn, no complete proposal ends the chain, exactly one settles,
-two or more void the step. Every node is established, pinned peers play no part, and a second
-complete proposal that turns up for an old step voids it and everything decided since. That is
-right for tests and for a private network whose anchor keys are all in one hand, and for nothing
-else.
+records alone: in each iteration, eligible live-complete resolutions against the current list `L`
+are ordered by `(propose.created_at, resolution_id)`, the first one applies its delta to `L`, and
+the process repeats until no eligible live-complete resolution remains (with `min_voting_secs = 1`
+s). Every node is established, pinned peers play no part, and any later arrival or vote change
+replays deterministically from the records. That is right for tests and for a private network whose
+anchor keys are all in one hand, and for nothing else.
 
 ### 3.7 What a change of the list changes
 
@@ -299,43 +370,43 @@ With `T > 0`, for honest nodes:
   changes that node's list again, except the genesis key (and the node's own operator). Keys of
   an old list that fall into the wrong hands later, and members that were removed, can sign what
   they like: an alarm, nothing more.
-- **No list without the current members.** A list is only ever settled with signatures of more
-  than two thirds of the list in force at that step, as the deciding node knows it. Fewer can at
-  most make a step void (which takes members who sign two different proposals), never get a list
-  of their choosing. Pinned peers cannot invent a list either: what they report counts only
-  where the node's own records bear it out.
+- **No list without the current members.** A resolution only settles with timely `approve` ballots
+  of more than two thirds of the entire list in force at that step, as the deciding node knows it.
+  Fewer cannot pass a resolution (and non-voters never shrink the threshold). Pinned peers cannot
+  invent a list either: what they report counts only where the node's own records bear it out.
 - **Fewer than half of a node's pinned peers, lying or silent, cannot make it take an
-  outcome.** (With a second proposal at the last moment they can keep evenly divided honest
-  nodes divided: limit 8.)
+  outcome.**
 - **An ordinary change goes through by itself** on every node for which more than half of its
   pinned peers answer and are able to decide themselves, whatever the shape of the network.
-- **A second proposal that arrives at the last moment** (before some nodes settled, after
-  others) ends the same way on all nodes whose pinned peers are honest and answer: a node makes
-  final only what its pinned peers back (3.4 d), and until then it goes with them.
+- **Parallel resolutions do not collide or stall each other.** Multiple independent proposals can
+  be voted on at the same time; if two become ripe simultaneously, nodes apply the canonical
+  `(created_at, resolution_id)` winner first and continue evaluating the other against the new
+  roster.
 - **The genesis key overrides**, at once, on every node that is established.
-- **Nothing happens in the dark.** Every established node shows pending proposals and alarms,
-  and a change is public for `T` before it settles on any node whose pinned peers do not rush it
-  (limit 4).
+- **Nothing happens in the dark.** Every established node shows open resolutions, ballot tallies,
+  per-anchor participation statistics, and alarms, and a change is public for `T` before it settles
+  on any node whose pinned peers do not rush it (limit 4).
 
 Known limits. These are the fires the genesis key is for, or the operator's job.
 
-1. More than two thirds of the current anchor nodes, acting together, get any list settled after
-   the notice period, and at once on every node of which they are more than half of the pinned
-   peers (limit 4). (More than half already own the daily decisions of section 4.) The notice
+1. More than two thirds of the current anchor nodes, acting together, get any resolution settled
+   after the notice period, and at once on every node of which they are more than half of the
+   pinned peers (limit 4). (More than half already own the daily decisions of section 4.) The notice
    period is the time everybody else has to see it and call on the genesis key holder; it is
    that only on nodes whose pinned peers are not mostly the colluding nodes.
-2. A change takes `T + G` to take effect, also the removal of an anchor node that misbehaves. It
-   has one voice among the anchor nodes meanwhile. Only the genesis key is faster.
-3. Members who sign two proposals for one step can void that step, again and again. That blocks
-   changes; it never makes one.
+2. A change takes `T + G` after reaching quorum to take effect, also the removal of an anchor node
+   that misbehaves. It has one voice among the anchor nodes meanwhile. Only the genesis key is
+   faster.
+3. A third or more of the current anchors going permanently offline (or refusing to vote) prevents
+   new resolutions from reaching `> 2/3` approval. That blocks changes until the genesis key
+   intervenes; it never passes a change.
 4. **A node trusts its pinned peers.** More than half of a node's pinned peers choose, among the
    outcomes the records allow, the outcome of every step that is not final on that node. For a
-   NEW node that is every step, including a second proposal completed with stolen old keys. On
+   NEW node that is every step, including a resolution historically signed by stolen old keys. On
    an established node it is the step in progress: together with more than two thirds of the
    anchor keys they can make the node take a change BEFORE its own notice period is over, and
-   they can keep a step void or stall the node by not answering. They cannot invent a list
-   nobody signed, and they cannot change a step that is final on the node. Half of them (with an
-   even number) can void a step that is not final. The answer of a pinned peer is not signed; it
+   they can stall the node by not answering. They cannot invent a list nobody signed, and they
+   cannot change a step that is final on the node. The answer of a pinned peer is not signed; it
    is as good as the connection to it (use `https`).
 5. **Pinned peers have to answer, and to decide.** With not more than half of its pinned peers
    answering `/fed/v1/council`, a node decides nothing and makes nothing final: with one or two
@@ -346,12 +417,12 @@ Known limits. These are the fires the genesis key is for, or the operator's job.
    each other plus one node that is gone wait for each other for good: `council adopt`.
 6. **A node without pinned peers follows changes of the list only while it is the only anchor
    node** (or does not federate). The only anchor node decides from the records its own node
-   holds: a signature made with its key through ANOTHER node (`--force`) while it is down, or
+   holds: a resolution signed with its key through ANOTHER node (`--force`) while it is down, or
    `council establish` on a node that lost chain file AND database in a network whose list has
    a history (its records have not arrived yet, so the command cannot see it: use `council
    adopt` there), can leave it with another outcome than the nodes that pin it expect. So can a
-   database or chain file of that node restored from an older backup (it can settle what it
-   had voided), and federation switched off for a while on a node that is not really alone.
+   database or chain file of that node restored from an older backup, and federation switched off
+   for a while on a node that is not really alone.
    From the moment the list names a second anchor node the creator of a network needs pinned
    peers; until it has them, it and the nodes that pin only it stop following changes: a
    network whose nodes all pin the creator stops at the creator's first admission until the
@@ -359,11 +430,10 @@ Known limits. These are the fires the genesis key is for, or the operator's job.
 7. Nodes that pin only each other and were all away during a step agree with each other about
    it, not with the rest of the network. Whoever holds more than two thirds of the keys of the
    list at the step they missed can give such nodes any list after `T + G`.
-8. If two complete proposals reach some nodes before they settle and others after, and a pinned
-   peer lies, is silent or is down at that moment, nodes whose pinned peers are evenly divided
-   can stay divided: some have the list final, the others a void that is never final. Each of
-   them then shows that it differs from a pinned peer; `council adopt` or a genesis appointment
-   brings them together.
+8. If a late retraction arrives while some nodes already finalized a step and others have not, and
+   a pinned peer lies, is silent or is down at that moment, nodes whose pinned peers are evenly
+   divided can stay divided until pinned peers settle. Each of them then shows that it differs from
+   a pinned peer; `council adopt` or a genesis appointment brings them together.
 9. After every node lost its chain: the genesis key names the list (a new epoch has no steps
    yet), the operators of the nodes the others pin run `council establish` (enough of them that
    every other node has more than half of its pinned peers established), the rest follow.
@@ -498,8 +568,8 @@ locked category. None of this holds for an anchor node that is one of several.
 **What it is for**: emergencies. The anchor nodes look after their own list; a network that needed
 its genesis key for everyday changes would not be run by its community. The genesis key is the
 way out when the anchor nodes cannot or will not put things right themselves: more than two
-thirds of them collude, the list is deadlocked (too many members gone, or steps voided over and
-over), keys were stolen, or nodes lost their chains. An appointment is taken at once by every
+thirds of them collude, the list is deadlocked (too many members gone to reach quorum), keys were
+stolen, or nodes lost their chains. An appointment is taken at once by every
 node that is established (section 3.5). Its holder watches (`/fed/v1/council` shows pending
 changes and alarms on any established node) and otherwise does nothing.
 
@@ -547,42 +617,42 @@ bsb-mesh init --new-network --genesis-key <public half> --config config.toml --d
 bsb-mesh init --network-file their-network.toml --config config.toml --data-dir ./data
 ```
 
-**Changing the list, as an anchor node.** The commands ask the running node (the one of
-`--config`, at the address it listens on) which step is in progress, sign with the node's own key
-and publish through that node, so that it holds everything its key signed. They refuse to sign
-through another node without `--force`.
+**Changing the list, as an anchor node.** The commands talk to the running node (the one of
+`--config`, at the address it listens on), sign with the node's own key, and publish through that
+node so that it holds everything its key signed. They refuse to sign through another node without
+`--force`. Every resolution is independent and non-blocking; the CLI exits immediately after
+publishing the signed event.
 
 ```bash
-bsb-mesh council status                      # the list, the step in progress, proposals, time left,
-                                             # alarms, agreement with the pinned peers
-bsb-mesh council propose --add <node key>    # or --remove <node key>, or both
-bsb-mesh council sign --proposal <id>        # the other anchor nodes sign the same proposal
+bsb-mesh council status                      # current anchors, open resolutions, voting rules,
+                                             # alarms, and pinned-peer agreement
+bsb-mesh council propose --add <node key> --voting-days 7 --reason "admit new anchor"
+                                             # create an independent resolution (also --remove,
+                                             # --voting-hours, --voting-secs; default 7d, mainnet 3..30d)
+bsb-mesh council vote --resolution <id> --choice approve|reject|abstain --reason "..."
+                                             # cast or update your ballot on a specific resolution
+bsb-mesh council sign --proposal <id>        # shorthand for `council vote --choice approve`
+bsb-mesh council veto --proposal <id>        # shorthand for `council vote --choice reject`
+bsb-mesh council list [--all]                # list active resolutions (--all includes closed history)
+bsb-mesh council show <id>                   # full audit detail & every anchor's ballot on one resolution
+bsb-mesh council stats                       # per-anchor participation stats (approve/reject/abstain/missed)
 ```
 
-Once more than two thirds have signed, the change is pending for the notice period and then takes
-effect by itself on every node whose pinned peers answer (3.8, limits 5 and 6). During that time:
-
-```bash
-bsb-mesh council veto     # sign "the list stays as it is" for the same step: once more than two
-                          # thirds have, there are two complete proposals and the step is void
-```
-
-- An anchor node signs **one** proposal per step. The commands refuse a second one (two complete
-  proposals void the step), except as an explicit `veto`.
-- While a complete proposal is in the last 12 hours of its notice period (half the period, if
-  that is shorter), the commands sign nothing else for that step, `veto` included: a second
-  proposal that completes this late can reach some nodes before the end of their period and
-  others after (limit 8). Let the change settle and undo it with a new proposal.
-- `bsb-mesh council close` signs "the list stays as it is" as a first signature: when it settles,
-  the step's number is used up and so is every half-signed proposal that was left lying around
-  for it. A proposal nobody will complete is otherwise a standing offer to whoever gets hold of
-  the missing keys.
-- A proposal names the complete list. If the list changes under it, it is a proposal for a step
-  that is over; propose again.
+- Multiple resolutions can be proposed and voted on in parallel. The proposer starts with an
+  implicit `approve` (`rev = 0`) and can later override it with `council vote` (`rev >= 1`).
+- Once more than two thirds of the entire current anchor roster have `approve` ballots with
+  timestamps `<= deadline_ms`, the resolution immediately enters the notice period (`T`, 3 days on
+  mainnet) and then takes effect after grace confirmation (`G`) on every node whose pinned peers
+  answer (3.8, limits 5 and 6).
+- **Changing a vote / mid-notice retraction**: An anchor can update its ballot on an open
+  resolution (`rev` increments automatically up to 32). New `approve` ballots are refused after
+  `deadline_ms`, while `reject` and `abstain` ballots remain accepted until finalization — if
+  approvals drop below `> 2/3` during the notice or grace period, the resolution is withdrawn from
+  pending/settling.
 - The commands refuse to sign through a node that is not established, that is on another
   network than `--config`, and (without `--force`) through a node that is not the signing key's
   own, or that decided a step differently from one of its pinned peers.
-- `council propose` on the only anchor node of a network says that the node needs pinned peers
+- `council propose` on the only anchor node of a network warns that the node needs pinned peers
   once the proposed list is in force (3.4, the last paragraph).
 
 **The genesis key, in an emergency.** On the machine that holds it; no network access needed.
@@ -627,7 +697,8 @@ restart).
 
 ## 7. Changing the network definition
 
-Records are not bound to a network; `council.appoint` records are. Moving a network to a new
+Records are not bound to a network; council governance records (`council.appoint`,
+`council.propose`, and `council.vote`) are. Moving a network to a new
 definition (new rules, another genesis key after a theft or for a new holder, other parameters)
 means: the operators who agree put the new `[network]` section in place. They keep their
 databases; the new definition's `seed_keys` name the anchor nodes to go on with, and earlier

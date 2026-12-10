@@ -340,13 +340,26 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_ev_legacy_user
             ON events(legacy_user_hash) WHERE legacy_user_hash IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_rollups_recv_seq ON stats_rollups(recv_seq);
-        -- The records about the anchor list, by signer, epoch, step and list
-        -- (repo::load_council_wanted asks with exactly these expressions).
-        CREATE INDEX IF NOT EXISTS idx_ev_council
-            ON events(author, json_extract(payload_json, '$.epoch'), json_extract(payload_json, '$.seq'),
-                      json_extract(payload_json, '$.anchors'))
-            WHERE kind = 'council.appoint';
         "#,
+    )?;
+    // Upgrade legacy rule-set-5 `idx_ev_council` if it does not cover `council.propose`.
+    let old_council_idx: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_ev_council'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if matches!(old_council_idx, Some(ref s) if !s.contains("council.propose")) {
+        conn.execute("DROP INDEX idx_ev_council", [])?;
+    }
+    // The records about the anchor list (`council.appoint` and `council.propose`), indexed by
+    // (kind, author, network, epoch, created_at); `council.vote` uses `idx_ev_target_author`.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ev_council
+            ON events(kind, author, json_extract(payload_json, '$.network'), json_extract(payload_json, '$.epoch'), created_at)
+            WHERE kind IN ('council.appoint', 'council.propose')",
+        [],
     )?;
     Ok(())
 }
@@ -1592,7 +1605,7 @@ fn warn_if_own_statements_do_not_count(
     let appointments = crate::council::Wanted { genesis_keys: rules.council.genesis_keys.clone(), ..Default::default() };
     let other_network = repo::load_council_wanted(conn, &appointments)?
         .into_iter()
-        .filter(|a| a.network != rules.council.network_id)
+        .filter(|a| matches!(a, crate::council::CouncilEvent::Appoint { network, .. } if network != &rules.council.network_id))
         .count();
     if other_network > 0 && trust.council.epoch == 0 {
         warn!(

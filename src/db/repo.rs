@@ -1,11 +1,11 @@
 use crate::crypto::{base64url_encode, parse_hex_32, video_id_sha256_hex, SIG_B64_LEN_S1};
 use crate::db::{IngestOutcome, IngestSource};
 use crate::protocol::{
-    event_bucket4, CidMigratePayload, CouncilAppointPayload, EventKind, EventOrigin,
-    ParsedPayload, ReconcileIndex, SegmentSubmitPayload, SegmentVotePayload, SignedEvent, TrustAttestPayload,
-    VoteType,
+    event_bucket4, CidMigratePayload, CouncilAppointPayload, CouncilProposePayload,
+    CouncilVotePayload, EventKind, EventOrigin, ParsedPayload, ReconcileIndex,
+    SegmentSubmitPayload, SegmentVotePayload, SignedEvent, TrustAttestPayload, VoteType,
 };
-use crate::council::Record as CouncilRecord;
+use crate::council::{ChainState, CouncilEvent, CouncilRules};
 use crate::trust::{Attestation, AuthorStanding, MembershipRules, TrustDiff, TrustSnapshot};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
@@ -90,7 +90,7 @@ impl MaterializeParams {
 }
 
 /// Every stored `council.appoint` record signed by one of the given keys.
-pub fn load_council_records<'a, I>(conn: &Connection, authors: I) -> Result<Vec<CouncilRecord>>
+pub fn load_council_records<'a, I>(conn: &Connection, authors: I) -> Result<Vec<CouncilEvent>>
 where
     I: IntoIterator<Item = &'a String>,
 {
@@ -103,119 +103,265 @@ where
         while let Some(r) = rows.next()? {
             let raw: String = r.get(1)?;
             if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
-                out.push(CouncilRecord {
-                    event_id: r.get(0)?,
-                    author: key.clone(),
-                    network: p.network,
-                    epoch: p.epoch,
-                    seq: p.seq,
-                    anchors: p.anchors,
-                });
+                if p.seq == 0 && p.epoch >= 1 {
+                    out.push(CouncilEvent::Appoint {
+                        event_id: r.get(0)?,
+                        author: key.clone(),
+                        network: p.network,
+                        epoch: p.epoch,
+                        anchors: p.anchors,
+                    });
+                }
             }
         }
     }
     Ok(out)
 }
 
-/// Every stored `council.appoint` record, whoever signed it (offline tools only: a running node
-/// reads the records of the keys that can matter).
-pub fn load_all_council_records(conn: &Connection) -> Result<Vec<CouncilRecord>> {
+/// Every stored council record (`council.appoint`, `council.propose`, `council.vote`), whoever
+/// signed it (offline tools only: a running node reads only the records of keys that can matter).
+pub fn load_all_council_records(conn: &Connection) -> Result<Vec<CouncilEvent>> {
     let mut out = Vec::new();
-    let mut stmt =
-        conn.prepare("SELECT event_id, author, payload_json FROM events WHERE kind = 'council.appoint'")?;
+    let mut stmt = conn.prepare(
+        "SELECT event_id, kind, author, created_at, payload_json FROM events
+         WHERE kind IN ('council.appoint', 'council.propose', 'council.vote')",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        let raw: String = r.get(2)?;
-        if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
-            out.push(CouncilRecord {
-                event_id: r.get(0)?,
-                author: r.get(1)?,
-                network: p.network,
-                epoch: p.epoch,
-                seq: p.seq,
-                anchors: p.anchors,
-            });
+        let event_id: String = r.get(0)?;
+        let kind: String = r.get(1)?;
+        let author: String = r.get(2)?;
+        let created_at = r.get::<_, i64>(3)?.max(0) as u64;
+        let raw: String = r.get(4)?;
+        match kind.as_str() {
+            "council.appoint" => {
+                if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
+                    if p.seq == 0 && p.epoch >= 1 {
+                        out.push(CouncilEvent::Appoint {
+                            event_id,
+                            author,
+                            network: p.network,
+                            epoch: p.epoch,
+                            anchors: p.anchors,
+                        });
+                    }
+                }
+            }
+            "council.propose" => {
+                if let Ok(p) = serde_json::from_str::<CouncilProposePayload>(&raw) {
+                    out.push(CouncilEvent::Propose {
+                        resolution_id: event_id,
+                        proposer: author,
+                        created_at,
+                        network: p.network,
+                        epoch: p.epoch,
+                        add: p.add,
+                        remove: p.remove,
+                        reason: p.reason,
+                        voting_secs: p.voting_secs,
+                    });
+                }
+            }
+            "council.vote" => {
+                if let Ok(p) = serde_json::from_str::<CouncilVotePayload>(&raw) {
+                    out.push(CouncilEvent::Vote {
+                        event_id,
+                        voter: author,
+                        created_at,
+                        network: p.network,
+                        resolution_id: p.resolution_id,
+                        choice: p.choice,
+                        rev: p.rev,
+                        reason: p.reason,
+                    });
+                }
+            }
+            _ => {}
         }
     }
     Ok(out)
 }
 
-/// The three statements [`load_council_wanted`] runs: every genesis appointment of a key (an
-/// appointment is numbered from 1; its step is 0), a key's signatures for the steps of an epoch
-/// from one step on, and a key's signature for one exact proposal. All three go through the
-/// index on (author, epoch, step, list).
+/// The indexed SQL statements [`load_council_wanted`] runs:
+/// 1. Genesis appointments of a genesis key (`idx_ev_council`)
+/// 2. Independent resolutions of a member in `(network, epoch)` since `min_created_at_ms` (`idx_ev_council`)
+/// 3. Explicit ballots on a `resolution_id` by a member (`idx_ev_target_author`)
 pub fn council_statements() -> [(&'static str, String); 3] {
+    const NET: &str = "json_extract(payload_json, '$.network')";
     const EPOCH: &str = "json_extract(payload_json, '$.epoch')";
-    const SEQ: &str = "json_extract(payload_json, '$.seq')";
-    const LIST: &str = "json_extract(payload_json, '$.anchors')";
     [
         (
             "genesis appointments",
+            "SELECT event_id, created_at, payload_json FROM events INDEXED BY idx_ev_council
+             WHERE kind IN ('council.appoint', 'council.propose') AND kind = 'council.appoint' AND author = ?1"
+                .to_string(),
+        ),
+        (
+            "epoch resolutions",
             format!(
-                "SELECT event_id, payload_json FROM events INDEXED BY idx_ev_council
-                 WHERE kind = 'council.appoint' AND author = ?1 AND {EPOCH} >= 1 AND {SEQ} = 0"
+                "SELECT event_id, created_at, payload_json FROM events INDEXED BY idx_ev_council
+                 WHERE kind IN ('council.appoint', 'council.propose') AND kind = 'council.propose' AND author = ?1 AND {NET} = ?2 AND {EPOCH} = ?3 AND created_at >= ?4"
             ),
         ),
         (
-            "steps from the one in progress",
-            format!(
-                "SELECT event_id, payload_json FROM events
-                 WHERE kind = 'council.appoint' AND author = ?1 AND {EPOCH} = ?2 AND {SEQ} >= ?3"
-            ),
-        ),
-        (
-            "one proposal for a decided step",
-            format!(
-                "SELECT event_id, payload_json FROM events
-                 WHERE kind = 'council.appoint' AND author = ?1 AND {EPOCH} = ?2 AND {SEQ} = ?3 AND {LIST} = json(?4)"
-            ),
+            "resolution votes",
+            "SELECT event_id, created_at, payload_json FROM events INDEXED BY idx_ev_target_author
+             WHERE target_uuid = ?1 AND author = ?2 AND kind = 'council.vote'"
+                .to_string(),
         ),
     ]
 }
 
-/// The stored `council.appoint` records a pass over the node's chain asks for (council.rs):
-/// every genesis appointment, the signatures of the current members for the steps that are not
-/// final yet, and, for a step that is final and got a new signature, every signature for exactly
-/// that proposal. Read through the index on (author, epoch, step, list), so what former members
-/// and strangers stored costs nothing, and no number of other lists a key signed for a step can
-/// hide a signature.
-pub fn load_council_wanted(conn: &Connection, w: &crate::council::Wanted) -> Result<Vec<CouncilRecord>> {
+/// Load the exact governance records requested by [`crate::council::Wanted`], going strictly
+/// through `idx_ev_council`, `sqlite_autoindex_events_1`, and `idx_ev_target_author`.
+pub fn load_council_wanted(conn: &Connection, w: &crate::council::Wanted) -> Result<Vec<CouncilEvent>> {
     let mut out = Vec::new();
-    let mut push = |rows: &mut rusqlite::Rows<'_>, author: &String| -> Result<()> {
-        while let Some(r) = rows.next()? {
-            let raw: String = r.get(1)?;
-            if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
-                out.push(CouncilRecord {
-                    event_id: r.get(0)?,
-                    author: author.clone(),
-                    network: p.network,
-                    epoch: p.epoch,
-                    seq: p.seq,
-                    anchors: p.anchors,
-                });
-            }
-        }
-        Ok(())
-    };
-    let [(_, genesis_sql), (_, steps_sql), (_, old_sql)] = council_statements();
-    let mut genesis = conn.prepare(&genesis_sql)?;
-    for key in &w.genesis_keys {
-        push(&mut genesis.query([key])?, key)?;
-    }
-    let mut steps = conn.prepare(&steps_sql)?;
-    for key in &w.members {
-        push(&mut steps.query(rusqlite::params![key, w.epoch as i64, w.from_seq.max(1) as i64])?, key)?;
-    }
-    if !w.old.is_empty() {
-        let mut old = conn.prepare(&old_sql)?;
-        for p in &w.old {
-            let list = serde_json::to_string(&p.anchors)?;
-            for key in &p.signers {
-                push(&mut old.query(rusqlite::params![key, w.epoch as i64, p.seq as i64, list])?, key)?;
+    let [(_, genesis_sql), (_, propose_sql), (_, vote_sql)] = council_statements();
+
+    // 1. Genesis appointments (`seq == 0`, `epoch >= 1`).
+    if !w.genesis_keys.is_empty() {
+        let mut genesis = conn.prepare(&genesis_sql)?;
+        for key in &w.genesis_keys {
+            let mut rows = genesis.query([key])?;
+            while let Some(r) = rows.next()? {
+                let raw: String = r.get(2)?;
+                if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
+                    if p.seq == 0 && p.epoch >= 1 {
+                        out.push(CouncilEvent::Appoint {
+                            event_id: r.get(0)?,
+                            author: key.clone(),
+                            network: p.network,
+                            epoch: p.epoch,
+                            anchors: p.anchors,
+                        });
+                    }
+                }
             }
         }
     }
+
+    // 2. Active-window `council.propose` records authored by epoch members.
+    let mut loaded_rids: BTreeSet<String> = BTreeSet::new();
+    if !w.network_id.is_empty() && !w.members.is_empty() {
+        let mut props = conn.prepare(&propose_sql)?;
+        for key in &w.members {
+            let mut rows = props.query(rusqlite::params![
+                key,
+                &w.network_id,
+                w.epoch as i64,
+                w.min_created_at_ms as i64
+            ])?;
+            while let Some(r) = rows.next()? {
+                let event_id: String = r.get(0)?;
+                let created_at = r.get::<_, i64>(1)?.max(0) as u64;
+                let raw: String = r.get(2)?;
+                if let Ok(p) = serde_json::from_str::<CouncilProposePayload>(&raw) {
+                    if loaded_rids.insert(event_id.clone()) {
+                        out.push(CouncilEvent::Propose {
+                            resolution_id: event_id,
+                            proposer: key.clone(),
+                            created_at,
+                            network: p.network,
+                            epoch: p.epoch,
+                            add: p.add,
+                            remove: p.remove,
+                            reason: p.reason,
+                            voting_secs: p.voting_secs,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Pinned resolution IDs (pending / unfinalized / peer-reported / alarm recheck) via PRIMARY KEY.
+    if !w.pinned_resolutions.is_empty() {
+        let mut by_id = conn.prepare(
+            "SELECT event_id, author, created_at, payload_json FROM events
+             WHERE event_id = ?1 AND kind = 'council.propose'",
+        )?;
+        for rid in &w.pinned_resolutions {
+            if loaded_rids.contains(rid) {
+                continue;
+            }
+            if let Some(r) = by_id
+                .query_row([rid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .optional()?
+            {
+                if let Ok(p) = serde_json::from_str::<CouncilProposePayload>(&r.3) {
+                    if loaded_rids.insert(r.0.clone()) {
+                        out.push(CouncilEvent::Propose {
+                            resolution_id: r.0,
+                            proposer: r.1,
+                            created_at: r.2,
+                            network: p.network,
+                            epoch: p.epoch,
+                            add: p.add,
+                            remove: p.remove,
+                            reason: p.reason,
+                            voting_secs: p.voting_secs,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Explicit `council.vote` ballots for every loaded resolution authored by epoch members.
+    if !loaded_rids.is_empty() && !w.members.is_empty() {
+        let mut votes = conn.prepare(&vote_sql)?;
+        for rid in &loaded_rids {
+            for voter in &w.members {
+                let mut rows = votes.query(rusqlite::params![rid, voter])?;
+                while let Some(r) = rows.next()? {
+                    let event_id: String = r.get(0)?;
+                    let created_at = r.get::<_, i64>(1)?.max(0) as u64;
+                    let raw: String = r.get(2)?;
+                    if let Ok(p) = serde_json::from_str::<CouncilVotePayload>(&raw) {
+                        out.push(CouncilEvent::Vote {
+                            event_id,
+                            voter: voter.clone(),
+                            created_at,
+                            network: p.network,
+                            resolution_id: p.resolution_id,
+                            choice: p.choice,
+                            rev: p.rev,
+                            reason: p.reason,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     Ok(out)
+}
+
+/// Load the complete epoch governance history (all proposals & member votes in `chain.epoch`)
+/// for `/fed/v1/council?detail=1`, `bsb-mesh council list / show / stats`, and `/dashboard`.
+pub fn load_council_history(
+    conn: &Connection,
+    rules: &CouncilRules,
+    chain: &ChainState,
+) -> Result<Vec<CouncilEvent>> {
+    let mut pinned: BTreeSet<String> = chain.decided.iter().map(|s| s.resolution_id.clone()).collect();
+    pinned.extend(chain.pending.keys().cloned());
+    let w = crate::council::Wanted {
+        network_id: rules.network_id.clone(),
+        genesis_keys: rules.genesis_keys.clone(),
+        epoch: chain.epoch,
+        members: chain.member_keys(),
+        min_created_at_ms: 0,
+        pinned_resolutions: pinned,
+    };
+    load_council_wanted(conn, &w)
 }
 
 /// Compile the network-wide trust snapshot: the anchor nodes in force on this node
@@ -463,10 +609,28 @@ pub fn ingest_batch_tx(
                     }
                 }
                 ParsedPayload::CouncilAppoint(p) => {
-                    // A genesis key's appointment, or the signature of a member of the list
-                    // under a change of it, can change who the anchor nodes are. Anybody else's
-                    // costs storage and nothing more.
-                    if rules.chain.concerns(&rules.council, &ev.author, p.epoch, p.seq, &p.anchors) {
+                    if rules.chain.concerns_appoint(&rules.council, &ev.author, &p.network) {
+                        trust_changed = true;
+                    }
+                }
+                ParsedPayload::CouncilPropose(p) => {
+                    if rules.chain.concerns_propose(
+                        &rules.council,
+                        &ev.author,
+                        &p.network,
+                        p.epoch,
+                        &ev.event_id,
+                    ) {
+                        trust_changed = true;
+                    }
+                }
+                ParsedPayload::CouncilVote(p) => {
+                    if rules.chain.concerns_vote(
+                        &rules.council,
+                        &ev.author,
+                        &p.network,
+                        &p.resolution_id,
+                    ) {
                         trust_changed = true;
                     }
                 }

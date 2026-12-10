@@ -1,13 +1,7 @@
-//! Rule set 5: the anchor nodes change their own list (docs/ANCHORS.md section 3).
-//!
-//! - Without a notice period the list follows from the records alone, in any order.
-//! - With one, a complete change waits out the period on each node's own clock, takes effect
-//!   after the grace period, and a second complete list that turns up later is an alarm and
-//!   nothing else.
-//! - A node that joins takes the list's history from its pinned peers, serves nothing before
-//!   it has it, and follows them through a change.
-//!
-//! The notice period of these test networks is a few seconds; that is part of their definition.
+//! Rule set 7 end-to-end tests: independent council resolutions (`council.propose` +
+//! `council.vote`), custom voting windows & expiration (`missed` vs `reject` vs `abstain`
+//! participation statistics), mid-notice retraction, post-finalization vote-flip resilience,
+//! pinned-peer catch-up, and real CLI `bsb-mesh council` commands.
 
 use bsb_mesh::api::build_router;
 use bsb_mesh::config::Config;
@@ -17,18 +11,21 @@ use bsb_mesh::db::IngestSource;
 use bsb_mesh::federation::sync_one_peer_fast;
 use bsb_mesh::network::NetworkConfig;
 use bsb_mesh::protocol::{
-    now_unix_ms, CouncilAppointPayload, EventKind, EventOrigin, SegmentSubmitPayload, SignedEvent,
-    TrustAction, TrustAttestPayload, TrustSubjectType,
+    now_unix_ms, CouncilAppointPayload, CouncilProposePayload, CouncilVoteChoice,
+    CouncilVotePayload, EventKind, EventOrigin, SegmentSubmitPayload, SignedEvent, TrustAction,
+    TrustAttestPayload, TrustSubjectType, DEFAULT_RESOLUTION_VOTING_SECS,
 };
 use bsb_mesh::state::AppState;
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
 const SUBMIT_BITS: u32 = 8;
+const VOTE_BITS: u32 = 6;
 
 fn temp_dir(tag: &str) -> crate::common::TempDir {
     crate::common::temp_dir(&format!("council_{tag}"))
@@ -43,13 +40,12 @@ async fn advance_clock(clock: &AtomicU64, ms: u64) {
     tokio::task::yield_now().await;
 }
 
-/// One network definition for every node of a test.
 fn network(genesis: &NodeKeyPair, seeds: &[&NodeKeyPair], notice_secs: u64) -> NetworkConfig {
     NetworkConfig {
         genesis_keys: vec![genesis.pubkey_hex()],
         seed_keys: seeds.iter().map(|k| k.pubkey_hex()).collect(),
         submit_pow_bits: SUBMIT_BITS,
-        vote_pow_bits: 6,
+        vote_pow_bits: VOTE_BITS,
         council_notice_secs: notice_secs,
         ..NetworkConfig::default()
     }
@@ -69,9 +65,7 @@ fn node_cfg(dir: &Path, name: &str, net: &NetworkConfig) -> Config {
     cfg
 }
 
-/// What `bsb-mesh init --new-network` leaves behind for the node that creates a network.
 fn as_creator(cfg: &Config) {
-    // (ADAPTED for draft 4: the file names the definition it was made for.)
     let definition = bsb_mesh::network::NetworkParams::definition_id_of(&cfg.network).unwrap();
     ChainStore::write_file(&ChainStore::path_for(&cfg.node.db_path), &ChainState::of_a_creator(&definition)).unwrap();
 }
@@ -96,39 +90,84 @@ fn keys_of(list: &[&NodeKeyPair]) -> Vec<String> {
     v
 }
 
-fn council_record_at(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeKeyPair], created_at: u64) -> SignedEvent {
+fn propose_at(
+    kp: &NodeKeyPair,
+    network: &str,
+    epoch: u64,
+    add: &[&NodeKeyPair],
+    remove: &[&NodeKeyPair],
+    reason: &str,
+    voting_secs: u64,
+    created_at: u64,
+) -> SignedEvent {
     SignedEvent::build_and_sign(
         kp,
         EventOrigin::Native,
-        EventKind::CouncilAppoint,
-        serde_json::to_value(CouncilAppointPayload { network: network.into(), epoch, seq, anchors: keys_of(anchors) })
-            .unwrap(),
+        EventKind::CouncilPropose,
+        serde_json::to_value(CouncilProposePayload {
+            network: network.into(),
+            epoch,
+            add: keys_of(add),
+            remove: keys_of(remove),
+            reason: reason.into(),
+            voting_secs,
+        })
+        .unwrap(),
         created_at,
         SUBMIT_BITS,
     )
     .unwrap()
 }
 
-fn council_record(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeKeyPair]) -> SignedEvent {
-    council_record_at(kp, network, epoch, seq, anchors, now_unix_ms())
+fn vote_at(
+    kp: &NodeKeyPair,
+    network: &str,
+    resolution_id: &str,
+    choice: CouncilVoteChoice,
+    rev: u32,
+    reason: &str,
+    created_at: u64,
+) -> SignedEvent {
+    SignedEvent::build_and_sign(
+        kp,
+        EventOrigin::Native,
+        EventKind::CouncilVote,
+        serde_json::to_value(CouncilVotePayload {
+            network: network.into(),
+            resolution_id: resolution_id.into(),
+            choice,
+            rev,
+            reason: reason.into(),
+        })
+        .unwrap(),
+        created_at,
+        VOTE_BITS,
+    )
+    .unwrap()
 }
 
-/// An anchor node's signature under "after step `seq` of `epoch` the list is `anchors`".
-fn step(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeKeyPair]) -> SignedEvent {
-    council_record(kp, network, epoch, seq, anchors)
-}
-
-fn step_at(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeKeyPair], clock: &AtomicU64) -> SignedEvent {
-    council_record_at(kp, network, epoch, seq, anchors, clock_now(clock))
-}
-
-/// A genesis appointment.
-fn appoint(genesis: &NodeKeyPair, network: &str, number: u64, anchors: &[&NodeKeyPair]) -> SignedEvent {
-    council_record(genesis, network, number, 0, anchors)
-}
-
-fn appoint_at(genesis: &NodeKeyPair, network: &str, number: u64, anchors: &[&NodeKeyPair], clock: &AtomicU64) -> SignedEvent {
-    council_record_at(genesis, network, number, 0, anchors, clock_now(clock))
+fn appoint_at(
+    genesis: &NodeKeyPair,
+    network: &str,
+    epoch: u64,
+    anchors: &[&NodeKeyPair],
+    created_at: u64,
+) -> SignedEvent {
+    SignedEvent::build_and_sign(
+        genesis,
+        EventOrigin::Native,
+        EventKind::CouncilAppoint,
+        serde_json::to_value(CouncilAppointPayload {
+            network: network.into(),
+            epoch,
+            seq: 0,
+            anchors: keys_of(anchors),
+        })
+        .unwrap(),
+        created_at,
+        SUBMIT_BITS,
+    )
+    .unwrap()
 }
 
 fn submit(kp: &NodeKeyPair, video: &str) -> SignedEvent {
@@ -138,13 +177,13 @@ fn submit(kp: &NodeKeyPair, video: &str) -> SignedEvent {
         EventKind::SegmentSubmit,
         serde_json::to_value(SegmentSubmitPayload {
             video_id: video.into(),
-            cid: "100".into(),
-            start_ms: 10_000,
-            end_ms: 30_000,
-            video_duration_ms: 600_000,
+            cid: "1".into(),
+            start_ms: 1000,
+            end_ms: 5000,
+            video_duration_ms: 60_000,
             category: "sponsor".into(),
             action_type: "skip".into(),
-            description: "".into(),
+            description: String::new(),
             service: "Bilibili".into(),
             legacy_user_hash: None,
         })
@@ -176,18 +215,18 @@ fn hide(kp: &NodeKeyPair, segment: &str) -> SignedEvent {
 }
 
 async fn ingest(state: &AppState, events: Vec<SignedEvent>) {
-    let n = events.len();
-    let res = state.verify_and_ingest_batch(events, IngestSource::DirectPost).await.unwrap();
-    assert_eq!(res.accepted + res.duplicates, n, "{:?}", res.errors);
+    let out = state.verify_and_ingest_batch(events, IngestSource::PeerPull).await.unwrap();
+    assert_eq!(out.rejected, 0, "unexpected rejections: {:?}", out.errors);
 }
 
-/// What the node's once-a-minute sweep does.
 async fn tick(state: &AppState) {
     state.db.refresh_trust_expiry().await.unwrap();
 }
 
 fn anchors(state: &AppState) -> Vec<String> {
-    state.db.current_trust().anchors.iter().cloned().collect()
+    let mut v: Vec<String> = state.db.current_trust().anchors.iter().cloned().collect();
+    v.sort();
+    v
 }
 
 fn chain(state: &AppState) -> ChainState {
@@ -195,290 +234,361 @@ fn chain(state: &AppState) -> ChainState {
 }
 
 async fn get(url: &str) -> (u16, String) {
-    let resp = reqwest::Client::new().get(url).send().await.unwrap();
+    let resp = reqwest::get(url).await.unwrap();
     (resp.status().as_u16(), resp.text().await.unwrap())
 }
 
 async fn get_json(url: &str) -> Value {
-    serde_json::from_str(&get(url).await.1).unwrap()
+    reqwest::get(url).await.unwrap().json().await.unwrap()
 }
 
-/// How many segments the node serves for a video (0 also when it serves none at all).
 async fn served(url: &str, video: &str) -> usize {
-    let (_, body) = get(&format!("{url}/api/skipSegments?videoID={video}")).await;
-    serde_json::from_str::<Value>(&body).ok().and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0)
+    let (status, body) = get(&format!("{url}/api/skipSegments?videoID={video}")).await;
+    if status == 404 {
+        return 0;
+    }
+    assert_eq!(status, 200, "unexpected {status}: {body}");
+    serde_json::from_str::<Vec<Value>>(&body).unwrap().len()
 }
 
-/// 1. No notice period: more than two thirds of the current list change it, step by step; the
-///    same records in another order give the same list; the genesis key overrides everything.
+/// 1. Without a notice period, independent resolutions converge identically in any arrival order.
 #[tokio::test]
-async fn without_a_notice_period_the_anchor_nodes_change_their_list_in_any_order() {
+async fn without_a_notice_period_independent_resolutions_converge_in_any_order() {
     let root = temp_dir("immediate");
-    let g = NodeKeyPair::generate();
-    let (m1, m2, m3, m4, stranger) = (
+    let g = NodeKeyPair::generate_genesis();
+    let (m1, m2, m3, m4) = (
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+    );
+    let net = network(&g, &[&m1, &m2, &m3], 0);
+    let (a, url_a) = spawn(node_cfg(&root, "a", &net)).await;
+    let (b, url_b) = spawn(node_cfg(&root, "b", &net)).await;
+    let net_id = a.db.network.network_id.clone();
+
+    let seg = submit(&m4, "BVcouncil1");
+    let hide_by_m4 = hide(&m4, &seg.event_id);
+    let hide_by_m1 = hide(&m1, &seg.event_id);
+    let hide_by_m2 = hide(&m2, &seg.event_id);
+
+    let now = now_unix_ms();
+    // Resolution 1: add m4 (approved by m1, m2, m3 -> 3/3 > 2/3)
+    let r1 = propose_at(&m1, &net_id, 0, &[&m4], &[], "admit m4", DEFAULT_RESOLUTION_VOTING_SECS, now - 10_000);
+    let r1_v2 = vote_at(&m2, &net_id, &r1.event_id, CouncilVoteChoice::Approve, 1, "ok", now - 9_000);
+    let r1_v3 = vote_at(&m3, &net_id, &r1.event_id, CouncilVoteChoice::Approve, 1, "ok", now - 8_000);
+    // Resolution 2: remove m3 (approved by m1, m2, m4 -> 3/4 > 2/3 once m4 joins!)
+    let r2 = propose_at(&m1, &net_id, 0, &[], &[&m3], "remove m3", DEFAULT_RESOLUTION_VOTING_SECS, now - 5_000);
+    let r2_v2 = vote_at(&m2, &net_id, &r2.event_id, CouncilVoteChoice::Approve, 1, "ok", now - 4_000);
+    let r2_v4 = vote_at(&m4, &net_id, &r2.event_id, CouncilVoteChoice::Approve, 1, "ok", now - 3_000);
+
+    let forward = vec![
+        seg.clone(),
+        hide_by_m4.clone(),
+        hide_by_m1.clone(),
+        hide_by_m2.clone(),
+        r1.clone(),
+        r1_v2.clone(),
+        r1_v3.clone(),
+        r2.clone(),
+        r2_v2.clone(),
+        r2_v4.clone(),
+    ];
+    let mut reverse = forward.clone();
+    reverse.reverse();
+
+    ingest(&a, forward).await;
+    ingest(&b, reverse).await;
+
+    assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m4]));
+    assert_eq!(anchors(&b), keys_of(&[&m1, &m2, &m4]));
+    assert_eq!(served(&url_a, "BVcouncil1").await, 0, "m1+m2+m4 hide it");
+    assert_eq!(served(&url_b, "BVcouncil1").await, 0);
+
+    // Emergency genesis appointment overrides everything to [m3].
+    let ap = appoint_at(&g, &net_id, 1, &[&m3], now);
+    ingest(&a, vec![ap.clone()]).await;
+    ingest(&b, vec![ap]).await;
+    assert_eq!(anchors(&a), keys_of(&[&m3]));
+    assert_eq!(anchors(&b), keys_of(&[&m3]));
+    assert_eq!(served(&url_a, "BVcouncil1").await, 1, "m3 never hid it");
+}
+
+/// 2. Parallel independent resolutions, custom voting durations, expiration `missed` stats,
+///    and mid-notice vote retraction.
+#[tokio::test]
+async fn parallel_resolutions_custom_voting_window_expiration_stats_and_retraction() {
+    let root = temp_dir("parallel_stats");
+    let g = NodeKeyPair::generate_genesis();
+    let (m1, m2, m3, m4, m5, m6) = (
+        NodeKeyPair::generate(),
         NodeKeyPair::generate(),
         NodeKeyPair::generate(),
         NodeKeyPair::generate(),
         NodeKeyPair::generate(),
         NodeKeyPair::generate(),
     );
-    let net_cfg = network(&g, &[&m1, &m2, &m3], 0);
-    let x = AppState::build(node_cfg(&root, "x", &net_cfg)).unwrap();
-    let y = AppState::build(node_cfg(&root, "y", &net_cfg)).unwrap();
-    let net = x.db.network.network_id.clone();
-    assert_eq!(net, y.db.network.network_id);
-    assert_eq!(anchors(&x), keys_of(&[&m1, &m2, &m3]));
-
-    // Step 1: all three (it takes three of three) admit m4.
-    let admit = [&m1, &m2, &m3].map(|k| step(k, &net, 0, 1, &[&m1, &m2, &m3, &m4]));
-    ingest(&x, admit[..2].to_vec()).await;
-    assert_eq!(anchors(&x), keys_of(&[&m1, &m2, &m3]), "two of three is not more than two thirds");
-    ingest(&x, admit[2..].to_vec()).await;
-    assert_eq!(anchors(&x), keys_of(&[&m1, &m2, &m3, &m4]));
-    // Step 2: three of the four (the new member among them) drop m3.
-    let drop_m3 = [&m1, &m2, &m4].map(|k| step(k, &net, 0, 2, &[&m1, &m2, &m4]));
-    ingest(&x, drop_m3.to_vec()).await;
-    assert_eq!(anchors(&x), keys_of(&[&m1, &m2, &m4]));
-    // Nobody else moves the list: a stranger, the member that was dropped, and members signing
-    // for a step that is not the next one.
-    let noise = vec![
-        step(&stranger, &net, 0, 3, &[&stranger]),
-        step(&m3, &net, 0, 3, &[&m3]),
-        step(&m1, &net, 0, 5, &[&m1]),
-        step(&m2, &net, 0, 5, &[&m1]),
-        step(&m4, &net, 0, 5, &[&m1]),
-        appoint(&m1, &net, 1, &[&m1]),
-    ];
-    ingest(&x, noise.clone()).await;
-    assert_eq!(anchors(&x), keys_of(&[&m1, &m2, &m4]));
-
-    // The same records the other way round, one at a time.
-    let mut all: Vec<SignedEvent> = [admit.to_vec(), drop_m3.to_vec(), noise].concat();
-    all.reverse();
-    for ev in all {
-        ingest(&y, vec![ev]).await;
-    }
-    assert_eq!(anchors(&y), anchors(&x));
-    assert_eq!(chain(&y).digest(), chain(&x).digest());
-    assert_eq!(x.db.current_trust().council.steps, 2);
-
-    // The genesis key names another list: the steps before it are history, and the anchor nodes
-    // go on from the new list.
-    let fire = appoint(&g, &net, 1, &[&m3]);
-    let next = step(&m3, &net, 1, 1, &[&m1, &m3]);
-    ingest(&x, vec![fire.clone()]).await;
-    assert_eq!(anchors(&x), keys_of(&[&m3]));
-    ingest(&x, vec![next.clone()]).await;
-    ingest(&y, vec![next, fire]).await;
-    for n in [&x, &y] {
-        assert_eq!(anchors(n), keys_of(&[&m1, &m3]));
-        let council = n.db.current_trust().council.clone();
-        assert_eq!((council.epoch, council.steps), (1, 1));
-    }
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// 2. With a notice period: a complete change is pending for the period, then settled, then in
-///    force one grace period later; what the new list changes about hidden segments follows on
-///    the clock, without any new record; a second complete list for that step arriving later
-///    raises an alarm and changes nothing.
-#[tokio::test]
-async fn a_change_waits_out_the_notice_period_and_a_late_second_list_is_only_an_alarm() {
-    let root = temp_dir("notice");
-    let g = NodeKeyPair::generate();
-    let (m2, m3, user) = (NodeKeyPair::generate(), NodeKeyPair::generate(), NodeKeyPair::generate());
-    let dir = root.join("a");
-    std::fs::create_dir_all(&dir).unwrap();
-    let m1 = NodeKeyPair::load_or_create(&dir.join("node.key")).unwrap();
+    // 2s notice period -> min_voting_secs = 2s, max = 30d.
+    let net = network(&g, &[&m1, &m2, &m3, &m4], 2);
     let clock = Arc::new(AtomicU64::new(0));
-    let mut cfg = node_cfg(&root, "a", &network(&g, &[&m1, &m2, &m3], 2));
+    let mut cfg = node_cfg(&root, "a", &net);
+    cfg.federation.enabled = false;
     cfg.clock_offset_ms = clock.clone();
     as_creator(&cfg);
-    let (a, url) = spawn(cfg).await;
-    let net = a.db.network.network_id.clone();
-    assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m3]));
-    // (What the federation loop finds out after a moment: this node knows no peer at all, so it
-    // has nobody to hear from before it decides.)
-    a.db.membership.chain.set_alone(true);
+    let (a, url_a) = spawn(cfg).await;
+    let net_id = a.db.network.network_id.clone();
+
+    let t0 = clock_now(&clock);
+    // R1: add m5 (custom 60s voting window, 3/4 approve -> enters 2s notice immediately!)
+    let r1 = propose_at(&m1, &net_id, 0, &[&m5], &[], "admit active volunteer m5", 60, t0);
+    let r1_v2 = vote_at(&m2, &net_id, &r1.event_id, CouncilVoteChoice::Approve, 1, "verified", t0);
+    let r1_v3 = vote_at(&m3, &net_id, &r1.event_id, CouncilVoteChoice::Approve, 1, "verified", t0);
+
+    // R2: add m6 (custom 60s window, 3/4 approve -> enters notice, then m3 retracts to Reject!)
+    let r2 = propose_at(&m1, &net_id, 0, &[&m6], &[], "tentative m6", 60, t0 + 1);
+    let r2_v2 = vote_at(&m2, &net_id, &r2.event_id, CouncilVoteChoice::Approve, 1, "", t0 + 1);
+    let r2_v3 = vote_at(&m3, &net_id, &r2.event_id, CouncilVoteChoice::Approve, 1, "", t0 + 1);
+
+    // R3: remove m4 (short custom 2s voting window -> m2 rejects, m3 abstains, m4 misses -> expires!)
+    let r3 = propose_at(&m1, &net_id, 0, &[], &[&m4], "inactive check", 2, t0 + 2);
+    let r3_v2 = vote_at(&m2, &net_id, &r3.event_id, CouncilVoteChoice::Reject, 1, "still needed", t0 + 2);
+    let r3_v3 = vote_at(&m3, &net_id, &r3.event_id, CouncilVoteChoice::Abstain, 1, "no opinion", t0 + 2);
+
+    // R_too_short: 1s < min_voting_secs (2s) -> ignored by council engine!
+    let r_short = propose_at(&m1, &net_id, 0, &[&m6], &[], "too short", 1, t0 + 3);
+
+    ingest(&a, vec![r1.clone(), r1_v2, r1_v3, r2.clone(), r2_v2, r2_v3, r3.clone(), r3_v2, r3_v3, r_short]).await;
+    assert_eq!(chain(&a).pending.len(), 2, "R1 and R2 both pending in parallel");
+
+    // Retract R2 mid-notice via m3 rev=2 Reject!
+    advance_clock(&clock, 1_000).await;
+    let r2_retract = vote_at(&m3, &net_id, &r2.event_id, CouncilVoteChoice::Reject, 2, "changed mind", clock_now(&clock));
+    ingest(&a, vec![r2_retract]).await;
+    assert_eq!(chain(&a).pending.len(), 1, "only R1 stays pending after R2 retraction");
+    assert!(chain(&a).pending.contains_key(&r1.event_id));
+
+    // Advance past 2s notice + 2s grace -> R1 settles & finalizes! R3 has expired!
+    advance_clock(&clock, 2_000).await;
     tick(&a).await;
-
-    // A segment m1 wants hidden: one of three anchor nodes does not decide that.
-    let seg = submit(&user, "BV1council");
-    ingest(&a, vec![seg.clone(), hide(&m1, &seg.event_id)]).await;
-    assert_eq!(served(&url, "BV1council").await, 1);
-
-    // The three agree to leave m1 as the only anchor node. Two signatures: a proposal, no more.
-    let alone = [&m1, &m2, &m3].map(|k| step(k, &net, 0, 1, &[&m1]));
-    ingest(&a, alone[..2].to_vec()).await;
-    let st = get_json(&format!("{url}/fed/v1/council?detail=1")).await;
-    assert_eq!(st["proposals"][0]["signers"].as_array().unwrap().len(), 2);
-    assert_eq!(st["proposals"][0]["complete"], false);
-    assert_eq!(st["pending"].as_array().unwrap().len(), 0);
-    assert_eq!((st["needed"].as_u64(), st["step_in_progress"].as_u64()), (Some(3), Some(1)));
-
-    // The third signature completes it: pending, nothing changes yet.
-    ingest(&a, alone[2..].to_vec()).await;
-    let st = get_json(&format!("{url}/fed/v1/council")).await;
-    assert_eq!(st["pending"].as_array().unwrap().len(), 1);
-    assert_eq!(st["ripe"], Value::Null);
-    assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m3]));
-    let def = get_json(&format!("{url}/fed/v1/network-definition")).await;
-    assert_eq!(def["council"]["pending"].as_array().unwrap().len(), 1);
-    assert_eq!(def["council_notice_secs"], 2);
-
-    // The notice period passes: settled, and still not in force.
-    advance_clock(&clock, 2_200).await;
+    advance_clock(&clock, 2_500).await;
     tick(&a).await;
-    assert_eq!(chain(&a).decided.len(), 1);
-    assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m3]), "a settled list waits out the grace period");
-    assert_eq!(served(&url, "BV1council").await, 1);
-    // The grace period passes: in force, and with it what m1 said about the segment.
-    advance_clock(&clock, 2_200).await;
-    tick(&a).await;
-    assert_eq!(anchors(&a), keys_of(&[&m1]));
-    assert_eq!(served(&url, "BV1council").await, 0, "the lone anchor node's hide decides now");
-    assert_eq!(a.db.current_trust().council.steps, 1);
+    assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m3, &m4, &m5]));
 
-    // Much later the three keys sign another outcome for step 1 (stolen keys, or members who
-    // want the old days back): ignored, and one alarm.
-    ingest(&a, [&m1, &m2, &m3].map(|k| step_at(k, &net, 0, 1, &[&m2, &m3], &clock)).to_vec()).await;
-    tick(&a).await;
-    tick(&a).await;
-    assert_eq!(anchors(&a), keys_of(&[&m1]));
-    let st = get_json(&format!("{url}/fed/v1/council")).await;
-    assert_eq!(st["alarms"].as_array().unwrap().len(), 1);
-    assert_eq!(st["alarms"][0]["seq"], 1);
-    assert_eq!(st["decided"].as_array().unwrap().len(), 1);
-
-    // The genesis key still overrides, at once.
-    ingest(&a, vec![appoint_at(&g, &net, 1, &[&m2, &m3], &clock)]).await;
-    assert_eq!(anchors(&a), keys_of(&[&m2, &m3]));
-    assert_eq!(served(&url, "BV1council").await, 1);
-    let _ = std::fs::remove_dir_all(&root);
+    // Inspect /fed/v1/council?detail=1&include_closed=1
+    let body = get_json(&format!("{url_a}/fed/v1/council?detail=1&include_closed=1")).await;
+    assert_eq!(body["totals"]["passed"], 1);
+    assert_eq!(body["totals"]["expired"], 1);
+    assert_eq!(body["totals"]["voting"], 1); // R2 still before its 60s deadline
+    let res_arr = body["resolutions"].as_array().unwrap();
+    let r3_view = res_arr.iter().find(|r| r["resolution_id"] == r3.event_id).unwrap();
+    assert_eq!(r3_view["status"], "expired");
+    assert_eq!(r3_view["approves_count"], 1);
+    assert_eq!(r3_view["rejects_count"], 1);
+    assert_eq!(r3_view["abstains_count"], 1);
+    assert_eq!(r3_view["missed_count"], 2); // m4 and newly admitted m5 did not vote on R3
+    let stats_arr = body["member_stats"].as_array().unwrap();
+    let m4_stat = stats_arr.iter().find(|s| s["member"] == m4.pubkey_hex()).unwrap();
+    assert_eq!(m4_stat["missed"], 2, "m4 missed both R1 and R3");
+    assert_eq!(m4_stat["participation_rate_milli"], 0);
+    let m2_stat = stats_arr.iter().find(|s| s["member"] == m2.pubkey_hex()).unwrap();
+    assert_eq!(m2_stat["approved"], 1);
+    assert_eq!(m2_stat["rejected"], 1);
+    assert_eq!(m2_stat["missed"], 0);
+    assert_eq!(m2_stat["participation_rate_milli"], 1000);
 }
 
-/// 3. A node that joins a network with a notice period was not there for the list's history.
-///    It applies no list and serves nothing until more than half of its pinned peers tell it
-///    (and the records bear them out); a forged second list for an old step does not reach it
-///    that way. Without pinned peers it waits for its operator. Then it follows a live change
-///    together with its pinned peer.
+/// 3. New node catches up from pinned peers even if a rogue anchor flips to Reject after finalization.
 #[tokio::test]
-async fn a_node_that_joins_takes_the_list_from_its_pinned_peers() {
-    let root = temp_dir("join");
-    let g = NodeKeyPair::generate();
-    let (b_key, c_key, thief_list) = (NodeKeyPair::generate(), NodeKeyPair::generate(), NodeKeyPair::generate());
-    let dir = root.join("a");
-    std::fs::create_dir_all(&dir).unwrap();
-    let a_key = NodeKeyPair::load_or_create(&dir.join("node.key")).unwrap();
-    let net_cfg = network(&g, &[&a_key], 3);
+async fn joining_node_catches_up_and_resists_post_finalization_reject() {
+    let root = temp_dir("joining_resilient");
+    let g = NodeKeyPair::generate_genesis();
+    let (m1, m2, m3, m4) = (
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+    );
+    let net = network(&g, &[&m1, &m2, &m3], 2);
     let clock = Arc::new(AtomicU64::new(0));
-    let mut cfg_a = node_cfg(&root, "a", &net_cfg);
+    let mut cfg_a = node_cfg(&root, "a", &net);
+    cfg_a.federation.enabled = false;
     cfg_a.clock_offset_ms = clock.clone();
     as_creator(&cfg_a);
     let (a, url_a) = spawn(cfg_a).await;
-    let net = a.db.network.network_id.clone();
-    // (At first the creator knows no peer at all.)
-    a.db.membership.chain.set_alone(true);
-    tick(&a).await;
+    let net_id = a.db.network.network_id.clone();
 
-    // The network grows from its one seed: a admits b.
-    ingest(&a, vec![step_at(&a_key, &net, 0, 1, &[&a_key, &b_key], &clock)]).await;
-    advance_clock(&clock, 3_200).await;
+    let t0 = clock_now(&clock);
+    let r1 = propose_at(&m1, &net_id, 0, &[&m4], &[], "admit m4", 60, t0);
+    let v2 = vote_at(&m2, &net_id, &r1.event_id, CouncilVoteChoice::Approve, 1, "", t0);
+    let v3 = vote_at(&m3, &net_id, &r1.event_id, CouncilVoteChoice::Approve, 1, "", t0);
+    ingest(&a, vec![r1.clone(), v2, v3]).await;
+    advance_clock(&clock, 2_500).await;
     tick(&a).await;
-    advance_clock(&clock, 3_200).await;
+    advance_clock(&clock, 2_500).await;
     tick(&a).await;
-    assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key]));
-    // Later the seed's key is stolen and signs another outcome for step 1. One key was the whole
-    // list then, so the forgery is complete; the node that was there ignores it.
-    ingest(&a, vec![step_at(&a_key, &net, 0, 1, &[&thief_list], &clock)]).await;
-    tick(&a).await;
-    assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key]));
-    assert_eq!(chain(&a).alarms.len(), 1);
+    assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m3, &m4]));
 
-    // B joins with A as its pinned peer. Before it has heard from A it applies no list.
-    let mut cfg_b = node_cfg(&root, "b", &net_cfg);
-    cfg_b.clock_offset_ms = clock.clone();
+    // Post-finalization: compromised m3 casts rev=2 Reject on already-finalized r1!
+    let late_reject = vote_at(&m3, &net_id, &r1.event_id, CouncilVoteChoice::Reject, 2, "sabotage", clock_now(&clock));
+    ingest(&a, vec![late_reject]).await;
+    tick(&a).await;
+    assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m3, &m4]), "finalized step is immutable");
+
+    // Brand-new node B pins A, starts unestablished (503), syncs from A, and establishes cleanly!
+    let mut cfg_b = node_cfg(&root, "b", &net);
     cfg_b.federation.pinned_peers = vec![url_a.clone()];
+    cfg_b.clock_offset_ms = clock.clone();
     let (b, url_b) = spawn(cfg_b).await;
-    assert!(anchors(&b).is_empty() && !b.db.is_established());
-    assert_eq!(get(&format!("{url_b}/api/ready")).await.0, 503);
-    assert_eq!(get(&format!("{url_b}/api/skipSegments?videoID=BV1x")).await.0, 503);
-    let report: PeerReport = serde_json::from_value(get_json(&format!("{url_b}/fed/v1/council")).await).unwrap();
-    assert!(!report.established && report.decided.is_empty());
-    // One round with A: the records (both lists for step 1), then A's word for which one it was.
+    let (st_before, _) = get(&format!("{url_b}/api/ready")).await;
+    assert_eq!(st_before, 503);
+
     sync_one_peer_fast(&b, &url_a).await.unwrap();
+    tick(&b).await;
     assert!(b.db.is_established());
-    assert_eq!(anchors(&b), keys_of(&[&a_key, &b_key]));
+    assert_eq!(anchors(&b), keys_of(&[&m1, &m2, &m3, &m4]));
     assert_eq!(chain(&b).digest(), chain(&a).digest());
-    assert_eq!(get(&format!("{url_b}/api/ready")).await.0, 200);
-    let st = get_json(&format!("{url_b}/fed/v1/council")).await;
-    assert_eq!(
-        st["pinned_peers"],
-        serde_json::json!({"pinned": 1, "answered": 1, "agree": 1, "differ": 0, "elsewhere": 0})
-    );
+    let (st_after, _) = get(&format!("{url_b}/api/ready")).await;
+    assert_eq!(st_after, 200);
 
-    // C has the same records and nobody to ask: it decides nothing, whatever the records say,
-    // until its operator takes the history from a node by name (`bsb-mesh council adopt`).
-    let mut cfg_c = node_cfg(&root, "c", &net_cfg);
-    cfg_c.clock_offset_ms = clock.clone();
-    let (c, url_c) = spawn(cfg_c).await;
-    sync_one_peer_fast(&c, &url_a).await.unwrap();
-    tick(&c).await;
-    assert!(anchors(&c).is_empty() && !c.db.is_established());
-    assert!(c.db.membership.chain.waiting().unwrap().starts_with("not established"));
-    assert_eq!(get(&format!("{url_c}/api/ready")).await.0, 503);
-    {
-        let path = ChainStore::path_for(&root.join("c").join("bsb-mesh.db"));
-        let records =
-            c.db.reader.with_conn(|conn| bsb_mesh::db::repo::load_all_council_records(conn)).await.unwrap();
-        let report: PeerReport = serde_json::from_value(get_json(&format!("{url_a}/fed/v1/council")).await).unwrap();
-        let rules = c.db.membership.council.clone();
-        let adopt_now = c.now_ms();
-        let taken = ChainStore::update_file(&path, |on_disk| {
-            let mut chain = on_disk.unwrap();
-            let taken = chain.adopt(&rules, &records, &report, adopt_now)?;
-            Ok((chain, taken))
-        })
-        .unwrap();
-        assert_eq!(taken, 1);
+    // PeerReport JSON round-trip check
+    let report: PeerReport = serde_json::from_value(get_json(&format!("{url_a}/fed/v1/council")).await).unwrap();
+    assert!(report.is_well_formed());
+}
+
+/// 4. Real CLI E2E: `bsb-mesh council propose / vote / list / show / stats / status`.
+#[tokio::test]
+async fn cli_council_propose_vote_list_show_and_stats_e2e() {
+    let root = temp_dir("cli_e2e");
+    let bin = env!("CARGO_BIN_EXE_bsb-mesh");
+    let g = NodeKeyPair::generate_genesis();
+    let dir_a = root.join("node_a");
+    let dir_b = root.join("node_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let kp_a = NodeKeyPair::load_or_create(&dir_a.join("node.key")).unwrap();
+    let kp_b = NodeKeyPair::load_or_create(&dir_b.join("node.key")).unwrap();
+    let kp_c = NodeKeyPair::generate();
+
+    let net = network(&g, &[&kp_a, &kp_b], 0);
+    let mut cfg_a = node_cfg(&root, "node_a", &net);
+    cfg_a.federation.enabled = false;
+    as_creator(&cfg_a);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url_a = format!("http://{addr}");
+    cfg_a.node.listen = addr.to_string();
+    cfg_a.node.public_url = url_a.clone();
+    let cfg_a_path = dir_a.join("config.toml");
+    cfg_a.save(&cfg_a_path).unwrap();
+
+    // Save node_b config too (pointing its own key at node_a with --force for voting CLI check).
+    let mut cfg_b = node_cfg(&root, "node_b", &net);
+    cfg_b.node.listen = addr.to_string();
+    cfg_b.federation.enabled = false;
+    let cfg_b_path = dir_b.join("config.toml");
+    cfg_b.save(&cfg_b_path).unwrap();
+
+    let state_a = AppState::build(cfg_a).unwrap();
+    let router = build_router(state_a.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+    });
+    // Also initialize node_b's empty DB so `local(cfg_b)` can read its network_id.
+    let _state_b = AppState::build(cfg_b).unwrap();
+
+    async fn run_cli(bin: &str, args: &[&str]) -> Output {
+        let bin = bin.to_string();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        tokio::task::spawn_blocking(move || Command::new(bin).args(args).output().unwrap())
+            .await
+            .unwrap()
     }
-    tick(&c).await;
-    assert_eq!(anchors(&c), keys_of(&[&a_key, &b_key]));
-    assert_eq!(chain(&c).digest(), chain(&a).digest());
 
-    // A live change: a and b (two of two) admit c_key. B hears of it from A.
-    ingest(
-        &a,
-        vec![
-            step_at(&a_key, &net, 0, 2, &[&a_key, &b_key, &c_key], &clock),
-            step_at(&b_key, &net, 0, 2, &[&a_key, &b_key, &c_key], &clock),
+    // 1. node_a runs `bsb-mesh council propose --add <kp_c> --voting-days 5 --reason "add c"`
+    let out_prop = run_cli(
+        bin,
+        &[
+            "council",
+            "propose",
+            "--config",
+            cfg_a_path.to_str().unwrap(),
+            "--add",
+            &kp_c.pubkey_hex(),
+            "--voting-days",
+            "5",
+            "--reason",
+            "add community anchor c",
         ],
     )
     .await;
-    sync_one_peer_fast(&b, &url_a).await.unwrap();
-    assert_eq!((chain(&a).pending.len(), chain(&b).pending.len()), (1, 1));
-    advance_clock(&clock, 3_300).await;
-    // B's own period is over, but it has not heard from its pinned peer since: it waits.
-    tick(&b).await;
-    assert!(chain(&b).decided.len() == 1 && b.db.membership.chain.waiting().is_some());
-    // A (which by now pulls from B like from any peer it knows) settles; B hears and goes with
-    // it; neither applies the list before the grace period.
-    sync_one_peer_fast(&a, &url_b).await.unwrap();
-    tick(&a).await;
-    sync_one_peer_fast(&b, &url_a).await.unwrap();
-    tick(&b).await;
-    assert_eq!((chain(&a).decided.len(), chain(&b).decided.len()), (2, 2));
-    assert_eq!(anchors(&b), keys_of(&[&a_key, &b_key]));
-    assert!(chain(&b).decided[1].is_final == false && chain(&a).decided[1].is_final == false);
-    advance_clock(&clock, 3_300).await;
-    tick(&a).await;
-    // B's decision is final once it has stood AND its pinned peer says the same.
-    tick(&b).await;
-    sync_one_peer_fast(&b, &url_a).await.unwrap();
-    tick(&b).await;
-    for n in [&a, &b] {
-        assert_eq!(anchors(n), keys_of(&[&a_key, &b_key, &c_key]));
+    assert!(
+        out_prop.status.success(),
+        "propose failed: {}",
+        String::from_utf8_lossy(&out_prop.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out_prop.stdout);
+    let res_id = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("  Resolution ID : "))
+        .expect("Resolution ID line in stdout")
+        .trim()
+        .to_string();
+    assert_eq!(res_id.len(), 64);
+
+    // 2. `council list`, `council show`, `council stats`, `council status` all work cleanly!
+    for args in [
+        vec!["council", "status", "--config", cfg_a_path.to_str().unwrap()],
+        vec!["council", "list", "--all", "--config", cfg_a_path.to_str().unwrap()],
+        vec!["council", "show", &res_id[..12], "--config", cfg_a_path.to_str().unwrap()],
+        vec!["council", "stats", "--config", cfg_a_path.to_str().unwrap()],
+    ] {
+        let o = run_cli(bin, &args).await;
+        assert!(o.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&o.stderr));
     }
-    assert_eq!(chain(&b).digest(), chain(&a).digest());
-    let _ = std::fs::remove_dir_all(&root);
+
+    // 3. node_b votes `approve` via `bsb-mesh council vote --resolution <prefix> --choice approve`
+    let out_vote = run_cli(
+        bin,
+        &[
+            "council",
+            "vote",
+            "--config",
+            cfg_b_path.to_str().unwrap(),
+            "--url",
+            &url_a,
+            "--force",
+            "--resolution",
+            &res_id[..12],
+            "--choice",
+            "approve",
+            "--reason",
+            "lgtm",
+        ],
+    )
+    .await;
+    assert!(
+        out_vote.status.success(),
+        "vote failed: {}",
+        String::from_utf8_lossy(&out_vote.stderr)
+    );
+
+    // Immediate network (notice=0) -> c is now on the anchor list!
+    assert_eq!(anchors(&state_a), keys_of(&[&kp_a, &kp_b, &kp_c]));
+
+    // 4. `council stats --json` reports 100% participation (1000 milli) for both a and b!
+    let out_stats = run_cli(
+        bin,
+        &["council", "stats", "--config", cfg_a_path.to_str().unwrap(), "--json"],
+    )
+    .await;
+    assert!(out_stats.status.success());
+    let stats_json: Value = serde_json::from_slice(&out_stats.stdout).unwrap();
+    let arr = stats_json.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    for k in [kp_a.pubkey_hex(), kp_b.pubkey_hex()] {
+        let st = arr.iter().find(|x| x["member"] == k).unwrap();
+        assert_eq!(st["approved"], 1);
+        assert_eq!(st["missed"], 0);
+        assert_eq!(st["participation_rate_milli"], 1000);
+    }
 }

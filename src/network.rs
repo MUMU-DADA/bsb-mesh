@@ -15,9 +15,10 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Version of the rules that turn records into results (vote weighting, who carries authority, statistics, hybrid signatures).
+/// Version of the rules that turn records into results (vote weighting, who carries authority,
+/// independent council resolutions, statistics, hybrid signatures).
 /// Changing any of those rules means raising this number, which changes every network id.
-pub const RULES_VERSION: u32 = 6;
+pub const RULES_VERSION: u32 = 7;
 
 /// Statistics rules shared by the whole network (part of `RULES_VERSION`).
 pub const ROLLUP_MAX_ENTRIES: usize = 2_000;
@@ -316,8 +317,9 @@ impl NetworkParams {
             EventKind::SegmentSubmit
             | EventKind::SegmentCidMigrate
             | EventKind::TrustAttest
-            | EventKind::CouncilAppoint => self.submit_pow_bits,
-            EventKind::SegmentVote => self.vote_pow_bits,
+            | EventKind::CouncilAppoint
+            | EventKind::CouncilPropose => self.submit_pow_bits,
+            EventKind::SegmentVote | EventKind::CouncilVote => self.vote_pow_bits,
         }
     }
 
