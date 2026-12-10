@@ -1,7 +1,7 @@
 //! Review 6: the anchor list's rules (rule set 5) on real nodes: database, writer, federation
 //! round, HTTP. Companion of tests/review6_rule.rs. REVIEW_6.md says which tests fail.
 //!
-//! Run: cargo test --test review6_node -- --nocapture --test-threads 1
+//! Run: cargo test review6_node -- --nocapture
 
 use bsb_mesh::api::build_router;
 use bsb_mesh::config::Config;
@@ -17,17 +17,25 @@ use bsb_mesh::protocol::{
 use bsb_mesh::state::AppState;
 use serde_json::Value;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::net::TcpListener;
 
 const SUBMIT_BITS: u32 = 8;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bsb_mesh_review6_{}_{}_{}", tag, std::process::id(), now_unix_ms()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("r6n_{tag}"))
+}
+
+fn clock_now(clock: &AtomicU64) -> u64 {
+    now_unix_ms().saturating_add(clock.load(Ordering::Relaxed))
+}
+
+async fn advance_clock(clock: &AtomicU64, ms: u64) {
+    clock.fetch_add(ms, Ordering::SeqCst);
+    tokio::task::yield_now().await;
 }
 
 fn network(genesis: &NodeKeyPair, seeds: &[&NodeKeyPair], notice_secs: u64) -> NetworkConfig {
@@ -68,15 +76,19 @@ async fn bind() -> (TcpListener, String) {
     (listener, url)
 }
 
-fn serve(listener: TcpListener, mut cfg: Config, url: &str) -> AppState {
+fn serve_with_handle(listener: TcpListener, mut cfg: Config, url: &str) -> (AppState, tokio::task::JoinHandle<()>) {
     cfg.node.listen = listener.local_addr().unwrap().to_string();
     cfg.node.public_url = url.to_string();
     let state = AppState::build(cfg).unwrap();
     let router = build_router(state.clone());
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
     });
-    state
+    (state, handle)
+}
+
+fn serve(listener: TcpListener, cfg: Config, url: &str) -> AppState {
+    serve_with_handle(listener, cfg, url).0
 }
 
 fn keys_of(list: &[&NodeKeyPair]) -> Vec<String> {
@@ -85,16 +97,20 @@ fn keys_of(list: &[&NodeKeyPair]) -> Vec<String> {
     v
 }
 
-fn council_record_for(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: Vec<String>) -> SignedEvent {
+fn council_record_for_at(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: Vec<String>, created_at: u64) -> SignedEvent {
     SignedEvent::build_and_sign(
         kp,
         EventOrigin::Native,
         EventKind::CouncilAppoint,
         serde_json::to_value(CouncilAppointPayload { network: network.into(), epoch, seq, anchors }).unwrap(),
-        now_unix_ms(),
+        created_at,
         SUBMIT_BITS,
     )
     .unwrap()
+}
+
+fn council_record_for(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: Vec<String>) -> SignedEvent {
+    council_record_for_at(kp, network, epoch, seq, anchors, now_unix_ms())
 }
 
 /// An anchor node's signature under "after step `seq` of `epoch` the list is `anchors`".
@@ -186,10 +202,6 @@ async fn served(url: &str, video: &str) -> usize {
     serde_json::from_str::<Value>(&body).ok().and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0)
 }
 
-async fn sleep_ms(ms: u64) {
-    tokio::time::sleep(Duration::from_millis(ms)).await;
-}
-
 struct Lcg(u64);
 impl Lcg {
     fn below(&mut self, n: usize) -> usize {
@@ -218,9 +230,11 @@ async fn r6n_01_three_real_nodes_that_pin_each_other_take_an_uncontested_change(
         bound.push(bind().await);
     }
     let urls: Vec<String> = bound.iter().map(|(_, u)| u.clone()).collect();
+    let clock = Arc::new(AtomicU64::new(0));
     let mut nodes: Vec<AppState> = Vec::new();
     for (i, (listener, url)) in bound.into_iter().enumerate() {
         let mut cfg = node_cfg(&root, &format!("n{i}"), &net_cfg);
+        cfg.clock_offset_ms = clock.clone();
         cfg.federation.pinned_peers = urls.iter().filter(|u| **u != url).cloned().collect();
         as_creator(&cfg);
         nodes.push(serve(listener, cfg, &url));
@@ -247,7 +261,7 @@ async fn r6n_01_three_real_nodes_that_pin_each_other_take_an_uncontested_change(
 
     // The notice period (4 s) passes. Then, for 12 more seconds (the grace period is 4 s): each
     // node in turn does one round with each of its two pinned peers and then its sweep.
-    sleep_ms(4_300).await;
+    advance_clock(&clock, 4_300).await;
     for _ in 0..12 {
         for i in 0..3 {
             for j in 0..3 {
@@ -257,7 +271,7 @@ async fn r6n_01_three_real_nodes_that_pin_each_other_take_an_uncontested_change(
             }
             tick(&nodes[i]).await;
         }
-        sleep_ms(1_000).await;
+        advance_clock(&clock, 1_000).await;
     }
     let mut report = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
@@ -355,7 +369,7 @@ async fn r6n_02_without_notice_period_any_order_and_batching_gives_the_same_list
             }
         }
         let (listener, url) = bind().await;
-        let node = serve(listener, node_cfg(&root, &format!("o{run}"), &net_cfg), &url);
+        let (node, handle) = serve_with_handle(listener, node_cfg(&root, &format!("o{run}"), &net_cfg), &url);
         let mut rest = order.as_slice();
         while !rest.is_empty() {
             let take = (if run % 2 == 0 { 1 } else { 1 + rng.below(5) }).min(rest.len());
@@ -368,6 +382,8 @@ async fn r6n_02_without_notice_period_any_order_and_batching_gives_the_same_list
         for v in ["BV1ra", "BV1rb", "BV1rc", "BV1rd"] {
             got_served.push(served(&url, v).await);
         }
+        handle.abort();
+        drop(node);
         if got != want || got_served != want_served {
             differing.push(format!(
                 "run {run}: anchors {} (reference {}), steps {} ({}), chain digest equal: {}, trust digest equal: {}, served {:?} ({:?})",
@@ -450,7 +466,9 @@ async fn r6n_04_cost_of_a_former_members_records_per_sweep() {
     let g = NodeKeyPair::generate();
     let (m1, m2, m3, m4) =
         (NodeKeyPair::generate(), NodeKeyPair::generate(), NodeKeyPair::generate(), NodeKeyPair::generate());
-    let cfg = node_cfg(&root, "a", &network(&g, &[&m1, &m2, &m3, &m4], 2));
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut cfg = node_cfg(&root, "a", &network(&g, &[&m1, &m2, &m3, &m4], 2));
+    cfg.clock_offset_ms = clock.clone();
     as_creator(&cfg);
     let (listener, url) = bind().await;
     let a = serve(listener, cfg, &url);
@@ -463,7 +481,7 @@ async fn r6n_04_cost_of_a_former_members_records_per_sweep() {
     // m4 is removed in step 1.
     pull_in(&a, [&m1, &m2, &m3].map(|k| step(k, &net, 0, 1, &[&m1, &m2, &m3])).to_vec()).await;
     for _ in 0..6 {
-        sleep_ms(1_000).await;
+        advance_clock(&clock, 1_000).await;
         tick(&a).await;
     }
     assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m3]));
@@ -479,15 +497,35 @@ async fn r6n_04_cost_of_a_former_members_records_per_sweep() {
     // The former member signs N lists of 32 keys each for the old step.
     let n = 3_000u64;
     let started = Instant::now();
-    let mut batch = Vec::new();
-    for i in 0..n {
-        let list: Vec<String> = (0..32u64).map(|k| format!("{:060x}{:04x}", i, k)).collect();
-        batch.push(council_record_for(&m4, &net, 0, 1, list));
-        if batch.len() == 500 {
-            pull_in(&a, std::mem::take(&mut batch)).await;
+    let created = clock_now(&clock);
+    let all_events: Vec<SignedEvent> = std::thread::scope(|scope| {
+        let chunks = 4u64;
+        let per = n.div_ceil(chunks);
+        let handles: Vec<_> = (0..chunks)
+            .map(|c| {
+                let start = c * per;
+                let end = ((c + 1) * per).min(n);
+                let m4_ref = &m4;
+                let net_ref = &net;
+                scope.spawn(move || {
+                    let mut v = Vec::with_capacity((end - start) as usize);
+                    for i in start..end {
+                        let list: Vec<String> = (0..32u64).map(|k| format!("{:060x}{:04x}", i, k)).collect();
+                        v.push(council_record_for_at(m4_ref, net_ref, 0, 1, list, created));
+                    }
+                    v
+                })
+            })
+            .collect();
+        let mut merged = Vec::with_capacity(n as usize);
+        for h in handles {
+            merged.extend(h.join().unwrap());
         }
+        merged
+    });
+    for chunk in all_events.chunks(500) {
+        pull_in(&a, chunk.to_vec()).await;
     }
-    pull_in(&a, batch).await;
     let made = started.elapsed();
     let after = sweep_ms(&a).await;
     let started = Instant::now();

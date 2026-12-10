@@ -1,7 +1,6 @@
 use crate::crypto::sha256_hex;
 use crate::db::repo;
 use crate::db::stats::{self as db_stats, LeaderboardSort};
-use crate::protocol::now_unix_ms;
 use crate::state::AppState;
 use axum::{
     extract::{Query, State},
@@ -60,7 +59,7 @@ pub async fn get_overview(
         .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
             let policy = st.stats_policy();
             let enabled = st.config.stats.enabled;
-            let now_ms = now_unix_ms();
+            let now_ms = st.now_ms();
             let (_, _, events_root_xor) = st.db.reconcile_index.read().unwrap().summary();
 
             let overview = st
@@ -128,7 +127,7 @@ pub async fn get_leaderboard(
     let res = state
         .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
             let policy = st.stats_policy();
-            let now_ms = now_unix_ms();
+            let now_ms = st.now_ms();
             let lb = st
                 .db
                 .reader
@@ -156,7 +155,7 @@ pub async fn get_community_stats(State(state): State<AppState>) -> Response {
         .get_or_compute_cached_json("communityStats", STATS_CACHE_TTL_SECS, true, move || async move {
             let policy = st.stats_policy();
             let enabled = st.config.stats.enabled;
-            let now_ms = now_unix_ms();
+            let now_ms = st.now_ms();
             let cs = st
                 .db
                 .reader
@@ -198,7 +197,7 @@ pub async fn get_contribution_stats(
     };
 
     let policy = state.stats_policy();
-    let now_ms = now_unix_ms();
+    let now_ms = state.now_ms();
     // Submissions this node's own bridge filed for the user while no anchor node answers for the bridge.
     let door_alias = repo::bridge_namespaced_id(&state.bridge_kp.pubkey_hex(), &uid);
     let res = state

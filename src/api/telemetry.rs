@@ -221,10 +221,10 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let mut pinned = 0usize;
     let mut discovered = 0usize;
 
-    let now_ms = crate::protocol::now_unix_ms();
+    let now_ms = state.now_ms();
     let mut peer_dtos = Vec::with_capacity(raw_peers.len());
     for p in raw_peers {
-        let st = p.health_state();
+        let st = p.health_state(now_ms);
         match st {
             "healthy" => healthy += 1,
             "degraded" => degraded += 1,

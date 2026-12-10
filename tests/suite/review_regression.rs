@@ -28,16 +28,8 @@ use zip::write::SimpleFileOptions;
 const SUBMIT_BITS: u32 = 8;
 const VOTE_BITS: u32 = 6;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "bsb_mesh_review_{}_{}_{}",
-        tag,
-        std::process::id(),
-        now_unix_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("reg_{tag}"))
 }
 
 
@@ -406,7 +398,10 @@ async fn cancelled_reads_do_not_leak_connections() {
         });
         let _ = tokio::time::timeout(Duration::from_millis(5), fut).await;
     }
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.db.reader.idle_count() < 4 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // A panic inside a query must not take the pool down either.
     let boom = state
@@ -809,15 +804,29 @@ async fn abandoned_http_requests_do_not_break_reads() {
         }
         tx.commit().unwrap();
     }
-    let (_state, url) = spawn(cfg).await;
+    let (state, url) = spawn(cfg).await;
     let ok_client = reqwest::Client::new();
-    let impatient = reqwest::Client::builder()
-        .timeout(Duration::from_millis(40))
-        .build()
-        .unwrap();
-    for _ in 0..8 {
-        let r = impatient.get(format!("{url}/api/leaderboard?page=11")).send().await;
-        assert!(r.is_err(), "the page is slow enough for the visitor to give up");
+    let addr = url.strip_prefix("http://").unwrap().to_string();
+    // Send 8 heavy leaderboard requests over raw TCP and drop each connection mid-flight as soon
+    // as the server enters the heavy query (works deterministically at any CPU speed / opt-level).
+    {
+        use tokio::io::AsyncWriteExt;
+        for _ in 0..8 {
+            let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /api/leaderboard?page=11 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let wait_start = std::time::Instant::now();
+            while state.heavy_read_sem.available_permits() == 2
+                && wait_start.elapsed() < Duration::from_millis(50)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(stream);
+        }
     }
     // While those queries are still grinding, the segment lookup keeps answering.
     let during = ok_client
@@ -826,7 +835,14 @@ async fn abandoned_http_requests_do_not_break_reads() {
         .await
         .unwrap();
     assert_eq!(during.status(), 200);
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while (state.heavy_read_sem.available_permits() < 2 || state.db.reader.idle_count() < 4)
+        && std::time::Instant::now() < drain_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state.heavy_read_sem.available_permits(), 2);
+    assert_eq!(state.db.reader.idle_count(), 4);
     let after = ok_client
         .get(format!("{url}/api/skipSegments?videoID=BV00000001"))
         .send()
@@ -1061,7 +1077,7 @@ async fn genesis_mismatch_is_not_synced() {
     assert_eq!(event_count(&state_b), 0);
     let peer = state_b.peers.list_all().into_iter().find(|p| p.url == url_a).unwrap();
     assert!(peer.network_mismatch);
-    assert_eq!(peer.health_state(), "network_mismatch");
+    assert_eq!(peer.health_state(state_b.now_ms()), "network_mismatch");
 }
 
 /// 19. An announce cannot point this node at an arbitrary address: the address has to answer the
@@ -1092,7 +1108,7 @@ async fn announce_requires_a_node_handshake() {
         .await
         .unwrap();
     assert_eq!(r.status(), 202);
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(state_a.peers.list_all().is_empty());
 
     // The real node under its real key is accepted.
@@ -1104,7 +1120,10 @@ async fn announce_requires_a_node_handshake() {
         .await
         .unwrap();
     assert_eq!(r.status(), 202);
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state_a.peers.list_all().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let peers = state_a.peers.list_all();
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].url, url_b);

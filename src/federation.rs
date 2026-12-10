@@ -1,6 +1,6 @@
 use crate::db::{repo, stats as db_stats, IngestSource};
 use crate::protocol::{
-    now_unix_ms, EventKind, EventOrigin, ReconcileBucket, SignedEvent, SignedStatsRollup,
+    EventKind, EventOrigin, ReconcileBucket, SignedEvent, SignedStatsRollup,
     TrustAction, TrustAttestPayload, TrustSubjectType,
 };
 use crate::state::AppState;
@@ -248,7 +248,7 @@ pub async fn vouch_for_own_bridge(state: &AppState) -> anyhow::Result<bool> {
         if latest.is_some() {
             continue;
         }
-        let now = now_unix_ms();
+        let now = state.now_ms();
         let bits = state.base_pow_bits(EventKind::TrustAttest);
         let ev = tokio::task::spawn_blocking(move || {
             let payload = serde_json::to_value(TrustAttestPayload {
@@ -325,7 +325,7 @@ async fn run_for_peers<F, Fut>(
 pub async fn sync_all_peers_fast(state: &AppState) {
     let peers = state
         .peers
-        .list_active_due(now_unix_ms())
+        .list_active_due(state.now_ms())
         .into_iter()
         .map(|p| p.url)
         .collect();
@@ -339,7 +339,7 @@ pub async fn sync_all_peers_fast(state: &AppState) {
 fn data_peer_urls(state: &AppState) -> Vec<String> {
     state
         .peers
-        .list_active_due(now_unix_ms())
+        .list_active_due(state.now_ms())
         .into_iter()
         // `node_pubkey` is set by the first successful `/fed/v1/info` exchange, which is also
         // where the genesis snapshot is compared.
@@ -368,7 +368,7 @@ fn penalize_if_invalid(state: &AppState, peer_url: &str, invalid: usize) {
 /// counts one answer less.
 async fn council_round(state: &AppState, peer_url: &str, caught_up: bool, round_started_ms: u64) {
     let chain = &state.db.membership.chain;
-    let now_ms = now_unix_ms();
+    let now_ms = state.now_ms();
     if caught_up {
         // Stamped with the moment the round BEGAN: what the peer got hold of while the round
         // was running this node may not have pulled.
@@ -405,7 +405,7 @@ const MAX_COUNCIL_ANSWER_BYTES: usize = 512 * 1024;
 
 pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usize> {
     // (For the anchor list's rules: when this round with the peer began.)
-    let round_started_ms = now_unix_ms();
+    let round_started_ms = state.now_ms();
     // 1. Fetch peer info for peer discovery, RTT measurement & genesis check (bounded to 2 MB)
     let t0 = std::time::Instant::now();
     let info_url = format!("{peer_url}/fed/v1/info");

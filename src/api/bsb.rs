@@ -1,7 +1,7 @@
 use crate::crypto::{ip_matches_trusted_proxies, sha256_hex};
 use crate::db::{repo, stats as db_stats, IngestSource};
 use crate::protocol::{
-    now_unix_ms, EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
+    EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
     VoteType, VALID_ACTION_TYPES, VALID_CATEGORIES,
 };
 use crate::state::AppState;
@@ -68,7 +68,7 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
     let reqs = state.status_requests.fetch_add(1, Ordering::Relaxed) + 1;
     let uptime = state.started_at.elapsed().as_secs_f64();
     let peers = state.peers.list_all();
-    let now_ms = now_unix_ms();
+    let now_ms = state.now_ms();
     let healthy_peers = peers
         .iter()
         .filter(|p| p.fail_count == 0 && p.effective_bad_score(now_ms) < 5)
@@ -631,7 +631,7 @@ pub async fn post_skip_segments(
     // Mainline BSB 5,000-round SHA-256 `publicUserID` (aligns 1:1 with database.zip & extension!)
     let legacy_user_hash = state.cached_public_user_id(&user_id);
     let pow_bits = state.bridge_pow_bits(EventKind::SegmentSubmit);
-    let now = now_unix_ms();
+    let now = state.now_ms();
 
     // Payloads of the segments that are actually new, in submission order.
     let mut jobs: Vec<(u64, Value)> = Vec::new();
@@ -898,7 +898,7 @@ pub async fn post_vote_on_sponsor_time(
     };
     let kp = state.bridge_kp.clone();
     let pow_bits = state.bridge_pow_bits(EventKind::SegmentVote);
-    let now = now_unix_ms();
+    let now = state.now_ms();
 
     let Some(pow_permit) = acquire_pow_slot(&state).await else {
         return (StatusCode::SERVICE_UNAVAILABLE, "bridge busy, try again shortly").into_response();

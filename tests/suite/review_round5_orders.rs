@@ -32,7 +32,8 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use zip::write::SimpleFileOptions;
 
 const SUBMIT_BITS: u32 = 8;
@@ -164,6 +165,12 @@ struct World {
     names: Vec<(String, &'static str)>,
 }
 
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 fn cfg_for(world: &World, name: &str) -> Config {
     let mut cfg = Config::default();
     // (No notice period: the anchor list follows from the records alone, as these tests assume.)
@@ -196,8 +203,7 @@ fn write_genesis(zip: &Path, rows: &str, vip: &str, lock: &str) {
 }
 
 fn new_world(tag: &str, rows: &str, vip: &str, lock: &str, genesis: &NodeKeyPair, seeds: &[&NodeKeyPair]) -> (World, String) {
-    let root = std::env::temp_dir().join(format!("bsb_mesh_review5_rand_{tag}_{}_{}", std::process::id(), now_unix_ms()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::common::unique_temp_dir(&format!("r5_rand_{tag}"));
     let zip = root.join("database.zip");
     write_genesis(&zip, rows, vip, lock);
     let world = World {
@@ -527,44 +533,60 @@ struct Outcome {
 }
 
 async fn run(world: World, trials: u64) -> Outcome {
+    let world = Arc::new(world);
+    let sem = Arc::new(Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for seed in 0..trials {
+        let world = world.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.unwrap();
+            let cfg = cfg_for(&world, &format!("n{seed}"));
+            import_database_zip(&cfg.node.db_path, &world.zip, None).unwrap();
+            let node = AppState::build(cfg.clone()).unwrap();
+            let mut rng = StdRng::seed_from_u64(1000 + seed);
+            let mut order = world.events.clone();
+            match seed {
+                0 => {}
+                1 => order.reverse(),
+                _ => order.shuffle(&mut rng),
+            }
+            let mut rest = &order[..];
+            while !rest.is_empty() {
+                let n = match seed {
+                    0 | 1 => rest.len(),
+                    2..=9 => 1,
+                    _ => rng.gen_range(1..=6).min(rest.len()),
+                };
+                let res = node.verify_and_ingest_batch(rest[..n].to_vec(), IngestSource::PeerPull).await.unwrap();
+                assert_eq!((res.accepted, res.rejected), (n, 0), "{:?}", res.errors);
+                rest = &rest[n..];
+            }
+            let stored = dump(&world, &node).await;
+            // The snapshot the node works with (never recompiled by a sweep in this test) against
+            // the one a fresh start compiles from the same records.
+            let live_digest = node.db.current_trust().digest();
+            drop(node);
+            force_from_scratch(&cfg.node.db_path);
+            let node = AppState::build(cfg).unwrap();
+            let scratch = dump(&world, &node).await;
+            let snap_diff = node.db.current_trust().digest() != live_digest;
+            drop(node);
+            (seed, stored, scratch, snap_diff)
+        });
+    }
+    let mut results = Vec::with_capacity(trials as usize);
+    while let Some(res) = set.join_next().await {
+        results.push(res.unwrap());
+    }
+    results.sort_by_key(|(seed, _, _, _)| *seed);
+
     let mut out = Outcome { trials: 0, stale_orders: 0, stale_cells: BTreeSet::new(), scratch_differs: 0, snapshot_differs: 0, final_view: Vec::new() };
     let mut canonical: Option<Vec<(String, Vec<String>)>> = None;
-    for seed in 0..trials {
-        let cfg = cfg_for(&world, &format!("n{seed}"));
-        import_database_zip(&cfg.node.db_path, &world.zip, None).unwrap();
-        let node = AppState::build(cfg.clone()).unwrap();
-        let mut rng = StdRng::seed_from_u64(1000 + seed);
-        let mut order = world.events.clone();
-        match seed {
-            0 => {}
-            1 => order.reverse(),
-            _ => order.shuffle(&mut rng),
-        }
-        let mut rest = &order[..];
-        while !rest.is_empty() {
-            let n = match seed {
-                0 | 1 => rest.len(),
-                2..=9 => 1,
-                _ => rng.gen_range(1..=6).min(rest.len()),
-            };
-            let res = node.verify_and_ingest_batch(rest[..n].to_vec(), IngestSource::PeerPull).await.unwrap();
-            assert_eq!((res.accepted, res.rejected), (n, 0), "{:?}", res.errors);
-            rest = &rest[n..];
-        }
-        let stored = dump(&world, &node).await;
-        // The snapshot the node works with (never recompiled by a sweep in this test) against
-        // the one a fresh start compiles from the same records.
-        let live_digest = node.db.current_trust().digest();
-        drop(node);
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        force_from_scratch(&cfg.node.db_path);
-        let node = AppState::build(cfg).unwrap();
-        let scratch = dump(&world, &node).await;
-        if node.db.current_trust().digest() != live_digest {
+    for (_seed, stored, scratch, snap_diff) in results {
+        if snap_diff {
             out.snapshot_differs += 1;
         }
-        drop(node);
-
         out.trials += 1;
         assert_eq!(stored.len(), scratch.len());
         let mut stale = false;
@@ -610,7 +632,7 @@ fn report(tag: &str, o: &Outcome) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn world_c_three_anchor_nodes_throughout() {
     let o = run(build_world_c(), 40).await;
     report("world C", &o);
@@ -619,7 +641,7 @@ async fn world_c_three_anchor_nodes_throughout() {
     assert!(o.stale_cells.is_empty(), "{} stale cells", o.stale_cells.len());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn world_d_one_anchor_node_throughout() {
     let o = run(build_world_d(), 40).await;
     report("world D", &o);

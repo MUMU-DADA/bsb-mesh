@@ -21,7 +21,7 @@
 //! answer `/fed/v1/council` (ANCHORS.md 3.8 limits 4 and 5 say such a node waits). The tests
 //! fail when a scenario WITHOUT such nodes has a stall or a split.
 //!
-//! Run: cargo test --test review7_census -- --nocapture --test-threads 1
+//! Run: cargo test review7_census -- --nocapture
 //!
 //! ADAPTED for draft 4 of the rule (SPEC_RULESET5_v4.md) by the author of the code, after this
 //! review (each place is marked ADAPTED):
@@ -248,17 +248,6 @@ struct Sim<'a> {
 }
 
 impl<'a> Sim<'a> {
-    fn records(&self, i: usize) -> Vec<Record> {
-        let mut v = Vec::new();
-        if self.held[i] & 1 != 0 {
-            v.extend_from_slice(self.p);
-        }
-        if self.held[i] & 2 != 0 {
-            v.extend_from_slice(self.q);
-        }
-        v
-    }
-
     fn brief(&self, c: &ChainState) -> String {
         match c.decided.first() {
             None => format!("open({} pending)", c.pending.len()),
@@ -276,8 +265,20 @@ impl<'a> Sim<'a> {
 
     fn pass(&mut self, i: usize, t: u64, why: &str) {
         let before = self.brief(&self.stores[i].chain());
-        let records = self.records(i);
-        self.stores[i].advance(self.r, t, |_| Ok(records.clone())).unwrap();
+        let held = self.held[i];
+        let (p, q) = (self.p, self.q);
+        self.stores[i]
+            .advance(self.r, t, |_| {
+                let mut v = Vec::new();
+                if held & 1 != 0 {
+                    v.extend_from_slice(p);
+                }
+                if held & 2 != 0 {
+                    v.extend_from_slice(q);
+                }
+                Ok(v)
+            })
+            .unwrap();
         let after = self.brief(&self.stores[i].chain());
         if before != after {
             let rel = (t as i64 - (B + T) as i64) / 1000;
@@ -286,24 +287,28 @@ impl<'a> Sim<'a> {
     }
 
     fn report_of(&self, j: usize, t: u64) -> Option<PeerReport> {
-        let quiet = ChainState::new(self.r, true, 0).report(self.r, 0);
-        let fixed = |outcome: &str| PeerReport {
-            decided: vec![StepReport { seq: 1, outcome: outcome.to_string(), is_final: true }],
-            ..quiet.clone()
-        };
         match self.sc.kind[j] {
             Kind::Honest | Kind::Slow => Some(self.stores[j].chain().report(self.r, t)),
             Kind::Down | Kind::Silent => None,
-            Kind::Liar(Lie::Quiet) => Some(quiet),
-            Kind::Liar(Lie::VoidFinal) => Some(fixed("void")),
-            Kind::Liar(Lie::QFinal) => Some(fixed(&self.q_id)),
+            Kind::Liar(lie) => {
+                let quiet = ChainState::new(self.r, true, 0).report(self.r, 0);
+                let fixed = |outcome: &str| PeerReport {
+                    decided: vec![StepReport { seq: 1, outcome: outcome.to_string(), is_final: true }],
+                    ..quiet.clone()
+                };
+                match lie {
+                    Lie::Quiet => Some(quiet),
+                    Lie::VoidFinal => Some(fixed("void")),
+                    Lie::QFinal => Some(fixed(&self.q_id)),
+                }
+            }
         }
     }
 
     /// One round of node `i` with every peer it pulls from.
     fn ask(&mut self, i: usize, t: u64, rng: &mut Lcg) {
-        let peers = self.sc.pulls[i].clone();
-        for j in peers {
+        for k in 0..self.sc.pulls[i].len() {
+            let j = self.sc.pulls[i][k];
             let answers = match self.sc.kind[j] {
                 Kind::Down => false,
                 Kind::Slow => rng.below(4) == 0,
@@ -453,17 +458,56 @@ fn census(scenarios: &[Scenario], seed: u64, runs: usize) -> Vec<Count> {
     // list stays").
     let r_sole = CouncilRules { seeds: keys("a"), ..r.clone() };
     let (p_sole, q_sole) = (signed("a", "ab"), signed("a", "a"));
-    let mut rng = Lcg(seed);
-    let mut out = Vec::new();
-    for sc in scenarios {
-        let started = std::time::Instant::now();
+
+    // Pre-draw one deterministic seed per (scenario, run) so parallel execution is reproducible.
+    let mut master = Lcg(seed);
+    let run_seeds: Vec<Vec<u64>> = (0..scenarios.len())
+        .map(|_| {
+            (0..runs)
+                .map(|_| {
+                    master.0 = master.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    master.0
+                })
+                .collect()
+        })
+        .collect();
+
+    let total_jobs = scenarios.len() * runs;
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Vec<Option<RunResult>>>> =
+        (0..scenarios.len()).map(|_| std::sync::Mutex::new((0..runs).map(|_| None).collect())).collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 4);
+
+    let started_all = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if job >= total_jobs {
+                    break;
+                }
+                let idx = job / runs;
+                let run_idx = job % runs;
+                let sc = &scenarios[idx];
+                let mut rng = Lcg(run_seeds[idx][run_idx]);
+                let res = if sc.sole_hub {
+                    run_once(&r_sole, sc, &mut rng, &p_sole, &q_sole)
+                } else {
+                    run_once(&r, sc, &mut rng, &p, &q)
+                };
+                results[idx].lock().unwrap()[run_idx] = Some(res);
+            });
+        }
+    });
+    let elapsed_secs = started_all.elapsed().as_secs_f64();
+
+    let mut out = Vec::with_capacity(scenarios.len());
+    for (sc, slot) in scenarios.iter().zip(results) {
         let mut c = Count::default();
-        for _ in 0..runs {
-            let res = if sc.sole_hub {
-                run_once(&r_sole, sc, &mut rng, &p_sole, &q_sole)
-            } else {
-                run_once(&r, sc, &mut rng, &p, &q)
-            };
+        for res in slot.into_inner().unwrap().into_iter().map(Option::unwrap) {
             let trace = || {
                 let mut lines = res.log.clone();
                 if lines.len() > 40 {
@@ -487,12 +531,11 @@ fn census(scenarios: &[Scenario], seed: u64, runs: usize) -> Vec<Count> {
             }
         }
         println!(
-            "{:<110} runs {runs:>3}  stall {:>3}  split {:>3}  no quorum: {} node(s)   [{:.1} s]",
+            "{:<110} runs {runs:>3}  stall {:>3}  split {:>3}  no quorum: {} node(s)   [{elapsed_secs:.1} s total]",
             sc.name,
             c.stalls,
             c.splits,
             sc.without_quorum(),
-            started.elapsed().as_secs_f64()
         );
         out.push(c);
     }

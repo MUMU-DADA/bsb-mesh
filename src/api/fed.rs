@@ -5,7 +5,7 @@ use crate::federation::{
     FedEventsPage, FedIngestResponse, FedRollupIngestResponse, FedStatsRollupsPage,
 };
 use crate::protocol::{
-    day_index_to_cst_date, now_unix_ms, parse_cst_date, unix_ms_to_cst_day_index, SignedEvent,
+    day_index_to_cst_date, parse_cst_date, unix_ms_to_cst_day_index, SignedEvent,
     SignedStatsRollup,
 };
 use crate::state::AppState;
@@ -265,7 +265,7 @@ pub async fn post_fed_announce(
     if !crate::state::is_allowed_peer_url(&norm, state.config.federation.reject_private_peers) {
         return StatusCode::ACCEPTED;
     }
-    let now_ms = now_unix_ms();
+    let now_ms = state.now_ms();
     let existing = state.peers.list_all().into_iter().find(|p| p.url == norm);
     // "Known" means it already answered the handshake (so it was checked to be on this network).
     // A configured peer that was not reached yet goes through the handshake like a new one.
@@ -336,7 +336,7 @@ pub async fn get_fed_network_definition(State(state): State<AppState>) -> Respon
         "appointment_seq": trust.council.epoch,
         "appointment_signers": trust.council.signers.iter().cloned().collect::<Vec<_>>(),
         "council_steps": trust.council.steps,
-        "council": council_summary(&state, now_unix_ms()),
+        "council": council_summary(&state, state.now_ms()),
         "anchors": trust.anchors.iter().cloned().collect::<Vec<_>>(),
         "submit_pow_bits": net.submit_pow_bits,
         "vote_pow_bits": net.vote_pow_bits,
@@ -399,7 +399,7 @@ pub async fn get_fed_council(
     Query(q): Query<FedCouncilQuery>,
 ) -> Response {
     let m = state.db.membership.clone();
-    let now_ms = now_unix_ms();
+    let now_ms = state.now_ms();
     let chain = m.chain.chain();
     let report = chain.report(&m.council, now_ms);
     let (epoch, step, list) = (chain.epoch, chain.step_in_progress(), chain.tip_list());
@@ -542,7 +542,7 @@ pub async fn get_fed_stats_rollups(
                 .into_response();
         }
         None => {
-            let idx = unix_ms_to_cst_day_index(now_unix_ms()) - 14;
+            let idx = unix_ms_to_cst_day_index(state.now_ms()) - 14;
             day_index_to_cst_date(idx)
         }
     };

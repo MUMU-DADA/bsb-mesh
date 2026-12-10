@@ -21,7 +21,8 @@ use rand::{Rng, SeedableRng};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use zip::write::SimpleFileOptions;
 
 const SUBMIT_BITS: u32 = 8;
@@ -136,9 +137,14 @@ struct World {
     events: Vec<SignedEvent>,
 }
 
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 fn build_world(tag: &str, b2_ends_in_a_unit: bool) -> World {
-    let root = std::env::temp_dir().join(format!("bsb_mesh_review3_votes_{tag}_{}_{}", std::process::id(), now_unix_ms()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::common::unique_temp_dir(&format!("r3_votes_{tag}"));
     let (u1, u2, u3, u4, u5, u6, u7, vip) =
         (hex_id(1), hex_id(2), hex_id(3), hex_id(4), hex_id(5), hex_id(6), hex_id(7), hex_id(9));
 
@@ -344,42 +350,58 @@ struct Outcome {
 }
 
 async fn run(tag: &str, conflicting_cid_migrations: bool, trials: u64) -> Outcome {
-    let world = build_world(tag, conflicting_cid_migrations);
+    let world = Arc::new(build_world(tag, conflicting_cid_migrations));
+    let sem = Arc::new(Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+
+    for seed in 0..trials {
+        let world = world.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.unwrap();
+            let cfg = cfg_for(&world, &format!("n{seed}"));
+            import_database_zip(&cfg.node.db_path, &world.zip, None).unwrap();
+            let node = AppState::build(cfg.clone()).unwrap();
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut order = world.events.clone();
+            match seed {
+                0 => {}                // as written, one batch
+                1 => order.reverse(),  // backwards, one batch
+                _ => order.shuffle(&mut rng),
+            }
+            let mut rest = &order[..];
+            while !rest.is_empty() {
+                let n = if seed < 2 { rest.len() } else { rng.gen_range(1..=9).min(rest.len()) };
+                let res = node
+                    .verify_and_ingest_batch(rest[..n].to_vec(), IngestSource::PeerPull)
+                    .await
+                    .unwrap();
+                assert_eq!((res.accepted, res.rejected), (n, 0), "{:?}", res.errors);
+                rest = &rest[n..];
+            }
+            let incremental = dump(&node).await;
+            let members_inc = members(&node);
+            drop(node);
+
+            force_from_scratch(&cfg.node.db_path);
+            let node = AppState::build(cfg).unwrap();
+            let scratch = dump(&node).await;
+            let members_scratch = members(&node);
+            drop(node);
+            (seed, incremental, members_inc, scratch, members_scratch)
+        });
+    }
+
+    let mut results = Vec::with_capacity(trials as usize);
+    while let Some(res) = set.join_next().await {
+        results.push(res.unwrap());
+    }
+    results.sort_by_key(|(seed, _, _, _, _)| *seed);
+
     let mut out = Outcome { trials: 0, stale: Vec::new(), scratch_differs: Vec::new() };
     let mut canonical: Option<(Vec<String>, Vec<String>)> = None;
 
-    for seed in 0..trials {
-        let cfg = cfg_for(&world, &format!("n{seed}"));
-        import_database_zip(&cfg.node.db_path, &world.zip, None).unwrap();
-        let node = AppState::build(cfg.clone()).unwrap();
-        let mut rng = StdRng::seed_from_u64(seed);
-        let mut order = world.events.clone();
-        match seed {
-            0 => {}                // as written, one batch
-            1 => order.reverse(),  // backwards, one batch
-            _ => order.shuffle(&mut rng),
-        }
-        let mut rest = &order[..];
-        while !rest.is_empty() {
-            let n = if seed < 2 { rest.len() } else { rng.gen_range(1..=9).min(rest.len()) };
-            let res = node
-                .verify_and_ingest_batch(rest[..n].to_vec(), IngestSource::PeerPull)
-                .await
-                .unwrap();
-            assert_eq!((res.accepted, res.rejected), (n, 0), "{:?}", res.errors);
-            rest = &rest[n..];
-        }
-        let incremental = dump(&node).await;
-        let members_inc = members(&node);
-        drop(node);
-        tokio::time::sleep(Duration::from_millis(150)).await;
-
-        force_from_scratch(&cfg.node.db_path);
-        let node = AppState::build(cfg).unwrap();
-        let scratch = dump(&node).await;
-        let members_scratch = members(&node);
-        drop(node);
-
+    for (seed, incremental, members_inc, scratch, members_scratch) in results {
         out.trials += 1;
         if incremental != scratch || members_inc != members_scratch {
             let mut msg = format!("order #{seed}:");
@@ -409,7 +431,7 @@ async fn run(tag: &str, conflicting_cid_migrations: bool, trials: u64) -> Outcom
 }
 
 /// b2 joins s2's unit, is let go, and is taken back: it ends inside a unit.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bridges_and_legacy_bans_incremental_equals_from_scratch_b2_in_a_unit() {
     let o = run("b2in", true, 30).await;
     assert!(o.scratch_differs.is_empty(), "from-scratch results differ between orders: {:?}", o.scratch_differs);
@@ -423,7 +445,7 @@ async fn bridges_and_legacy_bans_incremental_equals_from_scratch_b2_in_a_unit() 
 }
 
 /// b2 joins s2's unit and is let go: it ends outside every unit.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bridges_and_legacy_bans_incremental_equals_from_scratch_b2_outside() {
     let o = run("b2out", false, 30).await;
     assert!(o.scratch_differs.is_empty(), "from-scratch results differ between orders: {:?}", o.scratch_differs);

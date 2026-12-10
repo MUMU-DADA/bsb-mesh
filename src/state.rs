@@ -294,8 +294,7 @@ impl PeerEntry {
         self.quarantine_until_ms > now_ms
     }
 
-    pub fn health_state(&self) -> &'static str {
-        let now = now_unix_ms();
+    pub fn health_state(&self, now: u64) -> &'static str {
         if self.is_quarantined(now) {
             "quarantined"
         } else if self.network_mismatch {
@@ -315,6 +314,7 @@ pub struct PeerRegistry {
     max_dynamic: usize,
     reject_private: bool,
     self_public_url: String,
+    clock_offset_ms: Arc<AtomicU64>,
 }
 
 impl PeerRegistry {
@@ -333,7 +333,12 @@ impl PeerRegistry {
             max_dynamic: cfg.federation.max_dynamic_peers,
             reject_private: cfg.federation.reject_private_peers,
             self_public_url: self_url,
+            clock_offset_ms: cfg.clock_offset_ms.clone(),
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        now_unix_ms().saturating_add(self.clock_offset_ms.load(Ordering::Relaxed))
     }
 
     pub fn add_discovered(&self, raw_url: &str) -> bool {
@@ -353,7 +358,7 @@ impl PeerRegistry {
         let dyn_count = guard.values().filter(|p| !p.pinned).count();
         if dyn_count >= self.max_dynamic {
             // Evict worst-scoring non-pinned peer if it is unhealthy
-            let now = now_unix_ms();
+            let now = self.now_ms();
             if let Some(worst_key) = guard
                 .values()
                 .filter(|p| {
@@ -386,7 +391,7 @@ impl PeerRegistry {
     }
 
     pub fn healthy_urls(&self, limit: usize) -> Vec<String> {
-        let now = now_unix_ms();
+        let now = self.now_ms();
         let guard = self.peers.read().unwrap();
         let mut list: Vec<&PeerEntry> = guard
             .values()
@@ -401,7 +406,7 @@ impl PeerRegistry {
     pub fn mark_ok(&self, url: &str) {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             p.fail_count = 0;
-            p.last_ok_ms = now_unix_ms();
+            p.last_ok_ms = self.now_ms();
             p.next_try_ms = 0;
         }
     }
@@ -419,7 +424,7 @@ impl PeerRegistry {
     ) {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             p.fail_count = 0;
-            p.last_ok_ms = now_unix_ms();
+            p.last_ok_ms = self.now_ms();
             p.next_try_ms = 0;
             p.node_pubkey = Some(node_pubkey);
             p.genesis_hash = Some(genesis_hash);
@@ -436,7 +441,7 @@ impl PeerRegistry {
             // Exponential backoff: 5s * 2^(min(fail, 6)) capped at ~5m
             let shift = p.fail_count.min(6);
             let backoff_ms = 5_000u64 << shift;
-            p.next_try_ms = now_unix_ms().saturating_add(backoff_ms);
+            p.next_try_ms = self.now_ms().saturating_add(backoff_ms);
             return p.fail_count;
         }
         0
@@ -447,7 +452,7 @@ impl PeerRegistry {
     /// format), never for data this node merely chose not to accept.
     pub fn penalize(&self, url: &str, penalty: u32) -> u32 {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
-            let now = now_unix_ms();
+            let now = self.now_ms();
             p.bad_score = p.effective_bad_score(now).saturating_add(penalty);
             p.last_penalty_ms = now;
             if p.bad_score >= BAD_SCORE_QUARANTINE {
@@ -459,7 +464,7 @@ impl PeerRegistry {
     }
 
     pub fn current_bad_score(&self, url: &str) -> u32 {
-        let now = now_unix_ms();
+        let now = self.now_ms();
         self.peers
             .read()
             .unwrap()
@@ -495,7 +500,7 @@ impl PeerRegistry {
     pub fn note_rollup_full_read(&self, url: &str, full_gap_ms: u64, members_digest: &str) {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             p.rollup_reread_members = Some(members_digest.to_string());
-            p.rollup_full_reread_after_ms = now_unix_ms().saturating_add(full_gap_ms);
+            p.rollup_full_reread_after_ms = self.now_ms().saturating_add(full_gap_ms);
         }
     }
 
@@ -507,7 +512,7 @@ impl PeerRegistry {
     /// Never more often than once per `min_gap_ms`. Returns whether the rewind happened.
     pub fn rewind_rollup_cursor(&self, url: &str, min_gap_ms: u64, members_digest: &str) -> bool {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
-            let now = now_unix_ms();
+            let now = self.now_ms();
             if now < p.rollup_rescan_after_ms {
                 return false;
             }
@@ -728,6 +733,10 @@ impl AppState {
         })
     }
 
+    pub fn now_ms(&self) -> u64 {
+        self.db.now_ms()
+    }
+
     /// Proof-of-work every event of this kind must carry on this network, whoever signed it.
     /// (No exemptions: an event that some nodes accepted and others refused would leave them with
     /// different records.)
@@ -769,7 +778,7 @@ impl AppState {
         }
 
         let trust = self.db.current_trust();
-        let now_ms = now_unix_ms();
+        let now_ms = self.now_ms();
         let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
 
         let mut candidates: Vec<(SignedEvent, [u8; 32], [u8; 32], [u8; 64])> = Vec::new();
@@ -1088,7 +1097,7 @@ impl AppState {
             }
             self.view_dedup.insert(dedup_key, now);
         }
-        let today_cst = unix_ms_to_cst_date(now_unix_ms());
+        let today_cst = unix_ms_to_cst_date(self.now_ms());
         let buf_key = (today_cst, uuid.to_string());
         if !self.view_buffer.contains_key(&buf_key)
             && self.view_buffer.len() >= MAX_VIEW_BUFFER_ENTRIES
@@ -1107,7 +1116,7 @@ impl AppState {
         let pow_bits = 0;
         for draft in drafts {
             let kp = self.node_kp.clone();
-            let now = now_unix_ms();
+            let now = self.now_ms();
             let stat_date = draft.stat_date;
             let rev = draft.rev;
             let entries = draft.entries;
@@ -1236,7 +1245,7 @@ impl AppState {
         }
 
         let trust = self.db.current_trust();
-        let now_ms = now_unix_ms();
+        let now_ms = self.now_ms();
         let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
 
         let mut candidates: Vec<(SignedStatsRollup, [u8; 32], [u8; 32], [u8; 64])> = Vec::new();

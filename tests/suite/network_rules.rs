@@ -18,7 +18,7 @@ use serde_json::Value;
 use std::fs::File;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::net::TcpListener;
 use zip::write::SimpleFileOptions;
 
@@ -27,16 +27,8 @@ const VOTE_BITS: u32 = 6;
 
 const SPONSOR_TIMES_HEADER: &str = "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n";
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "bsb_mesh_net_{}_{}_{}",
-        tag,
-        std::process::id(),
-        now_unix_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("net_{tag}"))
 }
 
 
@@ -160,7 +152,7 @@ fn attest_at(
 }
 
 fn attest(kp: &NodeKeyPair, subject_type: TrustSubjectType, subject_id: &str, action: TrustAction) -> SignedEvent {
-    attest_at(kp, subject_type, subject_id, action, None, now_unix_ms())
+    attest_at(kp, subject_type, subject_id, action, None, crate::common::monotonic_now_ms())
 }
 
 async fn ingest(state: &AppState, events: Vec<SignedEvent>, source: IngestSource) -> (usize, usize) {
@@ -1288,7 +1280,7 @@ async fn expired_rules_are_swept() {
     assert_eq!(ingest(&state, vec![seg, hide], IngestSource::PeerPull).await, (2, 0));
     assert_eq!(row(&state, &id).await.1, 1);
     assert_eq!(state.db.refresh_trust_expiry().await.unwrap(), 0, "not yet");
-    tokio::time::sleep(std::time::Duration::from_millis(1_400)).await;
+    state.db.advance_clock_ms(1_400);
     assert_eq!(state.db.refresh_trust_expiry().await.unwrap(), 1);
     assert_eq!(row(&state, &id).await.1, 0);
 }

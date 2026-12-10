@@ -414,6 +414,10 @@ impl ReadPool {
             Err(join_err) => Err(anyhow::anyhow!("blocking sqlite task panicked: {join_err}")),
         }
     }
+
+    pub fn idle_count(&self) -> usize {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 /// Where a batch of events came from. Local policy (daily quotas, surge proof-of-work) is applied
@@ -502,12 +506,29 @@ pub enum WriteCommand {
     },
 }
 
+struct WriterInner {
+    tx: Option<mpsc::Sender<WriteCommand>>,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for WriterInner {
+    fn drop(&mut self) {
+        // Close sender FIRST so rx.blocking_recv() returns None and writer_loop exits.
+        drop(self.tx.take());
+        if let Some(h) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 /// Dedicated single-writer SQLite Actor: eliminates SQLITE_BUSY completely while keeping
 /// in-memory 65,536-bucket XOR reconcile index and TrustSnapshot strictly consistent.
 #[derive(Clone)]
 pub struct DbHandle {
     pub reader: Arc<ReadPool>,
-    writer_tx: mpsc::Sender<WriteCommand>,
+    writer: Arc<WriterInner>,
     pub reconcile_index: Arc<RwLock<ReconcileIndex>>,
     pub trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     pub known_event_ids: Arc<RwLock<HashSet<String>>>,
@@ -520,6 +541,8 @@ pub struct DbHandle {
     pub network: Arc<NetworkParams>,
     /// Who the anchor nodes are: the rule's inputs from the definition, and this node's chain.
     pub membership: MembershipRules,
+    /// Simulated wall-clock advance in milliseconds (0 in production; shared in tests).
+    pub clock_offset_ms: Arc<AtomicU64>,
 }
 
 impl DbHandle {
@@ -645,8 +668,11 @@ impl DbHandle {
             max_seq = max_seq.max(seq.max(0) as u64);
         }
 
+        let clock_offset_ms = cfg.clock_offset_ms.clone();
+        let open_now_ms = || now_unix_ms().saturating_add(clock_offset_ms.load(Ordering::Relaxed));
+
         // Initialize or load Asia/Shanghai stats collection start date
-        let default_today = unix_ms_to_cst_date(now_unix_ms());
+        let default_today = unix_ms_to_cst_date(open_now_ms());
         let mut started_date: String = if parse_cst_date(&cfg.stats.collection_started_date).is_some()
         {
             cfg.stats.collection_started_date.clone()
@@ -681,7 +707,7 @@ impl DbHandle {
         // last check catches a process that died between committing an attestation and
         // recomputing what it affects, a rule that expired while the node was down, and anything
         // else that changed the snapshot behind the view's back.
-        let trust_snap = repo::compile_trust(&conn, &rules, now_unix_ms())?;
+        let trust_snap = repo::compile_trust(&conn, &rules, open_now_ms())?;
         let trust_digest = trust_snap.digest();
         let import_pending: bool = conn
             .query_row(
@@ -706,7 +732,7 @@ impl DbHandle {
                 info!("Brought the served view in line with the records and rules: recomputed {remat} segments");
             }
         }
-        warn_if_own_statements_do_not_count(&conn, &node_pubkey, &trust_snap, &rules)?;
+        warn_if_own_statements_do_not_count(&conn, &node_pubkey, &trust_snap, &rules, open_now_ms())?;
 
         // (Read after the repair above, which may have removed rows.)
         let mut known_segs = HashSet::new();
@@ -742,8 +768,9 @@ impl DbHandle {
         let w_mat = mat;
         let w_rules = rules;
         let w_db_path = PathBuf::from(db_path);
+        let w_clock = clock_offset_ms.clone();
 
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("bsb-mesh-writer".into())
             .spawn(move || {
                 let run = std::panic::AssertUnwindSafe(|| {
@@ -763,6 +790,7 @@ impl DbHandle {
                         w_mat,
                         max_daily_submits,
                         max_daily_votes,
+                        w_clock,
                     );
                 });
                 if std::panic::catch_unwind(run).is_err() {
@@ -775,7 +803,10 @@ impl DbHandle {
 
         Ok(Self {
             reader,
-            writer_tx: tx,
+            writer: Arc::new(WriterInner {
+                tx: Some(tx),
+                join: Mutex::new(Some(join)),
+            }),
             reconcile_index,
             trust_snapshot,
             known_event_ids,
@@ -786,7 +817,20 @@ impl DbHandle {
             genesis_hash: Arc::new(genesis_hash),
             network: Arc::new(network),
             membership,
+            clock_offset_ms,
         })
+    }
+
+    fn writer_tx(&self) -> &mpsc::Sender<WriteCommand> {
+        self.writer.tx.as_ref().expect("writer channel open")
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        now_unix_ms().saturating_add(self.clock_offset_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn advance_clock_ms(&self, delta_ms: u64) {
+        self.clock_offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
     }
 
     /// Does this node apply an anchor list at all? (A node that joined a network with a notice
@@ -801,7 +845,7 @@ impl DbHandle {
         source: IngestSource,
     ) -> Result<IngestOutcome> {
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
+        self.writer_tx()
             .send(WriteCommand::IngestEvents {
                 events,
                 source,
@@ -814,7 +858,7 @@ impl DbHandle {
 
     pub async fn refresh_trust_expiry(&self) -> Result<usize> {
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
+        self.writer_tx()
             .send(WriteCommand::RefreshTrustExpiry { reply: tx })
             .await
             .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
@@ -830,7 +874,7 @@ impl DbHandle {
             return Ok(Vec::new());
         }
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
+        self.writer_tx()
             .send(WriteCommand::FlushViews {
                 items,
                 max_entries,
@@ -846,7 +890,7 @@ impl DbHandle {
         max_entries: usize,
     ) -> Result<Vec<LocalRollupDraft>> {
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
+        self.writer_tx()
             .send(WriteCommand::RecoverUnsignedLocalDrafts {
                 max_entries,
                 reply: tx,
@@ -858,7 +902,7 @@ impl DbHandle {
 
     pub async fn store_local_rollup(&self, rollup: SignedStatsRollup) -> Result<bool> {
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
+        self.writer_tx()
             .send(WriteCommand::StoreLocalRollup { rollup, reply: tx })
             .await
             .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
@@ -873,7 +917,7 @@ impl DbHandle {
             return Ok(RollupMergeOutcome::default());
         }
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
+        self.writer_tx()
             .send(WriteCommand::MergeStatsRollups { rollups, reply: tx })
             .await
             .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
@@ -893,7 +937,7 @@ impl DbHandle {
         bad_score: u32,
     ) -> Result<()> {
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
+        self.writer_tx()
             .send(WriteCommand::UpdatePeerCursor {
                 peer_url,
                 peer_pubkey,
@@ -937,7 +981,9 @@ fn writer_loop(
     mat: repo::MaterializeParams,
     max_daily_submits: u32,
     max_daily_votes: u32,
+    clock_offset_ms: Arc<AtomicU64>,
 ) {
+    let clock_now = || now_unix_ms().saturating_add(clock_offset_ms.load(Ordering::Relaxed));
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             WriteCommand::IngestEvents {
@@ -962,6 +1008,7 @@ fn writer_loop(
                     &mat,
                     max_daily_submits,
                     max_daily_votes,
+                    clock_now(),
                 );
                 if res.is_err() {
                     rules.chain.rollback();
@@ -976,7 +1023,7 @@ fn writer_loop(
             WriteCommand::RefreshTrustExpiry { reply } => {
                 let res = (|| -> Result<usize> {
                     let old_snap = trust_snapshot.read().unwrap().clone();
-                    let new_snap = repo::compile_trust(&conn, &rules, now_unix_ms())?;
+                    let new_snap = repo::compile_trust(&conn, &rules, clock_now())?;
                     let diff = old_snap.diff_affected(&new_snap);
                     // A change that was committed but whose segments were never recomputed (the
                     // recomputation failed, or this is the first sweep after such a failure), or
@@ -1020,7 +1067,7 @@ fn writer_loop(
                 reply,
             } => {
                 let res = (|| -> Result<Vec<LocalRollupDraft>> {
-                    let now = now_unix_ms() as i64;
+                    let now = clock_now() as i64;
                     let max_entries = max_entries.max(1);
                     let mut touched_dates: HashSet<String> = HashSet::new();
                     let tx = conn.transaction()?;
@@ -1312,7 +1359,7 @@ fn writer_loop(
                             peer_url,
                             peer_pubkey,
                             last_seq as i64,
-                            now_unix_ms() as i64,
+                            clock_now() as i64,
                             fail_count as i64,
                             bad_score as i64,
                         ],
@@ -1415,6 +1462,7 @@ fn warn_if_own_statements_do_not_count(
     node_pubkey: &str,
     trust: &TrustSnapshot,
     rules: &MembershipRules,
+    now_ms: u64,
 ) -> Result<()> {
     // Appointments name the network id they were made for. After the network definition changed
     // (also by a new rule set), the earlier ones are void and the definition's own list applies.
@@ -1445,7 +1493,7 @@ fn warn_if_own_statements_do_not_count(
             rules.chain.waiting().unwrap_or_else(|| "waiting".into())
         );
     } else if !rules.council.immediate() {
-        let (chain, view) = (rules.chain.chain(), rules.chain.view(now_unix_ms()));
+        let (chain, view) = (rules.chain.chain(), rules.chain.view(now_ms));
         if view.pinned_total == 0 && !chain.tip_list().is_empty() && !chain.on_its_own(&view) {
             warn!(
                 "This node has NO PINNED PEERS and is not the only anchor node of its network: it \

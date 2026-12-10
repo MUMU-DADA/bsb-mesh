@@ -1,7 +1,7 @@
 use crate::crypto::{parse_hex_32, video_id_sha256_hex};
 use crate::db::{IngestOutcome, IngestSource};
 use crate::protocol::{
-    event_bucket4, now_unix_ms, CidMigratePayload, CouncilAppointPayload, EventKind, EventOrigin,
+    event_bucket4, CidMigratePayload, CouncilAppointPayload, EventKind, EventOrigin,
     ParsedPayload, ReconcileIndex, SegmentSubmitPayload, SegmentVotePayload, SignedEvent, TrustAttestPayload,
     VoteType,
 };
@@ -315,6 +315,7 @@ pub fn ingest_batch_tx(
     mat: &MaterializeParams,
     max_daily_submits: u32,
     max_daily_votes: u32,
+    now_ms: u64,
 ) -> Result<IngestOutcome> {
     let mut inserted = 0usize;
     let mut duplicates = 0usize;
@@ -327,7 +328,6 @@ pub fn ingest_batch_tx(
     let mut trust_changed = false;
     let mut max_seq = latest_seq.load(Ordering::Relaxed);
 
-    let now_ms = now_unix_ms();
     let since_24h = now_ms.saturating_sub(86_400_000) as i64;
     let mut trust_snap = trust_snapshot.read().unwrap().clone();
     let mut daily_counts_cache: HashMap<(String, &'static str), u32> = HashMap::new();
@@ -467,7 +467,7 @@ pub fn ingest_batch_tx(
     let mut trust_diff = TrustDiff::default();
     let mut view_was_in_line = false;
     if trust_changed {
-        let new_snap = compile_trust(&tx, rules, now_unix_ms())?;
+        let new_snap = compile_trust(&tx, rules, now_ms)?;
         trust_diff = trust_snap.diff_affected(&new_snap);
         if !trust_diff.is_empty() {
             // Was the view in line with the snapshot this batch started from? If an earlier

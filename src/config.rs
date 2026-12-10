@@ -20,6 +20,9 @@ pub struct Config {
     pub federation: FederationConfig,
     #[serde(default)]
     pub stats: StatsConfig,
+    /// Simulated wall-clock offset in milliseconds (0 in production; shared across nodes/restarts in tests).
+    #[serde(skip, default)]
+    pub clock_offset_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for Config {
@@ -32,6 +35,7 @@ impl Default for Config {
             pow: PowConfig::default(),
             federation: FederationConfig::default(),
             stats: StatsConfig::default(),
+            clock_offset_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 }

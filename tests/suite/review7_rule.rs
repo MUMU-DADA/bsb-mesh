@@ -16,7 +16,7 @@
 //!     nothing else (state.rs:321-337): discovered peers are not kept over a restart;
 //!   - the sweep: a pass every 60 s (federation.rs:143-165).
 //!
-//! Run: cargo test --test review7_rule -- --nocapture --test-threads 1
+//! Run: cargo test review7_rule -- --nocapture
 //!
 //! ADAPTED for draft 4 of the rule (SPEC_RULESET5_v4.md), by the author of the code, after this
 //! review. Draft 4 removes "watching", "alone", the guard against cutting a notice period short
@@ -118,9 +118,7 @@ fn outcomes(c: &ChainState) -> Vec<(u64, String, bool)> {
 }
 
 fn temp_chain(tag: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("bsb_mesh_review7_{tag}_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::common::unique_temp_dir(&format!("r7r_{tag}"));
     let path = ChainStore::path_for(&dir.join("node.db"));
     (dir, path)
 }

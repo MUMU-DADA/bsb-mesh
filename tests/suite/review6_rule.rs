@@ -4,7 +4,7 @@
 //! Every test states the property (from the spec text, or from the tree's own tests) and fails
 //! when the code does not have it. REVIEW_6.md says which of them fail on the tree under review.
 //!
-//! Run: cargo test --test review6_rule -- --nocapture --test-threads 1
+//! Run: cargo test review6_rule -- --nocapture
 //!
 //! ADAPTED after the review, by the author of the code under review (each place is marked
 //! "ADAPTED"). The fixes brought one new notion: a node decides by its own clock only what it
@@ -198,62 +198,93 @@ fn r6_02_census_of_meshes_with_real_timers() {
     }
     let r = rules("g", "abcd", THREE_DAYS);
     let records = signed("abc", 0, 1, "abce");
-    let mut rng = Lcg(0x5eed_0006);
+    let configs = [(2usize, 0usize), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (4, 1), (6, 1), (7, 1)];
+    let runs = 200usize;
+    let mut master = Lcg(0x5eed_0006);
+    let seeds: Vec<Vec<u64>> = configs
+        .iter()
+        .map(|_| {
+            (0..runs)
+                .map(|_| {
+                    master.0 = master.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    master.0
+                })
+                .collect()
+        })
+        .collect();
+    let total_jobs = configs.len() * runs;
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    let stuck_per_cfg: Vec<std::sync::atomic::AtomicUsize> =
+        (0..configs.len()).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if job >= total_jobs {
+                    break;
+                }
+                let cfg_idx = job / runs;
+                let run_idx = job % runs;
+                let (n, down) = configs[cfg_idx];
+                let mut rng = Lcg(seeds[cfg_idx][run_idx]);
+                let up: Vec<usize> = (0..n - down).collect();
+                let mut nodes: Vec<ChainState> = (0..n).map(|_| ChainState::new(&r, true, 0)).collect();
+                // Everybody saw the proposal complete at t = 0.
+                for &i in &up {
+                    nodes[i].advance(&r, &records, 0, &alone(0));
+                }
+                // notes[i][j]: what i last heard from j, and when.
+                let mut notes: Vec<Vec<Option<(PeerReport, u64)>>> = vec![vec![None; n]; n];
+                let mut caught: Vec<u64> = vec![0; n];
+                // Events: (time, 0 = ask the peers / 1 = sweep, node).
+                let mut events: Vec<(u64, u8, usize)> = Vec::new();
+                let (from, to) = (T - 2 * MIN, T + 3 * HOUR);
+                for &i in &up {
+                    let mut t = from + rng.below(15 * SEC);
+                    while t < to {
+                        events.push((t, 0, i));
+                        t += 15 * SEC;
+                    }
+                    let mut t = from + rng.below(60 * SEC);
+                    while t < to {
+                        events.push((t, 1, i));
+                        t += 60 * SEC;
+                    }
+                }
+                events.sort();
+                for (t, kind, i) in events {
+                    if kind == 0 {
+                        for &j in &up {
+                            if j != i {
+                                notes[i][j] = Some((nodes[j].report(&r, t), t));
+                            }
+                        }
+                        caught[i] = t;
+                    } else {
+                        let reports: Vec<PeerReport> = notes[i]
+                            .iter()
+                            .flatten()
+                            .filter(|(_, at)| t - *at <= 600 * SEC)
+                            .map(|(rep, _)| rep.clone())
+                            .collect();
+                        let view = PeerView { pinned_total: n - 1, reports, caught_up_at_ms: caught[i], ..PeerView::default() };
+                        nodes[i].advance(&r, &records, t, &view);
+                    }
+                }
+                if up.iter().any(|&i| nodes[i].applied_list() != keys("abce")) {
+                    stuck_per_cfg[cfg_idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
     let mut table = Vec::new();
     let mut stuck_total = 0usize;
-    // (nodes in the mesh, of them down for good)
-    for (n, down) in [(2usize, 0usize), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (4, 1), (6, 1), (7, 1)] {
-        let runs = 200;
-        let mut stuck_runs = 0;
-        for _ in 0..runs {
-            let up: Vec<usize> = (0..n - down).collect();
-            let mut nodes: Vec<ChainState> = (0..n).map(|_| ChainState::new(&r, true, 0)).collect();
-            // Everybody saw the proposal complete at t = 0.
-            for &i in &up {
-                nodes[i].advance(&r, &records, 0, &alone(0));
-            }
-            // notes[i][j]: what i last heard from j, and when.
-            let mut notes: Vec<Vec<Option<(PeerReport, u64)>>> = vec![vec![None; n]; n];
-            let mut caught: Vec<u64> = vec![0; n];
-            // Events: (time, 0 = ask the peers / 1 = sweep, node).
-            let mut events: Vec<(u64, u8, usize)> = Vec::new();
-            let (from, to) = (T - 2 * MIN, T + 3 * HOUR);
-            for &i in &up {
-                let mut t = from + rng.below(15 * SEC);
-                while t < to {
-                    events.push((t, 0, i));
-                    t += 15 * SEC;
-                }
-                let mut t = from + rng.below(60 * SEC);
-                while t < to {
-                    events.push((t, 1, i));
-                    t += 60 * SEC;
-                }
-            }
-            events.sort();
-            for (t, kind, i) in events {
-                if kind == 0 {
-                    for &j in &up {
-                        if j != i {
-                            notes[i][j] = Some((nodes[j].report(&r, t), t));
-                        }
-                    }
-                    caught[i] = t;
-                } else {
-                    let reports: Vec<PeerReport> = notes[i]
-                        .iter()
-                        .flatten()
-                        .filter(|(_, at)| t - *at <= 600 * SEC)
-                        .map(|(rep, _)| rep.clone())
-                        .collect();
-                    let view = PeerView { pinned_total: n - 1, reports, caught_up_at_ms: caught[i], ..PeerView::default() };
-                    nodes[i].advance(&r, &records, t, &view);
-                }
-            }
-            if up.iter().any(|&i| nodes[i].applied_list() != keys("abce")) {
-                stuck_runs += 1;
-            }
-        }
+    for ((n, down), cnt) in configs.into_iter().zip(stuck_per_cfg) {
+        let stuck_runs = cnt.load(std::sync::atomic::Ordering::Relaxed);
         stuck_total += stuck_runs;
         table.push(format!(
             "{n} nodes pinning each other ({} pinned peers each), {down} down: change not applied everywhere after T + 3 h in {stuck_runs} of {runs} runs",
@@ -354,9 +385,7 @@ fn r6_05_a_restarted_node_without_pinned_peers_pulls_before_it_settles() {
     let p = signed("abc", 0, 1, "abce");
     let veto = signed("abd", 0, 1, "abcd");
     let both = [p.clone(), veto].concat();
-    let dir = std::env::temp_dir().join(format!("bsb_mesh_review6_05_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::common::unique_temp_dir("r6_05");
     let path = ChainStore::path_for(&dir.join("node.db"));
     // ADAPTED (draft 4): the file names its definition; the store is told the node's own key
     // (one of the four anchor nodes) and its definition, as db/mod.rs does.
@@ -756,9 +785,7 @@ fn r6_12_alarms_are_stable_when_nothing_new_arrives() {
 /// the chain file in the first case and does not touch it in the second.
 #[test]
 fn r6_13_a_leftover_creator_file_does_not_make_a_joining_node_established() {
-    let dir = std::env::temp_dir().join(format!("bsb_mesh_review6_13_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::common::unique_temp_dir("r6_13");
     let path = ChainStore::path_for(&dir.join("bsb-mesh.db"));
     // ADAPTED (draft 4): the file names the definition it was made for; the node now runs under
     // another one.
@@ -840,81 +867,101 @@ fn r6_15_holds_a_node_that_stayed_up_is_not_moved_by_former_keys() {
         }
     }
     let pool: Vec<char> = "abcdefhijklmnopqrstuvwxy".chars().collect(); // g: genesis key, z: the attacker
-    let (mut steps_total, mut alarms_total, mut forged_total) = (0usize, 0usize, 0usize);
-    for run in 0..300u64 {
-        let mut rng = Lcg(run * 7919 + 17);
-        let mut list: Vec<char> = pool[..4].to_vec();
-        let seeds: String = list.iter().collect();
-        let r = rules("g", &seeds, THREE_DAYS);
-        let mut node = ChainState::new(&r, true, 0);
-        let mut records: Vec<Record> = Vec::new();
-        let mut former: Vec<char> = Vec::new();
-        let mut honest: Vec<String> = Vec::new(); // the honest list after step i + 1
-        let mut next_new = 4usize;
-        let mut finals = 0usize;
-        let mut t = 0u64;
-        while t < 90 * DAY {
-            t += 6 * HOUR;
-            let held_before = records.len();
-            let step = node.decided.len() as u64 + 1;
-            // The honest members propose the next change once the last one is in force.
-            if (honest.len() as u64) < step && node.decided.iter().all(|d| d.is_final) && rng.below(3) == 0 {
-                let mut new_list = list.clone();
-                if next_new < pool.len() && (list.len() <= 3 || (list.len() < 7 && rng.below(2) == 0)) {
-                    new_list.push(pool[next_new]);
-                    next_new += 1;
-                } else if new_list.len() > 2 {
-                    let i = rng.below(new_list.len() as u64) as usize;
-                    new_list.remove(i);
+    let next_run = std::sync::atomic::AtomicU64::new(0);
+    let steps_total = std::sync::atomic::AtomicUsize::new(0);
+    let alarms_total = std::sync::atomic::AtomicUsize::new(0);
+    let forged_total = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let run = next_run.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if run >= 300 {
+                    break;
                 }
-                let (signers, target): (String, String) = (list.iter().collect(), new_list.iter().collect());
-                records.extend(signed(&signers, 0, step, &target));
-                honest.push(target);
-            }
-            // The attacker: every former key, and copies of (n - 1) / 3 current keys.
-            if rng.below(2) == 0 {
-                let s = 1 + rng.below(step + 1);
-                let stolen = list.iter().take((list.len() - 1) / 3);
-                let signers: String = former.iter().chain(stolen).collect();
-                if !signers.is_empty() {
-                    records.extend(signed(&signers, 0, s, "z"));
-                    forged_total += 1;
-                }
-            }
-            // ADAPTED: a node that stayed up had a pass a minute before these records arrived.
-            node.advance(&r, &records[..held_before], t - MIN, &alone(t - MIN));
-            node.advance(&r, &records, t, &alone(t));
-            // Who is a member, as the honest network sees it.
-            if node.decided.len() == honest.len() {
-                if let Some(now_list) = honest.last() {
-                    let new: Vec<char> = now_list.chars().collect();
-                    for c in &list {
-                        if !new.contains(c) && !former.contains(c) {
-                            former.push(*c);
+                let mut rng = Lcg(run * 7919 + 17);
+                let mut list: Vec<char> = pool[..4].to_vec();
+                let seeds: String = list.iter().collect();
+                let r = rules("g", &seeds, THREE_DAYS);
+                let mut node = ChainState::new(&r, true, 0);
+                let mut records: Vec<Record> = Vec::new();
+                let mut former: Vec<char> = Vec::new();
+                let mut honest: Vec<String> = Vec::new(); // the honest list after step i + 1
+                let mut next_new = 4usize;
+                let mut finals = 0usize;
+                let mut local_forged = 0usize;
+                let mut t = 0u64;
+                while t < 90 * DAY {
+                    t += 6 * HOUR;
+                    let held_before = records.len();
+                    let step = node.decided.len() as u64 + 1;
+                    // The honest members propose the next change once the last one is in force.
+                    if (honest.len() as u64) < step && node.decided.iter().all(|d| d.is_final) && rng.below(3) == 0 {
+                        let mut new_list = list.clone();
+                        if next_new < pool.len() && (list.len() <= 3 || (list.len() < 7 && rng.below(2) == 0)) {
+                            new_list.push(pool[next_new]);
+                            next_new += 1;
+                        } else if new_list.len() > 2 {
+                            let i = rng.below(new_list.len() as u64) as usize;
+                            new_list.remove(i);
+                        }
+                        let (signers, target): (String, String) = (list.iter().collect(), new_list.iter().collect());
+                        records.extend(signed(&signers, 0, step, &target));
+                        honest.push(target);
+                    }
+                    // The attacker: every former key, and copies of (n - 1) / 3 current keys.
+                    if rng.below(2) == 0 {
+                        let s = 1 + rng.below(step + 1);
+                        let stolen = list.iter().take((list.len() - 1) / 3);
+                        let signers: String = former.iter().chain(stolen).collect();
+                        if !signers.is_empty() {
+                            records.extend(signed(&signers, 0, s, "z"));
+                            local_forged += 1;
                         }
                     }
-                    list = new;
-                }
-            }
-            // Every decided step is the honest proposal; what was final stays; the applied list
-            // is the honest list after the final steps.
-            for (i, d) in node.decided.iter().enumerate() {
-                match &d.outcome {
-                    Outcome::Settled { anchors, .. } => {
-                        assert_eq!(anchors, &keys(&honest[i]), "run {run}, t {t}: step {} settled with another list", i + 1)
+                    // ADAPTED: a node that stayed up had a pass a minute before these records arrived.
+                    node.advance(&r, &records[..held_before], t - MIN, &alone(t - MIN));
+                    node.advance(&r, &records, t, &alone(t));
+                    // Who is a member, as the honest network sees it.
+                    if node.decided.len() == honest.len() {
+                        if let Some(now_list) = honest.last() {
+                            let new: Vec<char> = now_list.chars().collect();
+                            for c in &list {
+                                if !new.contains(c) && !former.contains(c) {
+                                    former.push(*c);
+                                }
+                            }
+                            list = new;
+                        }
                     }
-                    Outcome::Void => panic!("run {run}, t {t}: step {} is void", i + 1),
+                    // Every decided step is the honest proposal; what was final stays; the applied list
+                    // is the honest list after the final steps.
+                    for (i, d) in node.decided.iter().enumerate() {
+                        match &d.outcome {
+                            Outcome::Settled { anchors, .. } => {
+                                assert_eq!(anchors, &keys(&honest[i]), "run {run}, t {t}: step {} settled with another list", i + 1)
+                            }
+                            Outcome::Void => panic!("run {run}, t {t}: step {} is void", i + 1),
+                        }
+                    }
+                    let now_final = node.decided.iter().take_while(|d| d.is_final).count();
+                    assert!(now_final >= finals, "run {run}, t {t}: a final step was taken back");
+                    finals = now_final;
+                    let want = if finals == 0 { keys(&seeds) } else { keys(&honest[finals - 1]) };
+                    assert_eq!(node.applied_list(), want, "run {run}, t {t}");
                 }
-            }
-            let now_final = node.decided.iter().take_while(|d| d.is_final).count();
-            assert!(now_final >= finals, "run {run}, t {t}: a final step was taken back");
-            finals = now_final;
-            let want = if finals == 0 { keys(&seeds) } else { keys(&honest[finals - 1]) };
-            assert_eq!(node.applied_list(), want, "run {run}, t {t}");
+                steps_total.fetch_add(node.decided.len(), std::sync::atomic::Ordering::Relaxed);
+                alarms_total.fetch_add(node.alarms.len(), std::sync::atomic::Ordering::Relaxed);
+                forged_total.fetch_add(local_forged, std::sync::atomic::Ordering::Relaxed);
+            });
         }
-        steps_total += node.decided.len();
-        alarms_total += node.alarms.len();
-    }
+    });
+    let steps_total = steps_total.load(std::sync::atomic::Ordering::Relaxed);
+    let alarms_total = alarms_total.load(std::sync::atomic::Ordering::Relaxed);
+    let forged_total = forged_total.load(std::sync::atomic::Ordering::Relaxed);
     println!(
         "300 histories: {steps_total} honest steps decided, {forged_total} forged signature sets published, {alarms_total} alarms raised, no step moved"
     );

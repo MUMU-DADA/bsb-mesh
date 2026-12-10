@@ -23,17 +23,24 @@ use bsb_mesh::protocol::{
 use bsb_mesh::state::AppState;
 use serde_json::Value;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::net::TcpListener;
 
 const SUBMIT_BITS: u32 = 8;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bsb_mesh_council_{}_{}_{}", tag, std::process::id(), now_unix_ms()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("council_{tag}"))
+}
+
+fn clock_now(clock: &AtomicU64) -> u64 {
+    now_unix_ms().saturating_add(clock.load(Ordering::Relaxed))
+}
+
+async fn advance_clock(clock: &AtomicU64, ms: u64) {
+    clock.fetch_add(ms, Ordering::SeqCst);
+    tokio::task::yield_now().await;
 }
 
 /// One network definition for every node of a test.
@@ -89,17 +96,21 @@ fn keys_of(list: &[&NodeKeyPair]) -> Vec<String> {
     v
 }
 
-fn council_record(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeKeyPair]) -> SignedEvent {
+fn council_record_at(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeKeyPair], created_at: u64) -> SignedEvent {
     SignedEvent::build_and_sign(
         kp,
         EventOrigin::Native,
         EventKind::CouncilAppoint,
         serde_json::to_value(CouncilAppointPayload { network: network.into(), epoch, seq, anchors: keys_of(anchors) })
             .unwrap(),
-        now_unix_ms(),
+        created_at,
         SUBMIT_BITS,
     )
     .unwrap()
+}
+
+fn council_record(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeKeyPair]) -> SignedEvent {
+    council_record_at(kp, network, epoch, seq, anchors, now_unix_ms())
 }
 
 /// An anchor node's signature under "after step `seq` of `epoch` the list is `anchors`".
@@ -107,9 +118,17 @@ fn step(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeK
     council_record(kp, network, epoch, seq, anchors)
 }
 
+fn step_at(kp: &NodeKeyPair, network: &str, epoch: u64, seq: u64, anchors: &[&NodeKeyPair], clock: &AtomicU64) -> SignedEvent {
+    council_record_at(kp, network, epoch, seq, anchors, clock_now(clock))
+}
+
 /// A genesis appointment.
 fn appoint(genesis: &NodeKeyPair, network: &str, number: u64, anchors: &[&NodeKeyPair]) -> SignedEvent {
     council_record(genesis, network, number, 0, anchors)
+}
+
+fn appoint_at(genesis: &NodeKeyPair, network: &str, number: u64, anchors: &[&NodeKeyPair], clock: &AtomicU64) -> SignedEvent {
+    council_record_at(genesis, network, number, 0, anchors, clock_now(clock))
 }
 
 fn submit(kp: &NodeKeyPair, video: &str) -> SignedEvent {
@@ -188,10 +207,6 @@ async fn get_json(url: &str) -> Value {
 async fn served(url: &str, video: &str) -> usize {
     let (_, body) = get(&format!("{url}/api/skipSegments?videoID={video}")).await;
     serde_json::from_str::<Value>(&body).ok().and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0)
-}
-
-async fn sleep_ms(ms: u64) {
-    tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
 /// 1. No notice period: more than two thirds of the current list change it, step by step; the
@@ -275,7 +290,9 @@ async fn a_change_waits_out_the_notice_period_and_a_late_second_list_is_only_an_
     let dir = root.join("a");
     std::fs::create_dir_all(&dir).unwrap();
     let m1 = NodeKeyPair::load_or_create(&dir.join("node.key")).unwrap();
-    let cfg = node_cfg(&root, "a", &network(&g, &[&m1, &m2, &m3], 2));
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut cfg = node_cfg(&root, "a", &network(&g, &[&m1, &m2, &m3], 2));
+    cfg.clock_offset_ms = clock.clone();
     as_creator(&cfg);
     let (a, url) = spawn(cfg).await;
     let net = a.db.network.network_id.clone();
@@ -310,13 +327,13 @@ async fn a_change_waits_out_the_notice_period_and_a_late_second_list_is_only_an_
     assert_eq!(def["council_notice_secs"], 2);
 
     // The notice period passes: settled, and still not in force.
-    sleep_ms(2_200).await;
+    advance_clock(&clock, 2_200).await;
     tick(&a).await;
     assert_eq!(chain(&a).decided.len(), 1);
     assert_eq!(anchors(&a), keys_of(&[&m1, &m2, &m3]), "a settled list waits out the grace period");
     assert_eq!(served(&url, "BV1council").await, 1);
     // The grace period passes: in force, and with it what m1 said about the segment.
-    sleep_ms(2_200).await;
+    advance_clock(&clock, 2_200).await;
     tick(&a).await;
     assert_eq!(anchors(&a), keys_of(&[&m1]));
     assert_eq!(served(&url, "BV1council").await, 0, "the lone anchor node's hide decides now");
@@ -324,7 +341,7 @@ async fn a_change_waits_out_the_notice_period_and_a_late_second_list_is_only_an_
 
     // Much later the three keys sign another outcome for step 1 (stolen keys, or members who
     // want the old days back): ignored, and one alarm.
-    ingest(&a, [&m1, &m2, &m3].map(|k| step(k, &net, 0, 1, &[&m2, &m3])).to_vec()).await;
+    ingest(&a, [&m1, &m2, &m3].map(|k| step_at(k, &net, 0, 1, &[&m2, &m3], &clock)).to_vec()).await;
     tick(&a).await;
     tick(&a).await;
     assert_eq!(anchors(&a), keys_of(&[&m1]));
@@ -334,7 +351,7 @@ async fn a_change_waits_out_the_notice_period_and_a_late_second_list_is_only_an_
     assert_eq!(st["decided"].as_array().unwrap().len(), 1);
 
     // The genesis key still overrides, at once.
-    ingest(&a, vec![appoint(&g, &net, 1, &[&m2, &m3])]).await;
+    ingest(&a, vec![appoint_at(&g, &net, 1, &[&m2, &m3], &clock)]).await;
     assert_eq!(anchors(&a), keys_of(&[&m2, &m3]));
     assert_eq!(served(&url, "BV1council").await, 1);
     let _ = std::fs::remove_dir_all(&root);
@@ -354,7 +371,9 @@ async fn a_node_that_joins_takes_the_list_from_its_pinned_peers() {
     std::fs::create_dir_all(&dir).unwrap();
     let a_key = NodeKeyPair::load_or_create(&dir.join("node.key")).unwrap();
     let net_cfg = network(&g, &[&a_key], 3);
-    let cfg_a = node_cfg(&root, "a", &net_cfg);
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut cfg_a = node_cfg(&root, "a", &net_cfg);
+    cfg_a.clock_offset_ms = clock.clone();
     as_creator(&cfg_a);
     let (a, url_a) = spawn(cfg_a).await;
     let net = a.db.network.network_id.clone();
@@ -363,21 +382,22 @@ async fn a_node_that_joins_takes_the_list_from_its_pinned_peers() {
     tick(&a).await;
 
     // The network grows from its one seed: a admits b.
-    ingest(&a, vec![step(&a_key, &net, 0, 1, &[&a_key, &b_key])]).await;
-    sleep_ms(3_200).await;
+    ingest(&a, vec![step_at(&a_key, &net, 0, 1, &[&a_key, &b_key], &clock)]).await;
+    advance_clock(&clock, 3_200).await;
     tick(&a).await;
-    sleep_ms(3_200).await;
+    advance_clock(&clock, 3_200).await;
     tick(&a).await;
     assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key]));
     // Later the seed's key is stolen and signs another outcome for step 1. One key was the whole
     // list then, so the forgery is complete; the node that was there ignores it.
-    ingest(&a, vec![step(&a_key, &net, 0, 1, &[&thief_list])]).await;
+    ingest(&a, vec![step_at(&a_key, &net, 0, 1, &[&thief_list], &clock)]).await;
     tick(&a).await;
     assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key]));
     assert_eq!(chain(&a).alarms.len(), 1);
 
     // B joins with A as its pinned peer. Before it has heard from A it applies no list.
     let mut cfg_b = node_cfg(&root, "b", &net_cfg);
+    cfg_b.clock_offset_ms = clock.clone();
     cfg_b.federation.pinned_peers = vec![url_a.clone()];
     let (b, url_b) = spawn(cfg_b).await;
     assert!(anchors(&b).is_empty() && !b.db.is_established());
@@ -399,7 +419,9 @@ async fn a_node_that_joins_takes_the_list_from_its_pinned_peers() {
 
     // C has the same records and nobody to ask: it decides nothing, whatever the records say,
     // until its operator takes the history from a node by name (`bsb-mesh council adopt`).
-    let (c, url_c) = spawn(node_cfg(&root, "c", &net_cfg)).await;
+    let mut cfg_c = node_cfg(&root, "c", &net_cfg);
+    cfg_c.clock_offset_ms = clock.clone();
+    let (c, url_c) = spawn(cfg_c).await;
     sync_one_peer_fast(&c, &url_a).await.unwrap();
     tick(&c).await;
     assert!(anchors(&c).is_empty() && !c.db.is_established());
@@ -411,9 +433,10 @@ async fn a_node_that_joins_takes_the_list_from_its_pinned_peers() {
             c.db.reader.with_conn(|conn| bsb_mesh::db::repo::load_all_council_records(conn)).await.unwrap();
         let report: PeerReport = serde_json::from_value(get_json(&format!("{url_a}/fed/v1/council")).await).unwrap();
         let rules = c.db.membership.council.clone();
+        let adopt_now = c.now_ms();
         let taken = ChainStore::update_file(&path, |on_disk| {
             let mut chain = on_disk.unwrap();
-            let taken = chain.adopt(&rules, &records, &report, now_unix_ms())?;
+            let taken = chain.adopt(&rules, &records, &report, adopt_now)?;
             Ok((chain, taken))
         })
         .unwrap();
@@ -424,11 +447,17 @@ async fn a_node_that_joins_takes_the_list_from_its_pinned_peers() {
     assert_eq!(chain(&c).digest(), chain(&a).digest());
 
     // A live change: a and b (two of two) admit c_key. B hears of it from A.
-    ingest(&a, vec![step(&a_key, &net, 0, 2, &[&a_key, &b_key, &c_key]), step(&b_key, &net, 0, 2, &[&a_key, &b_key, &c_key])])
-        .await;
+    ingest(
+        &a,
+        vec![
+            step_at(&a_key, &net, 0, 2, &[&a_key, &b_key, &c_key], &clock),
+            step_at(&b_key, &net, 0, 2, &[&a_key, &b_key, &c_key], &clock),
+        ],
+    )
+    .await;
     sync_one_peer_fast(&b, &url_a).await.unwrap();
     assert_eq!((chain(&a).pending.len(), chain(&b).pending.len()), (1, 1));
-    sleep_ms(3_300).await;
+    advance_clock(&clock, 3_300).await;
     // B's own period is over, but it has not heard from its pinned peer since: it waits.
     tick(&b).await;
     assert!(chain(&b).decided.len() == 1 && b.db.membership.chain.waiting().is_some());
@@ -441,7 +470,7 @@ async fn a_node_that_joins_takes_the_list_from_its_pinned_peers() {
     assert_eq!((chain(&a).decided.len(), chain(&b).decided.len()), (2, 2));
     assert_eq!(anchors(&b), keys_of(&[&a_key, &b_key]));
     assert!(chain(&b).decided[1].is_final == false && chain(&a).decided[1].is_final == false);
-    sleep_ms(3_300).await;
+    advance_clock(&clock, 3_300).await;
     tick(&a).await;
     // B's decision is final once it has stood AND its pinned peer says the same.
     tick(&b).await;

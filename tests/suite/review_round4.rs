@@ -19,19 +19,15 @@ use bsb_mesh::state::AppState;
 use bsb_mesh::trust::{Attestation, MembershipRules, TrustSnapshot};
 use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
 use zip::write::SimpleFileOptions;
 
 const SUBMIT_BITS: u32 = 8;
 const VOTE_BITS: u32 = 6;
 const HEADER: &str = "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n";
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bsb_mesh_review4_{}_{}_{}", tag, std::process::id(), now_unix_ms()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("r4_{tag}"))
 }
 
 fn node_cfg(dir: &Path, name: &str, genesis: &[&NodeKeyPair], seeds: &[&NodeKeyPair]) -> Config {
@@ -111,7 +107,7 @@ fn attest(kp: &NodeKeyPair, st: TrustSubjectType, subject: &str, action: TrustAc
             expires_at: None,
         })
         .unwrap(),
-        now_unix_ms(),
+        crate::common::monotonic_now_ms(),
         SUBMIT_BITS,
     )
     .unwrap()
@@ -143,7 +139,7 @@ fn migrate(kp: &NodeKeyPair, video: &str, old: &str, new: &str) -> SignedEvent {
             reason: String::new(),
         })
         .unwrap(),
-        now_unix_ms(),
+        crate::common::monotonic_now_ms(),
         SUBMIT_BITS,
     )
     .unwrap()
@@ -187,7 +183,6 @@ fn force_from_scratch(db: &Path) {
 
 async fn restart(node: AppState, cfg: &Config, from_scratch: bool) -> AppState {
     drop(node);
-    tokio::time::sleep(Duration::from_millis(200)).await;
     if from_scratch {
         force_from_scratch(&cfg.node.db_path);
     }
@@ -726,7 +721,7 @@ async fn f9_a_unit_that_forms_at_an_expiry_is_swept() {
     .await;
     assert_eq!(n1.db.current_trust().unit(&bridge.pubkey_hex()), None, "signed for two anchor nodes");
     let before = seg(&n1, &s.event_id).await;
-    tokio::time::sleep(Duration::from_millis(1_900)).await;
+    n1.db.advance_clock_ms(1_900);
     let swept = n1.db.refresh_trust_expiry().await.unwrap();
     assert_eq!(n1.db.current_trust().unit(&bridge.pubkey_hex()), Some(a.pubkey_hex().as_str()));
     let stored = seg(&n1, &s.event_id).await;

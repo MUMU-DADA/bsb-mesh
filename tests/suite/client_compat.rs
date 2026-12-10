@@ -17,22 +17,14 @@ use bsb_mesh::protocol::{
 use bsb_mesh::state::AppState;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::net::TcpListener;
 
 const SUBMIT_BITS: u32 = 8;
 const VOTE_BITS: u32 = 6;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "bsb_mesh_compat_{}_{}_{}",
-        tag,
-        std::process::id(),
-        now_unix_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("compat_{tag}"))
 }
 
 

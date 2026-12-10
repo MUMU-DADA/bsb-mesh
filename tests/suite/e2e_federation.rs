@@ -22,16 +22,8 @@ use tokio::net::TcpListener;
 use zip::write::SimpleFileOptions;
 
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "bsb_mesh_e2e_{}_{}_{}",
-        tag,
-        std::process::id(),
-        now_unix_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("e2e_{tag}"))
 }
 
 async fn spawn_test_node(mut cfg: Config) -> (AppState, String, tokio::task::JoinHandle<()>) {
@@ -107,7 +99,7 @@ fn attest(
             expires_at: None,
         })
         .unwrap(),
-        now_unix_ms(),
+        crate::common::monotonic_now_ms(),
         8,
     )
     .unwrap()

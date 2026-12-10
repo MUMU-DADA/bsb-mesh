@@ -24,16 +24,8 @@ const VOTE_BITS: u32 = 6;
 
 const SPONSOR_TIMES_HEADER: &str = "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n";
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "bsb_mesh_review2_{}_{}_{}",
-        tag,
-        std::process::id(),
-        now_unix_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("r2_{tag}"))
 }
 
 
@@ -194,10 +186,9 @@ async fn seg_row(state: &AppState, segment_id: &str) -> (i64, i64, String) {
         .unwrap()
 }
 
-/// Close a node (its writer thread ends when the last handle is dropped) and give SQLite a moment.
+/// Close a node (its writer thread joins synchronously on last drop).
 async fn close(state: AppState) {
     drop(state);
-    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 /// Write an event row the way `repo::ingest_batch_tx` does (same columns), without anything else.
@@ -351,7 +342,8 @@ async fn restart_across_an_expiry_leaves_no_stale_row() {
 
     // The node is down while both expire.
     close(node).await;
-    tokio::time::sleep(Duration::from_millis(expires + 600 - now_unix_ms())).await;
+    let jump = expires.saturating_add(600).saturating_sub(now_unix_ms()).max(1);
+    cfg.clock_offset_ms.fetch_add(jump, std::sync::atomic::Ordering::SeqCst);
     let node = AppState::build(cfg).unwrap();
     let trust = node.db.current_trust();
     assert!(!trust.is_segment_hidden(&seg1.event_id) && !trust.is_banned(&submitter.pubkey_hex()));

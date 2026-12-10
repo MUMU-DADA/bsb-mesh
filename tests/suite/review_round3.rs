@@ -28,11 +28,8 @@ const SUBMIT_BITS: u32 = 8;
 const VOTE_BITS: u32 = 6;
 const SPONSOR_TIMES_HEADER: &str = "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n";
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bsb_mesh_review3_{}_{}_{}", tag, std::process::id(), now_unix_ms()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> crate::common::TempDir {
+    crate::common::temp_dir(&format!("r3_{tag}"))
 }
 
 
@@ -112,7 +109,7 @@ fn attest(kp: &NodeKeyPair, subject_type: TrustSubjectType, subject_id: &str, ac
             expires_at: None,
         })
         .unwrap(),
-        now_unix_ms(),
+        crate::common::monotonic_now_ms(),
         SUBMIT_BITS,
     )
     .unwrap()
@@ -166,7 +163,6 @@ fn meta(db: &Path, key: &str) -> Option<String> {
 
 async fn close(state: AppState) {
     drop(state);
-    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 async fn total_skips(state: &AppState) -> u64 {

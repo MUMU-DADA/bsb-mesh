@@ -1,0 +1,45 @@
+//! Unified integration test binary: compiles and links once instead of 18 times, and runs all
+//! 140 integration tests in parallel across CPU cores under standard `cargo test`.
+//!
+//! Filter any individual suite by module name, e.g.:
+//!   cargo test --locked review7_census
+//!   cargo test --locked council_rules
+
+pub mod common;
+
+#[path = "suite/client_compat.rs"]
+mod client_compat;
+#[path = "suite/council_rules.rs"]
+mod council_rules;
+#[path = "suite/e2e_federation.rs"]
+mod e2e_federation;
+#[path = "suite/network_rules.rs"]
+mod network_rules;
+#[path = "suite/review6_node.rs"]
+mod review6_node;
+#[path = "suite/review6_rule.rs"]
+mod review6_rule;
+#[path = "suite/review7_census.rs"]
+mod review7_census;
+#[path = "suite/review7_node.rs"]
+mod review7_node;
+#[path = "suite/review7_rule.rs"]
+mod review7_rule;
+#[path = "suite/review_regression.rs"]
+mod review_regression;
+#[path = "suite/review_round2.rs"]
+mod review_round2;
+#[path = "suite/review_round3.rs"]
+mod review_round3;
+#[path = "suite/review_round4.rs"]
+mod review_round4;
+#[path = "suite/review_round4_orders.rs"]
+mod review_round4_orders;
+#[path = "suite/review_round5.rs"]
+mod review_round5;
+#[path = "suite/review_round5_orders.rs"]
+mod review_round5_orders;
+#[path = "suite/view_equals_recompute.rs"]
+mod view_equals_recompute;
+#[path = "suite/votes_equal_recompute.rs"]
+mod votes_equal_recompute;
