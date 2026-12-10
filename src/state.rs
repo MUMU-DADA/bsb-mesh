@@ -1,7 +1,9 @@
 use crate::config::Config;
 use crate::crypto::{
-    bsb_public_user_id, parse_hex_32, parse_hex_64, sha256_hex, verify_domain_batch, NodeKeyPair,
-    DOMAIN_EVENT_V1, DOMAIN_STATS_ROLLUP_V1,
+    bsb_public_user_id, compute_key_id, compute_key_id_hex, decode_pubkey_b64, decode_sig_b64,
+    parse_hex_32, sha256_hex, sig_len_for_suite, verify_ed25519_half,
+    verify_mldsa_half_catching_panic, CryptoError, MlDsaVerifyOutcome, NodeKeyPair, PqKeyCache,
+    DOMAIN_EVENT_V2, DOMAIN_STATS_ROLLUP_V3, ED25519_PUBKEY_LEN, ED25519_SIG_LEN,
 };
 use crate::db::{stats::StatsPolicyFilter, DbHandle, IngestSource, LocalRollupDraft};
 use crate::protocol::{
@@ -20,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
-use tracing::warn;
+use tracing::{error, warn};
 use url::Url;
 
 const MAX_RATE_LIMIT_BUCKETS: usize = 100_000;
@@ -29,6 +31,8 @@ const MAX_VIEW_BUFFER_ENTRIES: usize = 50_000;
 const MAX_USER_HASH_CACHE: usize = 10_000;
 const MAX_STATS_CACHE_ENTRIES: usize = 128;
 const SURGE_STICKY_COOLDOWN_SECS: u64 = 30;
+/// Maximum invalid direct-post signatures per client IP per minute before throttling (`docs/SIGNATURES.md` §5).
+pub const MAX_BAD_SIGS_PER_IP_PER_MIN: u32 = 20;
 
 /// Bounded in-memory per-key token bucket for IP rate limiting (prevents OOM under random-IP floods).
 pub struct RateLimiter {
@@ -91,6 +95,54 @@ impl RateLimiter {
         } else {
             false
         }
+    }
+
+    /// Non-consuming check: returns `true` when this key still has at least 1 token of budget
+    /// (unseen keys have full budget and allocate nothing).
+    pub fn has_budget(&self, key: &str, max_per_min: u32) -> bool {
+        if max_per_min == 0 {
+            return true;
+        }
+        let cap = max_per_min as f64;
+        let refill_per_sec = cap / 60.0;
+        let Some(entry) = self.buckets.get(key) else {
+            return true;
+        };
+        let elapsed = Instant::now().duration_since(entry.1).as_secs_f64();
+        let refilled = (entry.0 + elapsed * refill_per_sec).min(cap);
+        refilled >= 1.0
+    }
+
+    /// Unconditionally charge `cost` tokens (clamped at 0.0) when an IP commits a bad signature
+    /// on a direct post, draining its budget so subsequent posts are refused until it refills.
+    pub fn charge_n(&self, key: &str, cost: u32, max_per_min: u32) {
+        if max_per_min == 0 || cost == 0 {
+            return;
+        }
+        let cap = max_per_min as f64;
+        let refill_per_sec = cap / 60.0;
+        let now = Instant::now();
+        let mut key = key;
+        if !self.buckets.contains_key(key) && self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+            let now_ms = now_unix_ms();
+            let last = self.last_gc_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last) >= 1000
+                && self
+                    .last_gc_ms
+                    .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.buckets
+                    .retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < RATE_LIMIT_STALE_SECS);
+            }
+            if self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+                key = RATE_LIMIT_OVERFLOW_KEY;
+            }
+        }
+        let mut entry = self.buckets.entry(key.to_string()).or_insert((cap, now));
+        let elapsed = now.duration_since(entry.1).as_secs_f64();
+        entry.0 = ((entry.0 + elapsed * refill_per_sec).min(cap) - cost as f64).max(0.0);
+        entry.1 = now;
     }
 }
 
@@ -630,12 +682,16 @@ pub struct BatchVerifyStats {
     pub duplicates: usize,
     /// `invalid + declined` (kept for API responses).
     pub rejected: usize,
-    /// Events whose hash or signature does not verify. Whoever relayed them is at fault.
+    /// Events whose shape, hash, attached key binding, or signature does not verify. Whoever relayed them is at fault.
     pub invalid: usize,
     /// Well-formed events this node chose not to store under its own policy (ban, quota,
-    /// proof-of-work level, clock window, bridge policy, unsupported payload). Says nothing about
-    /// the peer that relayed them.
+    /// proof-of-work level, clock window, bridge policy, unsupported payload, unknown key, verifier fault).
     pub declined: usize,
+    /// Records declined specifically because their author's public key was absent from both the batch and `keys`.
+    /// On a peer pull this is a serving-rule violation (penalty 1).
+    pub unknown_key: usize,
+    /// Records that failed signature or key-shape/binding verification (charged against direct-post per-IP limiter).
+    pub bad_sigs: usize,
     pub new_event_ids: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -645,8 +701,12 @@ pub struct RollupVerifyStats {
     pub accepted: usize,
     pub duplicates: usize,
     pub rejected: usize,
-    /// Rollups whose hash or signature does not verify (the relaying peer is at fault).
+    /// Rollups whose hash, attached key binding, or signature does not verify (the relaying peer is at fault).
     pub invalid: usize,
+    /// Rollups declined because their author's public key was absent from both the batch and `keys`.
+    pub unknown_key: usize,
+    /// Rollups that failed signature or key-shape/binding verification (charged against direct-post per-IP limiter).
+    pub bad_sigs: usize,
     pub equivocations: usize,
     pub errors: Vec<String>,
 }
@@ -664,6 +724,10 @@ pub struct AppState {
     pub fed_egress_limiter: Arc<RateLimiter>,
     pub fed_announce_limiter: Arc<RateLimiter>,
     pub view_rate_limiter: Arc<RateLimiter>,
+    /// Per-IP rate limiter for direct posts that fail signature verification (`docs/SIGNATURES.md` §5).
+    pub bad_sig_ip_limiter: Arc<RateLimiter>,
+    /// Bounded 1,024-entry LRU cache of parsed ML-DSA verifying keys keyed by verified `key_id`.
+    pub pq_key_cache: Arc<PqKeyCache>,
     pub announce_pull_sem: Arc<Semaphore>,
     pub bridge_pow_sem: Arc<Semaphore>,
     pub view_dedup: Arc<DashMap<String, Instant>>,
@@ -690,7 +754,7 @@ impl AppState {
     pub fn build(cfg: Config) -> Result<Self> {
         let node_kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path)?;
         let bridge_kp = NodeKeyPair::load_or_create(&cfg.node.bridge_key_path)?;
-        let db = DbHandle::open(&cfg, node_kp.pubkey_hex())?;
+        let db = DbHandle::open(&cfg, &node_kp, &bridge_kp)?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(4))
@@ -715,6 +779,8 @@ impl AppState {
             fed_egress_limiter: Arc::new(RateLimiter::new()),
             fed_announce_limiter: Arc::new(RateLimiter::new()),
             view_rate_limiter: Arc::new(RateLimiter::new()),
+            bad_sig_ip_limiter: Arc::new(RateLimiter::new()),
+            pq_key_cache: Arc::new(PqKeyCache::new()),
             announce_pull_sem: Arc::new(Semaphore::new(8)),
             bridge_pow_sem: Arc::new(Semaphore::new(bridge_pow_concurrency)),
             view_dedup: Arc::new(DashMap::new()),
@@ -749,24 +815,22 @@ impl AppState {
         self.base_pow_bits(kind)
     }
 
-    /// Ingress funnel for signed events.
+    /// Ingress funnel for signed events (`docs/SIGNATURES.md` §4–§5):
     ///
-    /// 1. In-memory `event_id` dedup.
-    /// 2. Envelope: an unknown protocol version or an oversized event is *declined*; an `event_id`
-    ///    that is not the hash of the envelope is *invalid*.
-    /// 3. Clock window, payload rules, and for `DirectPost` the ban list: *declined*.
-    /// 4. The network's proof-of-work, plus the surge uplift for `DirectPost`: *declined*.
-    /// 5. Ed25519 signature: *invalid*.
-    /// 6. Daily quota (only `DirectPost`, inside the writer): *declined*.
+    /// Whole-batch pre-pass: collect every attached `pubkey` that decodes validly and hashes to
+    /// its record's `author`, regardless of what happens to the carrying record.
     ///
-    /// "Invalid" is something every honest node agrees on, so relaying it is a fault of the peer.
-    /// "Declined" depends on this node's clock, load and door policy and therefore never counts
-    /// against anyone.
-    ///
-    /// What a node keeps from its peers depends on nothing but the event and the network
-    /// definition: every valid event is stored, also one signed by a banned key or relayed by a
-    /// bridge no anchor node answers for. Whether it *counts* is decided when results are computed, by
-    /// rules that are the same everywhere. A node's own door (`DirectPost`) may be stricter.
+    /// Per record (verdicts are NEVER cached by `event_id`):
+    /// 1. Shapes and lengths (`v`, hex ids, base64url alphabet & lengths): *invalid*.
+    /// 2. Already stored: *duplicate*.
+    /// 3. Envelope hash equals `event_id`: *invalid* otherwise (`EventTooLarge`: *declined*).
+    /// 4. Clock window, payload rules, and for `DirectPost` the ban list: *declined*.
+    /// 5. Network proof-of-work (+ surge uplift for `DirectPost`): *declined*.
+    /// 6. Key lookup: attached key mismatch -> *invalid*; no key in batch or `keys` -> *declined* (`unknown_key`).
+    /// 7. Ed25519 half (strict RFC 8032, run off-thread in `spawn_blocking`): *invalid*.
+    /// 8. ML-DSA half (only if Ed25519 passed, `catch_unwind` + 1,024-entry LRU): *invalid*;
+    ///    a caught panic inside the ML-DSA crate is *declined*, logged as an alarm, and never blames a peer.
+    /// 9. Daily quota (`DirectPost` only, inside writer) -> store record and, if new, its key together.
     pub async fn verify_and_ingest_batch(
         &self,
         events: Vec<SignedEvent>,
@@ -781,7 +845,34 @@ impl AppState {
         let now_ms = self.now_ms();
         let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
 
-        let mut candidates: Vec<(SignedEvent, [u8; 32], [u8; 32], [u8; 64])> = Vec::new();
+        // Whole-batch pre-pass: harvest every valid attached `pubkey` that hashes to its author.
+        let mut batch_keys: HashMap<String, (u8, Vec<u8>)> = HashMap::new();
+        for ev in &events {
+            if parse_hex_32(&ev.author).is_ok() {
+                if let Some(ref pk_b64) = ev.pubkey {
+                    if !pk_b64.is_empty() {
+                        if let Ok((suite, pk_bytes)) = decode_pubkey_b64(pk_b64) {
+                            if compute_key_id_hex(&pk_bytes) == ev.author {
+                                batch_keys
+                                    .entry(ev.author.clone())
+                                    .or_insert((suite, pk_bytes));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        struct Candidate {
+            ev: SignedEvent,
+            author_id: [u8; 32],
+            hash32: [u8; 32],
+            suite: u8,
+            pk_bytes: Vec<u8>,
+            sig_bytes: Vec<u8>,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
         let mut seen_in_batch: HashSet<String> = HashSet::new();
 
         macro_rules! decline {
@@ -804,21 +895,63 @@ impl AppState {
         }
 
         for ev in events {
-            // Layer 1: O(1) dedup
+            // Step 1: Shapes and lengths (`v`, hex ids, base64url alphabet & lengths): invalid.
+            if ev.v != crate::protocol::PROTOCOL_VERSION {
+                invalid!(
+                    rejected_bad_payload_or_hash,
+                    format!("{}: unsupported or legacy protocol version {}", ev.event_id, ev.v)
+                );
+            }
+            if parse_hex_32(&ev.event_id).is_err() {
+                invalid!(
+                    rejected_bad_payload_or_hash,
+                    format!("{}: malformed event_id", ev.event_id)
+                );
+            }
+            let Ok(author_id) = parse_hex_32(&ev.author) else {
+                stats.bad_sigs += 1;
+                invalid!(
+                    rejected_bad_sig,
+                    format!("{}: malformed author key_id", ev.event_id)
+                );
+            };
+            let Ok(sig_bytes) = decode_sig_b64(&ev.sig) else {
+                stats.bad_sigs += 1;
+                invalid!(
+                    rejected_bad_sig,
+                    format!("{}: malformed base64url signature", ev.event_id)
+                );
+            };
+            let attached_key = if let Some(ref pk_b64) = ev.pubkey {
+                if pk_b64.is_empty() {
+                    stats.bad_sigs += 1;
+                    invalid!(
+                        rejected_bad_sig,
+                        format!("{}: pubkey must be absent or a non-empty string", ev.event_id)
+                    );
+                }
+                match decode_pubkey_b64(pk_b64) {
+                    Ok(k) => Some(k),
+                    Err(_) => {
+                        stats.bad_sigs += 1;
+                        invalid!(
+                            rejected_bad_sig,
+                            format!("{}: malformed attached pubkey", ev.event_id)
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Step 2: Already stored: duplicate.
             if self.db.has_event(&ev.event_id) || !seen_in_batch.insert(ev.event_id.clone()) {
                 stats.duplicates += 1;
                 self.metrics.ingress_duplicates.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            // Layer 2: is the envelope what it claims to be? Checked before any local policy, so a
-            // forged event can never hide behind "declined" (e.g. by also carrying a future date).
-            if ev.v != crate::protocol::PROTOCOL_VERSION {
-                // A newer envelope format cannot be judged by this node.
-                decline!(
-                    rejected_bad_payload_or_hash,
-                    format!("{}: unsupported protocol version {}", ev.event_id, ev.v)
-                );
-            }
+
+            // Step 3: Envelope hash equals `event_id`: invalid otherwise (`EventTooLarge` declined).
             let hash32 = match ev.verify_event_id() {
                 Ok(h) => h,
                 Err(e @ ProtocolError::EventTooLarge { .. }) => {
@@ -828,11 +961,8 @@ impl AppState {
                     invalid!(rejected_bad_payload_or_hash, format!("{}: {e}", ev.event_id));
                 }
             };
-            // Layer 3: clock window, payload rules; a banned key is turned away at this node's own
-            // door, but its events are still kept when they arrive from a peer (see above).
-            // (Not for `council.appoint`: its timestamp plays no part in any rule, and a record
-            // that some nodes keep and others turn away is exactly what the anchor list must
-            // not depend on.)
+
+            // Step 4: Clock window, payload rules, and (for DirectPost) ban list: declined.
             if ev.kind != EventKind::CouncilAppoint {
                 if let Err(e) = ev.check_future_skew(now_ms, max_skew_ms) {
                     decline!(rejected_future_skew, format!("{}: {e}", ev.event_id));
@@ -841,16 +971,11 @@ impl AppState {
             if source == IngestSource::DirectPost && trust.is_banned(&ev.author) {
                 decline!(rejected_banned_author, format!("{}: author banned", ev.event_id));
             }
-            // (An appointment made for another network is a valid record like any other and is
-            // kept, so that every node holds the same log; it is void when the anchor nodes are
-            // worked out, see `council::epoch_start`.)
             if let Err(e) = ev.parse_and_validate_payload() {
                 decline!(rejected_bad_payload_or_hash, format!("{}: {e}", ev.event_id));
             }
 
-            // Layer 4: proof-of-work. The network's level applies to every event from anyone; the
-            // surge uplift is an admission control for direct posts only and is driven only by
-            // events that already paid the network's level (unsigned junk cannot switch it on).
+            // Step 5: Proof-of-work: declined.
             let base = self.base_pow_bits(ev.kind);
             if let Err(e) = ev.check_pow(&hash32, base) {
                 decline!(rejected_low_pow, format!("{}: {e}", ev.event_id));
@@ -867,10 +992,42 @@ impl AppState {
                 }
             }
 
-            let (Ok(pk32), Ok(sig64)) = (parse_hex_32(&ev.author), parse_hex_64(&ev.sig)) else {
-                invalid!(rejected_bad_sig, format!("{}: malformed key or signature", ev.event_id));
+            // Step 6: Key lookup. An attached key that does not hash to `author` is invalid;
+            // no key in either the batch or `keys` table is declined with `unknown_key`.
+            let (suite, pk_bytes) = if let Some((s, pk)) = attached_key {
+                if compute_key_id(&pk) != author_id {
+                    stats.bad_sigs += 1;
+                    invalid!(
+                        rejected_bad_sig,
+                        format!("{}: attached pubkey does not hash to author", ev.event_id)
+                    );
+                }
+                (s, pk)
+            } else if let Some((s, pk)) = batch_keys.get(&ev.author) {
+                (*s, pk.clone())
+            } else if let Some((s, pk)) = self.db.get_key(&ev.author) {
+                (s, pk)
+            } else {
+                stats.unknown_key += 1;
+                decline!(rejected_bad_sig, format!("{}: unknown_key", ev.event_id));
             };
-            candidates.push((ev, pk32, hash32, sig64));
+
+            if Some(sig_bytes.len()) != sig_len_for_suite(suite) {
+                stats.bad_sigs += 1;
+                invalid!(
+                    rejected_bad_sig,
+                    format!("{}: signature length does not match key suite", ev.event_id)
+                );
+            }
+
+            candidates.push(Candidate {
+                ev,
+                author_id,
+                hash32,
+                suite,
+                pk_bytes,
+                sig_bytes,
+            });
         }
         stats.rejected = stats.invalid + stats.declined;
 
@@ -878,37 +1035,92 @@ impl AppState {
             return Ok(stats);
         }
 
-        // Layer 5: Ed25519 verification (whole batch first, per item if anything fails)
-        let batch_tuples: Vec<([u8; 32], [u8; 32], [u8; 64])> = candidates
-            .iter()
-            .map(|(_, pk, h, sig)| (*pk, *h, *sig))
-            .collect();
+        // Steps 7 & 8: Off-thread hybrid verification (Ed25519 first, then ML-DSA inside catch_unwind).
+        let pq_cache = self.pq_key_cache.clone();
+        let verify_results = tokio::task::spawn_blocking(move || {
+            let mut valid: Vec<(SignedEvent, u8, Vec<u8>)> = Vec::with_capacity(candidates.len());
+            let mut invalid_msgs: Vec<String> = Vec::new();
+            let mut fault_msgs: Vec<String> = Vec::new();
 
-        let valid_events: Vec<SignedEvent> =
-            if verify_domain_batch(DOMAIN_EVENT_V1, &batch_tuples).is_ok() {
-                candidates.into_iter().map(|(ev, _, _, _)| ev).collect()
-            } else {
-                let mut good = Vec::new();
-                for (ev, _, h, _) in candidates {
-                    if ev.verify_signature(&h).is_ok() {
-                        good.push(ev);
-                    } else {
-                        stats.invalid += 1;
-                        self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
-                        self.metrics.rejected_bad_sig.fetch_add(1, Ordering::Relaxed);
-                        stats
-                            .errors
-                            .push(format!("{}: invalid ed25519 signature", ev.event_id));
+            for c in candidates {
+                let ed_pk: &[u8; 32] = match c.pk_bytes[1..1 + ED25519_PUBKEY_LEN].try_into() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        invalid_msgs.push(format!("{}: invalid ed25519 key slice", c.ev.event_id));
+                        continue;
+                    }
+                };
+                let ed_sig: &[u8; 64] = match c.sig_bytes[..ED25519_SIG_LEN].try_into() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        invalid_msgs.push(format!("{}: invalid ed25519 sig slice", c.ev.event_id));
+                        continue;
+                    }
+                };
+                // Step 7: Ed25519 first — ML-DSA and its key cache are untouched if this fails.
+                if verify_ed25519_half(ed_pk, DOMAIN_EVENT_V2, &c.hash32, ed_sig).is_err() {
+                    invalid_msgs.push(format!("{}: invalid ed25519 signature", c.ev.event_id));
+                    continue;
+                }
+                // Step 8: ML-DSA with catch_unwind + 1,024-entry parsed-key LRU.
+                match verify_mldsa_half_catching_panic(
+                    &pq_cache,
+                    &c.author_id,
+                    c.suite,
+                    &c.pk_bytes[1 + ED25519_PUBKEY_LEN..],
+                    DOMAIN_EVENT_V2,
+                    &c.hash32,
+                    &c.sig_bytes[ED25519_SIG_LEN..],
+                ) {
+                    MlDsaVerifyOutcome::Valid => valid.push((c.ev, c.suite, c.pk_bytes)),
+                    MlDsaVerifyOutcome::Invalid => {
+                        invalid_msgs.push(format!("{}: invalid ml-dsa signature", c.ev.event_id));
+                    }
+                    MlDsaVerifyOutcome::LibraryFault(msg) => {
+                        error!(
+                            "ALARM: ML-DSA verifier panicked while checking event {}: {}",
+                            c.ev.event_id, msg
+                        );
+                        fault_msgs.push(format!(
+                            "{}: ml-dsa verifier fault ({msg})",
+                            c.ev.event_id
+                        ));
                     }
                 }
-                good
-            };
+            }
+            (valid, invalid_msgs, fault_msgs)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("signature verification task failed: {e}"))?;
+
+        let (valid_events, invalid_msgs, fault_msgs) = verify_results;
+        if !invalid_msgs.is_empty() {
+            let n = invalid_msgs.len();
+            stats.invalid += n;
+            stats.bad_sigs += n;
+            self.metrics
+                .ingress_rejected
+                .fetch_add(n as u64, Ordering::Relaxed);
+            self.metrics
+                .rejected_bad_sig
+                .fetch_add(n as u64, Ordering::Relaxed);
+            stats.errors.extend(invalid_msgs);
+        }
+        if !fault_msgs.is_empty() {
+            let n = fault_msgs.len();
+            stats.declined += n;
+            self.metrics
+                .ingress_rejected
+                .fetch_add(n as u64, Ordering::Relaxed);
+            stats.errors.extend(fault_msgs);
+        }
         stats.rejected = stats.invalid + stats.declined;
 
         if valid_events.is_empty() {
             return Ok(stats);
         }
 
+        // Step 9: Quota + atomic storage of records and any new author public keys.
         let outcome = self.db.ingest_events(valid_events, source).await?;
         stats.accepted = outcome.inserted;
         stats.duplicates += outcome.duplicates;
@@ -1128,7 +1340,15 @@ impl AppState {
             match signed {
                 Ok(Ok(rollup)) => {
                     let date = rollup.stat_date.clone();
-                    if let Err(e) = self.db.store_local_rollup(rollup).await {
+                    if let Err(e) = self
+                        .db
+                        .store_local_rollup(
+                            rollup,
+                            self.node_kp.suite(),
+                            self.node_kp.public_key_bytes().to_vec(),
+                        )
+                        .await
+                    {
                         warn!("failed storing signed local stats rollup: {e}");
                     } else {
                         if self.last_rollup_signed.len() > 400 {
@@ -1226,15 +1446,16 @@ impl AppState {
         }
     }
 
-    /// Checks for incoming `SignedStatsRollup`s. Everything here is a network rule, so nodes end up
-    /// keeping the same reports (a node that learns late that a reporter is an anchor node reads its
-    /// peers' reports again while the stats roots differ):
-    /// 1. Only reports signed by an anchor node are kept (not those of a node that was one once).
-    /// 2. Future timestamp skew; a date in the future is refused (a report of any past day is
-    ///    accepted, so a node that joins late ends up with the same reports as everyone else)
-    /// 3. Strict canonical entry sorting/uniqueness + JCS SHA-256 verification
-    /// 4. Per-segment/day & per-node/day inflation caps
-    /// 5. Batch Ed25519 signature verification (`DOMAIN_STATS_ROLLUP_V1`)
+    /// Checks for incoming `SignedStatsRollup`s (`ROLLUP_FORMAT_VERSION = 3`, hybrid Ed25519 + ML-DSA):
+    /// Whole-batch pre-pass collects valid attached `pubkey`s hashing to `node_pubkey`.
+    /// Per rollup:
+    /// 1. Older/unknown rollup version (`v != 3`) is declined as unsupported without blaming the relay.
+    /// 2. Only reports signed by an anchor node are kept (policy -> declined).
+    /// 3. Future timestamp skew & date window guard -> declined.
+    /// 4. Strict canonical entry sorting/uniqueness, shapes, & JCS SHA-256 -> hash/shape mismatch is invalid.
+    /// 5. Per-segment/day & per-node/day inflation caps -> declined.
+    /// 6. Key lookup (batch pre-pass or `keys` table; attached mismatch -> invalid; missing -> declined `unknown_key`).
+    /// 7. Off-thread (`spawn_blocking`) Ed25519 first, then ML-DSA (`catch_unwind` + LRU) over `DOMAIN_STATS_ROLLUP_V3`.
     pub async fn verify_and_merge_rollups(
         &self,
         rollups: Vec<SignedStatsRollup>,
@@ -1248,7 +1469,34 @@ impl AppState {
         let now_ms = self.now_ms();
         let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
 
-        let mut candidates: Vec<(SignedStatsRollup, [u8; 32], [u8; 32], [u8; 64])> = Vec::new();
+        // Whole-batch pre-pass: collect valid attached public keys hashing to `node_pubkey`.
+        let mut batch_keys: HashMap<String, (u8, Vec<u8>)> = HashMap::new();
+        for r in &rollups {
+            if parse_hex_32(&r.node_pubkey).is_ok() {
+                if let Some(ref pk_b64) = r.pubkey {
+                    if !pk_b64.is_empty() {
+                        if let Ok((suite, pk_bytes)) = decode_pubkey_b64(pk_b64) {
+                            if compute_key_id_hex(&pk_bytes) == r.node_pubkey {
+                                batch_keys
+                                    .entry(r.node_pubkey.clone())
+                                    .or_insert((suite, pk_bytes));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        struct RollupCandidate {
+            rollup: SignedStatsRollup,
+            node_id: [u8; 32],
+            hash32: [u8; 32],
+            suite: u8,
+            pk_bytes: Vec<u8>,
+            sig_bytes: Vec<u8>,
+        }
+
+        let mut candidates: Vec<RollupCandidate> = Vec::new();
         let mut seen_hashes: HashSet<String> = HashSet::new();
 
         for r in rollups {
@@ -1259,11 +1507,20 @@ impl AppState {
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            // (A rollup signed by this node's own key goes through the same checks; the writer
-            // adopts it only if it is newer than what this node has, which happens after its
-            // database was rebuilt or restored from a backup.)
-            // Layer 1: only anchor nodes report. (Not a fault of the relaying peer: it may simply
-            // not have caught up with the newest attestations yet.)
+            // Older/unsupported rollup format is declined without blaming the relay.
+            if r.v != crate::protocol::ROLLUP_FORMAT_VERSION {
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_bad_structure
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!(
+                    "{}: unsupported rollup format version {}",
+                    r.node_pubkey, r.v
+                ));
+                continue;
+            }
+            // Only anchor nodes report.
             if trust.is_banned(&r.node_pubkey) {
                 stats.rejected += 1;
                 self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
@@ -1286,7 +1543,7 @@ impl AppState {
                     .push(format!("{}: reporting node is not an anchor node", r.node_pubkey));
                 continue;
             }
-            // Layer 2: Future clock skew & date window guard
+            // Future clock skew & date window guard
             if let Err(e) = r
                 .check_future_skew(now_ms, max_skew_ms)
                 .and_then(|_| r.check_date_window(now_ms, 0))
@@ -1299,25 +1556,44 @@ impl AppState {
                 stats.errors.push(format!("{}: {e}", r.node_pubkey));
                 continue;
             }
-            // Layer 3: Structure, canonical sorting, uniqueness & JCS SHA-256
+            // Structure, shapes, canonical sorting, uniqueness & JCS SHA-256
             let hash32 = match r.verify_hash_and_structure(ROLLUP_MAX_ENTRIES) {
                 Ok(h) => h,
                 Err(e) => {
-                    // A hash that does not match is the relaying peer's fault; anything else
-                    // (entry cap, date format, version) is this node's own acceptance policy.
-                    if matches!(e, ProtocolError::EventIdMismatch { .. } | ProtocolError::Crypto(_)) {
+                    let is_bad_sig = matches!(
+                        e,
+                        ProtocolError::Crypto(
+                            CryptoError::InvalidSigLength
+                                | CryptoError::InvalidBase64Url(_)
+                                | CryptoError::VerificationFailed
+                                | CryptoError::KeyIdMismatch
+                                | CryptoError::UnsupportedSuite(_)
+                        )
+                    );
+                    if is_bad_sig
+                        || matches!(e, ProtocolError::EventIdMismatch { .. } | ProtocolError::Crypto(_))
+                    {
                         stats.invalid += 1;
+                        if is_bad_sig || matches!(e, ProtocolError::Crypto(_)) {
+                            stats.bad_sigs += 1;
+                        }
                     }
                     stats.rejected += 1;
                     self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
-                        .rollups_rejected_bad_structure
-                        .fetch_add(1, Ordering::Relaxed);
+                    if is_bad_sig {
+                        self.metrics
+                            .rollups_rejected_bad_sig
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.metrics
+                            .rollups_rejected_bad_structure
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     stats.errors.push(format!("{}: {e}", r.node_pubkey));
                     continue;
                 }
             };
-            // Layer 4: Anti-inflation daily caps
+            // Anti-inflation daily caps
             if r.max_entry_skips() > ROLLUP_MAX_SKIPS_PER_SEGMENT
                 || r.total_skips() > ROLLUP_MAX_SKIPS_PER_NODE_DAY
             {
@@ -1335,51 +1611,45 @@ impl AppState {
                 continue;
             }
 
-            let pk32 = match parse_hex_32(&r.node_pubkey) {
-                Ok(v) => v,
-                Err(_) => {
-                    stats.rejected += 1;
-                    self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
-                        .rollups_rejected_bad_structure
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
+            let Ok(node_id) = parse_hex_32(&r.node_pubkey) else {
+                stats.invalid += 1;
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_bad_structure
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
             };
-            let sig64 = match parse_hex_64(&r.sig) {
-                Ok(v) => v,
-                Err(_) => {
+            let Ok(sig_bytes) = decode_sig_b64(&r.sig) else {
+                stats.invalid += 1;
+                stats.bad_sigs += 1;
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_bad_sig
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+
+            let attached_key = if let Some(ref pk_b64) = r.pubkey {
+                if pk_b64.is_empty() {
+                    stats.invalid += 1;
+                    stats.bad_sigs += 1;
                     stats.rejected += 1;
                     self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
                     self.metrics
                         .rollups_rejected_bad_sig
                         .fetch_add(1, Ordering::Relaxed);
+                    stats
+                        .errors
+                        .push(format!("{}: pubkey must be absent or non-empty", r.node_pubkey));
                     continue;
                 }
-            };
-            candidates.push((r, pk32, hash32, sig64));
-        }
-
-        if candidates.is_empty() {
-            return Ok(stats);
-        }
-
-        // Layer 5: Batch Ed25519 signature verification (with per-item fallback)
-        let batch_tuples: Vec<([u8; 32], [u8; 32], [u8; 64])> = candidates
-            .iter()
-            .map(|(_, pk, h, sig)| (*pk, *h, *sig))
-            .collect();
-
-        let valid_rollups: Vec<SignedStatsRollup> =
-            if verify_domain_batch(DOMAIN_STATS_ROLLUP_V1, &batch_tuples).is_ok() {
-                candidates.into_iter().map(|(r, _, _, _)| r).collect()
-            } else {
-                let mut good = Vec::new();
-                for (r, _, h, _) in candidates {
-                    if r.verify_signature(&h).is_ok() {
-                        good.push(r);
-                    } else {
+                match decode_pubkey_b64(pk_b64) {
+                    Ok(k) => Some(k),
+                    Err(_) => {
                         stats.invalid += 1;
+                        stats.bad_sigs += 1;
                         stats.rejected += 1;
                         self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
                         self.metrics
@@ -1387,11 +1657,161 @@ impl AppState {
                             .fetch_add(1, Ordering::Relaxed);
                         stats
                             .errors
-                            .push(format!("{}: invalid rollup ed25519 signature", r.node_pubkey));
+                            .push(format!("{}: malformed attached pubkey", r.node_pubkey));
+                        continue;
                     }
                 }
-                good
+            } else {
+                None
             };
+
+            let (suite, pk_bytes) = if let Some((s, pk)) = attached_key {
+                if compute_key_id(&pk) != node_id {
+                    stats.invalid += 1;
+                    stats.bad_sigs += 1;
+                    stats.rejected += 1;
+                    self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rollups_rejected_bad_sig
+                        .fetch_add(1, Ordering::Relaxed);
+                    stats.errors.push(format!(
+                        "{}: attached pubkey does not hash to node_pubkey",
+                        r.node_pubkey
+                    ));
+                    continue;
+                }
+                (s, pk)
+            } else if let Some((s, pk)) = batch_keys.get(&r.node_pubkey) {
+                (*s, pk.clone())
+            } else if let Some((s, pk)) = self.db.get_key(&r.node_pubkey) {
+                (s, pk)
+            } else {
+                stats.unknown_key += 1;
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_bad_sig
+                    .fetch_add(1, Ordering::Relaxed);
+                stats
+                    .errors
+                    .push(format!("{}: unknown_key", r.node_pubkey));
+                continue;
+            };
+
+            if Some(sig_bytes.len()) != sig_len_for_suite(suite) {
+                stats.invalid += 1;
+                stats.bad_sigs += 1;
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_bad_sig
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!(
+                    "{}: rollup signature length does not match key suite",
+                    r.node_pubkey
+                ));
+                continue;
+            }
+
+            candidates.push(RollupCandidate {
+                rollup: r,
+                node_id,
+                hash32,
+                suite,
+                pk_bytes,
+                sig_bytes,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Ok(stats);
+        }
+
+        let pq_cache = self.pq_key_cache.clone();
+        let (valid_rollups, invalid_msgs, fault_msgs) = tokio::task::spawn_blocking(move || {
+            let mut good: Vec<(SignedStatsRollup, u8, Vec<u8>)> =
+                Vec::with_capacity(candidates.len());
+            let mut invalid_msgs: Vec<String> = Vec::new();
+            let mut fault_msgs: Vec<String> = Vec::new();
+
+            for c in candidates {
+                let ed_pk: &[u8; 32] = match c.pk_bytes[1..1 + ED25519_PUBKEY_LEN].try_into() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        invalid_msgs
+                            .push(format!("{}: invalid ed25519 key slice", c.rollup.node_pubkey));
+                        continue;
+                    }
+                };
+                let ed_sig: &[u8; 64] = match c.sig_bytes[..ED25519_SIG_LEN].try_into() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        invalid_msgs
+                            .push(format!("{}: invalid ed25519 sig slice", c.rollup.node_pubkey));
+                        continue;
+                    }
+                };
+                if verify_ed25519_half(ed_pk, DOMAIN_STATS_ROLLUP_V3, &c.hash32, ed_sig).is_err() {
+                    invalid_msgs.push(format!(
+                        "{}: invalid rollup ed25519 signature",
+                        c.rollup.node_pubkey
+                    ));
+                    continue;
+                }
+                match verify_mldsa_half_catching_panic(
+                    &pq_cache,
+                    &c.node_id,
+                    c.suite,
+                    &c.pk_bytes[1 + ED25519_PUBKEY_LEN..],
+                    DOMAIN_STATS_ROLLUP_V3,
+                    &c.hash32,
+                    &c.sig_bytes[ED25519_SIG_LEN..],
+                ) {
+                    MlDsaVerifyOutcome::Valid => good.push((c.rollup, c.suite, c.pk_bytes)),
+                    MlDsaVerifyOutcome::Invalid => {
+                        invalid_msgs.push(format!(
+                            "{}: invalid rollup ml-dsa signature",
+                            c.rollup.node_pubkey
+                        ));
+                    }
+                    MlDsaVerifyOutcome::LibraryFault(msg) => {
+                        error!(
+                            "ALARM: ML-DSA verifier panicked while checking rollup {}: {}",
+                            c.rollup.rollup_hash, msg
+                        );
+                        fault_msgs.push(format!(
+                            "{}: ml-dsa verifier fault ({msg})",
+                            c.rollup.node_pubkey
+                        ));
+                    }
+                }
+            }
+            (good, invalid_msgs, fault_msgs)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("rollup signature verification task failed: {e}"))?;
+
+        if !invalid_msgs.is_empty() {
+            let n = invalid_msgs.len();
+            stats.invalid += n;
+            stats.bad_sigs += n;
+            stats.rejected += n;
+            self.metrics
+                .rollups_rejected
+                .fetch_add(n as u64, Ordering::Relaxed);
+            self.metrics
+                .rollups_rejected_bad_sig
+                .fetch_add(n as u64, Ordering::Relaxed);
+            stats.errors.extend(invalid_msgs);
+        }
+        if !fault_msgs.is_empty() {
+            let n = fault_msgs.len();
+            stats.rejected += n;
+            self.metrics
+                .rollups_rejected
+                .fetch_add(n as u64, Ordering::Relaxed);
+            stats.errors.extend(fault_msgs);
+        }
 
         if valid_rollups.is_empty() {
             return Ok(stats);

@@ -1,4 +1,4 @@
-use crate::crypto::{parse_hex_32, video_id_sha256_hex};
+use crate::crypto::{base64url_encode, parse_hex_32, video_id_sha256_hex, SIG_B64_LEN_S1};
 use crate::db::{IngestOutcome, IngestSource};
 use crate::protocol::{
     event_bucket4, CidMigratePayload, CouncilAppointPayload, EventKind, EventOrigin,
@@ -303,12 +303,13 @@ fn legacy_hash_of(parsed: &ParsedPayload, origin: EventOrigin) -> Option<&str> {
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_batch_tx(
     conn: &mut Connection,
-    events: &[SignedEvent],
+    events: &[(SignedEvent, u8, Vec<u8>)],
     source: IngestSource,
     reconcile_index: &Arc<RwLock<ReconcileIndex>>,
     trust_snapshot: &Arc<RwLock<TrustSnapshot>>,
     known_event_ids: &Arc<RwLock<HashSet<String>>>,
     known_segment_ids: &Arc<RwLock<HashSet<String>>>,
+    known_keys: &Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
     latest_seq: &Arc<AtomicU64>,
     node_pubkey: &str,
     rules: &MembershipRules,
@@ -323,6 +324,7 @@ pub fn ingest_batch_tx(
     let mut quota_errors = Vec::new();
     let mut new_event_ids = Vec::new();
     let mut new_segment_ids = Vec::new();
+    let mut new_keys: Vec<(String, u8, Vec<u8>)> = Vec::new();
     let mut dirty_segments: HashSet<String> = HashSet::new();
     let mut dirty_cid_migrations: Vec<(String, CidMigratePayload)> = Vec::new();
     let mut trust_changed = false;
@@ -340,11 +342,14 @@ pub fn ingest_batch_tx(
                 payload_json, pow_nonce, sig, target_uuid, video_id, legacy_user_hash
             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
         )?;
+        let mut ins_key = tx.prepare(
+            "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
+        )?;
         let mut cnt_stmt = tx.prepare(
             "SELECT COUNT(*) FROM events WHERE author = ?1 AND kind = ?2 AND received_at >= ?3",
         )?;
 
-        for ev in events {
+        for (ev, suite, pk_bytes) in events {
             let parsed = ev.parse_and_validate_payload()?;
 
             let quota_key = if source == IngestSource::DirectPost
@@ -414,6 +419,16 @@ pub fn ingest_batch_tx(
                 duplicates += 1;
                 continue;
             }
+            // Capture `events.ingest_seq` immediately after inserting into `events`, before
+            // `ins_key.execute(...)` can overwrite `tx.last_insert_rowid()`.
+            let rowid = tx.last_insert_rowid() as u64;
+            if rowid > max_seq {
+                max_seq = rowid;
+            }
+            // Invariant (`docs/SIGNATURES.md` §4): every stored author has a row in `keys`,
+            // written in the same transaction as its first stored record.
+            ins_key.execute(rusqlite::params![ev.author, *suite as i64, pk_bytes.as_slice()])?;
+            new_keys.push((ev.author.clone(), *suite, pk_bytes.clone()));
             // Only events that were actually stored count against the quota.
             if let Some(key) = quota_key {
                 *daily_counts_cache.entry(key).or_insert(0) += 1;
@@ -421,10 +436,6 @@ pub fn ingest_batch_tx(
 
             inserted += 1;
             new_event_ids.push(ev.event_id.clone());
-            let rowid = tx.last_insert_rowid() as u64;
-            if rowid > max_seq {
-                max_seq = rowid;
-            }
 
             match parsed {
                 ParsedPayload::SegmentSubmit(_) => {
@@ -506,6 +517,12 @@ pub fn ingest_batch_tx(
     tx.commit()?;
 
     // Update shared in-memory state after successful commit
+    if !new_keys.is_empty() {
+        let mut kk = known_keys.write().unwrap();
+        for (kid, suite, pk) in new_keys {
+            kk.entry(kid).or_insert((suite, pk));
+        }
+    }
     if !new_event_ids.is_empty() {
         let mut r_idx = reconcile_index.write().unwrap();
         let mut k_ids = known_event_ids.write().unwrap();
@@ -852,7 +869,7 @@ enum Identity<'a> {
 /// How a legacy user behind a bridge no anchor node answers for is identified network-wide: the claim
 /// "this is legacy user X" is only that bridge's word, so it stays inside that bridge's namespace.
 pub fn bridge_namespaced_id(bridge_pubkey: &str, legacy_user_hash: &str) -> String {
-    let short = &bridge_pubkey[..bridge_pubkey.len().min(12)];
+    let short = &bridge_pubkey[..bridge_pubkey.len().min(24)];
     format!("bridge:{short}:{legacy_user_hash}")
 }
 
@@ -1712,13 +1729,19 @@ pub struct EventPage {
     pub has_more: bool,
 }
 
-/// Collect rows into a page. `rows` must have been queried with `LIMIT limit + 1`.
+/// Collect rows into a self-contained page: attaches `pubkey` from `keys` on the first event of
+/// each distinct author in the page, and accounts `payload + 3750` + real attached key size so
+/// every page stays well under the 2 MB puller cap (`docs/SIGNATURES.md` §4 & §6).
+/// `rows` must have been queried with `LIMIT limit + 1`.
 fn collect_event_page(
+    conn: &Connection,
     rows: &mut rusqlite::Rows<'_>,
     limit: usize,
     since_seq: u64,
 ) -> Result<EventPage> {
     let mut events = Vec::new();
+    let mut seen_authors: HashSet<String> = HashSet::new();
+    let mut key_stmt = conn.prepare("SELECT pubkey FROM keys WHERE key_id = ?1")?;
     let mut last_seq = since_seq;
     let mut bytes = 0usize;
     let mut consumed = 0usize;
@@ -1732,8 +1755,18 @@ fn collect_event_page(
         consumed += 1;
         last_seq = r.get::<_, i64>(0)? as u64;
         last_id = Some(r.get::<_, String>(1)?);
-        if let Some((ev, size)) = row_to_event(r)? {
-            bytes += size;
+        if let Some((mut ev, payload_len)) = row_to_event(r)? {
+            if seen_authors.insert(ev.author.clone()) {
+                if let Some(pk_blob) = key_stmt
+                    .query_row([&ev.author], |kr| kr.get::<_, Vec<u8>>(0))
+                    .optional()?
+                {
+                    ev.pubkey = Some(base64url_encode(&pk_blob));
+                }
+            }
+            let sig_extra = ev.sig.len().saturating_sub(SIG_B64_LEN_S1);
+            let pk_extra = ev.pubkey.as_ref().map(|p| p.len() + 14).unwrap_or(0);
+            bytes += payload_len + 3750 + sig_extra + pk_extra;
             events.push(ev);
         }
     }
@@ -1755,7 +1788,7 @@ pub fn query_events_since_seq(conn: &Connection, since_seq: u64, limit: usize) -
          LIMIT ?2",
     )?;
     let mut rows = stmt.query(rusqlite::params![since_seq as i64, (limit + 1) as i64])?;
-    collect_event_page(&mut rows, limit, since_seq)
+    collect_event_page(conn, &mut rows, limit, since_seq)
 }
 
 /// Query events matching a 1..=4 hex `bucket4` prefix (last 2 bytes of `event_id`),
@@ -1782,7 +1815,7 @@ pub fn query_events_by_bucket(
              LIMIT ?5",
         )?;
         let mut rows = stmt.query(rusqlite::params![lo, hi, ab4, aid, (limit + 1) as i64])?;
-        collect_event_page(&mut rows, limit, 0)
+        collect_event_page(conn, &mut rows, limit, 0)
     } else {
         let mut stmt = conn.prepare(
             "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
@@ -1792,23 +1825,35 @@ pub fn query_events_by_bucket(
              LIMIT ?3",
         )?;
         let mut rows = stmt.query(rusqlite::params![lo, hi, (limit + 1) as i64])?;
-        collect_event_page(&mut rows, limit, 0)
+        collect_event_page(conn, &mut rows, limit, 0)
     }
 }
 
 pub fn query_events_by_ids(conn: &Connection, ids: &[String]) -> Result<Vec<SignedEvent>> {
     let mut out = Vec::new();
+    let mut seen_authors: HashSet<String> = HashSet::new();
     let mut bytes = 0usize;
     let mut stmt = conn.prepare(
         "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
          FROM events WHERE event_id = ?1",
     )?;
+    let mut key_stmt = conn.prepare("SELECT pubkey FROM keys WHERE key_id = ?1")?;
     for id in ids.iter().take(100) {
         if bytes >= EVENT_PAGE_BYTE_BUDGET {
             break;
         }
-        if let Some((ev, size)) = stmt.query_row([id], |r| row_to_event(r)).optional()?.flatten() {
-            bytes += size;
+        if let Some((mut ev, payload_len)) = stmt.query_row([id], |r| row_to_event(r)).optional()?.flatten() {
+            if seen_authors.insert(ev.author.clone()) {
+                if let Some(pk_blob) = key_stmt
+                    .query_row([&ev.author], |kr| kr.get::<_, Vec<u8>>(0))
+                    .optional()?
+                {
+                    ev.pubkey = Some(base64url_encode(&pk_blob));
+                }
+            }
+            let sig_extra = ev.sig.len().saturating_sub(SIG_B64_LEN_S1);
+            let pk_extra = ev.pubkey.as_ref().map(|p| p.len() + 14).unwrap_or(0);
+            bytes += payload_len + 3750 + sig_extra + pk_extra;
             out.push(ev);
         }
     }
@@ -2071,7 +2116,7 @@ pub fn load_peer_cursor(conn: &Connection, peer_url: &str) -> Result<(String, u6
     Ok(res.unwrap_or((String::new(), 0, 0, 0)))
 }
 
-/// Decode one `events` row; also returns its approximate serialized size for byte-budgeted paging.
+/// Decode one `events` row; also returns `payload_json.len()` for byte-budgeted paging.
 fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(SignedEvent, usize)>> {
     let event_id: String = r.get(1)?;
     let v = r.get::<_, i64>(2)? as u32;
@@ -2095,8 +2140,7 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(SignedEvent, 
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
-    // payload + fixed-size envelope (ids, author, signature, field names)
-    let approx_bytes = payload_json.len() + 420;
+    let payload_len = payload_json.len();
     Ok(Some((
         SignedEvent {
             v,
@@ -2108,8 +2152,9 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(SignedEvent, 
             pow_nonce,
             event_id,
             sig,
+            pubkey: None,
         },
-        approx_bytes,
+        payload_len,
     )))
 }
 

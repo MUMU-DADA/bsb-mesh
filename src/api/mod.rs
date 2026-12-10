@@ -76,7 +76,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fed/v1/network-definition", get(fed::get_fed_network_definition))
         .route("/fed/v1/council", get(fed::get_fed_council))
         .with_state(state)
-        .layer(RequestBodyLimitLayer::new(256 * 1024)) // Hard 256 KB Ingress cap
+        .layer(RequestBodyLimitLayer::new(512 * 1024)) // Hard 512 KB Ingress cap (docs/SIGNATURES.md §6)
         .layer(CompressionLayer::new())
         .layer(cors)
 }

@@ -5,7 +5,7 @@
 ## 核心特性
 
 1. **协议级去中心化（`bsb-mesh/v1`）**
-   - **Ed25519 公私钥身份 + 域分离签名**：彻底摆脱单站 `globalSalt` 锁定，跨任意节点互认身份与信誉。
+   - **抗量子混合公私钥身份 + 域分离签名（[docs/SIGNATURES.md](docs/SIGNATURES.md)）**：默认采用 `Ed25519 + ML-DSA-44`（Suite 1），创世密钥采用 `Ed25519 + ML-DSA-87`（Suite 2，`keygen --genesis`），全网统一以 64-hex `key_id = SHA-256("bsb-mesh:key-id:v2:" || pk)` 标识身份，批次内自携带公钥、双半段全过才有效，彻底摆脱单站 `globalSalt` 锁定。
    - **零浮点规范事件信封（JCS + 整数毫秒 `u64`）**：`event_id = SHA-256(JCS(...))` 直接兼作 64-hex 全局 `UUID`，天然跨语言哈希确定、全网写幂等。
    - **防时钟锁死 LWW-CRDT 投票**：每对 `(author, target_uuid)` 引入显式单调版本号 `rev`（`1..=32`），乱序到达严格按 `max(rev) > max(created_at) > lex_max(event_id)` 收敛，并拒收未来偏移超 5 分钟的事件。
 2. **千万级可扩展双通道 HTTP 联邦同步（`/fed/v1/*`）**
@@ -14,13 +14,13 @@
 3. **全网统一一个结果（网络定义）+ 5 层防 DoS 漏斗**
    - 创世数据、创世公钥、起始锚点节点、全部计票与统计规则合起来是一份“网络定义”，算出一个 `network_id`；只有 `network_id` 相同的节点才互相同步。同一个网络里，任何节点拿到同样的记录，算出的结果逐字节相同：结果不取决于节点自己的密钥、本地配置或记录到达的先后。详见下文“[全网统一一个结果](#全网统一一个结果)”。
    - 谁的话算数：**锚点节点**。起始的锚点节点写在网络定义里；之后**锚点节点自己改名单**（超过三分之二联署，公示 3 天后生效），该网络的**创世密钥**只在出事时出面重新指定名单（没有任何节点能自己指定自己）。程序本身不带任何私钥：每个人都可以用自己的创世密钥部署自己的网络，不同创世密钥的网络互不相干。变更时仅对受影响脏集合增量微批重算，读写零阻塞。图文说明见 [docs/GOVERNANCE.md](docs/GOVERNANCE.md)，完整规则见 [docs/ANCHORS.md](docs/ANCHORS.md)。
-   - 5 层入站漏斗：256 KB / 100 条硬截断 → 内存去重 → 时间窗 → SHA-256 + PoW（提交 18 bits / 投票 14 bits，对所有人一视同仁）→ `ed25519-dalek` 批量验签。
+   - 多层入站漏斗（[docs/SIGNATURES.md](docs/SIGNATURES.md) §5）：512 KB / 25 条硬截断 + 单 IP 错签限流 → 形状校验（`v = 2`）→ 内存去重 → 信封哈希 → 时间窗与载荷 → PoW（提交 18 bits / 投票 14 bits，对所有人一视同仁）→ 公钥查表与绑定 → 先验 Ed25519（严格 RFC 8032）再验 ML-DSA（独立线程池 + `catch_unwind` + 1024 槽 LRU 缓存）。
 4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板）**
    - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；整个导入是一个事务，要么全部写入要么什么都不写，实测约半分钟），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。创世数据是整个网络唯一的根：导入后得到一个覆盖全部内容（片段、票数、播放数、锁定与隐藏状态、VIP 名单、锁定分类、用户名）的指纹，写进配置后，指纹不同的文件会被拒绝导入。
    - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/ready`、`/api/status`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/contributionStats`、`/api/getTotalStats`。
 5. **去中心化防作弊全网统计（CRDT 签名 Rollup）**
-   - **强最终一致性 + 严格幂等性**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（域分离 `bsb-mesh:stats-rollup:v1:`），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成 `stats_root_hash` 一致性根指纹，任意重放、乱序、多跳中继绝不重复计数。
-   - **防恶意节点与防刷量**：`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；5 层 Rollup 安全漏斗（只收锚点节点的上报 → 时间窗校验 → JCS 规范结构验证 → 每日单片段/单节点刷量封顶 → Ed25519 批量验签），全部是全网统一的规则；节点不再是锚点节点后，其历史上报**在所有节点同时溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
+   - **强最终一致性 + 严格幂等性**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（`v = 3`，域分离 `bsb-mesh:stats-rollup:v3:`，混合签名），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成 `stats_root_hash` 一致性根指纹，任意重放、乱序、多跳中继绝不重复计数。
+   - **防恶意节点与防刷量**：`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；多层 Rollup 安全漏斗（只收锚点节点的上报 → 时间窗校验 → JCS 规范结构验证 → 每日单片段/单节点刷量封顶 → Ed25519 + ML-DSA 混合验签），全部是全网统一的规则；节点不再是锚点节点后，其历史上报**在所有节点同时溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
 6. **内置零依赖统计与监控页面**
    - `/dashboard`（网络拓扑、双一致性指纹、事件与统计双安全漏斗）
    - `/stats/overview`（对标原主线 `/stats/overview/`：全网 KPI、近 14 日趋势图、分类分布）
@@ -36,14 +36,14 @@
 # 1. 编译发布版单二进制
 cargo build --release
 
-# 2. 初始化配置文件与节点/桥接 Ed25519 密钥。加入哪个网络，三选一：
+# 2. 初始化配置文件与节点/桥接混合密钥（Ed25519 + ML-DSA-44）。加入哪个网络，三选一：
 #    a) 加入主网（程序内置了主网定义时的默认行为；内置定义还是空白表格时，init 会改为自建网络并说明）：
 ./target/release/bsb-mesh init --config config.toml --listen 127.0.0.1:9876 --data-dir ./data
-#    b) 加入别人的网络：对方用 `bsb-mesh network --export` 导出网络文件发给你
+#    b) 加入别人的网络（或用仓库内置的测试网 networks/testnet.toml 做本地实验）：
 ./target/release/bsb-mesh init --network-file 某网络.toml --config config.toml --data-dir ./data
 #    c) 自建一个网络：本节点是它的第一个锚点节点。创世密钥请在另一台可靠的机器上生成
-#       （bsb-mesh keygen --out genesis.key），这里只给公钥；节点运行不需要创世私钥。
-./target/release/bsb-mesh init --new-network --genesis-key <创世公钥> --config config.toml --data-dir ./data
+#       （bsb-mesh keygen --genesis --out genesis.key），这里只给 key_id；节点运行不需要创世私钥。
+./target/release/bsb-mesh init --new-network --genesis-key <创世 key_id> --config config.toml --data-dir ./data
 
 # 3. 导入创世数据（原版 2026-12-04 database.zip）。
 #    加入已有网络时，指纹和网络定义对不上的文件会被拒绝，什么都不会写入。
@@ -65,8 +65,10 @@ cargo build --release
 ### 常用签名工具命令
 
 ```bash
-# 生成独立用户/审核员 Ed25519 密钥
+# 生成独立用户/审核员混合密钥（Suite 1: Ed25519 + ML-DSA-44）
 bsb-mesh keygen --out ./author.key
+# 生成网络创世密钥（Suite 2: Ed25519 + ML-DSA-87，离线保存）
+bsb-mesh keygen --genesis --out ./genesis.key
 
 # 本地签名一条原生片段提交事件（带 18-bit PoW）
 bsb-mesh sign-submit --key ./author.key --video-id BV14741127BN --cid 168885122 \
@@ -164,9 +166,9 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 
 尚未实现（插件调用时会得到 404 或空结果）：`/api/capabilities`、`/api/cidReplacement`、`/api/portVideo`、`/api/votePort`、`/api/updatePortedSegments`、`/api/segmentInfo`、`/api/userStats`、`/api/setUsername`、`/api/chapterNames`、`/api/ota`；`/api/lockCategories/<前缀>` 与 `/api/videoLabels/<前缀>` 目前恒返回空数组。
 
-部署提示：节点只监听明文 HTTP，生产环境请放在 HTTPS 反向代理之后，并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；代理同时负责连接数与慢连接超时。
+部署提示：节点只监听明文 HTTP，生产环境请放在 HTTPS 反向代理之后，开启抗量子混合 TLS 密钥交换（`X25519MLKEM768`），并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；代理同时负责连接数与慢连接超时。
 
-详细协议规范见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
+详细协议与签名规范见 [docs/PROTOCOL.md](docs/PROTOCOL.md) 与 [docs/SIGNATURES.md](docs/SIGNATURES.md)。
 
 ## 开源协议
 

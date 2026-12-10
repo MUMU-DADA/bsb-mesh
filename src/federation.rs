@@ -362,6 +362,19 @@ fn penalize_if_invalid(state: &AppState, peer_url: &str, invalid: usize) {
     }
 }
 
+/// A peer always has the public key of every record it stored (`docs/SIGNATURES.md` §4).
+/// Serving records whose author's public key is missing from both the batch and our `keys` table
+/// is a serving-rule violation (penalty 1).
+fn penalize_if_unknown_key(state: &AppState, peer_url: &str, unknown_key: usize) {
+    if unknown_key > 0 {
+        let bs = state.peers.penalize(peer_url, 1);
+        warn!(
+            "Peer {} served {} record(s) without their author's public key (bad_score={})",
+            peer_url, unknown_key, bs
+        );
+    }
+}
+
 /// What the anchor list's rules need from a sync round with a peer (council.rs): that this node
 /// has everything the peer had to offer, and, from a pinned peer, what that peer has decided
 /// about the list. Failing to get the answer is not held against the peer; the node then simply
@@ -495,6 +508,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
             round_fetched += fetched_len;
             round_useful += res.accepted + res.duplicates;
             penalize_if_invalid(state, peer_url, res.invalid);
+            penalize_if_unknown_key(state, peer_url, res.unknown_key);
         }
 
         // The cursor always moves past what was offered, whatever this node decided to keep, and
@@ -685,6 +699,10 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                         penalize_if_invalid(state, peer_url, res.invalid);
                         return Ok(total_accepted);
                     }
+                    if res.unknown_key > 0 {
+                        penalize_if_unknown_key(state, peer_url, res.unknown_key);
+                        return Ok(total_accepted);
+                    }
                     if !has_more {
                         break;
                     }
@@ -775,6 +793,7 @@ pub async fn pull_specific_events(state: AppState, peer_url: String, missing_ids
                 .await
             {
                 penalize_if_invalid(&state, &peer_url, res.invalid);
+                penalize_if_unknown_key(&state, &peer_url, res.unknown_key);
                 if res.accepted > 0 {
                     debug!("Pulled {} announced events from {}", res.accepted, peer_url);
                 }
@@ -861,6 +880,7 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
                     peer_url, res.invalid, bs
                 );
             }
+            penalize_if_unknown_key(state, peer_url, res.unknown_key);
             // Two different rollups with the same revision are the *authoring* node's doing; the
             // peer that relays one of them is not at fault and is not penalized.
             if res.equivocations > 0 {

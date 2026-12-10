@@ -1,20 +1,20 @@
 use crate::crypto::{
-    canonical_json, leading_zero_bits, parse_hex_32, parse_hex_64, sha256_bytes,
-    verify_domain_signature, CryptoError, NodeKeyPair, DOMAIN_EVENT_V1, DOMAIN_STATS_ROLLUP_V1,
+    canonical_json, decode_sig_b64, leading_zero_bits, parse_hex_32, sha256_bytes,
+    verify_hybrid_signature, CryptoError, NodeKeyPair, DOMAIN_EVENT_V2, DOMAIN_STATS_ROLLUP_V3,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// How far ahead of a node's own clock an event's or a rollup's date may be when the node receives
 /// it. A protocol constant: with a per-node value, nodes would keep different records.
 pub const MAX_FUTURE_SKEW_MS: u64 = 300_000;
-/// Format version of `SignedStatsRollup` (its `v` field). Version 2 hashes a fixed-size header that
-/// commits to the entry list; version 1 hashed the whole list. A node only signs, verifies, stores
-/// and serves the current version; any other is "unsupported", never "forged".
-pub const ROLLUP_FORMAT_VERSION: u32 = 2;
+/// Format version of `SignedStatsRollup` (its `v` field). Version 3 uses hybrid Ed25519 + ML-DSA
+/// signatures over `DOMAIN_STATS_ROLLUP_V3` and key ids in `node_pubkey`. A node only signs,
+/// verifies, stores and serves the current version; any other is "unsupported", never "forged".
+pub const ROLLUP_FORMAT_VERSION: u32 = 3;
 pub const MAX_VOTE_REV: u32 = 32;
 pub const MAX_DESCRIPTION_LEN: usize = 256;
 pub const MAX_REASON_LEN: usize = 256;
@@ -231,6 +231,37 @@ fn is_hex_key(s: &str) -> bool {
     s.len() == 64 && is_lower_hex(s)
 }
 
+/// Custom deserializer for optional wire `pubkey` (`docs/SIGNATURES.md` §3):
+/// - Omitted field -> `#[serde(default)]` yields `None` (valid)
+/// - Present string -> `Some(s)` (empty string `""` is rejected as invalid in Step 1)
+/// - Explicit `"pubkey": null` -> mapped to `Some("")` so Step 1 marks that specific record invalid
+///   rather than aborting JSON parsing of an entire multi-record page from a peer.
+fn deserialize_wire_pubkey<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct WirePubkeyVisitor;
+    impl<'de> serde::de::Visitor<'de> for WirePubkeyVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a non-empty base64url public key string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(String::new()))
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(String::new()))
+        }
+    }
+    deserializer.deserialize_any(WirePubkeyVisitor)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedEvent {
     pub v: u32,
@@ -242,6 +273,12 @@ pub struct SignedEvent {
     pub pow_nonce: u64,
     pub event_id: String,
     pub sig: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_wire_pubkey"
+    )]
+    pub pubkey: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,7 +329,7 @@ impl SignedEvent {
             nonce = nonce.wrapping_add(1);
         };
 
-        let sig = kp.sign_domain(DOMAIN_EVENT_V1, &event_id_bytes);
+        let sig = kp.sign_domain(DOMAIN_EVENT_V2, &event_id_bytes)?;
         let ev = SignedEvent {
             v: PROTOCOL_VERSION,
             kind,
@@ -303,17 +340,18 @@ impl SignedEvent {
             pow_nonce: nonce,
             event_id: event_id_hex,
             sig,
+            pubkey: Some(kp.public_key_b64().to_string()),
         };
         Ok(ev)
     }
 
-    /// Check that `event_id` is the SHA-256 of this envelope's canonical form (plus hex shapes and
+    /// Check that `event_id` is the SHA-256 of this envelope's canonical form (plus shapes and
     /// the protocol size cap). This is the part every honest node agrees on regardless of its
     /// configuration: a mismatch means whoever relayed the event relayed something forged.
-    /// Only meaningful for `v == PROTOCOL_VERSION` (a newer envelope may hash differently).
+    /// Only meaningful for `v == PROTOCOL_VERSION`.
     pub fn verify_event_id(&self) -> Result<[u8; 32], ProtocolError> {
         let _ = parse_hex_32(&self.author)?;
-        let _ = parse_hex_64(&self.sig)?;
+        let _ = decode_sig_b64(&self.sig)?;
         let _ = parse_hex_32(&self.event_id)?;
 
         let unsigned = json!({
@@ -344,7 +382,7 @@ impl SignedEvent {
     }
 
     /// Version check, `verify_event_id`, then payload rules.
-    /// Does NOT run Ed25519 signature verification (call `verify_signature` or batch verify separately).
+    /// Does NOT run hybrid signature verification (call `verify_signature` or batch verify separately).
     pub fn verify_hash_and_payload(&self) -> Result<([u8; 32], ParsedPayload), ProtocolError> {
         if self.v != PROTOCOL_VERSION {
             return Err(ProtocolError::UnsupportedVersion(self.v));
@@ -355,7 +393,20 @@ impl SignedEvent {
     }
 
     pub fn verify_signature(&self, event_id_bytes: &[u8; 32]) -> Result<(), ProtocolError> {
-        verify_domain_signature(&self.author, DOMAIN_EVENT_V1, event_id_bytes, &self.sig)?;
+        let pk_b64 = self
+            .pubkey
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or(CryptoError::InvalidKeyLength)?;
+        self.verify_signature_with_pubkey(pk_b64, event_id_bytes)
+    }
+
+    pub fn verify_signature_with_pubkey(
+        &self,
+        pk_b64: &str,
+        event_id_bytes: &[u8; 32],
+    ) -> Result<(), ProtocolError> {
+        verify_hybrid_signature(pk_b64, &self.author, DOMAIN_EVENT_V2, event_id_bytes, &self.sig)?;
         Ok(())
     }
 
@@ -644,10 +695,16 @@ pub struct SignedStatsRollup {
     pub pow_nonce: u64,
     pub rollup_hash: String,
     pub sig: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_wire_pubkey"
+    )]
+    pub pubkey: Option<String>,
 }
 
 impl SignedStatsRollup {
-    /// Canonicalize entries (sort by `segment_id`), mine optional PoW, and sign with `DOMAIN_STATS_ROLLUP_V1`.
+    /// Canonicalize entries (sort by `segment_id`), mine optional PoW, and sign with `DOMAIN_STATS_ROLLUP_V3`.
     pub fn build_and_sign(
         kp: &NodeKeyPair,
         stat_date: String,
@@ -702,7 +759,7 @@ impl SignedStatsRollup {
             nonce = nonce.wrapping_add(1);
         };
 
-        let sig = kp.sign_domain(DOMAIN_STATS_ROLLUP_V1, &hash_bytes);
+        let sig = kp.sign_domain(DOMAIN_STATS_ROLLUP_V3, &hash_bytes)?;
         let rollup = Self {
             v: ROLLUP_FORMAT_VERSION,
             node_pubkey,
@@ -713,12 +770,13 @@ impl SignedStatsRollup {
             pow_nonce: nonce,
             rollup_hash: hash_hex,
             sig,
+            pubkey: Some(kp.public_key_b64().to_string()),
         };
         Ok(rollup)
     }
 
-    /// Validate version, hex shapes, date format, strict sorted uniqueness of entries, caps, and canonical SHA-256.
-    /// Does NOT verify Ed25519 signature (call `verify_signature` or batch verify separately).
+    /// Validate version, hex/base64url shapes, date format, strict sorted uniqueness of entries, caps, and canonical SHA-256.
+    /// Does NOT verify hybrid signature (call `verify_signature` or batch verify separately).
     pub fn verify_hash_and_structure(
         &self,
         max_entries: usize,
@@ -728,7 +786,7 @@ impl SignedStatsRollup {
         }
         let _ = parse_hex_32(&self.node_pubkey)?;
         let _ = parse_hex_32(&self.rollup_hash)?;
-        let _ = parse_hex_64(&self.sig)?;
+        let _ = decode_sig_b64(&self.sig)?;
         if self.rev == 0 {
             return Err(ProtocolError::InvalidPayload(
                 "stats_rollup".into(),
@@ -795,7 +853,26 @@ impl SignedStatsRollup {
     }
 
     pub fn verify_signature(&self, hash32: &[u8; 32]) -> Result<(), ProtocolError> {
-        verify_domain_signature(&self.node_pubkey, DOMAIN_STATS_ROLLUP_V1, hash32, &self.sig)?;
+        let pk_b64 = self
+            .pubkey
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or(CryptoError::InvalidKeyLength)?;
+        self.verify_signature_with_pubkey(pk_b64, hash32)
+    }
+
+    pub fn verify_signature_with_pubkey(
+        &self,
+        pk_b64: &str,
+        hash32: &[u8; 32],
+    ) -> Result<(), ProtocolError> {
+        verify_hybrid_signature(
+            pk_b64,
+            &self.node_pubkey,
+            DOMAIN_STATS_ROLLUP_V3,
+            hash32,
+            &self.sig,
+        )?;
         Ok(())
     }
 
@@ -1305,5 +1382,50 @@ mod tests {
         let mut future = rollup.clone();
         future.stat_date = "2026-12-20".into();
         assert!(future.check_date_window(now, 30).is_err());
+    }
+
+    #[test]
+    fn wire_pubkey_deserializes_omitted_vs_null_vs_empty_vs_present() {
+        let kp = NodeKeyPair::generate();
+        let ev = SignedEvent::build_and_sign(
+            &kp,
+            EventOrigin::Native,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "BV14741127BN".into(),
+                cid: "168885122".into(),
+                start_ms: 1_000,
+                end_ms: 5_000,
+                video_duration_ms: 100_000,
+                category: "sponsor".into(),
+                action_type: "skip".into(),
+                description: "".into(),
+                service: "Bilibili".into(),
+                legacy_user_hash: None,
+            })
+            .unwrap(),
+            1_796_835_600_000,
+            0,
+        )
+        .unwrap();
+
+        let mut val = serde_json::to_value(&ev).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        assert!(obj.get("pubkey").and_then(|v| v.as_str()).is_some());
+
+        // Absent -> None
+        obj.remove("pubkey");
+        let parsed: SignedEvent = serde_json::from_value(val.clone()).unwrap();
+        assert_eq!(parsed.pubkey, None);
+
+        // Explicit null -> Some("") so Step 1 rejects as invalid
+        val.as_object_mut().unwrap().insert("pubkey".into(), Value::Null);
+        let parsed_null: SignedEvent = serde_json::from_value(val.clone()).unwrap();
+        assert_eq!(parsed_null.pubkey.as_deref(), Some(""));
+
+        // Explicit empty string -> Some("")
+        val.as_object_mut().unwrap().insert("pubkey".into(), json!(""));
+        let parsed_empty: SignedEvent = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed_empty.pubkey.as_deref(), Some(""));
     }
 }

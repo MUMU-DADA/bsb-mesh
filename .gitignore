@@ -4,5 +4,7 @@
 *.db-shm
 *.db-wal
 *.key
+!tests/fixtures/test_genesis.key
+!tests/fixtures/test_anchor.key
 config.toml
 .DS_Store

@@ -205,25 +205,33 @@ async fn quota_split_does_not_turn_honest_nodes_against_each_other() {
     let half_b: Vec<SignedEvent> = (0..50u64)
         .map(|i| submit_event(&author, "BVquotaB", i * 10_000, "Bilibili"))
         .collect();
-    let ra: FedIngestResponse = http
-        .post(format!("{url_a}/fed/v1/events"))
-        .json(&half_a)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let rb: FedIngestResponse = http
-        .post(format!("{url_b}/fed/v1/events"))
-        .json(&half_b)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!((ra.accepted, rb.accepted), (50, 50));
+    let mut ra_accepted = 0usize;
+    for chunk in half_a.chunks(25) {
+        let ra: FedIngestResponse = http
+            .post(format!("{url_a}/fed/v1/events"))
+            .json(&chunk)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ra_accepted += ra.accepted;
+    }
+    let mut rb_accepted = 0usize;
+    for chunk in half_b.chunks(25) {
+        let rb: FedIngestResponse = http
+            .post(format!("{url_b}/fed/v1/events"))
+            .json(&chunk)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rb_accepted += rb.accepted;
+    }
+    assert_eq!((ra_accepted, rb_accepted), (50, 50));
 
     // The quota still limits what one author can push DIRECTLY at a node.
     let extra = submit_event(&author, "BVquotaA", 999_000, "Bilibili");
@@ -892,16 +900,18 @@ async fn junk_cannot_switch_surge_on() {
             0,
         )
         .unwrap();
-        ev.sig = "00".repeat(64);
+        ev.sig = "A".repeat(bsb_mesh::crypto::SIG_B64_LEN_S1);
         junk.push(ev);
     }
-    let r = http
-        .post(format!("{url}/fed/v1/events"))
-        .json(&junk)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400);
+    for chunk in junk.chunks(25) {
+        let r = http
+            .post(format!("{url}/fed/v1/events"))
+            .json(&chunk)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
 
     let honest = NodeKeyPair::generate();
     let ev = loop {

@@ -9,9 +9,9 @@
 #
 # How the main network's founder fills this in:
 #   1. Make the genesis key on a machine you trust and keep the file offline:
-#        bsb-mesh keygen --out genesis.key          (prints the public key)
+#        bsb-mesh keygen --genesis --out genesis.key   (prints the suite-2 key id)
 #   2. Set up the first node as a network of its own with that genesis key:
-#        bsb-mesh init --new-network --genesis-key <the public key>
+#        bsb-mesh init --new-network --genesis-key <the key id>
 #        bsb-mesh import-genesis /path/to/database.zip
 #   3. Print this file from that node and commit it here:
 #        bsb-mesh network --export > networks/mainnet.toml

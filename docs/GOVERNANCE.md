@@ -111,7 +111,7 @@ bsb-mesh serve
 **自建一个网络**
 
 ```bash
-bsb-mesh keygen --out genesis.key           # 在另一台可靠的机器上生成创世密钥，离线保管
+bsb-mesh keygen --genesis --out genesis.key # 在另一台可靠的机器上生成 Suite-2 抗量子创世密钥，离线保管
 bsb-mesh init --new-network --genesis-key <创世公钥>
 bsb-mesh import-genesis /path/to/database.zip
 bsb-mesh network --export > 我的网络.toml     # 发给想加入的人

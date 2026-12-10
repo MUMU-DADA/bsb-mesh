@@ -27,7 +27,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize config.toml and Ed25519 node/bridge keys. The node joins the main network
+    /// Initialize config.toml and hybrid Ed25519 + ML-DSA node/bridge keys. The node joins the main network
     /// (the one this program was built with, `networks/mainnet.toml`) unless `--network-file` or
     /// `--new-network` says otherwise.
     Init {
@@ -45,9 +45,9 @@ enum Commands {
         /// key is made in the data directory (or name yours with `--genesis-key`).
         #[arg(long)]
         new_network: bool,
-        /// With `--new-network`: the public half of a genesis key made elsewhere
-        /// (`bsb-mesh keygen`) and kept offline. Comma-separate several. No genesis key is made
-        /// on this machine then.
+        /// With `--new-network`: the key id of a genesis key made elsewhere
+        /// (`bsb-mesh keygen --genesis`) and kept offline. Comma-separate several. No genesis key
+        /// is made on this machine then.
         #[arg(long, value_delimiter = ',', requires = "new_network")]
         genesis_key: Vec<String>,
         /// With several `--genesis-key`: how many of them have to sign an appointment.
@@ -92,11 +92,15 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Generate a standalone Ed25519 keypair: a native author's key, or a genesis key of a network
-    /// (its public half goes into `[network] genesis_keys`, the file stays offline)
+    /// Generate a standalone hybrid Ed25519 + ML-DSA keypair: a native author's key (suite 1:
+    /// Ed25519 + ML-DSA-44), or with `--genesis` a network genesis key (suite 2: Ed25519 +
+    /// ML-DSA-87; its key id goes into `[network] genesis_keys`, the file stays offline)
     Keygen {
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Generate a suite-2 (Ed25519 + ML-DSA-87) keypair for a network's offline genesis key
+        #[arg(long, default_value_t = false)]
+        genesis: bool,
     },
     /// Construct and sign a native segment.submit event (with PoW) and output JSON
     SignSubmit {
@@ -302,7 +306,7 @@ async fn main() -> Result<()> {
                 let made_here = genesis_key.is_empty();
                 let genesis_existed = genesis_key_path.exists();
                 if made_here {
-                    let genesis_kp = NodeKeyPair::load_or_create(&genesis_key_path)?;
+                    let genesis_kp = NodeKeyPair::load_or_create_genesis(&genesis_key_path)?;
                     cfg.network.genesis_keys = vec![genesis_kp.pubkey_hex()];
                 } else {
                     cfg.network.genesis_keys = genesis_key.iter().map(|k| k.trim().to_ascii_lowercase()).collect();
@@ -525,15 +529,28 @@ async fn main() -> Result<()> {
                 print_pretty_network_status(&v);
             }
         }
-        Commands::Keygen { out } => {
-            let kp = NodeKeyPair::generate();
+        Commands::Keygen { out, genesis } => {
+            let kp = if genesis {
+                NodeKeyPair::generate_genesis()
+            } else {
+                NodeKeyPair::generate()
+            };
+            let suite_desc = if kp.suite() == crypto::SUITE_HYBRID_87 {
+                "2 (Ed25519 + ML-DSA-87)"
+            } else {
+                "1 (Ed25519 + ML-DSA-44)"
+            };
             if let Some(p) = out {
                 kp.save_to_file(&p)?;
                 println!("Saved secret key to {}", p.display());
-                println!("pubkey = {}", kp.pubkey_hex());
+                println!("suite  = {suite_desc}");
+                println!("key_id = {}", kp.key_id());
             } else {
                 println!("secret = {}", kp.secret_hex());
-                println!("pubkey = {}", kp.pubkey_hex());
+                if kp.suite() == crypto::SUITE_HYBRID_87 {
+                    println!("suite  = 2");
+                }
+                println!("key_id = {}", kp.key_id());
             }
         }
         Commands::SignSubmit {

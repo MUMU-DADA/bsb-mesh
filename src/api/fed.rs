@@ -8,7 +8,7 @@ use crate::protocol::{
     day_index_to_cst_date, parse_cst_date, unix_ms_to_cst_day_index, SignedEvent,
     SignedStatsRollup,
 };
-use crate::state::AppState;
+use crate::state::{AppState, MAX_BAD_SIGS_PER_IP_PER_MIN};
 use axum::{
     extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
@@ -178,24 +178,37 @@ pub enum IngestEventsPayload {
 }
 
 /// Zero-trust batch ingestion endpoint for both native decentralized clients and federation peers.
-/// Enforces max 100 events per call (combined with 256 KB body limit middleware).
+/// Enforces max 25 events per call (combined with 512 KB body limit middleware, `docs/SIGNATURES.md` §6)
+/// and per-IP bad-signature rate limiting (`docs/SIGNATURES.md` §5).
 pub async fn post_fed_events(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<IngestEventsPayload>,
 ) -> Response {
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state
+        .bad_sig_ip_limiter
+        .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many invalid signatures from this address",
+        )
+            .into_response();
+    }
     let events = match payload {
         IngestEventsPayload::Single(e) => vec![e],
         IngestEventsPayload::Batch { events } => events,
         IngestEventsPayload::Array(events) => events,
     };
-    if events.is_empty() || events.len() > 100 {
+    if events.is_empty() || events.len() > 25 {
         return (
             StatusCode::BAD_REQUEST,
-            "Batch must contain between 1 and 100 signed events",
+            "Batch must contain between 1 and 25 signed events",
         )
             .into_response();
     }
@@ -205,6 +218,13 @@ pub async fn post_fed_events(
         .await
     {
         Ok(stats) => {
+            if stats.bad_sigs > 0 {
+                state.bad_sig_ip_limiter.charge_n(
+                    &ip_key,
+                    stats.bad_sigs as u32,
+                    MAX_BAD_SIGS_PER_IP_PER_MIN,
+                );
+            }
             let status = if stats.accepted > 0 || stats.duplicates > 0 {
                 StatusCode::OK
             } else {
@@ -584,30 +604,49 @@ pub enum IngestRollupsPayload {
     Array(Vec<SignedStatsRollup>),
 }
 
-/// Zero-trust batch ingestion for `SignedStatsRollup`s (max 50 per request, 256 KB limit).
+/// Zero-trust batch ingestion for `SignedStatsRollup`s (max 25 per request, 512 KB limit).
 pub async fn post_fed_stats_rollups(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<IngestRollupsPayload>,
 ) -> Response {
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state
+        .bad_sig_ip_limiter
+        .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many invalid signatures from this address",
+        )
+            .into_response();
+    }
     let rollups = match payload {
         IngestRollupsPayload::Single(r) => vec![r],
         IngestRollupsPayload::Batch { rollups } => rollups,
         IngestRollupsPayload::Array(rollups) => rollups,
     };
-    if rollups.is_empty() || rollups.len() > 50 {
+    if rollups.is_empty() || rollups.len() > 25 {
         return (
             StatusCode::BAD_REQUEST,
-            "Batch must contain between 1 and 50 signed stats rollups",
+            "Batch must contain between 1 and 25 signed stats rollups",
         )
             .into_response();
     }
 
     match state.verify_and_merge_rollups(rollups).await {
         Ok(stats) => {
+            if stats.bad_sigs > 0 {
+                state.bad_sig_ip_limiter.charge_n(
+                    &ip_key,
+                    stats.bad_sigs as u32,
+                    MAX_BAD_SIGS_PER_IP_PER_MIN,
+                );
+            }
             let status = if stats.accepted > 0 || stats.duplicates > 0 {
                 StatusCode::OK
             } else {

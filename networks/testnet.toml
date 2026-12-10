@@ -1,0 +1,27 @@
+# TEST-ONLY NETWORK DEFINITION — DO NOT USE IN PRODUCTION
+#
+# This file pairs with the public test-only keys in `tests/fixtures/` for automated
+# integration tests and local experimentation (`bsb-mesh init --network-file networks/testnet.toml`).
+# The corresponding private seeds (`tests/fixtures/test_genesis.key` and
+# `tests/fixtures/test_anchor.key`) are committed publicly in this repository and have ZERO security.
+#
+# Mainnet (`networks/mainnet.toml`) remains an empty template until a real offline genesis key is
+# generated separately.
+
+name = "bsb-mesh-testnet"
+bootstrap_peers = []
+genesis_data = ""
+
+[network]
+# Unpinned so automated tests can run with or without a synthetic `database.zip`.
+genesis_hash = ""
+# Suite 2 (Ed25519 + ML-DSA-87) key_id of `tests/fixtures/test_genesis.key` (TEST-ONLY).
+genesis_keys = ["4761af5139a4d22c6a8e0e8f4942d0ca582fbc1ec91186b05d7f0f11ab182405"]
+genesis_keys_required = 1
+# Suite 1 (Ed25519 + ML-DSA-44) key_id of `tests/fixtures/test_anchor.key` (TEST-ONLY).
+seed_keys = ["f986d69e1eb1da4547133a2633b19247e49c6555a0cc7b5494f4d6cd53a90a19"]
+submit_pow_bits = 18
+vote_pow_bits = 14
+bridge_crowd_vote_milli = 300
+crowd_cap_milli = 1000
+council_notice_secs = 259200

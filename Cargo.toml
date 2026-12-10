@@ -2,7 +2,7 @@
 name = "bsb-mesh"
 version = "0.1.0"
 edition = "2021"
-description = "Decentralized federated SponsorBlock-compatible node for Bilibili (Ed25519 signed events, prefix-split reconciliation, Web of Trust)"
+description = "Decentralized federated SponsorBlock-compatible node for Bilibili (hybrid Ed25519 + ML-DSA signed events, prefix-split reconciliation, Web of Trust)"
 license = "BSD-3-Clause"
 
 [dependencies]
@@ -11,8 +11,9 @@ axum = { version = "0.8", features = ["macros"] }
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 dashmap = "6"
-ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

@@ -215,6 +215,15 @@ fn raw_insert_event(db_path: &Path, ev: &SignedEvent, target_uuid: Option<&str>)
         ],
     )
     .unwrap();
+    if let Some(ref pk_b64) = ev.pubkey {
+        if let Ok((suite, pk_bytes)) = bsb_mesh::crypto::decode_pubkey_b64(pk_b64) {
+            conn.execute(
+                "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
+                rusqlite::params![ev.author, suite as i64, pk_bytes],
+            )
+            .unwrap();
+        }
+    }
 }
 
 /// F-A. Arrival order still decides the result: two `segment.cid_migrate` events of members that

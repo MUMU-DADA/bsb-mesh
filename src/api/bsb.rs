@@ -4,7 +4,7 @@ use crate::protocol::{
     EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
     VoteType, VALID_ACTION_TYPES, VALID_CATEGORIES,
 };
-use crate::state::AppState;
+use crate::state::{AppState, MAX_BAD_SIGS_PER_IP_PER_MIN};
 use axum::{
     extract::{ConnectInfo, Path, Query, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -418,14 +418,35 @@ pub async fn post_skip_segments(
 
     // Native signed event fast-path. It was signed elsewhere, so it is judged like any direct post.
     if let Some(ev) = body.signed_event {
+        let ip_key = client_ip_key(&state, &headers, addr);
+        if !state
+            .bad_sig_ip_limiter
+            .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
+        {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many invalid signatures from this address",
+            )
+                .into_response();
+        }
         return match state
             .verify_and_ingest_batch(vec![ev.clone()], IngestSource::DirectPost)
             .await
         {
-            Ok(stats) if stats.accepted > 0 || stats.duplicates > 0 => {
-                Json(vec![json!({ "UUID": ev.event_id })]).into_response()
+            Ok(stats) => {
+                if stats.bad_sigs > 0 {
+                    state.bad_sig_ip_limiter.charge_n(
+                        &ip_key,
+                        stats.bad_sigs as u32,
+                        MAX_BAD_SIGS_PER_IP_PER_MIN,
+                    );
+                }
+                if stats.accepted > 0 || stats.duplicates > 0 {
+                    Json(vec![json!({ "UUID": ev.event_id })]).into_response()
+                } else {
+                    (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response()
+                }
             }
-            Ok(stats) => (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
             Err(e) => {
                 error!("post_skip_segments(native) error: {e}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -436,7 +457,7 @@ pub async fn post_skip_segments(
     if !state.config.legacy_bridge.enabled {
         return (
             StatusCode::FORBIDDEN,
-            "Legacy unsigned submission bridge is disabled on this node; submit Ed25519 SignedEvent via /fed/v1/events",
+            "Legacy unsigned submission bridge is disabled on this node; submit hybrid SignedEvent via /fed/v1/events",
         )
             .into_response();
     }

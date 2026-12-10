@@ -172,7 +172,7 @@ fn build_world(tag: &str, b2_ends_in_a_unit: bool) -> World {
     let k = NodeKeyPair::generate;
     // s1, s2: the two anchor nodes. b1 is s1's bridge, b2 is s2's (for a while), b3 is nobody's.
     let (s1, s2, b1, b2, b3, a1) = (k(), k(), k(), k(), k(), k());
-    let ns = |bridge: &NodeKeyPair, user: &str| format!("bridge:{}:{}", &bridge.pubkey_hex()[..12], user);
+    let ns = |bridge: &NodeKeyPair, user: &str| bsb_mesh::db::repo::bridge_namespaced_id(&bridge.pubkey_hex(), user);
     let mut mk = Maker { t: now_unix_ms() - 86_400_000 };
     use EventOrigin::{Bridge, Native};
     use TrustAction::{Ban, Revoke, Trust};

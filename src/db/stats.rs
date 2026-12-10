@@ -518,9 +518,11 @@ pub fn query_eligible_rollups_page(
         conn.query_row("SELECT COALESCE(MAX(recv_seq), 0) FROM stats_rollups", [], |r| r.get(0))?;
     let limit = limit.clamp(1, 500);
     let mut rollups = Vec::new();
+    let mut seen_authors: HashSet<String> = HashSet::new();
     let mut last_seq = since_seq;
     let mut bytes = 0usize;
     let mut has_more = false;
+    let mut key_stmt = conn.prepare("SELECT pubkey FROM keys WHERE key_id = ?1")?;
     let mut stmt = conn.prepare(
         "SELECT recv_seq, node_pubkey, raw_json
          FROM stats_rollups
@@ -539,12 +541,36 @@ pub fn query_eligible_rollups_page(
             continue;
         }
         let raw: String = r.get(2)?;
-        if let Ok(rollup) = serde_json::from_str::<SignedStatsRollup>(&raw) {
+        if let Ok(mut rollup) = serde_json::from_str::<SignedStatsRollup>(&raw) {
             // Never hand out a rollup in a format the receiver cannot verify.
             if rollup.v != crate::protocol::ROLLUP_FORMAT_VERSION {
                 continue;
             }
-            bytes += raw.len();
+            // Self-contained page (`docs/SIGNATURES.md` §4): attach `pubkey` on the first rollup
+            // of each distinct author in the page, and omit it on subsequent rollups of that author.
+            if seen_authors.insert(node_pk.clone()) {
+                if rollup.pubkey.as_deref().map(str::is_empty).unwrap_or(true) {
+                    if let Some(pk_blob) = key_stmt
+                        .query_row([&node_pk], |kr| kr.get::<_, Vec<u8>>(0))
+                        .optional()?
+                    {
+                        rollup.pubkey = Some(crate::crypto::base64url_encode(&pk_blob));
+                    }
+                }
+            } else {
+                rollup.pubkey = None;
+            }
+            let entries_bytes: usize = rollup
+                .entries
+                .iter()
+                .map(|e| e.segment_id.len() + 36)
+                .sum();
+            let sig_extra = rollup
+                .sig
+                .len()
+                .saturating_sub(crate::crypto::SIG_B64_LEN_S1);
+            let pk_extra = rollup.pubkey.as_ref().map(|p| p.len() + 14).unwrap_or(0);
+            bytes += entries_bytes + 3750 + sig_extra + pk_extra;
             rollups.push(rollup);
         }
     }

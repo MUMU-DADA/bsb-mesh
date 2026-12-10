@@ -49,7 +49,7 @@ de-duplicated, comma separated):
 
 ```
 bsb-mesh-network-v2
-rules=5
+rules=6
 genesis=<genesis fingerprint, or "none">
 genesis_keys=<...>
 genesis_keys_required=<u32>
@@ -507,7 +507,7 @@ changes and alarms on any established node) and otherwise does nothing.
 and with them everything anchor nodes decided. Everybody can see every use of it: appointments
 are public records, and `/fed/v1/network-definition` shows the number in force and who signed it.
 
-**Keeping it**: make it on a machine that is not a node (`bsb-mesh keygen --out genesis.key`) and
+**Keeping it**: make it on a machine that is not a node (`bsb-mesh keygen --genesis --out genesis.key`) and
 give `init --new-network --genesis-key` only its public half. (Without `--genesis-key`, `init`
 makes one in `<data dir>/genesis.key` and says so: move it off the machine.) No node ever reads
 it. Signing an appointment needs no network access (section 6).
@@ -540,7 +540,7 @@ a new network definition (section 7).
 ```bash
 # A new network. The genesis key is made elsewhere and only its public half is given; this node
 # becomes the first anchor node.
-bsb-mesh keygen --out genesis.key                       # on the machine that keeps the key
+bsb-mesh keygen --genesis --out genesis.key             # on the machine that keeps the key
 bsb-mesh init --new-network --genesis-key <public half> --config config.toml --data-dir ./data
 
 # Joining a network: with its network file (or nothing at all for the main network).

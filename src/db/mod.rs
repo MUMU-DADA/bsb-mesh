@@ -86,6 +86,14 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             legacy_user_id TEXT PRIMARY KEY
         );
 
+        -- Public keys by key_id (`SHA-256("bsb-mesh:key-id:v2:" || pk)`).
+        -- Invariant: every author stored in `events`, `events_set_aside`, or `stats_rollups` has a row here.
+        CREATE TABLE IF NOT EXISTS keys (
+            key_id TEXT PRIMARY KEY,
+            suite INTEGER NOT NULL,
+            pubkey BLOB NOT NULL
+        );
+
         -- Append-only signed protocol event log
         CREATE TABLE IF NOT EXISTS events (
             ingest_seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -280,6 +288,23 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         ),
         [],
     )?;
+    // Pre-v2 (legacy Ed25519-only) events are not valid under Rule Set 6 and have no hybrid public
+    // key row in `keys`. Drop them if an older pre-launch test database is opened.
+    let purged_legacy_events = conn.execute(
+        "DELETE FROM events WHERE v != ?1",
+        [crate::protocol::PROTOCOL_VERSION as i64],
+    )?;
+    conn.execute(
+        "DELETE FROM events_set_aside WHERE v != ?1",
+        [crate::protocol::PROTOCOL_VERSION as i64],
+    )?;
+    if purged_legacy_events > 0 {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            [],
+        )?;
+    }
     if !table_has_col("segments_view", "contributor_id")? {
         conn.execute(
             "ALTER TABLE segments_view ADD COLUMN contributor_id TEXT NOT NULL DEFAULT ''",
@@ -471,7 +496,7 @@ const UPSERT_ROLLUP_SQL: &str =
 
 pub enum WriteCommand {
     IngestEvents {
-        events: Vec<SignedEvent>,
+        events: Vec<(SignedEvent, u8, Vec<u8>)>,
         source: IngestSource,
         reply: oneshot::Sender<Result<IngestOutcome>>,
     },
@@ -490,10 +515,12 @@ pub enum WriteCommand {
     },
     StoreLocalRollup {
         rollup: SignedStatsRollup,
+        suite: u8,
+        pubkey: Vec<u8>,
         reply: oneshot::Sender<Result<bool>>,
     },
     MergeStatsRollups {
-        rollups: Vec<SignedStatsRollup>,
+        rollups: Vec<(SignedStatsRollup, u8, Vec<u8>)>,
         reply: oneshot::Sender<Result<RollupMergeOutcome>>,
     },
     UpdatePeerCursor {
@@ -533,6 +560,7 @@ pub struct DbHandle {
     pub trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     pub known_event_ids: Arc<RwLock<HashSet<String>>>,
     pub known_segment_ids: Arc<RwLock<HashSet<String>>>,
+    pub known_keys: Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
     pub latest_seq: Arc<AtomicU64>,
     pub stats_epoch: Arc<AtomicU64>,
     pub stats_collection_started_date: Arc<RwLock<String>>,
@@ -546,7 +574,12 @@ pub struct DbHandle {
 }
 
 impl DbHandle {
-    pub fn open(cfg: &Config, node_pubkey: String) -> Result<Self> {
+    pub fn open(
+        cfg: &Config,
+        node_kp: &crate::crypto::NodeKeyPair,
+        bridge_kp: &crate::crypto::NodeKeyPair,
+    ) -> Result<Self> {
+        let node_pubkey = node_kp.pubkey_hex();
         let db_path: &Path = &cfg.node.db_path;
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -556,6 +589,18 @@ impl DbHandle {
         let mut conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
         init_schema(&conn)?;
+
+        // Persist this node's own node and bridge public keys so they are always known locally.
+        for own_kp in [node_kp, bridge_kp] {
+            conn.execute(
+                "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    own_kp.pubkey_hex(),
+                    own_kp.suite() as i64,
+                    own_kp.public_key_bytes(),
+                ],
+            )?;
+        }
 
         // The fingerprint of the genesis data in this database, recomputed from the tables at every
         // start (about two seconds for half a million rows) so that it is what the tables hold and
@@ -734,6 +779,33 @@ impl DbHandle {
         }
         warn_if_own_statements_do_not_count(&conn, &node_pubkey, &trust_snap, &rules, open_now_ms())?;
 
+        // Hydrate known public keys and report any configured genesis/seed key ids not yet seen
+        // with a public key (`docs/SIGNATURES.md` §2).
+        let mut keys_map: HashMap<String, (u8, Vec<u8>)> = HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT key_id, suite, pubkey FROM keys")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let kid: String = row.get(0)?;
+                let suite = row.get::<_, i64>(1)? as u8;
+                let pk: Vec<u8> = row.get(2)?;
+                keys_map.insert(kid, (suite, pk));
+            }
+        }
+        for (role, list) in [
+            ("genesis_keys", &network.genesis_keys),
+            ("seed_keys", &network.seed_keys),
+        ] {
+            for kid in list {
+                if !keys_map.contains_key(kid) {
+                    info!(
+                        "Configured [network] {role} key id {kid} has not been seen with a public key yet \
+                         (if this config still lists a pre-v2 32-byte Ed25519 public key, no key will ever match it)"
+                    );
+                }
+            }
+        }
+
         // (Read after the repair above, which may have removed rows.)
         let mut known_segs = HashSet::new();
         {
@@ -749,6 +821,7 @@ impl DbHandle {
         let trust_snapshot = Arc::new(RwLock::new(trust_snap));
         let known_event_ids = Arc::new(RwLock::new(known_ids));
         let known_segment_ids = Arc::new(RwLock::new(known_segs));
+        let known_keys = Arc::new(RwLock::new(keys_map));
         let latest_seq = Arc::new(AtomicU64::new(max_seq));
         let stats_epoch = Arc::new(AtomicU64::new(1));
         let stats_collection_started_date = Arc::new(RwLock::new(started_date));
@@ -761,6 +834,7 @@ impl DbHandle {
         let w_trust = trust_snapshot.clone();
         let w_known = known_event_ids.clone();
         let w_known_segs = known_segment_ids.clone();
+        let w_known_keys = known_keys.clone();
         let w_seq = latest_seq.clone();
         let w_epoch = stats_epoch.clone();
         let w_started = stats_collection_started_date.clone();
@@ -782,6 +856,7 @@ impl DbHandle {
                         w_trust,
                         w_known,
                         w_known_segs,
+                        w_known_keys,
                         w_seq,
                         w_epoch,
                         w_started,
@@ -811,6 +886,7 @@ impl DbHandle {
             trust_snapshot,
             known_event_ids,
             known_segment_ids,
+            known_keys,
             latest_seq,
             stats_epoch,
             stats_collection_started_date,
@@ -841,7 +917,7 @@ impl DbHandle {
 
     pub async fn ingest_events(
         &self,
-        events: Vec<SignedEvent>,
+        events: Vec<(SignedEvent, u8, Vec<u8>)>,
         source: IngestSource,
     ) -> Result<IngestOutcome> {
         let (tx, rx) = oneshot::channel();
@@ -900,10 +976,20 @@ impl DbHandle {
         rx.await?
     }
 
-    pub async fn store_local_rollup(&self, rollup: SignedStatsRollup) -> Result<bool> {
+    pub async fn store_local_rollup(
+        &self,
+        rollup: SignedStatsRollup,
+        suite: u8,
+        pubkey: Vec<u8>,
+    ) -> Result<bool> {
         let (tx, rx) = oneshot::channel();
         self.writer_tx()
-            .send(WriteCommand::StoreLocalRollup { rollup, reply: tx })
+            .send(WriteCommand::StoreLocalRollup {
+                rollup,
+                suite,
+                pubkey,
+                reply: tx,
+            })
             .await
             .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
         rx.await?
@@ -911,7 +997,7 @@ impl DbHandle {
 
     pub async fn merge_stats_rollups(
         &self,
-        rollups: Vec<SignedStatsRollup>,
+        rollups: Vec<(SignedStatsRollup, u8, Vec<u8>)>,
     ) -> Result<RollupMergeOutcome> {
         if rollups.is_empty() {
             return Ok(RollupMergeOutcome::default());
@@ -959,6 +1045,10 @@ impl DbHandle {
         self.known_segment_ids.read().unwrap().contains(segment_id)
     }
 
+    pub fn get_key(&self, key_id: &str) -> Option<(u8, Vec<u8>)> {
+        self.known_keys.read().unwrap().get(key_id).cloned()
+    }
+
     pub fn current_trust(&self) -> TrustSnapshot {
         self.trust_snapshot.read().unwrap().clone()
     }
@@ -973,6 +1063,7 @@ fn writer_loop(
     trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     known_event_ids: Arc<RwLock<HashSet<String>>>,
     known_segment_ids: Arc<RwLock<HashSet<String>>>,
+    known_keys: Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
     latest_seq: Arc<AtomicU64>,
     stats_epoch: Arc<AtomicU64>,
     stats_collection_started_date: Arc<RwLock<String>>,
@@ -1002,6 +1093,7 @@ fn writer_loop(
                     &trust_snapshot,
                     &known_event_ids,
                     &known_segment_ids,
+                    &known_keys,
                     &latest_seq,
                     &node_pubkey,
                     &rules,
@@ -1151,7 +1243,12 @@ fn writer_loop(
                 })();
                 let _ = reply.send(res);
             }
-            WriteCommand::StoreLocalRollup { rollup, reply } => {
+            WriteCommand::StoreLocalRollup {
+                rollup,
+                suite,
+                pubkey,
+                reply,
+            } => {
                 let res = (|| -> Result<bool> {
                     let tx = conn.transaction()?;
                     let existing: Option<(i64, i64, String)> = tx
@@ -1170,6 +1267,10 @@ fn writer_loop(
                     }
                     let raw = serde_json::to_string(&rollup)?;
                     tx.execute(
+                        "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![rollup.node_pubkey, suite as i64, pubkey.as_slice()],
+                    )?;
+                    tx.execute(
                         UPSERT_ROLLUP_SQL,
                         rusqlite::params![
                             rollup.stat_date,
@@ -1184,6 +1285,11 @@ fn writer_loop(
                     // same entries its peers will hold once they have this rollup.
                     publish_rollup_entries(&tx, &rollup)?;
                     tx.commit()?;
+                    known_keys
+                        .write()
+                        .unwrap()
+                        .entry(rollup.node_pubkey.clone())
+                        .or_insert((suite, pubkey));
                     stats_epoch.fetch_add(1, Ordering::Relaxed);
                     Ok(true)
                 })();
@@ -1192,8 +1298,9 @@ fn writer_loop(
             WriteCommand::MergeStatsRollups { rollups, reply } => {
                 let res = (|| -> Result<RollupMergeOutcome> {
                     let mut out = RollupMergeOutcome::default();
+                    let mut new_keys: Vec<(String, u8, Vec<u8>)> = Vec::new();
                     let tx = conn.transaction()?;
-                    for rollup in rollups {
+                    for (rollup, suite, pubkey) in rollups {
                         // A rollup signed by this node's own key, handed back by a peer. If this
                         // node already has it (or a newer one), nothing happens. If it is newer
                         // than what this node has, the node lost state (rebuilt database, restored
@@ -1220,6 +1327,11 @@ fn writer_loop(
                                 continue;
                             }
                             let raw = serde_json::to_string(&rollup)?;
+                            tx.execute(
+                                "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
+                                rusqlite::params![rollup.node_pubkey, suite as i64, pubkey.as_slice()],
+                            )?;
+                            new_keys.push((rollup.node_pubkey.clone(), suite, pubkey));
                             tx.execute(
                                 UPSERT_ROLLUP_SQL,
                                 rusqlite::params![
@@ -1313,6 +1425,11 @@ fn writer_loop(
                         // Deterministic LWW-CRDT replacement for (stat_date, node_pubkey)
                         let raw = serde_json::to_string(&rollup)?;
                         tx.execute(
+                            "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
+                            rusqlite::params![rollup.node_pubkey, suite as i64, pubkey.as_slice()],
+                        )?;
+                        new_keys.push((rollup.node_pubkey.clone(), suite, pubkey));
+                        tx.execute(
                             UPSERT_ROLLUP_SQL,
                             rusqlite::params![
                                 rollup.stat_date,
@@ -1330,6 +1447,12 @@ fn writer_loop(
                         out.accepted += 1;
                     }
                     tx.commit()?;
+                    if !new_keys.is_empty() {
+                        let mut kk = known_keys.write().unwrap();
+                        for (kid, suite, pk) in new_keys {
+                            kk.entry(kid).or_insert((suite, pk));
+                        }
+                    }
                     if out.accepted > 0 {
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }

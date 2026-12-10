@@ -1,14 +1,60 @@
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{
+    Signature as EdSignature, SigningKey as EdSigningKey, VerifyingKey as EdVerifyingKey,
+};
+use ml_dsa::{
+    EncodedVerifyingKey, MlDsa44, MlDsa87, Signature as MlDsaSignature,
+    SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
+};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
-pub const DOMAIN_EVENT_V1: &[u8] = b"bsb-mesh:event:v1:";
-pub const DOMAIN_TRUST_LIST_V1: &[u8] = b"bsb-mesh:trust-list:v1:";
-pub const DOMAIN_STATS_ROLLUP_V1: &[u8] = b"bsb-mesh:stats-rollup:v1:";
+pub const DOMAIN_KEY_ED25519_V2: &[u8] = b"bsb-mesh:key:v2:ed25519:";
+pub const DOMAIN_KEY_MLDSA_V2: &[u8] = b"bsb-mesh:key:v2:ml-dsa:";
+pub const DOMAIN_KEY_ID_V2: &[u8] = b"bsb-mesh:key-id:v2:";
+pub const DOMAIN_EVENT_V2: &[u8] = b"bsb-mesh:event:v2:";
+pub const DOMAIN_STATS_ROLLUP_V3: &[u8] = b"bsb-mesh:stats-rollup:v3:";
+
+/// Hybrid Suite 1: Ed25519 + ML-DSA-44 (default for all node, bridge, and native keys).
+pub const SUITE_HYBRID_44: u8 = 0x01;
+/// Hybrid Suite 2: Ed25519 + ML-DSA-87 (genesis keys via `keygen --genesis`).
+pub const SUITE_HYBRID_87: u8 = 0x02;
+
+pub const ED25519_PUBKEY_LEN: usize = 32;
+pub const ED25519_SIG_LEN: usize = 64;
+pub const MLDSA44_PUBKEY_LEN: usize = 1312;
+pub const MLDSA87_PUBKEY_LEN: usize = 2592;
+pub const MLDSA44_SIG_LEN: usize = 2420;
+pub const MLDSA87_SIG_LEN: usize = 4627;
+
+/// Suite 1 public key wire length: `0x01 || ed_pk(32) || ml_dsa_44_pk(1312) = 1345` bytes.
+pub const PUBKEY_LEN_S1: usize = 1 + ED25519_PUBKEY_LEN + MLDSA44_PUBKEY_LEN;
+/// Suite 2 public key wire length: `0x02 || ed_pk(32) || ml_dsa_87_pk(2592) = 2625` bytes.
+pub const PUBKEY_LEN_S2: usize = 1 + ED25519_PUBKEY_LEN + MLDSA87_PUBKEY_LEN;
+
+/// Exact base64url (no padding) character length for Suite 1 public key (`ceil(1345 * 4 / 3) = 1794`).
+pub const PUBKEY_B64_LEN_S1: usize = 1794;
+/// Exact base64url (no padding) character length for Suite 2 public key (`2625 * 4 / 3 = 3500`).
+pub const PUBKEY_B64_LEN_S2: usize = 3500;
+
+/// Suite 1 signature wire length: `ed_sig(64) || ml_dsa_44_sig(2420) = 2484` bytes.
+pub const SIG_LEN_S1: usize = ED25519_SIG_LEN + MLDSA44_SIG_LEN;
+/// Suite 2 signature wire length: `ed_sig(64) || ml_dsa_87_sig(4627) = 4691` bytes.
+pub const SIG_LEN_S2: usize = ED25519_SIG_LEN + MLDSA87_SIG_LEN;
+
+/// Exact base64url (no padding) character length for Suite 1 signature (`2484 * 4 / 3 = 3312`).
+pub const SIG_B64_LEN_S1: usize = 3312;
+/// Exact base64url (no padding) character length for Suite 2 signature (`ceil(4691 * 4 / 3) = 6255`).
+pub const SIG_B64_LEN_S2: usize = 6255;
+
+/// Maximum number of parsed ML-DSA verifying keys held in memory (SPEC §5 / `docs/SIGNATURES.md`).
+pub const PQ_KEY_CACHE_CAPACITY: usize = 1024;
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -16,49 +62,356 @@ pub enum CryptoError {
     FloatForbidden,
     #[error("invalid hex encoding: {0}")]
     InvalidHex(String),
-    #[error("invalid key length (expected 32 bytes)")]
+    #[error("invalid base64url encoding: {0}")]
+    InvalidBase64Url(String),
+    #[error("invalid secret key format: {0}")]
+    InvalidKeyFormat(String),
+    #[error("unsupported signature suite: 0x{0:02x}")]
+    UnsupportedSuite(u8),
+    #[error("invalid key length")]
     InvalidKeyLength,
-    #[error("invalid signature length (expected 64 bytes)")]
+    #[error("invalid signature length")]
     InvalidSigLength,
-    #[error("ed25519 verification failed")]
+    #[error("key id does not match public key")]
+    KeyIdMismatch,
+    #[error("hybrid signature signing failed")]
+    SigningFailed,
+    #[error("signature verification failed")]
     VerificationFailed,
+    #[error("ml-dsa verifier fault: {0}")]
+    LibraryFault(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
 
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Encode bytes as RFC 4648 base64url without padding.
+pub fn base64url_encode(input: &[u8]) -> String {
+    let out_len = (input.len() / 3) * 4
+        + match input.len() % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        };
+    let mut out = Vec::with_capacity(out_len);
+    let mut chunks = input.chunks_exact(3);
+    for c in &mut chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize]);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize]);
+        out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize]);
+        out.push(B64URL_ALPHABET[(n & 0x3f) as usize]);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize]);
+            out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize]);
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize]);
+            out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize]);
+            out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize]);
+        }
+        _ => {}
+    }
+    // Safety: all bytes come from ASCII `B64URL_ALPHABET`.
+    String::from_utf8(out).expect("base64url alphabet is ASCII")
+}
+
+#[inline]
+fn b64url_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Strictly decode RFC 4648 base64url without padding:
+/// - Rejects any non-base64url byte (including `+`, `/`, `=`, whitespace)
+/// - Rejects impossible `len % 4 == 1`
+/// - Rejects non-zero unused trailing pad bits (non-canonical encodings)
+pub fn base64url_decode_strict(s: &str) -> Result<Vec<u8>, CryptoError> {
+    let bytes = s.as_bytes();
+    let rem = bytes.len() % 4;
+    if rem == 1 {
+        return Err(CryptoError::InvalidBase64Url("invalid length (mod 4 == 1)".into()));
+    }
+    let out_len = (bytes.len() / 4) * 3
+        + match rem {
+            0 => 0,
+            2 => 1,
+            3 => 2,
+            _ => unreachable!(),
+        };
+    let mut out = Vec::with_capacity(out_len);
+    let mut chunks = bytes.chunks_exact(4);
+    for c in &mut chunks {
+        let (Some(a), Some(b), Some(x), Some(d)) = (
+            b64url_val(c[0]),
+            b64url_val(c[1]),
+            b64url_val(c[2]),
+            b64url_val(c[3]),
+        ) else {
+            return Err(CryptoError::InvalidBase64Url("non-base64url character".into()));
+        };
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (x >> 2));
+        out.push((x << 6) | d);
+    }
+    match chunks.remainder() {
+        [] => {}
+        [c0, c1] => {
+            let (Some(a), Some(b)) = (b64url_val(*c0), b64url_val(*c1)) else {
+                return Err(CryptoError::InvalidBase64Url("non-base64url character".into()));
+            };
+            if (b & 0x0f) != 0 {
+                return Err(CryptoError::InvalidBase64Url(
+                    "non-zero trailing pad bits".into(),
+                ));
+            }
+            out.push((a << 2) | (b >> 4));
+        }
+        [c0, c1, c2] => {
+            let (Some(a), Some(b), Some(x)) = (b64url_val(*c0), b64url_val(*c1), b64url_val(*c2))
+            else {
+                return Err(CryptoError::InvalidBase64Url("non-base64url character".into()));
+            };
+            if (x & 0x03) != 0 {
+                return Err(CryptoError::InvalidBase64Url(
+                    "non-zero trailing pad bits".into(),
+                ));
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (x >> 2));
+        }
+        _ => unreachable!(),
+    }
+    Ok(out)
+}
+
+/// Derive `(ed_seed, pq_seed)` from a 32-byte master seed `m` and suite byte `s` (`0x01` or `0x02`).
+pub fn derive_subseeds(
+    master_seed: &[u8; 32],
+    suite: u8,
+) -> Result<([u8; 32], [u8; 32]), CryptoError> {
+    if suite != SUITE_HYBRID_44 && suite != SUITE_HYBRID_87 {
+        return Err(CryptoError::UnsupportedSuite(suite));
+    }
+    let mut ed_hasher = Sha256::new();
+    ed_hasher.update(DOMAIN_KEY_ED25519_V2);
+    ed_hasher.update([suite]);
+    ed_hasher.update(master_seed);
+    let ed_seed: [u8; 32] = ed_hasher.finalize().into();
+
+    let mut pq_hasher = Sha256::new();
+    pq_hasher.update(DOMAIN_KEY_MLDSA_V2);
+    pq_hasher.update([suite]);
+    pq_hasher.update(master_seed);
+    let pq_seed: [u8; 32] = pq_hasher.finalize().into();
+
+    Ok((ed_seed, pq_seed))
+}
+
+/// Compute `SHA-256("bsb-mesh:key-id:v2:" || pk_bytes)`.
+pub fn compute_key_id(pk_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_KEY_ID_V2);
+    hasher.update(pk_bytes);
+    hasher.finalize().into()
+}
+
+pub fn compute_key_id_hex(pk_bytes: &[u8]) -> String {
+    hex::encode(compute_key_id(pk_bytes))
+}
+
+/// Expected raw wire signature length for a suite byte.
+pub fn sig_len_for_suite(suite: u8) -> Option<usize> {
+    match suite {
+        SUITE_HYBRID_44 => Some(SIG_LEN_S1),
+        SUITE_HYBRID_87 => Some(SIG_LEN_S2),
+        _ => None,
+    }
+}
+
+/// Expected raw wire public key length for a suite byte.
+pub fn pubkey_len_for_suite(suite: u8) -> Option<usize> {
+    match suite {
+        SUITE_HYBRID_44 => Some(PUBKEY_LEN_S1),
+        SUITE_HYBRID_87 => Some(PUBKEY_LEN_S2),
+        _ => None,
+    }
+}
+
+/// Decode and validate shape of a base64url wire public key (`s || ed_pk(32) || pq_pk`).
+pub fn decode_pubkey_b64(b64: &str) -> Result<(u8, Vec<u8>), CryptoError> {
+    if b64.len() != PUBKEY_B64_LEN_S1 && b64.len() != PUBKEY_B64_LEN_S2 {
+        return Err(CryptoError::InvalidKeyLength);
+    }
+    let bytes = base64url_decode_strict(b64)?;
+    let Some(&suite) = bytes.first() else {
+        return Err(CryptoError::InvalidKeyLength);
+    };
+    let expected_len = pubkey_len_for_suite(suite).ok_or(CryptoError::UnsupportedSuite(suite))?;
+    if bytes.len() != expected_len {
+        return Err(CryptoError::InvalidKeyLength);
+    }
+    Ok((suite, bytes))
+}
+
+/// Decode and validate shape of a base64url wire signature (`ed_sig(64) || pq_sig`).
+pub fn decode_sig_b64(b64: &str) -> Result<Vec<u8>, CryptoError> {
+    if b64.len() != SIG_B64_LEN_S1 && b64.len() != SIG_B64_LEN_S2 {
+        return Err(CryptoError::InvalidSigLength);
+    }
+    let bytes = base64url_decode_strict(b64)?;
+    if bytes.len() != SIG_LEN_S1 && bytes.len() != SIG_LEN_S2 {
+        return Err(CryptoError::InvalidSigLength);
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone)]
+enum PqSigningKey {
+    MlDsa44(Box<MlDsaSigningKey<MlDsa44>>),
+    MlDsa87(Box<MlDsaSigningKey<MlDsa87>>),
+}
+
 #[derive(Clone)]
 pub struct NodeKeyPair {
-    signing: SigningKey,
+    master_seed: [u8; 32],
+    suite: u8,
+    ed_signing: EdSigningKey,
+    pq_signing: PqSigningKey,
+    pk_bytes: Vec<u8>,
+    pk_b64: String,
+    key_id_bytes: [u8; 32],
+    key_id_hex: String,
 }
 
 impl NodeKeyPair {
+    /// Generate a fresh Suite-1 (`Ed25519 + ML-DSA-44`) hybrid keypair.
     pub fn generate() -> Self {
-        let signing = SigningKey::generate(&mut OsRng);
-        Self { signing }
+        Self::generate_with_suite(SUITE_HYBRID_44).expect("suite 1 is valid")
     }
 
-    pub fn from_secret_hex(secret_hex: &str) -> Result<Self, CryptoError> {
-        let bytes = hex::decode(secret_hex.trim())
-            .map_err(|e| CryptoError::InvalidHex(e.to_string()))?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| CryptoError::InvalidKeyLength)?;
+    /// Generate a fresh Suite-2 (`Ed25519 + ML-DSA-87`) hybrid keypair for a network's genesis key.
+    pub fn generate_genesis() -> Self {
+        Self::generate_with_suite(SUITE_HYBRID_87).expect("suite 2 is valid")
+    }
+
+    pub fn generate_with_suite(suite: u8) -> Result<Self, CryptoError> {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Self::from_master_seed(seed, suite)
+    }
+
+    /// Deterministically construct a hybrid keypair from a 32-byte master seed and suite byte (`0x01` or `0x02`).
+    pub fn from_master_seed(master_seed: [u8; 32], suite: u8) -> Result<Self, CryptoError> {
+        let (ed_seed, pq_seed) = derive_subseeds(&master_seed, suite)?;
+        let ed_signing = EdSigningKey::from_bytes(&ed_seed);
+        let ed_pk = ed_signing.verifying_key().to_bytes();
+
+        let (pq_signing, pq_pk_vec) = match suite {
+            SUITE_HYBRID_44 => {
+                let sk = MlDsaSigningKey::<MlDsa44>::from_seed(&pq_seed.into());
+                let vk: &MlDsaVerifyingKey<MlDsa44> = sk.as_ref();
+                let pk_enc = vk.encode().as_slice().to_vec();
+                (PqSigningKey::MlDsa44(Box::new(sk)), pk_enc)
+            }
+            SUITE_HYBRID_87 => {
+                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&pq_seed.into());
+                let vk: &MlDsaVerifyingKey<MlDsa87> = sk.as_ref();
+                let pk_enc = vk.encode().as_slice().to_vec();
+                (PqSigningKey::MlDsa87(Box::new(sk)), pk_enc)
+            }
+            other => return Err(CryptoError::UnsupportedSuite(other)),
+        };
+
+        let mut pk_bytes = Vec::with_capacity(1 + ED25519_PUBKEY_LEN + pq_pk_vec.len());
+        pk_bytes.push(suite);
+        pk_bytes.extend_from_slice(&ed_pk);
+        pk_bytes.extend_from_slice(&pq_pk_vec);
+
+        let pk_b64 = base64url_encode(&pk_bytes);
+        let key_id_bytes = compute_key_id(&pk_bytes);
+        let key_id_hex = hex::encode(key_id_bytes);
+
         Ok(Self {
-            signing: SigningKey::from_bytes(&arr),
+            master_seed,
+            suite,
+            ed_signing,
+            pq_signing,
+            pk_bytes,
+            pk_b64,
+            key_id_bytes,
+            key_id_hex,
         })
     }
 
-    /// Load an existing secret key from disk (read-only; fails if missing instead of silently creating a new key).
-    pub fn load(path: &Path) -> Result<Self, CryptoError> {
-        let raw = std::fs::read_to_string(path)?;
-        Self::from_secret_hex(&raw)
+    /// Parse a secret key file strictly per `docs/SIGNATURES.md` §2:
+    /// Line 1: 64 lowercase hex characters (uppercase refused).
+    /// Optional line 2: `suite=2` (absent means suite 1).
+    /// Optional single trailing newline.
+    pub fn from_secret_file_str(raw: &str) -> Result<Self, CryptoError> {
+        let body = raw.strip_suffix('\n').unwrap_or(raw);
+        let mut lines = body.split('\n');
+        let line1 = lines
+            .next()
+            .ok_or_else(|| CryptoError::InvalidKeyFormat("empty secret key file".into()))?;
+        let seed = parse_hex_32(line1)?;
+        let suite = match lines.next() {
+            None => SUITE_HYBRID_44,
+            Some("suite=2") => SUITE_HYBRID_87,
+            Some(other) => {
+                return Err(CryptoError::InvalidKeyFormat(format!(
+                    "unexpected second line '{other}' (expected 'suite=2' or end of file)"
+                )));
+            }
+        };
+        if lines.next().is_some() {
+            return Err(CryptoError::InvalidKeyFormat(
+                "unexpected trailing lines in secret key file".into(),
+            ));
+        }
+        Self::from_master_seed(seed, suite)
     }
 
+    /// Alias for [`Self::from_secret_file_str`].
+    pub fn from_secret_hex(secret_hex: &str) -> Result<Self, CryptoError> {
+        Self::from_secret_file_str(secret_hex)
+    }
+
+    /// Load an existing secret key from disk (read-only; fails if missing).
+    pub fn load(path: &Path) -> Result<Self, CryptoError> {
+        let raw = std::fs::read_to_string(path)?;
+        Self::from_secret_file_str(&raw)
+    }
+
+    /// Load an existing key or create a new Suite-1 key (`Ed25519 + ML-DSA-44`).
     pub fn load_or_create(path: &Path) -> Result<Self, CryptoError> {
         if path.exists() {
             Self::load(path)
         } else {
             let kp = Self::generate();
+            kp.save_to_file(path)?;
+            Ok(kp)
+        }
+    }
+
+    /// Load an existing key or create a new Suite-2 genesis key (`Ed25519 + ML-DSA-87`).
+    pub fn load_or_create_genesis(path: &Path) -> Result<Self, CryptoError> {
+        if path.exists() {
+            Self::load(path)
+        } else {
+            let kp = Self::generate_genesis();
             kp.save_to_file(path)?;
             Ok(kp)
         }
@@ -70,7 +423,11 @@ impl NodeKeyPair {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let contents = format!("{}\n", self.secret_hex());
+        let contents = if self.suite == SUITE_HYBRID_87 {
+            format!("{}\nsuite=2\n", self.secret_hex())
+        } else {
+            format!("{}\n", self.secret_hex())
+        };
         #[cfg(unix)]
         {
             use std::io::Write;
@@ -92,62 +449,383 @@ impl NodeKeyPair {
         Ok(())
     }
 
+    /// 64 lowercase hex characters of the 32-byte master seed.
     pub fn secret_hex(&self) -> String {
-        hex::encode(self.signing.to_bytes())
+        hex::encode(self.master_seed)
     }
 
+    /// Key ID (`SHA-256("bsb-mesh:key-id:v2:" || pk)` as 64 lowercase hex characters).
+    /// This is what every rule, record, and config file means by "a key".
     pub fn pubkey_hex(&self) -> String {
-        hex::encode(self.signing.verifying_key().to_bytes())
+        self.key_id_hex.clone()
     }
 
-    pub fn sign_domain(&self, domain: &[u8], hash32: &[u8; 32]) -> String {
+    /// Alias for [`Self::pubkey_hex`]: returns this key's 64-char hex key id.
+    pub fn key_id(&self) -> &str {
+        &self.key_id_hex
+    }
+
+    pub fn key_id_bytes(&self) -> [u8; 32] {
+        self.key_id_bytes
+    }
+
+    /// Wire-encoded public key (`s || ed_pk(32) || pq_pk`) in base64url without padding.
+    pub fn public_key_b64(&self) -> &str {
+        &self.pk_b64
+    }
+
+    /// Raw wire public key bytes (`s || ed_pk(32) || pq_pk`).
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.pk_bytes
+    }
+
+    pub fn suite(&self) -> u8 {
+        self.suite
+    }
+
+    /// Sign `domain || hash32` with BOTH Ed25519 and ML-DSA (deterministic FIPS 204 Algorithm 2,
+    /// empty context) and return base64url (`ed_sig(64) || pq_sig`) without padding.
+    pub fn sign_domain(&self, domain: &[u8], hash32: &[u8; 32]) -> Result<String, CryptoError> {
         let mut msg = Vec::with_capacity(domain.len() + 32);
         msg.extend_from_slice(domain);
         msg.extend_from_slice(hash32);
-        let sig: Signature = self.signing.sign(&msg);
-        hex::encode(sig.to_bytes())
+
+        let ed_sig: EdSignature = ed25519_dalek::Signer::sign(&self.ed_signing, &msg);
+        let ed_bytes = ed_sig.to_bytes();
+
+        let mut raw_sig = Vec::with_capacity(
+            sig_len_for_suite(self.suite).ok_or(CryptoError::UnsupportedSuite(self.suite))?,
+        );
+        raw_sig.extend_from_slice(&ed_bytes);
+
+        match &self.pq_signing {
+            PqSigningKey::MlDsa44(sk) => {
+                let pq_sig = ml_dsa::Signer::try_sign(sk.as_ref(), &msg)
+                    .map_err(|_| CryptoError::SigningFailed)?;
+                raw_sig.extend_from_slice(pq_sig.encode().as_slice());
+            }
+            PqSigningKey::MlDsa87(sk) => {
+                let pq_sig = ml_dsa::Signer::try_sign(sk.as_ref(), &msg)
+                    .map_err(|_| CryptoError::SigningFailed)?;
+                raw_sig.extend_from_slice(pq_sig.encode().as_slice());
+            }
+        }
+
+        Ok(base64url_encode(&raw_sig))
     }
 }
 
-/// Strict Ed25519 domain-separated verification (`verify_strict`), rejecting small-order
-/// torsion points and weak public keys so single-item and batch verification share 100% identical consensus rules.
-pub fn verify_domain_signature(
-    pubkey_hex: &str,
+/// Check RFC 8032 canonical encoding of an Ed25519 compressed public key `A`:
+/// the 255-bit little-endian y-coordinate (with sign bit cleared) must satisfy `y < 2^255 - 19`.
+/// (`ed25519-dalek` v2 `VerifyingKey::from_bytes` accepts ZIP-215 non-canonical `y >= p`;
+/// this check closes that gap, while `verify_strict` rejects all small-order points including
+/// the two `x == 0` torsion points.)
+pub fn ed25519_pk_is_canonical(pk: &[u8; 32]) -> bool {
+    let top = pk[31] & 0x7f;
+    if top < 0x7f {
+        return true;
+    }
+    for i in (1..31).rev() {
+        if pk[i] < 0xff {
+            return true;
+        }
+    }
+    pk[0] < 0xed
+}
+
+/// Step 7 verification: strict RFC 8032 Ed25519 check (`y < p`, canonical `R`, non-small-order `A`
+/// and `R`, `S < L`, cofactorless equation). Always run BEFORE ML-DSA verification.
+pub fn verify_ed25519_half(
+    ed_pk: &[u8; 32],
     domain: &[u8],
     hash32: &[u8; 32],
-    sig_hex: &str,
+    ed_sig: &[u8; 64],
 ) -> Result<(), CryptoError> {
-    let pk_bytes = parse_hex_32(pubkey_hex)?;
-    let sig_bytes = parse_hex_64(sig_hex)?;
-    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| CryptoError::VerificationFailed)?;
-    let sig = Signature::from_bytes(&sig_bytes);
     let mut msg = Vec::with_capacity(domain.len() + 32);
     msg.extend_from_slice(domain);
     msg.extend_from_slice(hash32);
-    vk.verify_strict(&msg, &sig)
+    verify_ed25519_raw(ed_pk, &msg, ed_sig)
+}
+
+/// Strict RFC 8032 Ed25519 verification over an arbitrary message slice.
+pub fn verify_ed25519_raw(
+    ed_pk: &[u8; 32],
+    msg: &[u8],
+    ed_sig: &[u8; 64],
+) -> Result<(), CryptoError> {
+    if !ed25519_pk_is_canonical(ed_pk) {
+        return Err(CryptoError::VerificationFailed);
+    }
+    let vk = EdVerifyingKey::from_bytes(ed_pk).map_err(|_| CryptoError::VerificationFailed)?;
+    let sig = EdSignature::from_bytes(ed_sig);
+    vk.verify_strict(msg, &sig)
         .map_err(|_| CryptoError::VerificationFailed)
 }
 
-/// Strictly verify a batch of domain-separated Ed25519 signatures using uniform `verify_strict`
-/// semantics (eliminates cofactor-8 discrepancy between `verify` and `verify_batch` across peers).
-pub fn verify_domain_batch(
+#[derive(Clone)]
+enum ParsedPqVerifyingKey {
+    MlDsa44(Arc<MlDsaVerifyingKey<MlDsa44>>),
+    MlDsa87(Arc<MlDsaVerifyingKey<MlDsa87>>),
+}
+
+struct PqKeyLru {
+    tick: u64,
+    by_key: HashMap<[u8; 32], (u64, ParsedPqVerifyingKey)>,
+    by_age: BTreeMap<u64, [u8; 32]>,
+    capacity: usize,
+}
+
+impl PqKeyLru {
+    fn new(capacity: usize) -> Self {
+        Self {
+            tick: 0,
+            by_key: HashMap::new(),
+            by_age: BTreeMap::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn get(&mut self, key_id: &[u8; 32]) -> Option<ParsedPqVerifyingKey> {
+        let (old_tick, val) = self.by_key.get_mut(key_id)?;
+        self.by_age.remove(old_tick);
+        self.tick = self.tick.wrapping_add(1);
+        *old_tick = self.tick;
+        self.by_age.insert(self.tick, *key_id);
+        Some(val.clone())
+    }
+
+    fn insert(&mut self, key_id: [u8; 32], val: ParsedPqVerifyingKey) {
+        if let Some((old_tick, _)) = self.by_key.remove(&key_id) {
+            self.by_age.remove(&old_tick);
+        }
+        while self.by_key.len() >= self.capacity {
+            if let Some((&oldest_tick, &oldest_key)) = self.by_age.iter().next() {
+                self.by_age.remove(&oldest_tick);
+                self.by_key.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.by_key.insert(key_id, (self.tick, val));
+        self.by_age.insert(self.tick, key_id);
+    }
+
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+}
+
+/// Bounded 1,024-entry LRU cache of parsed (matrix-precomputed) ML-DSA verifying keys,
+/// keyed by verified `key_id`. Never populated before `compute_key_id(pk) == key_id`.
+pub struct PqKeyCache {
+    inner: Mutex<PqKeyLru>,
+}
+
+impl PqKeyCache {
+    pub fn new() -> Self {
+        Self::with_capacity(PQ_KEY_CACHE_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(PqKeyLru::new(capacity)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, key_id: &[u8; 32]) -> Option<ParsedPqVerifyingKey> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key_id)
+    }
+
+    fn insert(&self, key_id: [u8; 32], val: ParsedPqVerifyingKey) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key_id, val);
+    }
+}
+
+impl Default for PqKeyCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Outcome of the ML-DSA verification half (Step 8).
+/// A caught panic inside the ML-DSA crate is `LibraryFault` (declined + alarm, never penalizes a peer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MlDsaVerifyOutcome {
+    Valid,
+    Invalid,
+    LibraryFault(String),
+}
+
+pub fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+/// Run a closure that returns `bool` (`true` = valid, `false` = invalid) inside `catch_unwind`,
+/// turning any unexpected panic into [`MlDsaVerifyOutcome::LibraryFault`].
+pub fn run_mldsa_catching_panic<F: FnOnce() -> bool>(f: F) -> MlDsaVerifyOutcome {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(true) => MlDsaVerifyOutcome::Valid,
+        Ok(false) => MlDsaVerifyOutcome::Invalid,
+        Err(payload) => MlDsaVerifyOutcome::LibraryFault(format_panic_payload(&*payload)),
+    }
+}
+
+/// Verify an ML-DSA signature over an arbitrary message without touching any cache (used by
+/// direct vector/Wycheproof tests). Exact FIPS 204 Algorithm 3 with empty context.
+pub fn verify_mldsa_raw_catching_panic(
+    suite: u8,
+    pq_pk_bytes: &[u8],
+    msg: &[u8],
+    pq_sig_bytes: &[u8],
+) -> MlDsaVerifyOutcome {
+    run_mldsa_catching_panic(|| match suite {
+        SUITE_HYBRID_44 => {
+            let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa44>::try_from(pq_pk_bytes) else {
+                return false;
+            };
+            let Ok(sig) = MlDsaSignature::<MlDsa44>::try_from(pq_sig_bytes) else {
+                return false;
+            };
+            let vk = MlDsaVerifyingKey::<MlDsa44>::decode(&enc_vk);
+            ml_dsa::Verifier::verify(&vk, msg, &sig).is_ok()
+        }
+        SUITE_HYBRID_87 => {
+            let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa87>::try_from(pq_pk_bytes) else {
+                return false;
+            };
+            let Ok(sig) = MlDsaSignature::<MlDsa87>::try_from(pq_sig_bytes) else {
+                return false;
+            };
+            let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk);
+            ml_dsa::Verifier::verify(&vk, msg, &sig).is_ok()
+        }
+        _ => false,
+    })
+}
+
+/// Step 8 verification: verify ML-DSA half using the bounded 1,024-entry LRU of precomputed keys
+/// wrapped in `catch_unwind`. Callers MUST verify `compute_key_id(pk) == key_id` and
+/// `verify_ed25519_half(...)` BEFORE calling this function.
+pub fn verify_mldsa_half_catching_panic(
+    cache: &PqKeyCache,
+    key_id: &[u8; 32],
+    suite: u8,
+    pq_pk_bytes: &[u8],
     domain: &[u8],
-    items: &[([u8; 32], [u8; 32], [u8; 64])], // (pubkey, hash32, sig)
-) -> Result<(), CryptoError> {
-    if items.is_empty() {
-        return Ok(());
-    }
+    hash32: &[u8; 32],
+    pq_sig_bytes: &[u8],
+) -> MlDsaVerifyOutcome {
     let mut msg = Vec::with_capacity(domain.len() + 32);
-    for (pk, h, sig) in items {
-        let vk = VerifyingKey::from_bytes(pk).map_err(|_| CryptoError::VerificationFailed)?;
-        let s = Signature::from_bytes(sig);
-        msg.clear();
-        msg.extend_from_slice(domain);
-        msg.extend_from_slice(h);
-        vk.verify_strict(&msg, &s)
-            .map_err(|_| CryptoError::VerificationFailed)?;
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(hash32);
+
+    run_mldsa_catching_panic(|| {
+        let cached = cache.get(key_id);
+        match suite {
+            SUITE_HYBRID_44 => {
+                let Ok(sig) = MlDsaSignature::<MlDsa44>::try_from(pq_sig_bytes) else {
+                    return false;
+                };
+                let vk = match cached {
+                    Some(ParsedPqVerifyingKey::MlDsa44(vk)) => vk,
+                    _ => {
+                        let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa44>::try_from(pq_pk_bytes)
+                        else {
+                            return false;
+                        };
+                        let parsed = Arc::new(MlDsaVerifyingKey::<MlDsa44>::decode(&enc_vk));
+                        cache.insert(*key_id, ParsedPqVerifyingKey::MlDsa44(parsed.clone()));
+                        parsed
+                    }
+                };
+                ml_dsa::Verifier::verify(vk.as_ref(), &msg, &sig).is_ok()
+            }
+            SUITE_HYBRID_87 => {
+                let Ok(sig) = MlDsaSignature::<MlDsa87>::try_from(pq_sig_bytes) else {
+                    return false;
+                };
+                let vk = match cached {
+                    Some(ParsedPqVerifyingKey::MlDsa87(vk)) => vk,
+                    _ => {
+                        let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa87>::try_from(pq_pk_bytes)
+                        else {
+                            return false;
+                        };
+                        let parsed = Arc::new(MlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk));
+                        cache.insert(*key_id, ParsedPqVerifyingKey::MlDsa87(parsed.clone()));
+                        parsed
+                    }
+                };
+                ml_dsa::Verifier::verify(vk.as_ref(), &msg, &sig).is_ok()
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Standalone hybrid verification of `(pk_b64, expected_key_id_hex, domain, hash32, sig_b64)`.
+/// Enforces key-id match, suite/length match, Ed25519 first, then ML-DSA inside `catch_unwind`.
+pub fn verify_hybrid_signature(
+    pk_b64: &str,
+    expected_key_id_hex: &str,
+    domain: &[u8],
+    hash32: &[u8; 32],
+    sig_b64: &str,
+) -> Result<(), CryptoError> {
+    let expected_id = parse_hex_32(expected_key_id_hex)?;
+    let (suite, pk_bytes) = decode_pubkey_b64(pk_b64)?;
+    if compute_key_id(&pk_bytes) != expected_id {
+        return Err(CryptoError::KeyIdMismatch);
     }
-    Ok(())
+    let sig_bytes = decode_sig_b64(sig_b64)?;
+    if Some(sig_bytes.len()) != sig_len_for_suite(suite) {
+        return Err(CryptoError::InvalidSigLength);
+    }
+    let ed_pk: &[u8; 32] = pk_bytes[1..1 + ED25519_PUBKEY_LEN]
+        .try_into()
+        .map_err(|_| CryptoError::InvalidKeyLength)?;
+    let ed_sig: &[u8; 64] = sig_bytes[..ED25519_SIG_LEN]
+        .try_into()
+        .map_err(|_| CryptoError::InvalidSigLength)?;
+    verify_ed25519_half(ed_pk, domain, hash32, ed_sig)?;
+
+    let mut msg = Vec::with_capacity(domain.len() + 32);
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(hash32);
+    match verify_mldsa_raw_catching_panic(
+        suite,
+        &pk_bytes[1 + ED25519_PUBKEY_LEN..],
+        &msg,
+        &sig_bytes[ED25519_SIG_LEN..],
+    ) {
+        MlDsaVerifyOutcome::Valid => Ok(()),
+        MlDsaVerifyOutcome::Invalid => Err(CryptoError::VerificationFailed),
+        MlDsaVerifyOutcome::LibraryFault(e) => Err(CryptoError::LibraryFault(e)),
+    }
 }
 
 pub fn parse_hex_32(s: &str) -> Result<[u8; 32], CryptoError> {
@@ -218,18 +896,27 @@ pub fn ip_matches_trusted_proxies(ip: IpAddr, proxies: &[String]) -> bool {
             continue;
         }
         if let Some((addr_s, prefix_s)) = entry.split_once('/') {
-            let (Ok(net_ip), Ok(prefix)) = (addr_s.parse::<IpAddr>(), prefix_s.parse::<u32>()) else {
+            let (Ok(net_ip), Ok(prefix)) = (addr_s.parse::<IpAddr>(), prefix_s.parse::<u32>())
+            else {
                 continue;
             };
             match (norm_ip, net_ip) {
                 (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
-                    let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+                    let mask = if prefix == 0 {
+                        0u32
+                    } else {
+                        !0u32 << (32 - prefix)
+                    };
                     if (u32::from(a) & mask) == (u32::from(b) & mask) {
                         return true;
                     }
                 }
                 (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
-                    let mask = if prefix == 0 { 0u128 } else { !0u128 << (128 - prefix) };
+                    let mask = if prefix == 0 {
+                        0u128
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
                     if (u128::from(a) & mask) == (u128::from(b) & mask) {
                         return true;
                     }
@@ -325,35 +1012,170 @@ mod tests {
     #[test]
     fn canonical_json_sorts_keys_and_rejects_floats() {
         let v = json!({"b": 1, "a": {"d": true, "c": "hi"}});
-        assert_eq!(canonical_json(&v).unwrap(), r#"{"a":{"c":"hi","d":true},"b":1}"#);
+        assert_eq!(
+            canonical_json(&v).unwrap(),
+            r#"{"a":{"c":"hi","d":true},"b":1}"#
+        );
 
         let f = json!({"start": 177.5});
         assert!(matches!(canonical_json(&f), Err(CryptoError::FloatForbidden)));
     }
 
     #[test]
-    fn domain_sign_and_batch_verify() {
-        let kp1 = NodeKeyPair::generate();
-        let kp2 = NodeKeyPair::generate();
-        let h1 = sha256_bytes(b"hello");
-        let h2 = sha256_bytes(b"world");
-        let s1 = kp1.sign_domain(DOMAIN_EVENT_V1, &h1);
-        let s2 = kp2.sign_domain(DOMAIN_EVENT_V1, &h2);
+    fn base64url_round_trip_and_strict_rejection() {
+        for len in [0, 1, 2, 3, 4, 5, 1345, 2484, 2625, 4691] {
+            let raw: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            let enc = base64url_encode(&raw);
+            assert!(!enc.contains('='));
+            assert!(!enc.contains('+'));
+            assert!(!enc.contains('/'));
+            assert_eq!(base64url_decode_strict(&enc).unwrap(), raw);
+        }
+        // Padding, standard base64 chars, whitespace, mod-4==1 all refused.
+        assert!(base64url_decode_strict("AA==").is_err());
+        assert!(base64url_decode_strict("ab+c").is_err());
+        assert!(base64url_decode_strict("ab/c").is_err());
+        assert!(base64url_decode_strict("A").is_err());
+        assert!(base64url_decode_strict("AAAA ").is_err());
+        // Non-zero trailing pad bits refused: "AB" encodes 1 byte with trailing low nibble 0x1.
+        assert!(base64url_decode_strict("AA").is_ok());
+        assert!(base64url_decode_strict("AB").is_err());
+        // 3-char block with non-zero lower 2 bits refused ("AAB" has 1 in bottom 2 bits).
+        assert!(base64url_decode_strict("AAA").is_ok());
+        assert!(base64url_decode_strict("AAB").is_err());
+    }
 
-        verify_domain_signature(&kp1.pubkey_hex(), DOMAIN_EVENT_V1, &h1, &s1).unwrap();
-        // Wrong domain must fail
-        assert!(verify_domain_signature(&kp1.pubkey_hex(), DOMAIN_TRUST_LIST_V1, &h1, &s1).is_err());
+    #[test]
+    fn hybrid_suites_sign_verify_and_key_file_strictness() {
+        for suite in [SUITE_HYBRID_44, SUITE_HYBRID_87] {
+            let seed = [0x42u8; 32];
+            let kp = NodeKeyPair::from_master_seed(seed, suite).unwrap();
+            assert_eq!(kp.suite(), suite);
+            assert_eq!(kp.pubkey_hex(), kp.key_id());
+            assert_eq!(kp.pubkey_hex().len(), 64);
+            let expected_pk_len = if suite == SUITE_HYBRID_44 {
+                PUBKEY_B64_LEN_S1
+            } else {
+                PUBKEY_B64_LEN_S2
+            };
+            assert_eq!(kp.public_key_b64().len(), expected_pk_len);
 
-        let batch = vec![
-            (parse_hex_32(&kp1.pubkey_hex()).unwrap(), h1, parse_hex_64(&s1).unwrap()),
-            (parse_hex_32(&kp2.pubkey_hex()).unwrap(), h2, parse_hex_64(&s2).unwrap()),
-        ];
-        verify_domain_batch(DOMAIN_EVENT_V1, &batch).unwrap();
+            let h = sha256_bytes(b"hello hybrid");
+            let sig = kp.sign_domain(DOMAIN_EVENT_V2, &h).unwrap();
+            let expected_sig_len = if suite == SUITE_HYBRID_44 {
+                SIG_B64_LEN_S1
+            } else {
+                SIG_B64_LEN_S2
+            };
+            assert_eq!(sig.len(), expected_sig_len);
 
-        // Tamper one bit -> batch fails
-        let mut bad = batch.clone();
-        bad[1].2[0] ^= 0x01;
-        assert!(verify_domain_batch(DOMAIN_EVENT_V1, &bad).is_err());
+            // Deterministic signing
+            assert_eq!(sig, kp.sign_domain(DOMAIN_EVENT_V2, &h).unwrap());
+
+            // Valid verification
+            verify_hybrid_signature(kp.public_key_b64(), kp.key_id(), DOMAIN_EVENT_V2, &h, &sig)
+                .unwrap();
+
+            // Wrong domain fails
+            assert!(verify_hybrid_signature(
+                kp.public_key_b64(),
+                kp.key_id(),
+                DOMAIN_STATS_ROLLUP_V3,
+                &h,
+                &sig,
+            )
+            .is_err());
+
+            // Corrupt Ed25519 half only -> fails
+            let mut raw = base64url_decode_strict(&sig).unwrap();
+            raw[0] ^= 0x01;
+            let bad_ed = base64url_encode(&raw);
+            assert!(verify_hybrid_signature(
+                kp.public_key_b64(),
+                kp.key_id(),
+                DOMAIN_EVENT_V2,
+                &h,
+                &bad_ed,
+            )
+            .is_err());
+
+            // Corrupt ML-DSA half only -> fails
+            let mut raw = base64url_decode_strict(&sig).unwrap();
+            raw[ED25519_SIG_LEN + 10] ^= 0x01;
+            let bad_pq = base64url_encode(&raw);
+            assert!(verify_hybrid_signature(
+                kp.public_key_b64(),
+                kp.key_id(),
+                DOMAIN_EVENT_V2,
+                &h,
+                &bad_pq,
+            )
+            .is_err());
+        }
+
+        // Secret file parsing strictness
+        let seed_hex = "ab".repeat(32);
+        let s1 = NodeKeyPair::from_secret_file_str(&seed_hex).unwrap();
+        assert_eq!(s1.suite(), SUITE_HYBRID_44);
+        let s1_nl = NodeKeyPair::from_secret_file_str(&format!("{seed_hex}\n")).unwrap();
+        assert_eq!(s1_nl.key_id(), s1.key_id());
+        let s2 = NodeKeyPair::from_secret_file_str(&format!("{seed_hex}\nsuite=2\n")).unwrap();
+        assert_eq!(s2.suite(), SUITE_HYBRID_87);
+        assert_ne!(s1.key_id(), s2.key_id());
+        // Uppercase, trailing spaces, unknown suite line, extra lines all refused.
+        assert!(NodeKeyPair::from_secret_file_str(&"AB".repeat(32)).is_err());
+        assert!(NodeKeyPair::from_secret_file_str(&format!(" {seed_hex}")).is_err());
+        assert!(NodeKeyPair::from_secret_file_str(&format!("{seed_hex}\nsuite=1\n")).is_err());
+        assert!(NodeKeyPair::from_secret_file_str(&format!("{seed_hex}\nsuite=2\nextra\n")).is_err());
+    }
+
+    #[test]
+    fn pq_key_cache_enforces_lru_bound_and_panic_catch() {
+        let cache = PqKeyCache::with_capacity(2);
+        let k1 = NodeKeyPair::from_master_seed([1u8; 32], SUITE_HYBRID_44).unwrap();
+        let k2 = NodeKeyPair::from_master_seed([2u8; 32], SUITE_HYBRID_44).unwrap();
+        let k3 = NodeKeyPair::from_master_seed([3u8; 32], SUITE_HYBRID_44).unwrap();
+        let h = sha256_bytes(b"cache");
+
+        for k in [&k1, &k2, &k3] {
+            let sig = base64url_decode_strict(&k.sign_domain(DOMAIN_EVENT_V2, &h).unwrap()).unwrap();
+            let out = verify_mldsa_half_catching_panic(
+                &cache,
+                &k.key_id_bytes(),
+                k.suite(),
+                &k.public_key_bytes()[1 + ED25519_PUBKEY_LEN..],
+                DOMAIN_EVENT_V2,
+                &h,
+                &sig[ED25519_SIG_LEN..],
+            );
+            assert_eq!(out, MlDsaVerifyOutcome::Valid);
+        }
+        assert_eq!(cache.len(), 2);
+
+        // Caught panic becomes LibraryFault, never unwinds out.
+        let fault = run_mldsa_catching_panic(|| panic!("simulated ml-dsa bug"));
+        assert_eq!(
+            fault,
+            MlDsaVerifyOutcome::LibraryFault("simulated ml-dsa bug".into())
+        );
+    }
+
+    #[test]
+    fn ed25519_canonical_pk_check_rejects_y_ge_p() {
+        // p = 2^255 - 19 = [0xed, 0xff, ..., 0xff, 0x7f]
+        let mut p_bytes = [0xffu8; 32];
+        p_bytes[0] = 0xed;
+        p_bytes[31] = 0x7f;
+        assert!(!ed25519_pk_is_canonical(&p_bytes));
+        // p + 1 with sign bit set
+        let mut p_plus_1 = p_bytes;
+        p_plus_1[0] = 0xee;
+        p_plus_1[31] = 0xff;
+        assert!(!ed25519_pk_is_canonical(&p_plus_1));
+        // p - 1 is canonical (< p)
+        let mut p_minus_1 = p_bytes;
+        p_minus_1[0] = 0xec;
+        assert!(ed25519_pk_is_canonical(&p_minus_1));
     }
 
     #[test]
@@ -377,10 +1199,25 @@ mod tests {
     #[test]
     fn trusted_proxy_cidr_matching_works() {
         let proxies = vec!["127.0.0.1".into(), "10.0.0.0/8".into(), "::1/128".into()];
-        assert!(ip_matches_trusted_proxies("127.0.0.1".parse().unwrap(), &proxies));
-        assert!(ip_matches_trusted_proxies("::ffff:127.0.0.1".parse().unwrap(), &proxies));
-        assert!(ip_matches_trusted_proxies("10.23.45.67".parse().unwrap(), &proxies));
-        assert!(!ip_matches_trusted_proxies("203.0.113.5".parse().unwrap(), &proxies));
-        assert!(!ip_matches_trusted_proxies("127.0.0.1".parse().unwrap(), &[]));
+        assert!(ip_matches_trusted_proxies(
+            "127.0.0.1".parse().unwrap(),
+            &proxies
+        ));
+        assert!(ip_matches_trusted_proxies(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            &proxies
+        ));
+        assert!(ip_matches_trusted_proxies(
+            "10.23.45.67".parse().unwrap(),
+            &proxies
+        ));
+        assert!(!ip_matches_trusted_proxies(
+            "203.0.113.5".parse().unwrap(),
+            &proxies
+        ));
+        assert!(!ip_matches_trusted_proxies(
+            "127.0.0.1".parse().unwrap(),
+            &[]
+        ));
     }
 }
