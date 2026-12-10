@@ -8,7 +8,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_VALID_SEG_DURATION_MS: i64 = 86_400_000;
 /// A valid date that sorts before every day a report can be about.
@@ -1460,4 +1460,327 @@ pub fn query_lock_categories(
     let mut out: Vec<String> = cats.into_iter().collect();
     out.sort();
     Ok((best_reason, out))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbLockCategoriesByHashItem {
+    #[serde(rename = "videoID")]
+    pub video_id: String,
+    pub hash: String,
+    pub reason: String,
+    pub categories: Vec<String>,
+}
+
+/// Mainline-compatible `GET /api/lockCategories/{prefix}` merging indexed genesis locks +
+/// anchor `trust.attest` video-category locks.
+pub fn query_lock_categories_by_hash(
+    conn: &Connection,
+    trust: &TrustSnapshot,
+    prefix: &str,
+    action_types: &[String],
+) -> Result<Vec<BsbLockCategoriesByHashItem>> {
+    let p4 = &prefix[..4];
+    let mut by_video: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT l.video_id, h.hash_full, l.category, l.action_type, l.reason
+             FROM lock_category_hashes h
+             JOIN genesis_lock_categories l ON l.video_id = h.video_id
+             WHERE h.hash_prefix4 = ?1",
+        )?;
+        let mut rows = stmt.query([p4])?;
+        while let Some(r) = rows.next()? {
+            let vid: String = r.get(0)?;
+            let hash_full: String = r.get(1)?;
+            if !hash_full.starts_with(prefix) {
+                continue;
+            }
+            let cat: String = r.get(2)?;
+            let act: String = r.get(3)?;
+            let reason: String = r.get(4)?;
+            if !action_types.is_empty() && !action_types.iter().any(|a| a == &act) {
+                continue;
+            }
+            let entry = by_video
+                .entry(vid)
+                .or_insert_with(|| (hash_full, String::new(), BTreeSet::new()));
+            if reason.len() > entry.1.len()
+                || (reason.len() == entry.1.len() && reason > entry.1)
+            {
+                entry.1 = reason;
+            }
+            entry.2.insert(cat);
+        }
+    }
+
+    for ((vid, cat), &locked) in &trust.locked_video_categories {
+        if !locked {
+            continue;
+        }
+        let h = crate::crypto::video_id_sha256_hex(vid);
+        if !h.starts_with(prefix) {
+            continue;
+        }
+        let entry = by_video
+            .entry(vid.clone())
+            .or_insert_with(|| (h, String::new(), BTreeSet::new()));
+        entry.2.insert(cat.clone());
+    }
+
+    Ok(by_video
+        .into_iter()
+        .filter(|(_, (_, _, cats))| !cats.is_empty())
+        .map(|(video_id, (hash, reason, cats))| BsbLockCategoriesByHashItem {
+            video_id,
+            hash,
+            reason,
+            categories: cats.into_iter().collect(),
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbSegmentInfoItem {
+    #[serde(rename = "videoID")]
+    pub video_id: String,
+    pub cid: String,
+    #[serde(rename = "startTime")]
+    pub start_time: f64,
+    #[serde(rename = "endTime")]
+    pub end_time: f64,
+    pub votes: i64,
+    pub locked: i64,
+    #[serde(rename = "UUID")]
+    pub uuid: String,
+    #[serde(rename = "userID")]
+    pub user_id: String,
+    #[serde(rename = "timeSubmitted")]
+    pub time_submitted: i64,
+    pub views: u64,
+    pub category: String,
+    #[serde(rename = "actionType")]
+    pub action_type: String,
+    pub service: String,
+    #[serde(rename = "videoDuration")]
+    pub video_duration: f64,
+    pub hidden: i64,
+    pub reputation: f64,
+    #[serde(rename = "shadowHidden")]
+    pub shadow_hidden: i64,
+    #[serde(rename = "hashedVideoID")]
+    pub hashed_video_id: String,
+    #[serde(rename = "userAgent")]
+    pub user_agent: String,
+    pub description: String,
+}
+
+/// Mainline-compatible `GET /api/segmentInfo` lookup for up to 10 segment UUIDs.
+pub fn query_bsb_segment_info(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    uuids: &[String],
+    own_bridge_pubkey: &str,
+) -> Result<Vec<BsbSegmentInfoItem>> {
+    let own_bridge_prefix = format!(
+        "bridge:{}:",
+        &own_bridge_pubkey[..own_bridge_pubkey.len().min(24)]
+    );
+    let mut stmt = conn.prepare(
+        "SELECT v.segment_id, v.video_id, v.cid, v.hash_full, v.start_ms, v.end_ms,
+                v.video_duration_ms, v.category, v.action_type, v.description, v.service,
+                v.author, v.contributor_id, v.votes, v.locked, v.hidden, v.views,
+                v.time_submitted_ms, COALESCE(g.base_hidden, 0), COALESCE(g.base_shadow_hidden, 0)
+         FROM segments_view v
+         LEFT JOIN genesis_segments g ON g.segment_id = v.segment_id
+         WHERE v.segment_id = ?1",
+    )?;
+
+    let mut out = Vec::with_capacity(uuids.len());
+    for uuid in uuids {
+        let row = stmt
+            .query_row([uuid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, i64>(14)?,
+                    r.get::<_, i64>(15)?,
+                    r.get::<_, i64>(16)?,
+                    r.get::<_, i64>(17)?,
+                    r.get::<_, i64>(18)?,
+                    r.get::<_, i64>(19)?,
+                ))
+            })
+            .optional()?;
+        let Some((
+            seg_id,
+            video_id,
+            cid,
+            hash_full,
+            start_ms,
+            end_ms,
+            video_duration_ms,
+            category,
+            action_type,
+            description,
+            service,
+            author,
+            contributor_id,
+            votes,
+            locked,
+            v_hidden,
+            base_views,
+            time_submitted_ms,
+            base_hidden,
+            base_shadow_hidden,
+        )) = row
+        else {
+            continue;
+        };
+
+        let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &seg_id)?;
+        let views = (base_views.max(0) as u64).saturating_add(fed_skips);
+        let user_id = contributor_id
+            .strip_prefix(&own_bridge_prefix)
+            .unwrap_or(&contributor_id)
+            .to_string();
+        let vip = is_genesis_vip(conn, &user_id)?
+            || policy.trust.is_trusted(&author)
+            || policy.trust.is_trusted(&user_id);
+        let reputation = if vip { 10.0 } else { 0.0 };
+        let is_banned = policy.trust.is_banned(&author)
+            || policy.trust.is_legacy_user_banned(&contributor_id)
+            || policy.trust.is_legacy_user_banned(&user_id);
+        let shadow_hidden = if v_hidden != 0 && (base_shadow_hidden != 0 || is_banned) {
+            1
+        } else {
+            0
+        };
+        let hidden = if v_hidden != 0 && shadow_hidden == 0 {
+            1
+        } else if v_hidden != 0 && base_hidden != 0 {
+            1
+        } else {
+            0
+        };
+
+        out.push(BsbSegmentInfoItem {
+            video_id,
+            cid,
+            start_time: start_ms as f64 / 1000.0,
+            end_time: end_ms as f64 / 1000.0,
+            votes,
+            locked,
+            uuid: seg_id,
+            user_id,
+            time_submitted: time_submitted_ms,
+            views,
+            category,
+            action_type,
+            service,
+            video_duration: video_duration_ms as f64 / 1000.0,
+            hidden,
+            reputation,
+            shadow_hidden,
+            hashed_video_id: hash_full,
+            user_agent: String::new(),
+            description,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Mainline-compatible `GET /api/userStats` returning overall saved time & segment count plus
+/// optional per-category (`fetchCategoryStats`) and per-action-type (`fetchActionTypeStats`) maps.
+pub fn query_bsb_user_stats(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    public_user_id: &str,
+    door_alias: &str,
+    include_categories: bool,
+    include_actions: bool,
+) -> Result<serde_json::Value> {
+    let user_name = query_bsb_username(conn, public_user_id)?;
+    let legacy_prefixed = format!("genesis:{public_user_id}");
+    let mut stmt = conn.prepare(
+        "SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
+         FROM (
+             SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
+             FROM segments_view WHERE contributor_id = ?1
+             UNION
+             SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
+             FROM segments_view WHERE author = ?1
+             UNION
+             SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
+             FROM segments_view WHERE author = ?2
+             UNION
+             SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
+             FROM segments_view WHERE contributor_id = ?3
+         )",
+    )?;
+
+    let mut category_counts: BTreeMap<String, u64> = crate::protocol::VALID_CATEGORIES
+        .iter()
+        .map(|&c| (c.to_string(), 0u64))
+        .collect();
+    let mut action_counts: BTreeMap<String, u64> = crate::protocol::VALID_ACTION_TYPES
+        .iter()
+        .map(|&a| (a.to_string(), 0u64))
+        .collect();
+    let mut segment_count = 0u64;
+    let mut saved_ms = 0u64;
+
+    let mut rows = stmt.query(rusqlite::params![public_user_id, legacy_prefixed, door_alias])?;
+    while let Some(r) = rows.next()? {
+        let seg_id: String = r.get(0)?;
+        let start_ms: i64 = r.get(1)?;
+        let end_ms: i64 = r.get(2)?;
+        let category: String = r.get(3)?;
+        let action_type: String = r.get(4)?;
+        let votes: i64 = r.get(5)?;
+        let hidden: i64 = r.get(6)?;
+        if hidden != 0 || votes <= -2 {
+            continue;
+        }
+        let base_views = r.get::<_, i64>(7)?.max(0) as u64;
+        let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &seg_id)?;
+        let eff_skips = base_views.saturating_add(fed_skips);
+
+        segment_count += 1;
+        let dur = skip_duration_ms(&action_type, start_ms, end_ms);
+        saved_ms = saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+        *category_counts.entry(category).or_insert(0) += 1;
+        *action_counts.entry(action_type).or_insert(0) += 1;
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("userID".into(), serde_json::json!(public_user_id));
+    obj.insert("userName".into(), serde_json::json!(user_name));
+    obj.insert(
+        "overallStats".into(),
+        serde_json::json!({
+            "minutesSaved": saved_ms as f64 / 60_000.0,
+            "segmentCount": segment_count,
+        }),
+    );
+    if include_categories {
+        obj.insert("categoryCount".into(), serde_json::json!(category_counts));
+    }
+    if include_actions {
+        obj.insert("actionTypeCount".into(), serde_json::json!(action_counts));
+    }
+    Ok(serde_json::Value::Object(obj))
 }

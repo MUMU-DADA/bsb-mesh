@@ -24,6 +24,8 @@ pub fn build_router(state: AppState) -> Router {
     let needs_the_list = Router::new()
         .route("/api/getTotalStats", get(bsb::get_total_stats))
         .route("/api/userInfo", get(bsb::get_user_info))
+        .route("/api/userStats", get(bsb::get_user_stats))
+        .route("/api/segmentInfo", get(bsb::get_segment_info))
         .route("/api/overview", get(stats::get_overview))
         .route("/api/leaderboard", get(stats::get_leaderboard))
         .route("/api/communityStats", get(stats::get_community_stats))
@@ -38,6 +40,7 @@ pub fn build_router(state: AppState) -> Router {
             get(bsb::post_vote_on_sponsor_time).post(bsb::post_vote_on_sponsor_time),
         )
         .route("/api/lockCategories", get(bsb::get_lock_categories))
+        .route("/api/lockCategories/{prefix}", get(bsb::get_lock_categories_by_hash))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), bsb::refuse_until_established));
 
     Router::new()
@@ -58,7 +61,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/viewedVideoSponsorTime",
             get(bsb::post_viewed_video_sponsor_time).post(bsb::post_viewed_video_sponsor_time),
         )
-        .route("/api/lockCategories/{prefix}", get(bsb::get_empty_list_stub))
         .route("/api/videoLabels/{prefix}", get(bsb::get_empty_list_stub))
         // Decentralized Federation Sync & Telemetry API (/fed/v1/*)
         .route("/fed/v1/info", get(fed::get_fed_info))

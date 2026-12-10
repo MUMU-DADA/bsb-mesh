@@ -7,7 +7,7 @@ use crate::state::AppState;
 use anyhow::Result;
 use rand::seq::SliceRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -108,6 +108,201 @@ pub struct FedRollupIngestResponse {
     pub equivocations: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+}
+
+/// Wire-level event page decoded per-entry so future unknown event kinds, origins, or newer
+/// protocol versions never poison an entire sync page or stall a peer cursor.
+#[derive(Debug, Deserialize)]
+struct WireEventsPage {
+    events: Vec<serde_json::Value>,
+    last_seq: u64,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_after_id: Option<String>,
+}
+
+#[derive(Debug)]
+struct DecodedEventsPage {
+    events: Vec<SignedEvent>,
+    raw_count: usize,
+    last_seq: u64,
+    has_more: bool,
+    last_id: Option<String>,
+}
+
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn decode_wire_events_page(raw: WireEventsPage) -> Result<DecodedEventsPage> {
+    let raw_count = raw.events.len();
+    let raw_tail_id = raw
+        .events
+        .last()
+        .and_then(|v| v.get("event_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| is_lower_hex_64(s))
+        .map(|s| s.to_string());
+
+    // Pass 1: salvage any non-empty `pubkey` attached to an author's first record in the page
+    // (`docs/SIGNATURES.md` §4), so skipping an unsupported future first record never strips
+    // the key needed by a subsequent supported record from the same author.
+    let mut carried_pubkeys: HashMap<String, String> = HashMap::new();
+    for val in &raw.events {
+        if let Some(obj) = val.as_object() {
+            if let (Some(author), Some(pk)) = (
+                obj.get("author").and_then(|v| v.as_str()),
+                obj.get("pubkey").and_then(|v| v.as_str()),
+            ) {
+                if is_lower_hex_64(author) && !pk.is_empty() {
+                    carried_pubkeys
+                        .entry(author.to_string())
+                        .or_insert_with(|| pk.to_string());
+                }
+            }
+        }
+    }
+
+    // Pass 2: skip unsupported future protocol versions or unknown v2 kinds/origins; keep
+    // legacy v < PROTOCOL_VERSION and malformed known records strict so Step 1 / wire checks hold.
+    let mut events = Vec::with_capacity(raw_count);
+    for val in raw.events {
+        let Some(obj) = val.as_object() else {
+            anyhow::bail!("event entry in page is not a JSON object");
+        };
+        let v_num = obj.get("v").and_then(|x| x.as_u64());
+        let kind_s = obj.get("kind").and_then(|x| x.as_str());
+        let origin_s = obj.get("origin").and_then(|x| x.as_str());
+
+        let is_future_version = v_num.is_some_and(|v| v > crate::protocol::PROTOCOL_VERSION as u64);
+        let is_unknown_current = v_num == Some(crate::protocol::PROTOCOL_VERSION as u64)
+            && (kind_s.is_some_and(|k| {
+                serde_json::from_value::<EventKind>(serde_json::Value::String(k.to_string())).is_err()
+            }) || origin_s.is_some_and(|o| {
+                serde_json::from_value::<EventOrigin>(serde_json::Value::String(o.to_string())).is_err()
+            }));
+        if is_future_version || is_unknown_current {
+            debug!(
+                "Skipping unsupported future event in peer page (v={:?}, kind={:?}, origin={:?})",
+                v_num, kind_s, origin_s
+            );
+            continue;
+        }
+        let ev: SignedEvent = serde_json::from_value(val)?;
+        events.push(ev);
+    }
+
+    // Pass 3: re-attach salvaged pubkey to the first kept record of an author if none of its
+    // kept records carry one.
+    let mut authors_with_pk: HashSet<String> = events
+        .iter()
+        .filter(|e| e.pubkey.is_some())
+        .map(|e| e.author.clone())
+        .collect();
+    for ev in &mut events {
+        if ev.pubkey.is_none() && !authors_with_pk.contains(&ev.author) {
+            if let Some(pk) = carried_pubkeys.get(&ev.author) {
+                ev.pubkey = Some(pk.clone());
+                authors_with_pk.insert(ev.author.clone());
+            }
+        }
+    }
+
+    let last_id = raw
+        .next_after_id
+        .or(raw_tail_id)
+        .or_else(|| events.last().map(|e| e.event_id.clone()));
+
+    Ok(DecodedEventsPage {
+        events,
+        raw_count,
+        last_seq: raw.last_seq,
+        has_more: raw.has_more,
+        last_id,
+    })
+}
+
+/// Wire-level rollup page decoded per-entry so unsupported rollup versions (`v != 3`) with
+/// incompatible schemas are skipped cleanly without stalling sync or dropping salvaged pubkeys.
+#[derive(Debug, Deserialize)]
+struct WireStatsRollupsPage {
+    stats_root_hash: String,
+    rollups: Vec<serde_json::Value>,
+    #[serde(default)]
+    last_seq: u64,
+    #[serde(default)]
+    latest_seq: u64,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    anchors_digest: String,
+}
+
+#[derive(Debug)]
+struct DecodedRollupsPage {
+    stats_root_hash: String,
+    rollups: Vec<SignedStatsRollup>,
+    last_seq: u64,
+    latest_seq: u64,
+    has_more: bool,
+    anchors_digest: String,
+}
+
+fn decode_wire_rollups_page(raw: WireStatsRollupsPage) -> Result<DecodedRollupsPage> {
+    let mut carried_pubkeys: HashMap<String, String> = HashMap::new();
+    for val in &raw.rollups {
+        if let Some(obj) = val.as_object() {
+            if let (Some(node_pk), Some(pk)) = (
+                obj.get("node_pubkey").and_then(|v| v.as_str()),
+                obj.get("pubkey").and_then(|v| v.as_str()),
+            ) {
+                if is_lower_hex_64(node_pk) && !pk.is_empty() {
+                    carried_pubkeys
+                        .entry(node_pk.to_string())
+                        .or_insert_with(|| pk.to_string());
+                }
+            }
+        }
+    }
+
+    let mut rollups = Vec::with_capacity(raw.rollups.len());
+    for val in raw.rollups {
+        let Some(obj) = val.as_object() else {
+            anyhow::bail!("rollup entry in page is not a JSON object");
+        };
+        if let Some(v_num) = obj.get("v").and_then(|x| x.as_u64()) {
+            if v_num != crate::protocol::ROLLUP_FORMAT_VERSION as u64 {
+                debug!("Skipping unsupported stats rollup version v={v_num} in peer page");
+                continue;
+            }
+        }
+        let r: SignedStatsRollup = serde_json::from_value(val)?;
+        rollups.push(r);
+    }
+
+    let mut authors_with_pk: HashSet<String> = rollups
+        .iter()
+        .filter(|r| r.pubkey.is_some())
+        .map(|r| r.node_pubkey.clone())
+        .collect();
+    for r in &mut rollups {
+        if r.pubkey.is_none() && !authors_with_pk.contains(&r.node_pubkey) {
+            if let Some(pk) = carried_pubkeys.get(&r.node_pubkey) {
+                r.pubkey = Some(pk.clone());
+                authors_with_pk.insert(r.node_pubkey.clone());
+            }
+        }
+    }
+
+    Ok(DecodedRollupsPage {
+        stats_root_hash: raw.stats_root_hash,
+        rollups,
+        last_seq: raw.last_seq,
+        latest_seq: raw.latest_seq,
+        has_more: raw.has_more,
+        anchors_digest: raw.anchors_digest,
+    })
 }
 
 pub fn spawn_background_loops(state: AppState) {
@@ -497,15 +692,16 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
     for _ in 0..MAX_FAST_SYNC_PAGES {
         let url = format!("{peer_url}/fed/v1/events?since_seq={cursor}&limit=500");
         let resp = state.http.get(&url).send().await?.error_for_status()?;
-        let page: FedEventsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+        let wire: WireEventsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+        let page = decode_wire_events_page(wire)?;
 
-        let fetched_len = page.events.len();
-        if fetched_len > 0 {
+        let fetched_len = page.raw_count;
+        round_fetched += fetched_len;
+        if !page.events.is_empty() {
             let res = state
                 .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
                 .await?;
             total_accepted += res.accepted;
-            round_fetched += fetched_len;
             round_useful += res.accepted + res.duplicates;
             penalize_if_invalid(state, peer_url, res.invalid);
             penalize_if_unknown_key(state, peer_url, res.unknown_key);
@@ -661,16 +857,14 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                         None => format!("{peer_url}/fed/v1/events?prefix={}&limit=500", rb.prefix),
                     };
                     let resp = state.http.get(&ev_url).send().await?.error_for_status()?;
-                    let page: FedEventsPage =
+                    let wire: WireEventsPage =
                         read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+                    let page = decode_wire_events_page(wire)?;
 
-                    if page.events.is_empty() {
+                    if page.raw_count == 0 {
                         // Rows the peer could not decode: step over them and keep going.
-                        if page.has_more
-                            && page.next_after_id.is_some()
-                            && page.next_after_id != after_id
-                        {
-                            after_id = page.next_after_id;
+                        if page.has_more && page.last_id.is_some() && page.last_id != after_id {
+                            after_id = page.last_id;
                             continue;
                         }
                         if !pulled_any_in_leaf && rb.count > 0 {
@@ -684,24 +878,23 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                         break;
                     }
                     pulled_any_in_leaf = true;
-                    let page_len = page.events.len();
+                    let page_len = page.raw_count;
                     let has_more = page.has_more || page_len >= 500;
-                    let last_id = page
-                        .next_after_id
-                        .clone()
-                        .or_else(|| page.events.last().map(|e| e.event_id.clone()));
+                    let last_id = page.last_id.clone();
 
-                    let res = state
-                        .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
-                        .await?;
-                    total_accepted += res.accepted;
-                    if res.invalid > 0 {
-                        penalize_if_invalid(state, peer_url, res.invalid);
-                        return Ok(total_accepted);
-                    }
-                    if res.unknown_key > 0 {
-                        penalize_if_unknown_key(state, peer_url, res.unknown_key);
-                        return Ok(total_accepted);
+                    if !page.events.is_empty() {
+                        let res = state
+                            .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
+                            .await?;
+                        total_accepted += res.accepted;
+                        if res.invalid > 0 {
+                            penalize_if_invalid(state, peer_url, res.invalid);
+                            return Ok(total_accepted);
+                        }
+                        if res.unknown_key > 0 {
+                            penalize_if_unknown_key(state, peer_url, res.unknown_key);
+                            return Ok(total_accepted);
+                        }
                     }
                     if !has_more {
                         break;
@@ -787,15 +980,19 @@ pub async fn pull_specific_events(state: AppState, peer_url: String, missing_ids
         if !resp.status().is_success() {
             return;
         }
-        if let Ok(page) = read_json_bounded::<FedEventsPage>(resp, MAX_OUTBOUND_JSON_BYTES).await {
-            if let Ok(res) = state
-                .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
-                .await
-            {
-                penalize_if_invalid(&state, &peer_url, res.invalid);
-                penalize_if_unknown_key(&state, &peer_url, res.unknown_key);
-                if res.accepted > 0 {
-                    debug!("Pulled {} announced events from {}", res.accepted, peer_url);
+        if let Ok(wire) = read_json_bounded::<WireEventsPage>(resp, MAX_OUTBOUND_JSON_BYTES).await {
+            if let Ok(page) = decode_wire_events_page(wire) {
+                if !page.events.is_empty() {
+                    if let Ok(res) = state
+                        .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
+                        .await
+                    {
+                        penalize_if_invalid(&state, &peer_url, res.invalid);
+                        penalize_if_unknown_key(&state, &peer_url, res.unknown_key);
+                        if res.accepted > 0 {
+                            debug!("Pulled {} announced events from {}", res.accepted, peer_url);
+                        }
+                    }
                 }
             }
         }
@@ -842,7 +1039,8 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
         let url =
             format!("{peer_url}/fed/v1/stats/rollups?since_date={since_date}&since_seq={cursor}");
         let resp = state.http.get(&url).send().await?.error_for_status()?;
-        let page: FedStatsRollupsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+        let wire: WireStatsRollupsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+        let page = decode_wire_rollups_page(wire)?;
 
         members = format!("{own_view}|{}", page.anchors_digest);
         if page.latest_seq < cursor {
@@ -930,5 +1128,175 @@ pub fn build_fed_info(state: &AppState) -> FedInfoResponse {
         event_count: state.db.reconcile_index.read().unwrap().total_count(),
         latest_seq: state.db.latest_seq.load(Ordering::Relaxed),
         known_peers: state.peers.healthy_urls(16),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::NodeKeyPair;
+    use crate::protocol::{DailySkipEntry, SegmentSubmitPayload};
+    use serde_json::json;
+
+    #[test]
+    fn decode_wire_events_skips_future_kinds_and_salvages_pubkey() {
+        let kp = NodeKeyPair::generate();
+        let pk_b64 = kp.public_key_b64();
+        let author = kp.pubkey_hex();
+        let mut real_ev = SignedEvent::build_and_sign(
+            &kp,
+            EventOrigin::Native,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "BV1future001".into(),
+                cid: "1".into(),
+                start_ms: 1000,
+                end_ms: 5000,
+                video_duration_ms: 60_000,
+                category: "sponsor".into(),
+                action_type: "skip".into(),
+                description: String::new(),
+                service: "Bilibili".into(),
+                legacy_user_hash: None,
+            })
+            .unwrap(),
+            1_700_000_000_000,
+            0,
+        )
+        .unwrap();
+        // Peer attached `pubkey` on the first (future-kind) record of this author and omitted it here.
+        real_ev.pubkey = None;
+
+        let tail_future_id = "f".repeat(64);
+        let wire: WireEventsPage = serde_json::from_value(json!({
+            "events": [
+                {
+                    "v": 2,
+                    "kind": "future.chapter_v2",
+                    "origin": "native",
+                    "author": author,
+                    "pubkey": pk_b64,
+                    "created_at": 1_700_000_000_000u64,
+                    "payload": { "brand_new": true },
+                    "pow_nonce": 0,
+                    "event_id": "a".repeat(64),
+                    "sig": "AAAA"
+                },
+                serde_json::to_value(&real_ev).unwrap(),
+                {
+                    "v": 3,
+                    "kind": "segment.submit",
+                    "origin": "native",
+                    "author": author,
+                    "created_at": 1_700_000_000_001u64,
+                    "payload": { "v3_shape": 42 },
+                    "event_id": tail_future_id,
+                    "sig": "BBBB"
+                }
+            ],
+            "last_seq": 42,
+            "has_more": true
+        }))
+        .unwrap();
+
+        let decoded = decode_wire_events_page(wire).unwrap();
+        assert_eq!(decoded.raw_count, 3);
+        assert_eq!(decoded.last_seq, 42);
+        assert!(decoded.has_more);
+        assert_eq!(decoded.last_id.as_deref(), Some(tail_future_id.as_str()));
+        assert_eq!(decoded.events.len(), 1);
+        assert_eq!(decoded.events[0].event_id, real_ev.event_id);
+        assert_eq!(decoded.events[0].pubkey.as_deref(), Some(pk_b64));
+    }
+
+    #[test]
+    fn decode_wire_events_preserves_legacy_v1_and_rejects_malformed_v2() {
+        let kp = NodeKeyPair::generate();
+        let mut v1_ev = SignedEvent::build_and_sign(
+            &kp,
+            EventOrigin::Native,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "BV1legacyv1".into(),
+                cid: "1".into(),
+                start_ms: 1000,
+                end_ms: 5000,
+                video_duration_ms: 60_000,
+                category: "sponsor".into(),
+                action_type: "skip".into(),
+                description: String::new(),
+                service: "Bilibili".into(),
+                legacy_user_hash: None,
+            })
+            .unwrap(),
+            1_700_000_000_000,
+            0,
+        )
+        .unwrap();
+        v1_ev.v = 1;
+        let wire: WireEventsPage = serde_json::from_value(json!({
+            "events": [serde_json::to_value(&v1_ev).unwrap()],
+            "last_seq": 1
+        }))
+        .unwrap();
+        let decoded = decode_wire_events_page(wire).unwrap();
+        assert_eq!(decoded.events.len(), 1);
+        assert_eq!(decoded.events[0].v, 1);
+
+        let bad_wire: WireEventsPage = serde_json::from_value(json!({
+            "events": [{
+                "v": 2,
+                "kind": "segment.submit",
+                "origin": "native",
+                "author": kp.pubkey_hex(),
+                "pow_nonce": "not-a-number"
+            }],
+            "last_seq": 2
+        }))
+        .unwrap();
+        assert!(decode_wire_events_page(bad_wire).is_err());
+    }
+
+    #[test]
+    fn decode_wire_rollups_skips_unsupported_versions_and_salvages_pubkey() {
+        let kp = NodeKeyPair::generate();
+        let pk_b64 = kp.public_key_b64();
+        let node_pk = kp.pubkey_hex();
+        let mut r3 = SignedStatsRollup::build_and_sign(
+            &kp,
+            "2026-12-10".into(),
+            1,
+            1_700_000_000_000,
+            vec![DailySkipEntry {
+                segment_id: "seg-1".into(),
+                skips: 5,
+            }],
+            0,
+        )
+        .unwrap();
+        r3.pubkey = None;
+
+        let wire: WireStatsRollupsPage = serde_json::from_value(json!({
+            "stats_root_hash": "0".repeat(64),
+            "rollups": [
+                {
+                    "v": 4,
+                    "node_pubkey": node_pk,
+                    "pubkey": pk_b64,
+                    "future_field": [1, 2, 3]
+                },
+                serde_json::to_value(&r3).unwrap()
+            ],
+            "last_seq": 9,
+            "latest_seq": 9,
+            "has_more": false,
+            "anchors_digest": "abcd"
+        }))
+        .unwrap();
+
+        let decoded = decode_wire_rollups_page(wire).unwrap();
+        assert_eq!(decoded.rollups.len(), 1);
+        assert_eq!(decoded.rollups[0].rollup_hash, r3.rollup_hash);
+        assert_eq!(decoded.rollups[0].pubkey.as_deref(), Some(pk_b64));
     }
 }

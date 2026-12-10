@@ -1191,7 +1191,174 @@ pub async fn get_lock_categories(
     }
 }
 
-/// Minimal compatible stub for hash-prefix lockCategories & videoLabels (returns empty array / 200)
+/// Mainline BSB compatible `GET /api/lockCategories/{prefix}` (returns `[]` when none match).
+pub async fn get_lock_categories_by_hash(
+    State(state): State<AppState>,
+    Path(prefix): Path<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let prefix = prefix.to_ascii_lowercase();
+    if prefix.len() < 4
+        || prefix.len() > 32
+        || !prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Hash prefix does not match format requirements.",
+        )
+            .into_response();
+    }
+    let filters = match parse_raw_segment_query(raw_query.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let action_types = if filters.action_types.is_empty() {
+        vec!["skip".to_string(), "mute".to_string()]
+    } else {
+        filters.action_types
+    };
+    let trust = state.db.current_trust();
+    match state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            db_stats::query_lock_categories_by_hash(conn, &trust, &prefix, &action_types)
+        })
+        .await
+    {
+        Ok(items) => json_with_short_cache(&state, &items),
+        Err(e) => {
+            error!("get_lock_categories_by_hash db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline BSB compatible `GET /api/segmentInfo?UUID=...` or `?UUIDs=[...]` (up to 10 UUIDs).
+pub async fn get_segment_info(
+    State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let mut raw_uuids: Vec<String> = Vec::new();
+    if let Some(qs) = raw_query.as_deref() {
+        for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+            match k.as_ref() {
+                "UUID" if !v.is_empty() => raw_uuids.push(v.into_owned()),
+                "UUIDs" => match serde_json::from_str::<Vec<String>>(&v) {
+                    Ok(arr) => raw_uuids.extend(arr),
+                    Err(_) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            "UUIDs parameter does not match format requirements.",
+                        )
+                            .into_response();
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut uuids: Vec<String> = Vec::new();
+    for u in raw_uuids {
+        let trimmed = u.trim().to_string();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            continue;
+        }
+        if seen.insert(trimmed.clone()) {
+            uuids.push(trimmed);
+            if uuids.len() >= 10 {
+                break;
+            }
+        }
+    }
+    if uuids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "UUIDs parameter does not match format requirements.",
+        )
+            .into_response();
+    }
+
+    let policy = state.stats_policy();
+    let own_bridge_pk = state.bridge_kp.pubkey_hex();
+    match state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            db_stats::query_bsb_segment_info(conn, &policy, &uuids, &own_bridge_pk)
+        })
+        .await
+    {
+        Ok(items) => {
+            if items.is_empty() {
+                return (StatusCode::NOT_FOUND, "Not Found").into_response();
+            }
+            Json(items).into_response()
+        }
+        Err(e) => {
+            error!("get_segment_info db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline BSB compatible `GET /api/userStats?userID=...` or `?publicUserID=...`.
+pub async fn get_user_stats(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let resolved_uid = if let Some(priv_uid) = q.get("userID").filter(|s| !s.is_empty()) {
+        state.cached_public_user_id(priv_uid)
+    } else if let Some(pub_uid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
+        pub_uid.clone()
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid userID or publicUserID parameter",
+        )
+            .into_response();
+    };
+    let include_categories = matches!(
+        q.get("fetchCategoryStats").map(|s| s.as_str()),
+        Some("true" | "1")
+    );
+    let include_actions = matches!(
+        q.get("fetchActionTypeStats").map(|s| s.as_str()),
+        Some("true" | "1")
+    );
+
+    let policy = state.stats_policy();
+    let door_alias = repo::bridge_namespaced_id(&state.bridge_kp.pubkey_hex(), &resolved_uid);
+    match state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            db_stats::query_bsb_user_stats(
+                conn,
+                &policy,
+                &resolved_uid,
+                &door_alias,
+                include_categories,
+                include_actions,
+            )
+        })
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => {
+            error!("get_user_stats db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Minimal compatible stub for hash-prefix videoLabels (returns empty array / 200)
 pub async fn get_empty_list_stub(Path(prefix): Path<String>) -> Response {
     if prefix.len() < 4 || prefix.len() > 32 {
         return (StatusCode::BAD_REQUEST, "invalid hash prefix").into_response();

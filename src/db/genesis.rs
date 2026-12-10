@@ -262,6 +262,10 @@ fn import_tables(conn: &Connection, zip_path: &Path) -> Result<GenesisImportRepo
             "INSERT OR REPLACE INTO genesis_lock_categories (video_id, category, action_type, reason, service)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
+        let mut hash_stmt = tx.prepare(
+            "INSERT OR IGNORE INTO lock_category_hashes (video_id, hash_full, hash_prefix4)
+             VALUES (?1, ?2, ?3)",
+        )?;
         for rec in rdr.records() {
             let rec = rec?;
             let vid = get_col(&rec, &headers, "videoID").unwrap_or("");
@@ -273,8 +277,11 @@ fn import_tables(conn: &Connection, zip_path: &Path) -> Result<GenesisImportRepo
             let reason = get_col(&rec, &headers, "reason").unwrap_or("");
             let svc = get_col(&rec, &headers, "service").unwrap_or("Bilibili");
             stmt.execute(rusqlite::params![vid, cat, act, reason, svc])?;
+            let h = video_id_sha256_hex(vid);
+            hash_stmt.execute(rusqlite::params![vid, &h, &h[..4]])?;
             report.locks_imported += 1;
         }
+        drop(hash_stmt);
         drop(stmt);
     }
 

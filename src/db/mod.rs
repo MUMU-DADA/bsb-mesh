@@ -81,6 +81,14 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             service TEXT NOT NULL DEFAULT 'Bilibili',
             PRIMARY KEY (video_id, category, action_type, service)
         );
+        -- Derived lookup index for `/api/lockCategories/{prefix}` (kept outside genesis tables so
+        -- `genesis_hash` v2 remains byte-for-byte unchanged).
+        CREATE TABLE IF NOT EXISTS lock_category_hashes (
+            video_id TEXT PRIMARY KEY,
+            hash_full TEXT NOT NULL,
+            hash_prefix4 TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_lock_hash4 ON lock_category_hashes(hash_prefix4);
 
         CREATE TABLE IF NOT EXISTS genesis_vip_users (
             legacy_user_id TEXT PRIMARY KEY
@@ -277,6 +285,30 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         [],
     )?;
     conn.execute("UPDATE stats_rollups SET recv_seq = rowid WHERE recv_seq = 0", [])?;
+    // Backfill derived hash-prefix lookup index for `genesis_lock_categories` (idempotent).
+    {
+        let mut missing_vids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT video_id FROM genesis_lock_categories
+                 WHERE video_id NOT IN (SELECT video_id FROM lock_category_hashes)",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                missing_vids.push(r.get(0)?);
+            }
+        }
+        if !missing_vids.is_empty() {
+            let mut ins = conn.prepare(
+                "INSERT OR IGNORE INTO lock_category_hashes (video_id, hash_full, hash_prefix4)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for vid in missing_vids {
+                let h = crate::crypto::video_id_sha256_hex(&vid);
+                ins.execute(rusqlite::params![&vid, &h, &h[..4]])?;
+            }
+        }
+    }
     // Rollups signed in an older format can no longer be verified by anyone. Mark them stale so
     // this node re-signs its own days (see `RecoverUnsignedLocalDrafts`) and any current-format
     // rollup replaces a remote one; they are never served (`query_eligible_rollups_page`).

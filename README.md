@@ -17,7 +17,7 @@
    - 多层入站漏斗（[docs/SIGNATURES.md](docs/SIGNATURES.md) §5）：512 KB / 25 条硬截断 + 单 IP 错签限流 → 形状校验（`v = 2`）→ 内存去重 → 信封哈希 → 时间窗与载荷 → PoW（提交 18 bits / 投票 14 bits，对所有人一视同仁）→ 公钥查表与绑定 → 先验 Ed25519（严格 RFC 8032）再验 ML-DSA（独立线程池 + `catch_unwind` + 1024 槽 LRU 缓存）。
 4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板）**
    - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；整个导入是一个事务，要么全部写入要么什么都不写，实测约半分钟），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。创世数据是整个网络唯一的根：导入后得到一个覆盖全部内容（片段、票数、播放数、锁定与隐藏状态、VIP 名单、锁定分类、用户名）的指纹，写进配置后，指纹不同的文件会被拒绝导入。
-   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/ready`、`/api/status`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/contributionStats`、`/api/getTotalStats`。
+   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/segmentInfo`、`/api/userInfo`、`/api/userStats`、`/api/ready`、`/api/status`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/contributionStats`、`/api/getTotalStats`。
 5. **去中心化防作弊全网统计（CRDT 签名 Rollup）**
    - **强最终一致性 + 严格幂等性**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（`v = 3`，域分离 `bsb-mesh:stats-rollup:v3:`，混合签名），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成 `stats_root_hash` 一致性根指纹，任意重放、乱序、多跳中继绝不重复计数。
    - **防恶意节点与防刷量**：`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；多层 Rollup 安全漏斗（只收锚点节点的上报 → 时间窗校验 → JCS 规范结构验证 → 每日单片段/单节点刷量封顶 → Ed25519 + ML-DSA 混合验签），全部是全网统一的规则；节点不再是锚点节点后，其历史上报**在所有节点同时溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
@@ -164,11 +164,11 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 
 ## 与主线的兼容范围
 
-已对照主线服务端与当前插件源码核对：按哈希前缀拉取片段、提交、投票、上报跳过、`/api/ready`、`/api/userInfo`、`/api/getUsername`、`/api/lockCategories?videoID=`，以及用户 ID / 视频哈希算法。
+已对照主线服务端与当前插件源码核对：按哈希前缀拉取片段、提交、投票、上报跳过、`/api/ready`、`/api/userInfo`、`/api/userStats`、`/api/segmentInfo`、`/api/getUsername`、`/api/lockCategories?videoID=`、`/api/lockCategories/<前缀>`，以及用户 ID / 视频哈希算法。
 
 节点是不是锚点节点，不影响插件的用法，只影响分量（`tests/client_compat.rs` 按插件源码里的请求在两种节点上各走一遍）。在一个不是锚点节点的节点上：用户照常提交、拉取、投票、撤回，也能在“我的贡献”里看到自己经本节点的提交（只有本节点这样显示，全网的片段、票数、排行榜、合计不受影响）；但他们的票按匿名人群计（默认每票 0.3，整个人群合计封顶 1 票），本节点上报的跳过数不计入任何合计。节点成为锚点节点后，这些用户此前的提交和投票自动按完整分量重算。
 
-尚未实现（插件调用时会得到 404 或空结果）：`/api/capabilities`、`/api/cidReplacement`、`/api/portVideo`、`/api/votePort`、`/api/updatePortedSegments`、`/api/segmentInfo`、`/api/userStats`、`/api/setUsername`、`/api/chapterNames`、`/api/ota`；`/api/lockCategories/<前缀>` 与 `/api/videoLabels/<前缀>` 目前恒返回空数组。
+尚未实现（插件调用时会得到 404 或空结果）：`/api/capabilities`、`/api/cidReplacement`、`/api/portVideo`、`/api/votePort`、`/api/updatePortedSegments`、`/api/setUsername`、`/api/chapterNames`、`/api/ota`；`/api/videoLabels/<前缀>` 目前恒返回空数组。
 
 部署提示：节点只监听明文 HTTP，生产环境请放在 HTTPS 反向代理之后，开启抗量子混合 TLS 密钥交换（`X25519MLKEM768`），并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；代理同时负责连接数与慢连接超时。
 
