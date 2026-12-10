@@ -1,26 +1,26 @@
 use bsb_mesh::api::build_router;
-use bsb_mesh::config::{Config, TrustSourceConfig};
+use bsb_mesh::config::Config;
 use bsb_mesh::crypto::{bsb_public_user_id, video_id_sha256_hex, NodeKeyPair};
 use bsb_mesh::db::genesis::import_database_zip;
 use bsb_mesh::db::IngestSource;
 use bsb_mesh::federation::{
-    poll_all_trust_sources, reconcile_with_peer, sync_one_peer_fast, sync_one_peer_stats_rollups,
+    reconcile_with_peer, sync_one_peer_fast, sync_one_peer_stats_rollups, vouch_for_own_bridge,
     FedIngestResponse, FedRollupIngestResponse,
 };
 use bsb_mesh::protocol::{
     now_unix_ms, unix_ms_to_cst_date, DailySkipEntry, EventKind, EventOrigin, SegmentSubmitPayload,
-    SegmentVotePayload, SignedEvent, SignedStatsRollup, SignedTrustList, TrustAction,
-    TrustAttestPayload, TrustSubjectType, VoteType,
+    SegmentVotePayload, SignedEvent, SignedStatsRollup, TrustAction, TrustAttestPayload,
+    TrustSubjectType, VoteType,
 };
 use bsb_mesh::state::{is_allowed_peer_url, normalize_peer_url, AppState, SurgeMonitor};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::net::TcpListener;
 use zip::write::SimpleFileOptions;
+
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -44,11 +44,8 @@ async fn spawn_test_node(mut cfg: Config) -> (AppState, String, tokio::task::Joi
         cfg.node.trusted_proxies = vec!["127.0.0.1".into()];
     }
     cfg.federation.reject_private_peers = false;
-    cfg.pow.submit_bits = 8; // fast deterministic PoW in tests
-    cfg.pow.vote_bits = 6;
-    cfg.stats.untrusted_rollup_pow_bits = 6; // fast deterministic rollup PoW in tests
-    cfg.stats.max_untrusted_skips_per_segment_per_day = 500;
-    cfg.stats.max_untrusted_total_skips_per_day = 5_000;
+    cfg.network.submit_pow_bits = 8; // fast deterministic PoW in tests
+    cfg.network.vote_pow_bits = 6;
 
     let state = AppState::build(cfg).unwrap();
     let router = build_router(state.clone());
@@ -64,6 +61,8 @@ async fn spawn_test_node(mut cfg: Config) -> (AppState, String, tokio::task::Joi
 
 fn make_node_cfg(dir: &PathBuf, name: &str) -> Config {
     let mut cfg = Config::default();
+    // (No notice period: the anchor list follows from the records alone, as these tests assume.)
+    cfg.network.council_notice_secs = 0;
     let d = dir.join(name);
     std::fs::create_dir_all(&d).unwrap();
     cfg.node.db_path = d.join("bsb-mesh.db");
@@ -71,9 +70,58 @@ fn make_node_cfg(dir: &PathBuf, name: &str) -> Config {
     cfg.node.bridge_key_path = d.join("bridge.key");
     cfg.node.read_pool_size = 4;
     cfg.federation.reject_private_peers = false;
-    // These tests exercise the open statistics mode; the shipped default is now trusted-only.
-    cfg.stats.trusted_nodes_only = false;
+    // A small test network: one voucher is enough to make a key a member.
     cfg
+}
+
+/// Put keys on the starting member list of the test network.
+fn seed(cfg: &mut Config, keys: &[&NodeKeyPair]) {
+    for k in keys {
+        cfg.network.seed_keys.push(k.pubkey_hex());
+    }
+}
+
+/// The key a node started from `cfg` will sign with (created now if it does not exist yet).
+fn node_key_of(cfg: &Config) -> NodeKeyPair {
+    NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap()
+}
+
+/// A signed `trust.attest` event: what members publish instead of the old subscribed trust lists.
+fn attest(
+    kp: &NodeKeyPair,
+    subject_type: TrustSubjectType,
+    subject_id: &str,
+    action: TrustAction,
+    reason: &str,
+) -> SignedEvent {
+    SignedEvent::build_and_sign(
+        kp,
+        EventOrigin::Native,
+        EventKind::TrustAttest,
+        serde_json::to_value(TrustAttestPayload {
+            subject_type,
+            subject_id: subject_id.into(),
+            action,
+            category: None,
+            reason: reason.into(),
+            expires_at: None,
+        })
+        .unwrap(),
+        now_unix_ms(),
+        8,
+    )
+    .unwrap()
+}
+
+/// Hand an event to each of the given nodes, as a client posting it would.
+async fn publish(nodes: &[&AppState], ev: &SignedEvent) {
+    for n in nodes {
+        let res = n
+            .verify_and_ingest_batch(vec![ev.clone()], IngestSource::DirectPost)
+            .await
+            .unwrap();
+        assert_eq!(res.accepted + res.duplicates, 1, "{:?}", res.errors);
+    }
 }
 
 #[tokio::test]
@@ -97,27 +145,20 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
 
     let cfg_a = make_node_cfg(&root, "node_a");
     let cfg_b = make_node_cfg(&root, "node_b");
-    let rep_a = import_database_zip(&cfg_a.node.db_path, &genesis_zip).unwrap();
-    let rep_b = import_database_zip(&cfg_b.node.db_path, &genesis_zip).unwrap();
+    let rep_a = import_database_zip(&cfg_a.node.db_path, &genesis_zip, None).unwrap();
+    let rep_b = import_database_zip(&cfg_b.node.db_path, &genesis_zip, None).unwrap();
     assert_eq!(rep_a.genesis_hash, rep_b.genesis_hash);
 
-    // Prepare moderator key & empty initial trust list file
-    let mod_kp = NodeKeyPair::generate();
-    let trust_file = root.join("trust-list.json");
-    let initial_tl = SignedTrustList::build_and_sign(&mod_kp, now_unix_ms(), vec![]).unwrap();
-    std::fs::write(&trust_file, serde_json::to_string(&initial_tl).unwrap()).unwrap();
-
+    // The network has one anchor node, Node A, whose operator moderates with the node's key.
+    // Node B is an ordinary node of the same network. The anchor node is part of the network
+    // definition, so it is the same in both configs.
     let mut cfg_a = cfg_a;
     let mut cfg_b = cfg_b;
-    let trust_src = TrustSourceConfig {
-        name: "community-mod".into(),
-        url: format!("file://{}", trust_file.display()),
-        pubkey: mod_kp.pubkey_hex(),
-        weight: 2.0,
-        poll_interval_secs: 60,
-    };
-    cfg_a.trust_sources.push(trust_src.clone());
-    cfg_b.trust_sources.push(trust_src);
+    let key_a = node_key_of(&cfg_a);
+    let mod_kp = key_a.clone();
+    for cfg in [&mut cfg_a, &mut cfg_b] {
+        seed(cfg, &[&key_a]);
+    }
 
     let (state_a, url_a, h_a) = spawn_test_node(cfg_a).await;
     let (state_b, url_b, h_b) = spawn_test_node(cfg_b).await;
@@ -400,24 +441,18 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     assert!(!is_allowed_peer_url("https://localhost", true));
     assert!(is_allowed_peer_url("https://bsb-peer.example.org", true));
 
-    // 7. Subscribed Signed TrustList hides Alice's segment across BOTH nodes, then removing source reverts it!
-    let hide_tl = SignedTrustList::build_and_sign(
+    // 7. A member's signed attestation hides Alice's segment on BOTH nodes (it travels with the
+    //    ordinary event sync, no node has to subscribe to anything), and taking it back restores it.
+    let hide = attest(
         &mod_kp,
-        now_unix_ms() + 10,
-        vec![TrustAttestPayload {
-            subject_type: TrustSubjectType::Segment,
-            subject_id: alice_ev.event_id.clone(),
-            action: TrustAction::Hide,
-            category: None,
-            reason: "false positive".into(),
-            expires_at: None,
-        }],
-    )
-    .unwrap();
-    std::fs::write(&trust_file, serde_json::to_string(&hide_tl).unwrap()).unwrap();
-
-    poll_all_trust_sources(&state_a).await;
-    poll_all_trust_sources(&state_b).await;
+        TrustSubjectType::Segment,
+        &alice_ev.event_id,
+        TrustAction::Hide,
+        "false positive",
+    );
+    publish(&[&state_a], &hide).await;
+    let pulled = sync_one_peer_fast(&state_b, &url_a).await.unwrap();
+    assert!(pulled >= 1, "the attestation reaches Node B like any other event");
 
     let hidden_a: Value = http
         .get(format!("{url_a}/api/skipSegments?videoID=BV1TestMesh02"))
@@ -438,23 +473,48 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     assert_eq!(hidden_a.as_array().unwrap().len(), 0);
     assert_eq!(hidden_b.as_array().unwrap().len(), 0);
 
-    // Unsubscribe trust source on Node A -> immutable event log intact, segment immediately restored!
-    let remat = state_a
-        .db
-        .sync_configured_trust_sources(HashSet::new())
-        .await
-        .unwrap();
-    assert!(remat >= 1);
-    let restored_a: Value = http
-        .get(format!("{url_a}/api/skipSegments?videoID=BV1TestMesh02"))
+    // The same attestation signed by somebody who is not a member changes nothing anywhere.
+    let nobody = NodeKeyPair::generate();
+    let fake_hide = attest(
+        &nobody,
+        TrustSubjectType::Segment,
+        &bridge_uuid,
+        TrustAction::Hide,
+        "not a member",
+    );
+    publish(&[&state_a, &state_b], &fake_hide).await;
+    let still_there: Value = http
+        .get(format!("{url_b}/api/skipSegments?videoID=BV1TestMesh01"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(restored_a.as_array().unwrap().len(), 1);
-    assert_eq!(restored_a[0]["UUID"], alice_ev.event_id);
+    assert_eq!(still_there.as_array().unwrap().len(), 1);
+
+    // The moderator takes the hide back -> the event log is intact, the segment is restored.
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    let unhide = attest(
+        &mod_kp,
+        TrustSubjectType::Segment,
+        &alice_ev.event_id,
+        TrustAction::Revoke,
+        "",
+    );
+    publish(&[&state_a, &state_b], &unhide).await;
+    for url in [&url_a, &url_b] {
+        let restored: Value = http
+            .get(format!("{url}/api/skipSegments?videoID=BV1TestMesh02"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restored.as_array().unwrap().len(), 1);
+        assert_eq!(restored[0]["UUID"], alice_ev.event_id);
+    }
 
     // 8. Async view counting + local anti-spam dedup + flush
     // Same IP pinging the same UUID twice within cooldown window must only count ONCE!
@@ -492,11 +552,6 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     .await
     .unwrap();
     state_a.flush_view_buffer().await;
-
-    // Make sure Node B has Alice's segment visible too (re-sync trust source back to empty on Node B)
-    let empty_tl = SignedTrustList::build_and_sign(&mod_kp, now_unix_ms() + 20, vec![]).unwrap();
-    std::fs::write(&trust_file, serde_json::to_string(&empty_tl).unwrap()).unwrap();
-    poll_all_trust_sources(&state_b).await;
 
     // Node B independently records 1 skip on Alice's 35s segment and 1 skip on Bridge's 49s segment
     http.post(format!(
@@ -536,7 +591,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
 
     let synced_ab = sync_one_peer_stats_rollups(&state_a, &url_b).await.unwrap();
     let synced_ba = sync_one_peer_stats_rollups(&state_b, &url_a).await.unwrap();
-    assert_eq!(synced_ab, 1, "Node A should pull Node B's signed stats rollup");
+    assert_eq!(synced_ab, 0, "Node B is not an anchor node: its report is taken by nobody");
     assert_eq!(synced_ba, 1, "Node B should pull Node A's signed stats rollup");
 
     // Strict idempotency: syncing again MUST accept 0 new rollups and NEVER double-count!
@@ -563,11 +618,11 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     // Expected totals:
     //   genesis base_views=100 (30s = 30_000ms -> 3_000_000ms)
     //   + Node A: 2*35_000ms (Alice) + 1*30_000ms (genesis) = 100_000ms (3 skips)
-    //   + Node B: 1*35_000ms (Alice) + 1*49_000ms (bridge)  =  84_000ms (2 skips)
-    //   Total skips = 105, Total savedMs = 3_184_000, Today skips = 5, Today savedMs = 184_000
+    //   (what Node B's viewers reported counts nowhere: Node B is not an anchor node)
+    //   Total skips = 103, Total savedMs = 3_100_000, Today skips = 3, Today savedMs = 100_000
     assert_eq!(ov_a["totals"], ov_b["totals"]);
-    assert_eq!(ov_a["totals"]["skips"], 105);
-    assert_eq!(ov_a["totals"]["savedMs"], 3_184_000);
+    assert_eq!(ov_a["totals"]["skips"], 103);
+    assert_eq!(ov_a["totals"]["savedMs"], 3_100_000);
     assert_eq!(ov_a["totals"]["segments"], 3);
     assert_eq!(ov_a["totals"]["videos"], 3);
     assert_eq!(ov_a["totals"]["contributors"], 3);
@@ -578,7 +633,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         ov_b["federation"]["statsRootHash"],
         "Both nodes must converge to the exact same statsRootHash"
     );
-    assert_eq!(ov_a["federation"]["reportingNodes"], 2);
+    assert_eq!(ov_a["federation"]["reportingNodes"], 1);
 
     let cs_a: Value = http
         .get(format!("{url_a}/api/communityStats"))
@@ -597,51 +652,41 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         .await
         .unwrap();
     assert_eq!(cs_a["totals"], cs_b["totals"]);
-    assert_eq!(cs_a["totals"]["skips"], 5);
-    assert_eq!(cs_a["totals"]["savedMs"], 184_000);
+    assert_eq!(cs_a["totals"]["skips"], 3);
+    assert_eq!(cs_a["totals"]["savedMs"], 100_000);
     assert_eq!(cs_a["topSegments"], cs_b["topSegments"]);
-    // Alice's segment got 2 (Node A) + 1 (Node B) = 3 skips today -> must be #1 topSegment!
+    // Alice's segment got 2 skips on Node A today -> must be #1 topSegment!
     assert_eq!(cs_a["topSegments"][0]["uuid"], alice_ev.event_id);
-    assert_eq!(cs_a["topSegments"][0]["skips"], 3);
-    assert_eq!(cs_a["topSegments"][0]["savedMs"], 105_000);
+    assert_eq!(cs_a["topSegments"][0]["skips"], 2);
+    assert_eq!(cs_a["topSegments"][0]["savedMs"], 70_000);
 
-    // Before trusting Node A's bridge_pubkey on Node B, Node B sandboxes untrusted remote bridge
-    // contributors under `bridge:<short_author>:<lh>` to prevent genesis VIP impersonation!
-    let lb_b_untrusted: Value = http
-        .get(format!("{url_b}/api/leaderboard?sort=submissions&page=1&limit=10"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        lb_b_untrusted["rows"]
-            .as_array()
+    // Nobody vouches for Node A's bridge yet, so its legacy users are namespaced under
+    // `bridge:<short_author>:<lh>` (they cannot pass for genesis users) - and that on EVERY node,
+    // Node A itself included: a node gives its own bridge no special treatment.
+    for url in [&url_a, &url_b] {
+        let lb: Value = http
+            .get(format!("{url}/api/leaderboard?sort=submissions&page=1&limit=10"))
+            .send()
+            .await
             .unwrap()
-            .iter()
-            .any(|r| r["publicUserID"].as_str().unwrap_or("").starts_with("bridge:")),
-        "Untrusted remote bridge contributor must be namespaced on Node B"
-    );
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            lb["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["publicUserID"].as_str().unwrap_or("").starts_with("bridge:")),
+            "a bridge nobody vouches for must be namespaced on {url}"
+        );
+    }
 
-    // Once the shared TrustList trusts Node A's bridge_pubkey (standard community relay setup),
-    // both nodes converge to 100% identical leaderboard rows across all 3 sort orders!
-    let trust_bridge_tl = SignedTrustList::build_and_sign(
-        &mod_kp,
-        now_unix_ms() + 30,
-        vec![TrustAttestPayload {
-            subject_type: TrustSubjectType::Pubkey,
-            subject_id: state_a.bridge_kp.pubkey_hex(),
-            action: TrustAction::Trust,
-            category: None,
-            reason: "verified community bridge".into(),
-            expires_at: None,
-        }],
-    )
-    .unwrap();
-    std::fs::write(&trust_file, serde_json::to_string(&trust_bridge_tl).unwrap()).unwrap();
-    poll_all_trust_sources(&state_a).await;
-    poll_all_trust_sources(&state_b).await;
+    // Node A is a member, so it vouches for its own bridge; in this test network one voucher is
+    // enough. From then on both nodes show the plain legacy user ID.
+    assert!(vouch_for_own_bridge(&state_a).await.unwrap());
+    assert!(!vouch_for_own_bridge(&state_a).await.unwrap(), "only once");
+    let _ = sync_one_peer_fast(&state_b, &url_a).await.unwrap();
 
     for sort in ["submissions", "saved", "skips"] {
         let lb_a: Value = http
@@ -662,6 +707,14 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
             .unwrap();
         assert_eq!(lb_a["rows"], lb_b["rows"], "leaderboard sort={sort} must match identically");
         assert_eq!(lb_a["pagination"]["total"], 3);
+        assert!(
+            !lb_a["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["publicUserID"].as_str().unwrap_or("").starts_with("bridge:")),
+            "a vouched bridge's users appear under their own ID"
+        );
     }
 
     let cstats_a: Value = http
@@ -676,14 +729,45 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         .await
         .unwrap();
     assert_eq!(cstats_a["lifetime"]["submissions"], 1);
-    assert_eq!(cstats_a["lifetime"]["skips"], 3);
-    assert_eq!(cstats_a["lifetime"]["savedMs"], 105_000);
+    assert_eq!(cstats_a["lifetime"]["skips"], 2);
+    assert_eq!(cstats_a["lifetime"]["savedMs"], 70_000);
 
-    // 10. Malicious Stats Node Defense & Retroactive Web-of-Trust Purge:
+    // 10. A reporting node that misbehaves:
     let today = unix_ms_to_cst_date(now_unix_ms());
     let evil_node = NodeKeyPair::generate();
 
-    // (a) Inflation attack exceeding per-segment untrusted daily cap (500) -> rejected!
+    // A report signed by a key that is not an anchor node of this network is not kept at all.
+    let outsider_report = SignedStatsRollup::build_and_sign(
+        &evil_node,
+        today.clone(),
+        1,
+        now_unix_ms(),
+        vec![DailySkipEntry {
+            segment_id: alice_ev.event_id.clone(),
+            skips: 10,
+        }],
+        0,
+    )
+    .unwrap();
+    let r_out = state_a
+        .verify_and_merge_rollups(vec![outsider_report])
+        .await
+        .unwrap();
+    assert_eq!((r_out.accepted, r_out.rejected, r_out.invalid), (0, 1, 0));
+
+    // The same key is the anchor node of another network (Node X). There its reports are read,
+    // and the limits on what an anchor node can report apply.
+    let mut cfg_x = make_node_cfg(&root, "node_x");
+    seed(&mut cfg_x, &[&evil_node]);
+    let (state_x, url_x, h_x) = spawn_test_node(cfg_x).await;
+    assert_ne!(state_x.db.network.network_id, state_a.db.network.network_id);
+    let r = state_x
+        .verify_and_ingest_batch(vec![alice_ev.clone()], IngestSource::PeerPull)
+        .await
+        .unwrap();
+    assert_eq!(r.accepted, 1);
+
+    // (a) Inflation attack exceeding the per-segment daily cap (50,000) -> rejected!
     let inflated = SignedStatsRollup::build_and_sign(
         &evil_node,
         today.clone(),
@@ -697,7 +781,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     )
     .unwrap();
     let r_inf = http
-        .post(format!("{url_a}/fed/v1/stats/rollups"))
+        .post(format!("{url_x}/fed/v1/stats/rollups"))
         .json(&inflated)
         .send()
         .await
@@ -720,7 +804,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     )
     .unwrap();
     bad_sig_rollup.sig = "0".repeat(128);
-    let r_bsig = state_a
+    let r_bsig = state_x
         .verify_and_merge_rollups(vec![bad_sig_rollup])
         .await
         .unwrap();
@@ -739,15 +823,16 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         6,
     )
     .unwrap();
-    let r_fdat = state_a
+    let r_fdat = state_x
         .verify_and_merge_rollups(vec![future_rollup])
         .await
         .unwrap();
     assert_eq!(r_fdat.rejected, 1);
 
-    // (d) Valid under-cap rollup from evil_node accepted initially, replay is idempotent,
-    //     stale rev=1 after rev=2 is ignored, shrinkage triggers equivocation counter,
-    //     and banning evil_node via TrustList RETROACTIVELY purges all its skips!
+    // (d) On the network where that key is the anchor node: a valid under-cap rollup is
+    //     accepted, a replay is idempotent, a stale rev=1 after rev=2 is ignored, and shrinkage
+    //     is counted as equivocation. (What happens to a reporter's numbers when it stops being
+    //     an anchor node is checked in tests/network_rules.rs, test 7.)
     let evil_rev2 = SignedStatsRollup::build_and_sign(
         &evil_node,
         today.clone(),
@@ -760,14 +845,14 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         6,
     )
     .unwrap();
-    let r_ok = state_a
+    let r_ok = state_x
         .verify_and_merge_rollups(vec![evil_rev2.clone()])
         .await
         .unwrap();
     assert_eq!(r_ok.accepted, 1);
 
     // Replay exact same rev=2 -> strict duplicate (idempotent)
-    let r_dup = state_a
+    let r_dup = state_x
         .verify_and_merge_rollups(vec![evil_rev2])
         .await
         .unwrap();
@@ -787,7 +872,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         6,
     )
     .unwrap();
-    let r_old = state_a
+    let r_old = state_x
         .verify_and_merge_rollups(vec![evil_rev1])
         .await
         .unwrap();
@@ -807,15 +892,35 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         6,
     )
     .unwrap();
-    let r_eq = state_a
+    let r_eq = state_x
         .verify_and_merge_rollups(vec![evil_rev3_shrink])
         .await
         .unwrap();
     assert_eq!(r_eq.accepted, 1);
     assert_eq!(r_eq.equivocations, 1);
 
-    // Confirm evil_node's 40 skips are counted BEFORE ban (105 + 40 = 145)
-    let ov_before_ban: Value = http
+    // The 40 skips count on Node X ...
+    let ov_x: Value = http
+        .get(format!("{url_x}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_x["totals"]["skips"], 40);
+    let net_x: Value = http
+        .get(format!("{url_x}/fed/v1/network"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    h_x.abort();
+
+    // ... and nothing of it reached Node A's network, where that key is no anchor node.
+    let ov_after: Value = http
         .get(format!("{url_a}/api/overview"))
         .send()
         .await
@@ -823,44 +928,12 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         .json()
         .await
         .unwrap();
-    assert_eq!(ov_before_ban["totals"]["skips"], 145);
-
-    // Now ban evil_node via subscribed TrustList on Node B (and re-attach on Node A) ->
-    // evil_node's 40 skips MUST instantaneously vanish retroactively back to 105!
-    let ban_evil_tl = SignedTrustList::build_and_sign(
-        &mod_kp,
-        now_unix_ms() + 3000,
-        vec![TrustAttestPayload {
-            subject_type: TrustSubjectType::Pubkey,
-            subject_id: evil_node.pubkey_hex(),
-            action: TrustAction::Ban,
-            category: None,
-            reason: "stats inflation & equivocation".into(),
-            expires_at: None,
-        }],
-    )
-    .unwrap();
-    std::fs::write(&trust_file, serde_json::to_string(&ban_evil_tl).unwrap()).unwrap();
-    poll_all_trust_sources(&state_a).await;
-    poll_all_trust_sources(&state_b).await;
-
-    let ov_after_ban: Value = http
-        .get(format!("{url_a}/api/overview"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    assert_eq!(ov_after["totals"]["skips"], 103);
+    assert_eq!(ov_after["totals"]["savedMs"], 3_100_000);
     assert_eq!(
-        ov_after_ban["totals"]["skips"], 105,
-        "Banning evil_node must retroactively purge all its skip counts"
-    );
-    assert_eq!(ov_after_ban["totals"]["savedMs"], 3_184_000);
-    assert_eq!(
-        ov_after_ban["federation"]["statsRootHash"],
+        ov_after["federation"]["statsRootHash"],
         ov_b["federation"]["statsRootHash"],
-        "After banning evil_node, Node A's statsRootHash must match clean Node B again!"
+        "Node A's statsRootHash still matches Node B's"
     );
 
     let net_a: Value = http
@@ -889,15 +962,15 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     assert_eq!(
         net_a["stats_federation"]["stats_root_hash"],
         net_b["stats_federation"]["stats_root_hash"],
-        "Both nodes must have identical stats_root_hash after convergence & ban purge"
+        "Both nodes must have identical stats_root_hash after convergence"
     );
     assert!(net_a["security"]["rejected_future_skew"].as_u64().unwrap() >= 1);
     assert!(net_a["security"]["rejected_bad_payload_or_hash"].as_u64().unwrap() >= 1);
     assert!(net_a["stats_federation"]["views_deduped_or_limited"].as_u64().unwrap() >= 1);
-    assert!(net_a["stats_federation"]["rollups_rejected_cap_exceeded"].as_u64().unwrap() >= 1);
-    assert!(net_a["stats_federation"]["rollups_rejected_bad_sig"].as_u64().unwrap() >= 1);
-    assert!(net_a["stats_federation"]["rollups_rejected_date_or_skew"].as_u64().unwrap() >= 1);
-    assert!(net_a["stats_federation"]["rollups_equivocations_detected"].as_u64().unwrap() >= 1);
+    assert!(net_x["stats_federation"]["rollups_rejected_cap_exceeded"].as_u64().unwrap() >= 1);
+    assert!(net_x["stats_federation"]["rollups_rejected_bad_sig"].as_u64().unwrap() >= 1);
+    assert!(net_x["stats_federation"]["rollups_rejected_date_or_skew"].as_u64().unwrap() >= 1);
+    assert!(net_x["stats_federation"]["rollups_equivocations_detected"].as_u64().unwrap() >= 1);
     assert!(net_b["security"]["ingress_duplicates"].as_u64().unwrap() >= 1);
     assert_eq!(net_b["peers"]["healthy"].as_u64().unwrap(), 1);
     assert_eq!(net_b["peers"]["list"][0]["genesis_match"], true);
@@ -936,36 +1009,28 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
 }
 
 #[tokio::test]
-async fn e2e_stats_multihop_gossip_low_pow_and_trusted_only_sybil_defense() {
+async fn e2e_stats_multihop_gossip_and_members_only_reports() {
     let root = temp_dir("stats_sec");
-    let cfg_a = make_node_cfg(&root, "node_a");
-    let cfg_b = make_node_cfg(&root, "node_b");
+    let mut cfg_a = make_node_cfg(&root, "node_a");
+    let mut cfg_b = make_node_cfg(&root, "node_b");
     let mut cfg_c = make_node_cfg(&root, "node_c");
-    // Node C enforces strict `trusted_nodes_only = true` (100% Sybil-proof stats mode)
-    cfg_c.stats.trusted_nodes_only = true;
-
-    let mod_kp = NodeKeyPair::generate();
-    let trust_file = root.join("trust-c.json");
-    std::fs::write(
-        &trust_file,
-        serde_json::to_string(
-            &SignedTrustList::build_and_sign(&mod_kp, now_unix_ms(), vec![]).unwrap(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    cfg_c.trust_sources.push(TrustSourceConfig {
-        name: "mod-c".into(),
-        url: format!("file://{}", trust_file.display()),
-        pubkey: mod_kp.pubkey_hex(),
-        weight: 2.0,
-        poll_interval_secs: 60,
-    });
+    // One network: Node A is its anchor node; Node B and Node C are ordinary nodes.
+    let key_a = node_key_of(&cfg_a);
+    for cfg in [&mut cfg_a, &mut cfg_b, &mut cfg_c] {
+        seed(cfg, &[&key_a]);
+    }
 
     let (state_a, url_a, h_a) = spawn_test_node(cfg_a).await;
     let (state_b, url_b, h_b) = spawn_test_node(cfg_b).await;
     let (state_c, url_c, h_c) = spawn_test_node(cfg_c).await;
     let http = reqwest::Client::new();
+    let overview = |url: String| {
+        let http = http.clone();
+        async move {
+            let v: Value = http.get(format!("{url}/api/overview")).send().await.unwrap().json().await.unwrap();
+            v
+        }
+    };
 
     // 1. Create a 20s segment on Node A and propagate A -> B -> C
     let author = NodeKeyPair::generate();
@@ -997,7 +1062,45 @@ async fn e2e_stats_multihop_gossip_low_pow_and_trusted_only_sybil_defense() {
     let _ = sync_one_peer_fast(&state_b, &url_a).await.unwrap();
     let _ = sync_one_peer_fast(&state_c, &url_b).await.unwrap();
 
-    // 2. Node A records 2 skips (distinct IPs) and flushes -> signs rollup
+    // 2. Node B is not an anchor node: the skips its viewers report count nowhere - not even on
+    //    Node B itself - and are not handed to peers.
+    http.post(format!("{url_b}/api/viewedVideoSponsorTime?UUID={}", seg_ev.event_id))
+        .header("X-Forwarded-For", "198.51.100.7")
+        .send()
+        .await
+        .unwrap();
+    state_b.flush_view_buffer().await;
+    assert_eq!(overview(url_b.clone()).await["totals"]["skips"], 0);
+    let served: Value = http
+        .get(format!("{url_b}/fed/v1/stats/rollups"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(served["rollups"].as_array().unwrap().len(), 0, "Node B hands out no report of its own: {served}");
+    assert_eq!(sync_one_peer_stats_rollups(&state_c, &url_b).await.unwrap(), 0);
+
+    // 3. A report somebody hands to Node B directly under a key that is not an anchor node's is
+    //    refused too.
+    let sybil = NodeKeyPair::generate();
+    let sybil_report = SignedStatsRollup::build_and_sign(
+        &sybil,
+        unix_ms_to_cst_date(now_unix_ms()),
+        1,
+        now_unix_ms(),
+        vec![DailySkipEntry {
+            segment_id: seg_ev.event_id.clone(),
+            skips: 10,
+        }],
+        0,
+    )
+    .unwrap();
+    let r = state_b.verify_and_merge_rollups(vec![sybil_report]).await.unwrap();
+    assert_eq!((r.accepted, r.rejected), (0, 1));
+
+    // 4. Node A, the anchor node, records 2 skips (distinct IPs) and flushes -> signs its report.
     for ip in ["203.0.113.1", "203.0.113.2"] {
         http.post(format!(
             "{url_a}/api/viewedVideoSponsorTime?UUID={}",
@@ -1010,79 +1113,17 @@ async fn e2e_stats_multihop_gossip_low_pow_and_trusted_only_sybil_defense() {
     }
     state_a.flush_view_buffer().await;
 
-    // 3. Test low-PoW Sybil rejection on Node B (enforce 24-bit PoW check on a 0-bit rollup)
-    let sybil = NodeKeyPair::generate();
-    let low_pow_rollup = SignedStatsRollup::build_and_sign(
-        &sybil,
-        unix_ms_to_cst_date(now_unix_ms()),
-        1,
-        now_unix_ms(),
-        vec![DailySkipEntry {
-            segment_id: seg_ev.event_id.clone(),
-            skips: 10,
-        }],
-        0,
-    )
-    .unwrap();
-    let h = low_pow_rollup.verify_hash_and_structure(100).unwrap();
-    assert!(low_pow_rollup.check_pow(&h, 24).is_err());
-
-    // 4. Transitive multi-hop gossip A -> B (B has A's signed rollup now)
+    // 5. Node B pulls it from Node A; Node C, which only ever talks to Node B, receives Node A's
+    //    original Ed25519-signed report intact (transitive multi-hop gossip A -> B -> C).
     assert_eq!(sync_one_peer_stats_rollups(&state_b, &url_a).await.unwrap(), 1);
-
-    // 5. Node C (`trusted_nodes_only = true`) pulls from Node B BEFORE trusting Node A ->
-    //    Node A's untrusted rollup MUST be rejected by `trusted_nodes_only` policy!
-    assert_eq!(sync_one_peer_stats_rollups(&state_c, &url_b).await.unwrap(), 0);
-    let ov_c_before: Value = http
-        .get(format!("{url_c}/api/overview"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(ov_c_before["totals"]["skips"], 0);
-    assert_eq!(ov_c_before["federation"]["trustedNodesOnly"], true);
-
-    // 6. Moderator adds Node A's pubkey as Trusted on Node C ->
-    //    Now Node C pulls ONLY from Node B (never talks directly to Node A!) and receives
-    //    Node A's original Ed25519-signed rollup intact via transitive gossip!
-    let trust_a_tl = SignedTrustList::build_and_sign(
-        &mod_kp,
-        now_unix_ms() + 100,
-        vec![TrustAttestPayload {
-            subject_type: TrustSubjectType::Pubkey,
-            subject_id: state_a.node_kp.pubkey_hex(),
-            action: TrustAction::Trust,
-            category: None,
-            reason: "verified community relay".into(),
-            expires_at: None,
-        }],
-    )
-    .unwrap();
-    std::fs::write(&trust_file, serde_json::to_string(&trust_a_tl).unwrap()).unwrap();
-    poll_all_trust_sources(&state_c).await;
-
     assert_eq!(sync_one_peer_stats_rollups(&state_c, &url_b).await.unwrap(), 1);
 
-    let ov_a: Value = http
-        .get(format!("{url_a}/api/overview"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let ov_c: Value = http
-        .get(format!("{url_c}/api/overview"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let ov_a = overview(url_a.clone()).await;
+    let ov_c = overview(url_c.clone()).await;
+    assert_eq!(ov_c["federation"]["trustedNodesOnly"], true);
     assert_eq!(ov_c["totals"]["skips"], 2);
     assert_eq!(ov_c["totals"]["savedMs"], 40_000);
+    assert_eq!(ov_a["totals"], ov_c["totals"], "the same totals on every node");
     assert_eq!(
         ov_c["federation"]["statsRootHash"],
         ov_a["federation"]["statsRootHash"],
@@ -1146,7 +1187,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
     }
 
     let mut cfg = make_node_cfg(&root, "audit_node");
-    import_database_zip(&cfg.node.db_path, &genesis_zip).unwrap();
+    import_database_zip(&cfg.node.db_path, &genesis_zip, None).unwrap();
 
     // Keep `trusted_proxies` EMPTY (strict default!) by spawning directly without the test helper override
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1154,35 +1195,16 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
     let url = format!("http://{addr}");
     cfg.node.listen = addr.to_string();
     cfg.node.public_url = url.clone();
-    cfg.pow.submit_bits = 6;
-    cfg.pow.vote_bits = 4;
+    cfg.network.submit_pow_bits = 6;
+    cfg.network.vote_pow_bits = 4;
     cfg.pow.max_daily_submits_per_untrusted = 2; // small quota to verify backdated & bridge enforcement!
     cfg.pow.max_daily_votes_per_untrusted = 3;
 
-    let mod_kp = NodeKeyPair::generate();
-    let trust_file = root.join("trust.json");
-    let tl_now = now_unix_ms();
-    let tl_v2 = SignedTrustList::build_and_sign(
-        &mod_kp,
-        tl_now,
-        vec![TrustAttestPayload {
-            subject_type: TrustSubjectType::Segment,
-            subject_id: "gen-yt-uuid-01".into(),
-            action: TrustAction::Hide,
-            category: None,
-            reason: "temp hide".into(),
-            expires_at: None,
-        }],
-    )
-    .unwrap();
-    std::fs::write(&trust_file, serde_json::to_string(&tl_v2).unwrap()).unwrap();
-    cfg.trust_sources.push(TrustSourceConfig {
-        name: "mod".into(),
-        url: format!("file://{}", trust_file.display()),
-        pubkey: mod_kp.pubkey_hex(),
-        weight: 2.0,
-        poll_interval_secs: 60,
-    });
+    // This one-node network has one anchor node: the node itself. Its operator moderates with
+    // the node's key.
+    let own_key = node_key_of(&cfg);
+    let mod_kp = own_key.clone();
+    seed(&mut cfg, &[&own_key]);
 
     let state = AppState::build(cfg.clone()).unwrap();
     let router = build_router(state.clone());
@@ -1193,6 +1215,10 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
         )
         .await;
     });
+
+    // The node is a member, so it vouches for its own bridge: the bridge's word on who its legacy
+    // users are counts, and they appear under their genesis identity.
+    assert!(vouch_for_own_bridge(&state).await.unwrap());
 
     // 3. Service="YouTube" genesis row is served to Bilibili client queries!
     let segs: Value = http
@@ -1373,7 +1399,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
 
     // 8. Remote untrusted bridge single-key vote stuffing is capped at +1.0 even with multiple legacy_user_hash!
     let mut stuffed_votes = Vec::new();
-    for i in 0..3u64 {
+    for i in 0..8u64 {
         stuffed_votes.push(
             SignedEvent::build_and_sign(
                 &attacker,
@@ -1393,11 +1419,14 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
             .unwrap(),
         );
     }
-    state
-        .verify_and_ingest_batch(stuffed_votes, IngestSource::DirectPost)
+    // (Pulled from a peer, where no door quota applies: all eight are stored.)
+    let stuffed = state
+        .verify_and_ingest_batch(stuffed_votes, IngestSource::PeerPull)
         .await
         .unwrap();
-    // Base votes=2; 3 untrusted bridge votes (3 * 0.3 = 0.9 <= 1.0 -> rounds to 3, never exceeds +1)
+    assert_eq!(stuffed.accepted, 8);
+    // Base votes=2; 8 votes through a bridge no anchor node answers for would be 8 * 0.3 = 2.4,
+    // but one such bridge moves a segment by one vote at most: 3, not 4.
     let after_stuff: Value = http
         .get(format!("{url}/api/skipSegments?videoID=BV1YTCompat01"))
         .send()
@@ -1412,45 +1441,67 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
         .iter()
         .find(|s| s["UUID"] == "gen-yt-uuid-01")
         .unwrap();
-    assert!(gen_row["votes"].as_i64().unwrap() <= 3);
+    assert_eq!(gen_row["votes"], 3);
 
-    // 9. TrustList rollback protection + startup trust_sources removal rematerialization!
-    poll_all_trust_sources(&state).await;
-    // Segment is now hidden by tl_v2
-    let hidden_check: Value = http
-        .get(format!("{url}/api/skipSegments?videoID=BV1YTCompat01"))
-        .send()
-        .await
+    // 9. Attestation ordering + a changed starting list is applied at startup.
+    let hide_at = now_unix_ms();
+    let mk = |action: TrustAction, at: u64| {
+        SignedEvent::build_and_sign(
+            &mod_kp,
+            EventOrigin::Native,
+            EventKind::TrustAttest,
+            serde_json::to_value(TrustAttestPayload {
+                subject_type: TrustSubjectType::Segment,
+                subject_id: "gen-yt-uuid-01".into(),
+                action,
+                category: None,
+                reason: "temp hide".into(),
+                expires_at: None,
+            })
+            .unwrap(),
+            at,
+            6,
+        )
         .unwrap()
-        .json()
+    };
+    state
+        .verify_and_ingest_batch(vec![mk(TrustAction::Hide, hide_at)], IngestSource::PeerPull)
         .await
         .unwrap();
-    assert!(
-        !hidden_check
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["UUID"] == "gen-yt-uuid-01"),
-        "gen-yt-uuid-01 must be hidden by tl_v2"
-    );
+    let is_served = |url: String| {
+        let http = http.clone();
+        async move {
+            let v: Value = http
+                .get(format!("{url}/api/skipSegments?videoID=BV1YTCompat01"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v.as_array().unwrap().iter().any(|s| s["UUID"] == "gen-yt-uuid-01")
+        }
+    };
+    assert!(!is_served(url.clone()).await, "gen-yt-uuid-01 must be hidden by the moderator");
 
-    // Attempt rollback with an older `updated_at` -> MUST be rejected!
-    let tl_old_rollback = SignedTrustList::build_and_sign(&mod_kp, tl_now.saturating_sub(60_000), vec![]).unwrap();
-    assert!(
-        state
-            .db
-            .update_trust_source("mod".into(), 2.0, tl_old_rollback)
-            .await
-            .is_err(),
-        "Older SignedTrustList updated_at must be rejected as rollback attack"
-    );
+    // An OLDER revoke that arrives later does not win: what counts is the member's newest
+    // attestation by its own date, not the order in which a node happened to receive them.
+    let res = state
+        .verify_and_ingest_batch(
+            vec![mk(TrustAction::Revoke, hide_at.saturating_sub(60_000))],
+            IngestSource::PeerPull,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.accepted, 1);
+    assert!(!is_served(url.clone()).await, "an older attestation must not override a newer one");
 
-    // Drop server, remove `trust_sources` from config, and reopen DbHandle ->
-    // startup prune MUST synchronously rematerialize & restore `gen-yt-uuid-01`!
+    // Restart under a network definition in which this key is not an anchor node ->
+    // startup MUST synchronously rematerialize & restore `gen-yt-uuid-01`!
     handle.abort();
     drop(state);
     let mut cfg_restarted = cfg;
-    cfg_restarted.trust_sources.clear();
+    cfg_restarted.network.seed_keys = vec![NodeKeyPair::generate().pubkey_hex()];
     let state2 = AppState::build(cfg_restarted).unwrap();
     let restored = state2
         .db
@@ -1462,7 +1513,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
         .unwrap();
     assert!(
         restored.iter().any(|s| s.uuid == "gen-yt-uuid-01"),
-        "Removing trust_sources and restarting MUST immediately rematerialize and restore hidden segments"
+        "a key that is no longer an anchor node must lose its effect at the next start"
     );
 
     drop(state2);

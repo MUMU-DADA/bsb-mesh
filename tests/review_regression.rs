@@ -40,8 +40,11 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+
 fn node_cfg(dir: &PathBuf, name: &str) -> Config {
     let mut cfg = Config::default();
+    // (No notice period: the anchor list follows from the records alone, as these tests assume.)
+    cfg.network.council_notice_secs = 0;
     let d = dir.join(name);
     std::fs::create_dir_all(&d).unwrap();
     cfg.node.db_path = d.join("bsb-mesh.db");
@@ -51,10 +54,37 @@ fn node_cfg(dir: &PathBuf, name: &str) -> Config {
     cfg.federation.reject_private_peers = false;
     // Everything else stays at the shipped defaults unless a test says otherwise;
     // only PoW difficulty is lowered so the tests run fast.
-    cfg.pow.submit_bits = SUBMIT_BITS;
-    cfg.pow.vote_bits = VOTE_BITS;
-    cfg.stats.untrusted_rollup_pow_bits = 6;
+    cfg.network.submit_pow_bits = SUBMIT_BITS;
+    cfg.network.vote_pow_bits = VOTE_BITS;
     cfg
+}
+
+/// Put keys on the starting member list of the test network.
+fn seed(cfg: &mut Config, keys: &[&NodeKeyPair]) {
+    for k in keys {
+        cfg.network.seed_keys.push(k.pubkey_hex());
+    }
+}
+
+/// An appointment of anchor nodes, signed by a genesis key of the given network.
+fn appoint_event(genesis: &NodeKeyPair, network_id: &str, seq: u64, anchors: &[&NodeKeyPair]) -> SignedEvent {
+    let mut list: Vec<String> = anchors.iter().map(|k| k.pubkey_hex()).collect();
+    list.sort();
+    SignedEvent::build_and_sign(
+        genesis,
+        EventOrigin::Native,
+        EventKind::CouncilAppoint,
+        serde_json::to_value(bsb_mesh::protocol::CouncilAppointPayload { network: network_id.to_string(), epoch: seq, seq: 0, anchors: list, })
+        .unwrap(),
+        now_unix_ms(),
+        SUBMIT_BITS,
+    )
+    .unwrap()
+}
+
+/// The key a node started from `cfg` will sign with (created now if it does not exist yet).
+fn node_key_of(cfg: &Config) -> NodeKeyPair {
+    NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap()
 }
 
 async fn spawn(mut cfg: Config) -> (AppState, String) {
@@ -233,12 +263,13 @@ async fn rollup_equivocation_does_not_penalize_the_relay() {
     let root = temp_dir("equiv");
     let mut cfg_a = node_cfg(&root, "a");
     let mut cfg_b = node_cfg(&root, "b");
-    cfg_a.stats.trusted_nodes_only = false;
-    cfg_b.stats.trusted_nodes_only = false;
+    // Only members' reports are kept at all, so the equivocating node is a member here.
+    let mallory = NodeKeyPair::generate();
+    seed(&mut cfg_a, &[&mallory]);
+    seed(&mut cfg_b, &[&mallory]);
     let (state_a, url_a) = spawn(cfg_a).await;
     let (_state_b, url_b) = spawn(cfg_b).await;
     let http = reqwest::Client::new();
-    let mallory = NodeKeyPair::generate();
     let today = unix_ms_to_cst_date(now_unix_ms());
     state_a.peers.add_discovered(&url_b);
 
@@ -422,7 +453,7 @@ fn genesis_zip_with_lock(root: &PathBuf) -> PathBuf {
 async fn locked_category_blocks_new_submissions() {
     let root = temp_dir("lock");
     let cfg = node_cfg(&root, "a");
-    import_database_zip(&cfg.node.db_path, &genesis_zip_with_lock(&root)).unwrap();
+    import_database_zip(&cfg.node.db_path, &genesis_zip_with_lock(&root), None).unwrap();
     let (state, url) = spawn(cfg).await;
     let http = reqwest::Client::new();
 
@@ -484,12 +515,14 @@ fn native_vote(kp: &NodeKeyPair, target: &str, vote_type: VoteType) -> SignedEve
 }
 
 /// 7. Any number of throw-away keys cannot hide a segment or change its category; one vote from a
-///    key this node trusts still can.
+///    member still can.
 #[tokio::test]
 async fn anonymous_keys_cannot_hide_a_segment() {
     let root = temp_dir("sybil");
-    let cfg = node_cfg(&root, "a");
-    import_database_zip(&cfg.node.db_path, &genesis_zip_with_lock(&root)).unwrap();
+    let mut cfg = node_cfg(&root, "a");
+    let own = node_key_of(&cfg);
+    seed(&mut cfg, &[&own]);
+    import_database_zip(&cfg.node.db_path, &genesis_zip_with_lock(&root), None).unwrap();
     let (state, url) = spawn(cfg).await;
     let http = reqwest::Client::new();
     assert_eq!(get_segments(&http, &url, "BVgen00001").await.len(), 1);
@@ -529,7 +562,7 @@ async fn anonymous_keys_cannot_hide_a_segment() {
     assert_eq!(after[0]["votes"], -1, "the anonymous crowd moves the score by one vote at most");
     assert_eq!(after[0]["category"], "intro", "and cannot change the category");
 
-    // Moderation still works: one downvote from a trusted key (here the node's own) removes it.
+    // Moderation still works: one downvote from a member (here the node's own key) removes it.
     let trusted = native_vote(&state.node_kp, "legacy-genesis-uuid-01", VoteType::Down);
     state
         .verify_and_ingest_batch(vec![trusted], IngestSource::Local)
@@ -668,15 +701,17 @@ async fn stats_sync_pages_through_large_windows() {
     let root = temp_dir("statscap");
     let mut cfg_a = node_cfg(&root, "a");
     let mut cfg_b = node_cfg(&root, "b");
-    cfg_a.stats.trusted_nodes_only = false;
-    cfg_b.stats.trusted_nodes_only = false;
+    let reporters: Vec<NodeKeyPair> = (0..20).map(|_| NodeKeyPair::generate()).collect();
+    let refs: Vec<&NodeKeyPair> = reporters.iter().collect();
+    seed(&mut cfg_a, &refs);
+    seed(&mut cfg_b, &refs);
     let (_state_a, url_a) = spawn(cfg_a).await;
     let (state_b, _) = spawn(cfg_b).await;
     let http = reqwest::Client::new();
     let today = unix_ms_to_cst_date(now_unix_ms());
     let mut total_bytes = 0usize;
     for n in 0..20u64 {
-        let kp = NodeKeyPair::generate();
+        let kp = &reporters[n as usize];
         let entries: Vec<DailySkipEntry> = (0..1500u64)
             .map(|i| DailySkipEntry {
                 segment_id: format!("{:064x}", n * 10_000 + i),
@@ -684,7 +719,7 @@ async fn stats_sync_pages_through_large_windows() {
             })
             .collect();
         let rollup =
-            SignedStatsRollup::build_and_sign(&kp, today.clone(), 1, now_unix_ms(), entries, 6)
+            SignedStatsRollup::build_and_sign(kp, today.clone(), 1, now_unix_ms(), entries, 0)
                 .unwrap();
         total_bytes += serde_json::to_vec(&rollup).unwrap().len();
         let r: FedRollupIngestResponse = http
@@ -917,7 +952,7 @@ async fn invalid_and_declined_are_told_apart() {
 async fn bridge_follows_mainline_vote_and_duplicate_rules() {
     let root = temp_dir("bridge_rules");
     let cfg = node_cfg(&root, "a");
-    import_database_zip(&cfg.node.db_path, &genesis_zip_with_lock(&root)).unwrap();
+    import_database_zip(&cfg.node.db_path, &genesis_zip_with_lock(&root), None).unwrap();
     let (state, url) = spawn(cfg).await;
     let http = reqwest::Client::new();
     let submit = |user: String, video: &'static str, start: f64, category: &'static str| {
@@ -1006,13 +1041,13 @@ async fn fast_sync_follows_pages() {
     assert_eq!(event_count(&state_b), 640);
 }
 
-/// 18. Nodes that imported different genesis snapshots do not exchange data (they would silently
-///     show different results for the same segment IDs), unless the operator opts out.
+/// 18. Nodes that imported different genesis data are on different networks and do not exchange
+///     data (they would silently show different results for the same segment IDs).
 #[tokio::test]
 async fn genesis_mismatch_is_not_synced() {
     let root = temp_dir("genesis");
     let cfg_a = node_cfg(&root, "a");
-    import_database_zip(&cfg_a.node.db_path, &genesis_zip_with_lock(&root)).unwrap();
+    import_database_zip(&cfg_a.node.db_path, &genesis_zip_with_lock(&root), None).unwrap();
     let cfg_b = node_cfg(&root, "b"); // no genesis at all
     let (state_a, url_a) = spawn(cfg_a).await;
     let (state_b, _) = spawn(cfg_b).await;
@@ -1025,8 +1060,8 @@ async fn genesis_mismatch_is_not_synced() {
     assert_eq!(sync_one_peer_fast(&state_b, &url_a).await.unwrap(), 0);
     assert_eq!(event_count(&state_b), 0);
     let peer = state_b.peers.list_all().into_iter().find(|p| p.url == url_a).unwrap();
-    assert!(peer.genesis_mismatch);
-    assert_eq!(peer.health_state(), "genesis_mismatch");
+    assert!(peer.network_mismatch);
+    assert_eq!(peer.health_state(), "network_mismatch");
 }
 
 /// 19. An announce cannot point this node at an arbitrary address: the address has to answer the
@@ -1090,13 +1125,16 @@ async fn forged_event_with_future_date_is_still_invalid() {
     assert_eq!((res.invalid, res.declined), (1, 0));
 }
 
-/// 21. A locked (moderator-confirmed) segment cannot be withdrawn by its own submitter or
-///     re-categorised by this node's bridge users; trusted votes still apply.
+/// 21. A locked (moderator-confirmed) segment cannot be withdrawn by its own submitter, and the
+///     crowd cannot pull it down; a vote that counts in full still applies. (An unlocked twin
+///     shows that each of these votes does take effect where no lock stands in the way.)
 #[tokio::test]
 async fn locked_segment_only_moves_on_trusted_votes() {
     use bsb_mesh::crypto::bsb_public_user_id;
     let root = temp_dir("locked_seg");
-    let cfg = node_cfg(&root, "a");
+    let mut cfg = node_cfg(&root, "a");
+    let own = node_key_of(&cfg);
+    seed(&mut cfg, &[&own]);
     let owner_private = "locked-segment-owner-private-id";
     let owner_public = bsb_public_user_id(owner_private);
     {
@@ -1109,45 +1147,61 @@ async fn locked_segment_only_moves_on_trusted_votes() {
             format!(
                 "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n\
                  BVlockseg01,10.0,40.0,1,1,locked-genesis-uuid-01,{owner_public},1700000000000,5,sponsor,skip,Bilibili,600.0,0,0,,1,\n\
-                 BVlockseg02,10.0,40.0,0,0,helper-genesis-uuid-0{{n}},HELPER,1700000000000,5,sponsor,skip,Bilibili,600.0,0,0,,1,\n"
+                 BVlockseg03,10.0,40.0,1,0,unlocked-genesis-uuid-1,{owner_public},1700000000000,5,sponsor,skip,Bilibili,600.0,0,0,,1,\n\
+                 BVlockseg04,10.0,40.0,1,0,unlocked-genesis-uuid-2,{owner_public},1700000000000,5,sponsor,skip,Bilibili,600.0,0,0,,1,\n"
             )
-            .replace("{n}", "1")
-            .replace("HELPER", &bsb_public_user_id(&bridge_user(31)))
             .as_bytes(),
         )
         .unwrap();
         zw.finish().unwrap();
-        import_database_zip(&cfg.node.db_path, &p).unwrap();
+        import_database_zip(&cfg.node.db_path, &p, None).unwrap();
     }
     let (state, url) = spawn(cfg).await;
+    // The node is the network's single anchor node and answers for its bridge: a legacy user who
+    // comes through that bridge is taken for who they say they are, also for genesis segments.
+    assert!(bsb_mesh::federation::vouch_for_own_bridge(&state).await.unwrap());
     let http = reqwest::Client::new();
-    let vote = |user: String, kind: &'static str| {
+    let vote = |uuid: &'static str, user: String, kind: &'static str| {
         let http = http.clone();
         let url = url.clone();
         async move {
-            http.post(format!(
-                "{url}/api/voteOnSponsorTime?UUID=locked-genesis-uuid-01&userID={user}&{kind}"
-            ))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16()
+            http.post(format!("{url}/api/voteOnSponsorTime?UUID={uuid}&userID={user}&{kind}"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    let crowd_down = |uuid: &'static str| {
+        let state = state.clone();
+        async move {
+            let ev = native_vote(&NodeKeyPair::generate(), uuid, VoteType::Down);
+            let out = state.verify_and_ingest_batch(vec![ev], IngestSource::DirectPost).await.unwrap();
+            assert_eq!(out.accepted, 1);
         }
     };
 
-    // The submitter's own downvote and own category vote are recorded but do not take effect.
-    assert_eq!(vote(owner_private.to_string(), "type=0").await, 200);
-    let segs = get_segments(&http, &url, "BVlockseg01").await;
-    assert_eq!(segs.len(), 1);
-    assert_eq!(segs[0]["locked"], 1);
-    assert_eq!(vote(owner_private.to_string(), "category=intro").await, 200);
+    // The submitter's own category vote and own downvote: nothing happens to the locked segment...
+    assert_eq!(vote("locked-genesis-uuid-01", owner_private.to_string(), "category=intro").await, 200);
     assert_eq!(get_segments(&http, &url, "BVlockseg01").await[0]["category"], "sponsor");
-    // A bridge user with a visible `sponsor` submission downvotes: no effect on a locked segment.
-    assert_eq!(vote(bridge_user(31), "type=0").await, 200);
-    assert_eq!(get_segments(&http, &url, "BVlockseg01").await[0]["votes"], 1);
+    assert_eq!(vote("locked-genesis-uuid-01", owner_private.to_string(), "type=0").await, 200);
+    let segs = get_segments(&http, &url, "BVlockseg01").await;
+    assert_eq!(segs.len(), 1, "a locked segment is not withdrawn by its submitter");
+    assert_eq!((&segs[0]["locked"], &segs[0]["votes"]), (&json!(1), &json!(1)));
+    // ... while the same votes re-categorise and withdraw their unlocked segments.
+    assert_eq!(vote("unlocked-genesis-uuid-1", owner_private.to_string(), "category=intro").await, 200);
+    assert_eq!(get_segments(&http, &url, "BVlockseg03").await[0]["category"], "intro");
+    assert_eq!(vote("unlocked-genesis-uuid-1", owner_private.to_string(), "type=0").await, 200);
+    assert!(get_segments(&http, &url, "BVlockseg03").await.is_empty(), "the control: withdrawn");
 
-    // A trusted key still can.
+    // A stranger's key (the crowd) votes both down: the locked one does not move, the other does.
+    crowd_down("locked-genesis-uuid-01").await;
+    crowd_down("unlocked-genesis-uuid-2").await;
+    assert_eq!(get_segments(&http, &url, "BVlockseg01").await[0]["votes"], 1);
+    assert_eq!(get_segments(&http, &url, "BVlockseg04").await[0]["votes"], 0, "the control: one vote down");
+
+    // A vote that counts in full (here the anchor node's own key) still applies.
     let trusted = native_vote(&state.node_kp, "locked-genesis-uuid-01", VoteType::Down);
     state
         .verify_and_ingest_batch(vec![trusted], IngestSource::Local)
@@ -1156,12 +1210,14 @@ async fn locked_segment_only_moves_on_trusted_votes() {
     assert_eq!(get_segments(&http, &url, "BVlockseg01").await[0]["votes"], -1);
 }
 
-/// 22. Once trusted votes have taken a segment out of service, anonymous upvotes cannot bring it back.
+/// 22. Once a member's vote has taken a segment out of service, anonymous upvotes cannot bring it back.
 #[tokio::test]
 async fn anonymous_upvotes_cannot_revive_a_moderated_segment() {
     let root = temp_dir("revive");
-    let cfg = node_cfg(&root, "a");
-    import_database_zip(&cfg.node.db_path, &genesis_zip_with_lock(&root)).unwrap();
+    let mut cfg = node_cfg(&root, "a");
+    let own = node_key_of(&cfg);
+    seed(&mut cfg, &[&own]);
+    import_database_zip(&cfg.node.db_path, &genesis_zip_with_lock(&root), None).unwrap();
     let (state, url) = spawn(cfg).await;
     let http = reqwest::Client::new();
     let trusted = native_vote(&state.node_kp, "legacy-genesis-uuid-01", VoteType::Down);
@@ -1188,9 +1244,9 @@ async fn anonymous_upvotes_cannot_revive_a_moderated_segment() {
 async fn old_format_rollup_is_declined_not_invalid() {
     let root = temp_dir("rollup_v1");
     let mut cfg = node_cfg(&root, "a");
-    cfg.stats.trusted_nodes_only = false;
-    let (state, _url) = spawn(cfg).await;
     let kp = NodeKeyPair::generate();
+    seed(&mut cfg, &[&kp]);
+    let (state, _url) = spawn(cfg).await;
     let mut old = SignedStatsRollup::build_and_sign(
         &kp,
         unix_ms_to_cst_date(now_unix_ms()),
@@ -1208,22 +1264,47 @@ async fn old_format_rollup_is_declined_not_invalid() {
     assert_eq!((res.accepted, res.rejected, res.invalid), (0, 1, 0));
 }
 
-/// 24. Rollups this node declined at the time (here: not trusted yet) are not lost for good: when
-///     the two sides still disagree after a pass that brought nothing, the window is read again,
-///     but not more than once per rate-limit interval.
+/// 24. Reports this node declined at the time (here: it had not yet seen the attestations that make
+///     their authors members) are not lost for good: once the member set has changed, the peer's
+///     reports are read again from the start. Without such a change nothing is re-read, however
+///     long the two sides' roots differ.
+/// 24. Reports a node declined because it did not know their signers to be anchor nodes at the
+///     time (here: it had not yet seen the appointment that names them) are not lost for good:
+///     once the list of anchor nodes has changed, the peer's reports are read again from the
+///     start. Without such a change nothing is re-read, however long the two sides' roots differ.
 #[tokio::test]
-async fn rollup_cursor_is_rewound_when_roots_keep_differing() {
+async fn rollups_are_read_again_once_the_anchor_nodes_changed() {
     let root = temp_dir("rollup_rewind");
     let mut cfg_a = node_cfg(&root, "a");
-    cfg_a.stats.trusted_nodes_only = false;
-    let cfg_b = node_cfg(&root, "b"); // shipped default: trusted nodes only
-    let (_state_a, url_a) = spawn(cfg_a).await;
+    let mut cfg_b = node_cfg(&root, "b");
+    let genesis = NodeKeyPair::generate();
+    let founder = NodeKeyPair::generate();
+    let reporters: Vec<NodeKeyPair> = (0..3).map(|_| NodeKeyPair::generate()).collect();
+    for cfg in [&mut cfg_a, &mut cfg_b] {
+        cfg.network.genesis_keys = vec![genesis.pubkey_hex()];
+        cfg.network.seed_keys = vec![founder.pubkey_hex()];
+    }
+    let (state_a, url_a) = spawn(cfg_a).await;
     let (state_b, _) = spawn(cfg_b).await;
     let http = reqwest::Client::new();
     let today = unix_ms_to_cst_date(now_unix_ms());
-    for i in 0..3u64 {
+
+    // The genesis key appoints the founder and three reporting nodes; so far only node A has
+    // heard of it.
+    let mut all: Vec<&NodeKeyPair> = reporters.iter().collect();
+    all.push(&founder);
+    let appointment = appoint_event(&genesis, &state_a.db.network.network_id, 1, &all);
+    let res = state_a
+        .verify_and_ingest_batch(vec![appointment.clone()], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert_eq!(res.accepted, 1, "{:?}", res.errors);
+    assert_eq!(state_a.db.current_trust().anchors.len(), 4);
+    assert_eq!(state_b.db.current_trust().anchors.len(), 1);
+
+    for (i, reporter) in reporters.iter().enumerate() {
         let rollup = SignedStatsRollup::build_and_sign(
-            &NodeKeyPair::generate(),
+            reporter,
             today.clone(),
             1,
             now_unix_ms(),
@@ -1231,7 +1312,7 @@ async fn rollup_cursor_is_rewound_when_roots_keep_differing() {
                 segment_id: format!("seg-{i}"),
                 skips: 1,
             }],
-            6,
+            0,
         )
         .unwrap();
         let r: FedRollupIngestResponse = http
@@ -1246,12 +1327,22 @@ async fn rollup_cursor_is_rewound_when_roots_keep_differing() {
         assert_eq!(r.accepted, 1);
     }
     state_b.peers.add_discovered(&url_a);
-    // Pass 1: everything is declined (untrusted authors), the cursor reaches the end, and because
-    // the roots differ it is rewound for one more look later.
-    assert_eq!(sync_one_peer_stats_rollups(&state_b, &url_a).await.unwrap(), 0);
-    assert_eq!(state_b.peers.rollup_cursor(&url_a), 0);
+    // Everything is declined (not anchor nodes as far as B knows) and the cursor reaches the end.
+    // The roots differ, but B's list of anchor nodes is the one it read under: nothing is
+    // re-read, now or later.
+    for _ in 0..2 {
+        assert_eq!(sync_one_peer_stats_rollups(&state_b, &url_a).await.unwrap(), 0);
+        assert_eq!(state_b.peers.rollup_cursor(&url_a), 3);
+    }
     assert_eq!(state_b.peers.current_bad_score(&url_a), 0);
-    // Pass 2: same outcome, but the rewind is rate-limited, so the cursor now stays at the end.
+    // B learns of the appointment: the anchor nodes changed, so the same call reads A's reports
+    // again from the start and keeps them.
+    let res = state_b
+        .verify_and_ingest_batch(vec![appointment], IngestSource::PeerPull)
+        .await
+        .unwrap();
+    assert_eq!(res.accepted, 1);
+    assert_eq!(state_b.db.current_trust().anchors, state_a.db.current_trust().anchors);
+    assert_eq!(sync_one_peer_stats_rollups(&state_b, &url_a).await.unwrap(), 3);
     assert_eq!(sync_one_peer_stats_rollups(&state_b, &url_a).await.unwrap(), 0);
-    assert_eq!(state_b.peers.rollup_cursor(&url_a), 3);
 }

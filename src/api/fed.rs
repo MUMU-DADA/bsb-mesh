@@ -6,7 +6,7 @@ use crate::federation::{
 };
 use crate::protocol::{
     day_index_to_cst_date, now_unix_ms, parse_cst_date, unix_ms_to_cst_day_index, SignedEvent,
-    SignedStatsRollup, SignedTrustList,
+    SignedStatsRollup,
 };
 use crate::state::AppState;
 use axum::{
@@ -267,11 +267,13 @@ pub async fn post_fed_announce(
     }
     let now_ms = now_unix_ms();
     let existing = state.peers.list_all().into_iter().find(|p| p.url == norm);
-    let known = existing.is_some();
+    // "Known" means it already answered the handshake (so it was checked to be on this network).
+    // A configured peer that was not reached yet goes through the handshake like a new one.
+    let known = existing.as_ref().map(|p| p.node_pubkey.is_some()).unwrap_or(false);
     // A peer we are deliberately not exchanging data with stays that way, whatever it announces.
     if existing
         .as_ref()
-        .map(|p| p.genesis_mismatch || p.is_quarantined(now_ms))
+        .map(|p| p.network_mismatch || p.is_quarantined(now_ms))
         .unwrap_or(false)
     {
         return StatusCode::ACCEPTED;
@@ -296,28 +298,201 @@ pub async fn post_fed_announce(
     StatusCode::ACCEPTED
 }
 
-/// Export this node's local `trust.attest` rules as a signed TrustList (can be subscribed by other nodes).
-pub async fn get_fed_trust_list(State(state): State<AppState>) -> Response {
-    let pk = state.node_kp.pubkey_hex();
-    let rules = match state
-        .db
-        .reader
-        .with_conn(move |conn| repo::load_local_trust_rules_ro(conn, &pk))
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            error!("get_fed_trust_list db error: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
-        }
-    };
-    match SignedTrustList::build_and_sign(&state.node_kp, now_unix_ms(), rules) {
-        Ok(tl) => Json(tl).into_response(),
-        Err(e) => {
-            error!("get_fed_trust_list sign error: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+/// The network definition this node works under, and who it computes to carry authority: the
+/// anchor nodes in force (and the appointment that named them) and the keys in their units.
+/// Two nodes of one network that hold the same records give the same answer here; comparing the
+/// answers is how anyone can check that they do.
+pub async fn get_fed_network_definition(State(state): State<AppState>) -> Response {
+    let net = &state.db.network;
+    let trust = state.db.current_trust();
+    // anchor node -> the keys (bridges) that form a unit with it.
+    let mut units: std::collections::BTreeMap<&str, Vec<&str>> =
+        trust.anchors.iter().map(|a| (a.as_str(), Vec::new())).collect();
+    for (key, anchor) in &trust.unit_of {
+        if key != anchor {
+            if let Some(list) = units.get_mut(anchor.as_str()) {
+                list.push(key);
+            }
         }
     }
+    for list in units.values_mut() {
+        list.sort();
+    }
+    let sorted = |set: &std::collections::HashSet<String>| {
+        let mut v: Vec<&String> = set.iter().collect();
+        v.sort();
+        v.into_iter().take(2000).cloned().collect::<Vec<String>>()
+    };
+    Json(serde_json::json!({
+        "network_id": net.network_id,
+        "rules_version": crate::network::RULES_VERSION,
+        "genesis_hash": net.genesis_hash,
+        "genesis_keys": net.genesis_keys,
+        "genesis_keys_required": net.genesis_keys_required,
+        "seed_keys": net.seed_keys,
+        "council_notice_secs": net.council_notice_secs,
+        // The appointment by the genesis key(s) the list goes back to (0: the definition's own
+        // list), and the steps the anchor nodes have taken since.
+        "appointment_seq": trust.council.epoch,
+        "appointment_signers": trust.council.signers.iter().cloned().collect::<Vec<_>>(),
+        "council_steps": trust.council.steps,
+        "council": council_summary(&state, now_unix_ms()),
+        "anchors": trust.anchors.iter().cloned().collect::<Vec<_>>(),
+        "submit_pow_bits": net.submit_pow_bits,
+        "vote_pow_bits": net.vote_pow_bits,
+        "bridge_crowd_vote_milli": net.bridge_crowd_vote_milli,
+        "crowd_cap_milli": net.crowd_cap_milli,
+        "units": units,
+        "banned_pubkeys": sorted(&trust.banned_pubkeys),
+        "banned_legacy_users": trust.banned_legacy_users.len(),
+        "hidden_segments": trust.hidden_segments.len(),
+        "locked_categories": trust.locked_video_categories.len(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FedCouncilQuery {
+    pub detail: Option<u8>,
+    /// With `detail`: also say which proposals for the step in progress this key signed.
+    pub signer: Option<String>,
+    /// With `detail`: list the proposals whose id starts with this first, whatever else there is.
+    pub proposal: Option<String>,
+}
+
+/// Most proposals listed for the step in progress.
+const MAX_LISTED_PROPOSALS: usize = 64;
+
+/// How this node's anchor list came about, in short: enough to compare two nodes and to see
+/// that something is pending or wrong. `/fed/v1/council` has the detail.
+fn council_summary(state: &AppState, now_ms: u64) -> serde_json::Value {
+    let m = &state.db.membership;
+    let chain = m.chain.chain();
+    let notice_ms = m.council.notice_ms();
+    serde_json::json!({
+        "established": chain.established,
+        "epoch": chain.epoch,
+        "epoch_start": chain.epoch_start,
+        "step_in_progress": chain.step_in_progress(),
+        "chain_digest": chain.digest(),
+        "pending": chain.pending.iter().map(|(id, first)| serde_json::json!({
+            "proposal": id,
+            "first_complete_at_ms": first,
+            "ripe_at_ms": first.saturating_add(notice_ms),
+        })).collect::<Vec<_>>(),
+        "alarms": chain.alarms,
+        "pinned_peers": m.chain.agreement(now_ms),
+        "waiting": m.chain.waiting(),
+    })
+}
+
+/// `GET /fed/v1/council`: this node's chain (what a pinned peer's quorum is built from: epoch,
+/// decided steps, the proposal that is ripe), and for people and the `council` commands the list
+/// in force, the step in progress and the proposals for it with their signers.
+///
+/// The proposals are read from the database and only given with `?detail=1`, under the same
+/// per-address limit as pulling events; without it the answer comes from memory.
+pub async fn get_fed_council(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<FedCouncilQuery>,
+) -> Response {
+    let m = state.db.membership.clone();
+    let now_ms = now_unix_ms();
+    let chain = m.chain.chain();
+    let report = chain.report(&m.council, now_ms);
+    let (epoch, step, list) = (chain.epoch, chain.step_in_progress(), chain.tip_list());
+    let notice_ms = m.council.notice_ms();
+    let mut body = serde_json::to_value(&report).unwrap_or_default();
+    let mut extra = serde_json::json!({
+        "notice_secs": m.council.notice_secs,
+        "grace_secs": m.council.grace_ms() / 1000,
+        "now_ms": now_ms,
+        "step_in_progress": step,
+        "list": list,
+        "needed": crate::council::need(list.len()),
+        "anchors_in_force": chain.applied_list(),
+        "chain_digest": chain.digest(),
+        "pending": chain.pending.iter().map(|(id, first)| serde_json::json!({
+            "proposal": id,
+            "first_complete_at_ms": first,
+            "ripe_at_ms": first.saturating_add(notice_ms),
+        })).collect::<Vec<_>>(),
+        "node_pubkey": state.node_kp.pubkey_hex(),
+        "on_its_own": chain.on_its_own(&m.chain.view(now_ms)),
+        "fresh": chain.decided.iter().filter(|s| !s.is_final).map(|s| s.seq).collect::<Vec<_>>(),
+        "alarms": chain.alarms,
+        "pinned_peers": m.chain.agreement(now_ms),
+        "waiting": m.chain.waiting(),
+    });
+    if q.detail.unwrap_or(0) != 0 {
+        let ip_key = client_ip_key(&state, &headers, addr);
+        if !state
+            .fed_egress_limiter
+            .allow(&ip_key, state.config.federation.max_outbound_pulls_per_ip_per_min)
+        {
+            return (StatusCode::TOO_MANY_REQUESTS, "Federation egress rate limit exceeded").into_response();
+        }
+        // The proposals for the step in progress, from the records of the current members.
+        let rules = m.council.clone();
+        let members = list.clone();
+        let wanted = crate::council::Wanted {
+            epoch,
+            from_seq: step,
+            members: members.iter().cloned().collect(),
+            ..Default::default()
+        };
+        let found = state
+            .db
+            .reader
+            .with_conn(move |conn| {
+                let records = repo::load_council_wanted(conn, &wanted)?;
+                Ok(crate::council::proposals(&rules, &records, epoch, step, &members))
+            })
+            .await;
+        let mut proposals = match found {
+            Ok(p) => p,
+            Err(e) => {
+                error!("could not read the proposals for the step in progress: {e:#}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "could not read the proposals").into_response();
+            }
+        };
+        // What matters first: the one asked for by id, the pending ones, then the best-signed.
+        // A member who signs many lists cannot push a pending change out of sight, nor a
+        // proposal somebody wants to sign.
+        let asked = q.proposal.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let is_asked = |p: &crate::council::Proposal| asked.as_deref().map(|a| p.id.starts_with(a)).unwrap_or(false);
+        proposals.sort_by(|a, b| {
+            (is_asked(b), chain.pending.contains_key(&b.id), b.complete, b.signers.len())
+                .cmp(&(is_asked(a), chain.pending.contains_key(&a.id), a.complete, a.signers.len()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let signer = q.signer.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        if let (Some(e), Some(key)) = (extra.as_object_mut(), &signer) {
+            let signed: Vec<&str> =
+                proposals.iter().filter(|p| p.signers.contains(key)).map(|p| p.id.as_str()).collect();
+            e.insert("signed_by_signer".into(), serde_json::json!(signed));
+        }
+        // Listed: the first of that order, and for every member of the list the first proposal
+        // it signed, so that nobody's proposal can be pushed out of sight by others signing more.
+        let mut listed: Vec<&crate::council::Proposal> = proposals.iter().take(MAX_LISTED_PROPOSALS).collect();
+        for member in &list {
+            if !listed.iter().any(|p| p.signers.contains(member)) {
+                if let Some(p) = proposals.iter().find(|p| p.signers.contains(member)) {
+                    listed.push(p);
+                }
+            }
+        }
+        if let Some(e) = extra.as_object_mut() {
+            e.insert("proposals_total".into(), serde_json::json!(proposals.len()));
+            e.insert("proposals".into(), serde_json::json!(listed));
+        }
+    }
+    if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+        b.extend(e.clone());
+    }
+    Json(body).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -374,6 +549,7 @@ pub async fn get_fed_stats_rollups(
     let since_seq = q.since_seq.unwrap_or(0);
     let limit = q.limit.clamp(1, 500);
     let policy = state.stats_policy();
+    let anchors_digest = policy.trust.members_digest();
 
     let res = state
         .db
@@ -390,6 +566,7 @@ pub async fn get_fed_stats_rollups(
             last_seq: page.last_seq,
             latest_seq: page.latest_seq,
             has_more: page.has_more,
+            anchors_digest,
         })
         .into_response(),
         Err(e) => {

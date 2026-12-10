@@ -1,0 +1,40 @@
+# The main network: the network `bsb-mesh init` joins unless told otherwise.
+#
+# This file is compiled into the program. It holds PUBLIC information only: the network
+# definition (see docs/ANCHORS.md) and where to find the network's first nodes. The genesis
+# key's private half is never in this repository.
+#
+# While `genesis_keys`, `seed_keys` or `genesis_hash` below are empty, the program names no main
+# network and `bsb-mesh init` starts a network of its own instead.
+#
+# How the main network's founder fills this in:
+#   1. Make the genesis key on a machine you trust and keep the file offline:
+#        bsb-mesh keygen --out genesis.key          (prints the public key)
+#   2. Set up the first node as a network of its own with that genesis key:
+#        bsb-mesh init --new-network --genesis-key <the public key>
+#        bsb-mesh import-genesis /path/to/database.zip
+#   3. Print this file from that node and commit it here:
+#        bsb-mesh network --export > networks/mainnet.toml
+#
+# Anyone can run a network of their own instead: `bsb-mesh init --new-network` makes a fresh
+# genesis key, and `bsb-mesh init --network-file FILE` joins the network a file like this one
+# describes. Networks with different definitions share nothing.
+
+# A name for people; it is not part of the network definition.
+name = ""
+# Nodes to connect to first (public base URLs). Not part of the network definition.
+bootstrap_peers = []
+# Where the genesis data (database.zip) can be had. Not part of the network definition; what
+# counts is the fingerprint `genesis_hash` below, which `import-genesis` checks.
+genesis_data = ""
+
+[network]
+genesis_hash = ""
+genesis_keys = []
+genesis_keys_required = 1
+seed_keys = []
+submit_pow_bits = 18
+vote_pow_bits = 14
+bridge_crowd_vote_milli = 300
+crowd_cap_milli = 1000
+council_notice_secs = 259200

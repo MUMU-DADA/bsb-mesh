@@ -5,10 +5,12 @@ use crate::crypto::{
 };
 use crate::db::{stats::StatsPolicyFilter, DbHandle, IngestSource, LocalRollupDraft};
 use crate::protocol::{
-    now_unix_ms, unix_ms_to_cst_date, EventKind, EventOrigin, ProtocolError, SignedEvent,
+    now_unix_ms, unix_ms_to_cst_date, EventKind, ProtocolError, SignedEvent,
     SignedStatsRollup,
 };
-use crate::trust::TrustSnapshot;
+use crate::network::{
+    ROLLUP_MAX_ENTRIES, ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT,
+};
 use anyhow::Result;
 use dashmap::DashMap;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -219,19 +221,6 @@ pub struct NodeMetrics {
     pub rollups_equivocations_detected: AtomicU64,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct TrustSourceRuntimeStatus {
-    pub name: String,
-    pub url: String,
-    pub pubkey: String,
-    pub weight: f64,
-    pub rules_count: usize,
-    pub list_updated_at: u64,
-    pub last_fetch_ok_ms: u64,
-    pub last_fetch_error: Option<String>,
-    pub using_cached_snapshot: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct PeerEntry {
     pub url: String,
@@ -252,10 +241,14 @@ pub struct PeerEntry {
     pub last_penalty_ms: u64,
     /// The peer is skipped by every sync loop until this time.
     pub quarantine_until_ms: u64,
-    /// The peer imported a different genesis snapshot (only meaningful with `require_genesis_match`).
-    pub genesis_mismatch: bool,
+    /// The peer belongs to a different network (other genesis data, genesis keys, starting list or rules).
+    pub network_mismatch: bool,
     /// Earliest time the rollup cursor may be rewound to 0 again for a full re-scan.
     pub rollup_rescan_after_ms: u64,
+    /// This node's and the peer's view of who the anchor nodes are (digests) at the last full re-read of this peer's rollups, and when the next
+    /// unconditional one is due.
+    pub rollup_reread_members: Option<String>,
+    pub rollup_full_reread_after_ms: u64,
 }
 
 const BAD_SCORE_QUARANTINE: u32 = 10;
@@ -280,8 +273,10 @@ impl PeerEntry {
             rtt_ms: None,
             last_penalty_ms: 0,
             quarantine_until_ms: 0,
-            genesis_mismatch: false,
+            network_mismatch: false,
             rollup_rescan_after_ms: 0,
+            rollup_reread_members: None,
+            rollup_full_reread_after_ms: 0,
         }
     }
 
@@ -303,8 +298,8 @@ impl PeerEntry {
         let now = now_unix_ms();
         if self.is_quarantined(now) {
             "quarantined"
-        } else if self.genesis_mismatch {
-            "genesis_mismatch"
+        } else if self.network_mismatch {
+            "network_mismatch"
         } else if self.fail_count > 0 {
             "degraded"
         } else if self.last_ok_ms > 0 {
@@ -363,9 +358,9 @@ impl PeerRegistry {
                 .values()
                 .filter(|p| {
                     !p.pinned
-                        && (p.effective_bad_score(now) > 0 || p.fail_count >= 3 || p.genesis_mismatch)
+                        && (p.effective_bad_score(now) > 0 || p.fail_count >= 3 || p.network_mismatch)
                 })
-                .max_by_key(|p| (p.genesis_mismatch, p.effective_bad_score(now), p.fail_count))
+                .max_by_key(|p| (p.network_mismatch, p.effective_bad_score(now), p.fail_count))
                 .map(|p| p.url.clone())
             {
                 guard.remove(&worst_key);
@@ -396,7 +391,7 @@ impl PeerRegistry {
         let mut list: Vec<&PeerEntry> = guard
             .values()
             .filter(|p| {
-                p.effective_bad_score(now) < 5 && p.fail_count < 3 && !p.genesis_mismatch
+                p.effective_bad_score(now) < 5 && p.fail_count < 3 && !p.network_mismatch
             })
             .collect();
         list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.last_ok_ms.cmp(&a.last_ok_ms)));
@@ -473,9 +468,9 @@ impl PeerRegistry {
             .unwrap_or(0)
     }
 
-    pub fn set_genesis_mismatch(&self, url: &str, mismatch: bool) {
+    pub fn set_network_mismatch(&self, url: &str, mismatch: bool) {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
-            p.genesis_mismatch = mismatch;
+            p.network_mismatch = mismatch;
         }
     }
 
@@ -494,16 +489,35 @@ impl PeerRegistry {
         }
     }
 
-    /// Rewind a peer's rollup cursor to the beginning, at most once per `min_gap_ms`.
-    /// Returns whether the rewind happened.
-    pub fn rewind_rollup_cursor(&self, url: &str, min_gap_ms: u64) -> bool {
+    /// A read of a peer's rollups from the very beginning starts now: remember under which views
+    /// of who the anchor nodes are (this node's and the peer's, `members_digest`) it is made, and
+    /// when the next unconditional full read is due.
+    pub fn note_rollup_full_read(&self, url: &str, full_gap_ms: u64, members_digest: &str) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.rollup_reread_members = Some(members_digest.to_string());
+            p.rollup_full_reread_after_ms = now_unix_ms().saturating_add(full_gap_ms);
+        }
+    }
+
+    /// Rewind a peer's rollup cursor to the beginning so that its whole history is read again.
+    /// Reports are accepted and handed out by signer, so a full re-read can only bring something
+    /// new when this node's or the peer's view of who the anchor nodes are is not the one the
+    /// last full read was made under (`members_digest`); otherwise it happens once in a long
+    /// while as a safety net (see `note_rollup_full_read`).
+    /// Never more often than once per `min_gap_ms`. Returns whether the rewind happened.
+    pub fn rewind_rollup_cursor(&self, url: &str, min_gap_ms: u64, members_digest: &str) -> bool {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             let now = now_unix_ms();
-            if now >= p.rollup_rescan_after_ms {
-                p.rollup_cursor_seq = 0;
-                p.rollup_rescan_after_ms = now.saturating_add(min_gap_ms);
-                return true;
+            if now < p.rollup_rescan_after_ms {
+                return false;
             }
+            let members_unchanged = p.rollup_reread_members.as_deref() == Some(members_digest);
+            if members_unchanged && now < p.rollup_full_reread_after_ms {
+                return false;
+            }
+            p.rollup_cursor_seq = 0;
+            p.rollup_rescan_after_ms = now.saturating_add(min_gap_ms);
+            return true;
         }
         false
     }
@@ -658,7 +672,6 @@ pub struct AppState {
     pub peers: Arc<PeerRegistry>,
     pub status_requests: Arc<AtomicU64>,
     pub metrics: Arc<NodeMetrics>,
-    pub trust_source_status: Arc<DashMap<String, TrustSourceRuntimeStatus>>,
     /// Bounds how many expensive whole-table statistics queries run at once, so they can never
     /// occupy every read connection that `/api/skipSegments` needs.
     pub heavy_read_sem: Arc<Semaphore>,
@@ -672,7 +685,7 @@ impl AppState {
     pub fn build(cfg: Config) -> Result<Self> {
         let node_kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path)?;
         let bridge_kp = NodeKeyPair::load_or_create(&cfg.node.bridge_key_path)?;
-        let db = DbHandle::open(&cfg, node_kp.pubkey_hex(), bridge_kp.pubkey_hex())?;
+        let db = DbHandle::open(&cfg, node_kp.pubkey_hex())?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(4))
@@ -683,23 +696,6 @@ impl AppState {
             .user_agent(format!("bsb-mesh/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         let peers = Arc::new(PeerRegistry::new(&cfg));
-        let trust_source_status = Arc::new(DashMap::new());
-        for src in &cfg.trust_sources {
-            trust_source_status.insert(
-                src.name.clone(),
-                TrustSourceRuntimeStatus {
-                    name: src.name.clone(),
-                    url: src.url.clone(),
-                    pubkey: src.pubkey.clone(),
-                    weight: src.weight,
-                    rules_count: 0,
-                    list_updated_at: 0,
-                    last_fetch_ok_ms: 0,
-                    last_fetch_error: None,
-                    using_cached_snapshot: false,
-                },
-            );
-        }
         let bridge_pow_concurrency = cfg.legacy_bridge.max_pow_concurrency.max(1);
 
         Ok(Self {
@@ -726,30 +722,22 @@ impl AppState {
             peers,
             status_requests: Arc::new(AtomicU64::new(0)),
             metrics: Arc::new(NodeMetrics::default()),
-            trust_source_status,
             heavy_read_sem: Arc::new(Semaphore::new(2)),
             last_rollup_signed: Arc::new(DashMap::new()),
             vote_ip_guard: Arc::new(DashMap::new()),
         })
     }
 
-    /// Proof-of-work this node asks of `author` for `kind`, before any surge uplift.
-    pub fn base_pow_bits(&self, trust: &TrustSnapshot, kind: EventKind, author: &str) -> u32 {
-        if trust.is_trusted(author) || author == self.node_kp.pubkey_hex() {
-            return 0;
-        }
-        match kind {
-            EventKind::SegmentSubmit | EventKind::SegmentCidMigrate | EventKind::TrustAttest => {
-                self.config.pow.submit_bits
-            }
-            EventKind::SegmentVote => self.config.pow.vote_bits,
-        }
+    /// Proof-of-work every event of this kind must carry on this network, whoever signed it.
+    /// (No exemptions: an event that some nodes accepted and others refused would leave them with
+    /// different records.)
+    pub fn base_pow_bits(&self, kind: EventKind) -> u32 {
+        self.db.network.pow_bits(kind)
     }
 
-    /// Proof-of-work the local bridge must mine so its events are accepted by other nodes.
+    /// Proof-of-work the local bridge mines for the events it signs.
     pub fn bridge_pow_bits(&self, kind: EventKind) -> u32 {
-        let trust = self.db.current_trust();
-        self.base_pow_bits(&trust, kind, &self.bridge_kp.pubkey_hex())
+        self.base_pow_bits(kind)
     }
 
     /// Ingress funnel for signed events.
@@ -757,14 +745,19 @@ impl AppState {
     /// 1. In-memory `event_id` dedup.
     /// 2. Envelope: an unknown protocol version or an oversized event is *declined*; an `event_id`
     ///    that is not the hash of the envelope is *invalid*.
-    /// 3. Clock window, local ban list, bridge policy, payload rules: *declined*.
-    /// 4. Proof-of-work, with the surge uplift only for `DirectPost`: *declined*.
+    /// 3. Clock window, payload rules, and for `DirectPost` the ban list: *declined*.
+    /// 4. The network's proof-of-work, plus the surge uplift for `DirectPost`: *declined*.
     /// 5. Ed25519 signature: *invalid*.
     /// 6. Daily quota (only `DirectPost`, inside the writer): *declined*.
     ///
     /// "Invalid" is something every honest node agrees on, so relaying it is a fault of the peer.
-    /// "Declined" depends on this node's own configuration, clock and history and therefore never
-    /// counts against anyone.
+    /// "Declined" depends on this node's clock, load and door policy and therefore never counts
+    /// against anyone.
+    ///
+    /// What a node keeps from its peers depends on nothing but the event and the network
+    /// definition: every valid event is stored, also one signed by a banned key or relayed by a
+    /// bridge no anchor node answers for. Whether it *counts* is decided when results are computed, by
+    /// rules that are the same everywhere. A node's own door (`DirectPost`) may be stricter.
     pub async fn verify_and_ingest_batch(
         &self,
         events: Vec<SignedEvent>,
@@ -777,10 +770,7 @@ impl AppState {
 
         let trust = self.db.current_trust();
         let now_ms = now_unix_ms();
-        let max_skew_ms = self.config.pow.max_future_skew_secs * 1000;
-        let accept_remote_bridges = self.config.legacy_bridge.accept_remote_bridges;
-        let node_pk = self.node_kp.pubkey_hex();
-        let bridge_pk = self.bridge_kp.pubkey_hex();
+        let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
 
         let mut candidates: Vec<(SignedEvent, [u8; 32], [u8; 32], [u8; 64])> = Vec::new();
         let mut seen_in_batch: HashSet<String> = HashSet::new();
@@ -829,46 +819,42 @@ impl AppState {
                     invalid!(rejected_bad_payload_or_hash, format!("{}: {e}", ev.event_id));
                 }
             };
-            // Layer 3: clock window, ban list, bridge policy, payload rules (all local judgement)
-            if let Err(e) = ev.check_future_skew(now_ms, max_skew_ms) {
-                decline!(rejected_future_skew, format!("{}: {e}", ev.event_id));
+            // Layer 3: clock window, payload rules; a banned key is turned away at this node's own
+            // door, but its events are still kept when they arrive from a peer (see above).
+            // (Not for `council.appoint`: its timestamp plays no part in any rule, and a record
+            // that some nodes keep and others turn away is exactly what the anchor list must
+            // not depend on.)
+            if ev.kind != EventKind::CouncilAppoint {
+                if let Err(e) = ev.check_future_skew(now_ms, max_skew_ms) {
+                    decline!(rejected_future_skew, format!("{}: {e}", ev.event_id));
+                }
             }
-            if trust.is_banned(&ev.author) {
+            if source == IngestSource::DirectPost && trust.is_banned(&ev.author) {
                 decline!(rejected_banned_author, format!("{}: author banned", ev.event_id));
             }
-            if source != IngestSource::Local
-                && ev.origin == EventOrigin::Bridge
-                && !accept_remote_bridges
-            {
-                decline!(
-                    rejected_bridge_policy,
-                    format!("{}: remote bridge events disabled", ev.event_id)
-                );
-            }
+            // (An appointment made for another network is a valid record like any other and is
+            // kept, so that every node holds the same log; it is void when the anchor nodes are
+            // worked out, see `council::epoch_start`.)
             if let Err(e) = ev.parse_and_validate_payload() {
                 decline!(rejected_bad_payload_or_hash, format!("{}: {e}", ev.event_id));
             }
 
-            // Layer 4: proof-of-work. The base level applies to everything; the surge uplift is an
-            // admission control for direct posts only and is driven only by events that already
-            // paid the base level (unsigned junk cannot switch it on).
-            let exempt = trust.is_trusted(&ev.author)
-                || ev.author == node_pk
-                || (source == IngestSource::Local && ev.author == bridge_pk);
-            if !exempt {
-                let base = self.base_pow_bits(&trust, ev.kind, &ev.author);
-                if let Err(e) = ev.check_pow(&hash32, base) {
-                    decline!(rejected_low_pow, format!("{}: {e}", ev.event_id));
-                }
-                if base > 0
-                    && source == IngestSource::DirectPost
-                    && self
-                        .surge_monitor
-                        .record_and_check_surge(self.config.pow.adaptive_surge_per_sec)
-                {
-                    if let Err(e) = ev.check_pow(&hash32, base.saturating_add(4)) {
-                        decline!(rejected_low_pow, format!("{}: {e} (surge)", ev.event_id));
-                    }
+            // Layer 4: proof-of-work. The network's level applies to every event from anyone; the
+            // surge uplift is an admission control for direct posts only and is driven only by
+            // events that already paid the network's level (unsigned junk cannot switch it on).
+            let base = self.base_pow_bits(ev.kind);
+            if let Err(e) = ev.check_pow(&hash32, base) {
+                decline!(rejected_low_pow, format!("{}: {e}", ev.event_id));
+            }
+            if base > 0
+                && source == IngestSource::DirectPost
+                && !trust.is_trusted(&ev.author)
+                && self
+                    .surge_monitor
+                    .record_and_check_surge(self.config.pow.adaptive_surge_per_sec)
+            {
+                if let Err(e) = ev.check_pow(&hash32, base.saturating_add(4)) {
+                    decline!(rejected_low_pow, format!("{}: {e} (surge)", ev.event_id));
                 }
             }
 
@@ -1053,11 +1039,7 @@ impl AppState {
     }
 
     pub fn stats_policy(&self) -> StatsPolicyFilter {
-        StatsPolicyFilter::new(
-            self.node_kp.pubkey_hex(),
-            &self.config.stats,
-            self.db.current_trust(),
-        )
+        StatsPolicyFilter::new(self.node_kp.pubkey_hex(), self.db.current_trust())
     }
 
     /// Record a local skip view with anti-spam protections:
@@ -1121,7 +1103,8 @@ impl AppState {
     }
 
     async fn sign_and_store_local_drafts(&self, drafts: Vec<LocalRollupDraft>) {
-        let pow_bits = self.config.stats.untrusted_rollup_pow_bits;
+        // Only anchor nodes' reports are counted, and an anchor node needs no proof-of-work.
+        let pow_bits = 0;
         for draft in drafts {
             let kp = self.node_kp.clone();
             let now = now_unix_ms();
@@ -1151,10 +1134,10 @@ impl AppState {
         }
     }
 
-    /// Startup crash recovery: sign any local `daily_skip_counters` dates newer than stored `stats_rollups`.
+    /// Startup crash recovery: sign any day whose raw counters (`local_skip_counters`) are newer than this node's stored rollup.
     pub async fn recover_unsigned_local_rollups(&self) {
         let _guard = self.flush_lock.lock().await;
-        let max_entries = self.config.stats.max_entries_per_rollup.max(1);
+        let max_entries = ROLLUP_MAX_ENTRIES;
         match self.db.recover_unsigned_local_drafts(max_entries).await {
             Ok(drafts) if !drafts.is_empty() => {
                 self.sign_and_store_local_drafts(drafts).await;
@@ -1177,7 +1160,7 @@ impl AppState {
         self.flush_view_buffer_inner(false).await;
     }
 
-    /// Serialized flush of buffered local skip counts into `daily_skip_counters` and monotonic
+    /// Serialized flush of buffered local skip counts into `local_skip_counters` and monotonic
     /// `SignedStatsRollup` signing (prevents concurrent flush races and CST midnight drift).
     async fn flush_view_buffer_inner(&self, sign_now: bool) {
         let _guard = self.flush_lock.lock().await;
@@ -1209,7 +1192,7 @@ impl AppState {
         if drained.is_empty() {
             return;
         }
-        let max_entries = self.config.stats.max_entries_per_rollup.max(1);
+        let max_entries = ROLLUP_MAX_ENTRIES;
         let drafts = match self.db.flush_views(drained, max_entries).await {
             Ok(d) => d,
             Err(e) => {
@@ -1234,13 +1217,15 @@ impl AppState {
         }
     }
 
-    /// 6-layer Byzantine-resistant Security Funnel for incoming `SignedStatsRollup`s:
-    /// 1. Banned reporting node check (Web-of-Trust)
-    /// 2. Optional `trusted_nodes_only` policy check (100% Sybil-proof mode)
-    /// 3. Future timestamp skew + CST date window guard
-    /// 4. Strict canonical entry sorting/uniqueness + JCS SHA-256 verification
-    /// 5. Per-segment/day & per-node/day inflation caps + Rollup PoW for untrusted nodes
-    /// 6. Batch Ed25519 signature verification (`DOMAIN_STATS_ROLLUP_V1`)
+    /// Checks for incoming `SignedStatsRollup`s. Everything here is a network rule, so nodes end up
+    /// keeping the same reports (a node that learns late that a reporter is an anchor node reads its
+    /// peers' reports again while the stats roots differ):
+    /// 1. Only reports signed by an anchor node are kept (not those of a node that was one once).
+    /// 2. Future timestamp skew; a date in the future is refused (a report of any past day is
+    ///    accepted, so a node that joins late ends up with the same reports as everyone else)
+    /// 3. Strict canonical entry sorting/uniqueness + JCS SHA-256 verification
+    /// 4. Per-segment/day & per-node/day inflation caps
+    /// 5. Batch Ed25519 signature verification (`DOMAIN_STATS_ROLLUP_V1`)
     pub async fn verify_and_merge_rollups(
         &self,
         rollups: Vec<SignedStatsRollup>,
@@ -1251,10 +1236,8 @@ impl AppState {
         }
 
         let trust = self.db.current_trust();
-        let self_pk = self.node_kp.pubkey_hex();
         let now_ms = now_unix_ms();
-        let max_skew_ms = self.config.pow.max_future_skew_secs * 1000;
-        let scfg = &self.config.stats;
+        let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
 
         let mut candidates: Vec<(SignedStatsRollup, [u8; 32], [u8; 32], [u8; 64])> = Vec::new();
         let mut seen_hashes: HashSet<String> = HashSet::new();
@@ -1267,15 +1250,11 @@ impl AppState {
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            // Never accept external copy of our own pubkey's rollup
-            if r.node_pubkey == self_pk {
-                stats.duplicates += 1;
-                self.metrics
-                    .rollups_duplicates
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            // Layer 1: Banned node check
+            // (A rollup signed by this node's own key goes through the same checks; the writer
+            // adopts it only if it is newer than what this node has, which happens after its
+            // database was rebuilt or restored from a backup.)
+            // Layer 1: only anchor nodes report. (Not a fault of the relaying peer: it may simply
+            // not have caught up with the newest attestations yet.)
             if trust.is_banned(&r.node_pubkey) {
                 stats.rejected += 1;
                 self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
@@ -1287,24 +1266,21 @@ impl AppState {
                     .push(format!("{}: reporting node banned", r.node_pubkey));
                 continue;
             }
-            // Layer 2: Trusted-only mode check
-            let is_trusted = trust.is_trusted(&r.node_pubkey);
-            if scfg.trusted_nodes_only && !is_trusted {
+            if !trust.is_anchor(&r.node_pubkey) {
                 stats.rejected += 1;
                 self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
                 self.metrics
                     .rollups_rejected_untrusted_policy
                     .fetch_add(1, Ordering::Relaxed);
-                stats.errors.push(format!(
-                    "{}: untrusted node rejected by trusted_nodes_only policy",
-                    r.node_pubkey
-                ));
+                stats
+                    .errors
+                    .push(format!("{}: reporting node is not an anchor node", r.node_pubkey));
                 continue;
             }
-            // Layer 3: Future clock skew & date window guard
+            // Layer 2: Future clock skew & date window guard
             if let Err(e) = r
                 .check_future_skew(now_ms, max_skew_ms)
-                .and_then(|_| r.check_date_window(now_ms, scfg.max_rollup_age_days))
+                .and_then(|_| r.check_date_window(now_ms, 0))
             {
                 stats.rejected += 1;
                 self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
@@ -1314,8 +1290,8 @@ impl AppState {
                 stats.errors.push(format!("{}: {e}", r.node_pubkey));
                 continue;
             }
-            // Layer 4: Structure, canonical sorting, uniqueness & JCS SHA-256
-            let hash32 = match r.verify_hash_and_structure(scfg.max_entries_per_rollup) {
+            // Layer 3: Structure, canonical sorting, uniqueness & JCS SHA-256
+            let hash32 = match r.verify_hash_and_structure(ROLLUP_MAX_ENTRIES) {
                 Ok(h) => h,
                 Err(e) => {
                     // A hash that does not match is the relaying peer's fault; anything else
@@ -1332,20 +1308,9 @@ impl AppState {
                     continue;
                 }
             };
-            // Layer 5: Anti-inflation daily caps & Rollup PoW
-            let (seg_cap, total_cap) = if is_trusted {
-                (
-                    scfg.max_trusted_skips_per_segment_per_day,
-                    scfg.max_trusted_total_skips_per_day,
-                )
-            } else {
-                (
-                    scfg.max_untrusted_skips_per_segment_per_day,
-                    scfg.max_untrusted_total_skips_per_day,
-                )
-            };
-            if (seg_cap > 0 && r.max_entry_skips() > seg_cap)
-                || (total_cap > 0 && r.total_skips() > total_cap)
+            // Layer 4: Anti-inflation daily caps
+            if r.max_entry_skips() > ROLLUP_MAX_SKIPS_PER_SEGMENT
+                || r.total_skips() > ROLLUP_MAX_SKIPS_PER_NODE_DAY
             {
                 stats.rejected += 1;
                 self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
@@ -1359,17 +1324,6 @@ impl AppState {
                     r.total_skips()
                 ));
                 continue;
-            }
-            if !is_trusted {
-                if let Err(e) = r.check_pow(&hash32, scfg.untrusted_rollup_pow_bits) {
-                    stats.rejected += 1;
-                    self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
-                        .rollups_rejected_low_pow
-                        .fetch_add(1, Ordering::Relaxed);
-                    stats.errors.push(format!("{}: {e}", r.node_pubkey));
-                    continue;
-                }
             }
 
             let pk32 = match parse_hex_32(&r.node_pubkey) {
@@ -1401,7 +1355,7 @@ impl AppState {
             return Ok(stats);
         }
 
-        // Layer 6: Batch Ed25519 signature verification (with per-item fallback)
+        // Layer 5: Batch Ed25519 signature verification (with per-item fallback)
         let batch_tuples: Vec<([u8; 32], [u8; 32], [u8; 64])> = candidates
             .iter()
             .map(|(_, pk, h, sig)| (*pk, *h, *sig))

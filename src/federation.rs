@@ -1,10 +1,9 @@
 use crate::db::{repo, stats as db_stats, IngestSource};
 use crate::protocol::{
-    day_index_to_cst_date, now_unix_ms, unix_ms_to_cst_day_index, ReconcileBucket, SignedEvent,
-    SignedStatsRollup,
+    now_unix_ms, EventKind, EventOrigin, ReconcileBucket, SignedEvent, SignedStatsRollup,
+    TrustAction, TrustAttestPayload, TrustSubjectType,
 };
 use crate::state::AppState;
-use crate::trust::fetch_signed_trust_list;
 use anyhow::Result;
 use rand::seq::SliceRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -19,6 +18,7 @@ const LEAF_PULL_THRESHOLD: u32 = 128;
 const MAX_FAST_SYNC_PAGES: usize = 8;
 const MAX_ROLLUP_SYNC_PAGES: usize = 8;
 const ROLLUP_RESCAN_MIN_GAP_MS: u64 = 30 * 60 * 1000;
+const ROLLUP_FULL_REREAD_MS: u64 = 24 * 3600 * 1000;
 const MAX_OUTBOUND_JSON_BYTES: usize = 2 * 1024 * 1024; // 2 MB Gzip-bomb cap
 
 async fn read_json_bounded<T: DeserializeOwned>(
@@ -41,6 +41,10 @@ pub struct FedInfoResponse {
     pub node_pubkey: String,
     pub bridge_pubkey: String,
     pub genesis_hash: String,
+    /// Identifies the network definition (genesis data, genesis keys, starting anchor nodes, rules) the node
+    /// works under. Empty when the node runs a version from before network definitions.
+    #[serde(default)]
+    pub network_id: String,
     pub event_count: u64,
     pub latest_seq: u64,
     pub known_peers: Vec<String>,
@@ -90,6 +94,10 @@ pub struct FedStatsRollupsPage {
     pub latest_seq: u64,
     #[serde(default)]
     pub has_more: bool,
+    /// A fingerprint of who the serving node takes the anchor nodes to be. It only hands out
+    /// reports of those, so when this changes, reports it skipped before may be on offer now.
+    #[serde(default)]
+    pub anchors_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,42 +140,41 @@ pub fn spawn_background_loops(state: AppState) {
         });
     }
 
-    // 1b. Independent 60s expiry sweep for local/external TrustAttest `expires_at` rules
+    // 1b. The sweep on the clock: `expires_at` of attestations, and the anchor list's notice and
+    //     grace periods (council.rs). Once a minute; more often only in a network whose notice
+    //     period is itself a matter of seconds (test networks).
     {
         let st = state.clone();
+        let notice = st.db.network.council_notice_secs;
+        let every = if notice == 0 { 60 } else { (notice / 4).clamp(1, 60) };
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            let mut ticker = tokio::time::interval(Duration::from_secs(every));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                if let Ok(remat) = st.db.refresh_trust_expiry().await {
-                    if remat > 0 {
-                        info!("Expired trust rules refreshed; rematerialized {} segments", remat);
+                match st.db.refresh_trust_expiry().await {
+                    Ok(remat) if remat > 0 => {
+                        info!("Trust rules and anchor list refreshed; rematerialized {} segments", remat)
                     }
+                    Ok(_) => {}
+                    // (Attestations stop expiring and the anchor list stops moving while this fails.)
+                    Err(e) => warn!("the sweep on the clock failed: {e:#}"),
                 }
             }
         });
     }
 
-    // 2. Trust source polling loop (persisted locally; survives upstream 404/outage)
-    if !state.config.trust_sources.is_empty() {
+    // 2. An anchor node signs for its own bridge.
+    if state.config.legacy_bridge.enabled {
         let st = state.clone();
         tokio::spawn(async move {
-            // Immediate pull on startup
-            poll_all_trust_sources(&st).await;
-            let min_poll = st
-                .config
-                .trust_sources
-                .iter()
-                .map(|s| s.poll_interval_secs)
-                .min()
-                .unwrap_or(300)
-                .max(5);
-            let mut ticker = tokio::time::interval(Duration::from_secs(min_poll));
-            ticker.tick().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 ticker.tick().await;
-                poll_all_trust_sources(&st).await;
+                if let Err(e) = vouch_for_own_bridge(&st).await {
+                    warn!("could not sign for this node's own bridge: {e}");
+                }
             }
         });
     }
@@ -217,76 +224,58 @@ pub fn spawn_background_loops(state: AppState) {
     }
 }
 
-pub async fn poll_all_trust_sources(state: &AppState) {
-    let active_names: HashSet<String> = state
-        .config
-        .trust_sources
-        .iter()
-        .map(|s| s.name.clone())
-        .collect();
-    let _ = state.db.sync_configured_trust_sources(active_names).await;
-
-    for src in &state.config.trust_sources {
-        match fetch_signed_trust_list(&state.http, src).await {
-            Ok(list) => {
-                let rules_count = list.rules.len();
-                let list_updated_at = list.updated_at;
-                match state
-                    .db
-                    .update_trust_source(src.name.clone(), src.weight, list)
-                    .await
-                {
-                    Ok(remat) => {
-                        state.trust_source_status.insert(
-                            src.name.clone(),
-                            crate::state::TrustSourceRuntimeStatus {
-                                name: src.name.clone(),
-                                url: src.url.clone(),
-                                pubkey: src.pubkey.clone(),
-                                weight: src.weight,
-                                rules_count,
-                                list_updated_at,
-                                last_fetch_ok_ms: now_unix_ms(),
-                                last_fetch_error: None,
-                                using_cached_snapshot: false,
-                            },
-                        );
-                        info!(
-                            "Trust source '{}' refreshed (weight={}); rematerialized {} dirty segments",
-                            src.name, src.weight, remat
-                        );
-                    }
-                    Err(e) => warn!("Failed applying trust source '{}': {e}", src.name),
-                }
-            }
-            Err(e) => {
-                // Keep last persisted verified snapshot on network/404 failure!
-                let err_msg = e.to_string();
-                state
-                    .trust_source_status
-                    .entry(src.name.clone())
-                    .and_modify(|st| {
-                        st.last_fetch_error = Some(err_msg.clone());
-                        st.using_cached_snapshot = st.last_fetch_ok_ms > 0;
-                    })
-                    .or_insert_with(|| crate::state::TrustSourceRuntimeStatus {
-                        name: src.name.clone(),
-                        url: src.url.clone(),
-                        pubkey: src.pubkey.clone(),
-                        weight: src.weight,
-                        rules_count: 0,
-                        list_updated_at: 0,
-                        last_fetch_ok_ms: 0,
-                        last_fetch_error: Some(err_msg),
-                        using_cached_snapshot: false,
-                    });
-                warn!(
-                    "Failed fetching trust source '{}' ({}): {e} — keeping persisted snapshot",
-                    src.name, src.url
-                );
-            }
-        }
+/// If this node is an anchor node, make sure it and its bridge key have signed for each other, so
+/// the votes of the node's own legacy users count as part of its unit. An explicit attestation
+/// either of them already made about the other (for example `revoke`) is left alone.
+pub async fn vouch_for_own_bridge(state: &AppState) -> anyhow::Result<bool> {
+    let node_pk = state.node_kp.pubkey_hex();
+    let bridge_pk = state.bridge_kp.pubkey_hex();
+    if !state.db.current_trust().is_anchor(&node_pk) {
+        return Ok(false);
     }
+    // A unit needs both signatures: the node's for its bridge and the bridge's for its node.
+    let mut signed = false;
+    for (signer, subject, why) in [
+        (state.node_kp.clone(), bridge_pk.clone(), "this node's own bridge"),
+        (state.bridge_kp.clone(), node_pk.clone(), "the node this bridge belongs to"),
+    ] {
+        let (author, about) = (signer.pubkey_hex(), subject.clone());
+        let latest: Option<(u64, TrustAction)> = state
+            .db
+            .reader
+            .with_conn(move |conn| repo::latest_pubkey_attestation(conn, &author, &about))
+            .await?;
+        if latest.is_some() {
+            continue;
+        }
+        let now = now_unix_ms();
+        let bits = state.base_pow_bits(EventKind::TrustAttest);
+        let ev = tokio::task::spawn_blocking(move || {
+            let payload = serde_json::to_value(TrustAttestPayload {
+                subject_type: TrustSubjectType::Pubkey,
+                subject_id: subject,
+                action: TrustAction::Trust,
+                category: None,
+                reason: why.to_string(),
+                expires_at: None,
+            })?;
+            Ok::<_, anyhow::Error>(SignedEvent::build_and_sign(
+                &signer,
+                EventOrigin::Native,
+                EventKind::TrustAttest,
+                payload,
+                now,
+                bits,
+            )?)
+        })
+        .await??;
+        let res = state.verify_and_ingest_batch(vec![ev], IngestSource::Local).await?;
+        signed |= res.accepted > 0;
+    }
+    if signed {
+        info!("This node is an anchor node: it and its bridge signed for each other");
+    }
+    Ok(signed)
 }
 
 /// Run `job` for every given peer concurrently, each bounded by the per-peer round timeout, so one
@@ -354,7 +343,7 @@ fn data_peer_urls(state: &AppState) -> Vec<String> {
         .into_iter()
         // `node_pubkey` is set by the first successful `/fed/v1/info` exchange, which is also
         // where the genesis snapshot is compared.
-        .filter(|p| !p.genesis_mismatch && p.node_pubkey.is_some())
+        .filter(|p| !p.network_mismatch && p.node_pubkey.is_some())
         .map(|p| p.url)
         .collect()
 }
@@ -373,7 +362,50 @@ fn penalize_if_invalid(state: &AppState, peer_url: &str, invalid: usize) {
     }
 }
 
+/// What the anchor list's rules need from a sync round with a peer (council.rs): that this node
+/// has everything the peer had to offer, and, from a pinned peer, what that peer has decided
+/// about the list. Failing to get the answer is not held against the peer; the node then simply
+/// counts one answer less.
+async fn council_round(state: &AppState, peer_url: &str, caught_up: bool, round_started_ms: u64) {
+    let chain = &state.db.membership.chain;
+    let now_ms = now_unix_ms();
+    if caught_up {
+        // Stamped with the moment the round BEGAN: what the peer got hold of while the round
+        // was running this node may not have pulled.
+        chain.note_caught_up(peer_url, round_started_ms);
+    }
+    if state.db.network.council_notice_secs == 0 || !chain.is_pinned(peer_url) {
+        return;
+    }
+    let url = format!("{peer_url}/fed/v1/council");
+    let report: Result<crate::council::PeerReport> = async {
+        let resp = state.http.get(&url).send().await?.error_for_status()?;
+        read_json_bounded(resp, MAX_COUNCIL_ANSWER_BYTES).await
+    }
+    .await;
+    match report {
+        Ok(report) => {
+            if !chain.note_report(peer_url, report, now_ms) {
+                debug!("pinned peer {peer_url} gave an answer about the anchor list that no node could give; dropped");
+                return;
+            }
+            // A node that is waiting for its pinned peers does not wait for the next sweep too.
+            if !state.db.is_established() {
+                if let Err(e) = state.db.refresh_trust_expiry().await {
+                    warn!("could not bring the anchor list up to date: {e:#}");
+                }
+            }
+        }
+        Err(e) => debug!("no answer about the anchor list from pinned peer {peer_url}: {e}"),
+    }
+}
+
+/// A pinned peer's answer about the anchor list is small (about 100 bytes per decided step).
+const MAX_COUNCIL_ANSWER_BYTES: usize = 512 * 1024;
+
 pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usize> {
+    // (For the anchor list's rules: when this round with the peer began.)
+    let round_started_ms = now_unix_ms();
     // 1. Fetch peer info for peer discovery, RTT measurement & genesis check (bounded to 2 MB)
     let t0 = std::time::Instant::now();
     let info_url = format!("{peer_url}/fed/v1/info");
@@ -382,6 +414,8 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
     let rtt_ms = t0.elapsed().as_millis() as u64;
 
     if info.node_pubkey == state.node_kp.pubkey_hex() {
+        // (A pinned peer that is this node itself is not one of the peers it asks.)
+        state.db.membership.chain.note_self(peer_url);
         return Ok(0);
     }
 
@@ -400,15 +434,15 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         .with_conn(move |conn| repo::load_peer_cursor(conn, &purl))
         .await?;
 
-    // Nodes that imported different genesis snapshots would show different results for the same
-    // segment IDs without any hint to the user, so by default they do not exchange data.
-    let genesis_mismatch = state.config.federation.require_genesis_match
-        && info.genesis_hash != *state.db.genesis_hash;
-    state.peers.set_genesis_mismatch(peer_url, genesis_mismatch);
-    if genesis_mismatch {
+    // Nodes of different networks (other genesis data, other genesis keys or starting anchor nodes, other
+    // rules) would compute different results from the same records, so they do not exchange data.
+    let network_mismatch = state.config.federation.require_same_network
+        && info.network_id != state.db.network.network_id;
+    state.peers.set_network_mismatch(peer_url, network_mismatch);
+    if network_mismatch {
         debug!(
-            "Peer {} has a different genesis snapshot ({} vs ours {}); not syncing",
-            peer_url, info.genesis_hash, state.db.genesis_hash
+            "Peer {} is on a different network ({} vs ours {}); not syncing",
+            peer_url, info.network_id, state.db.network.network_id
         );
         state.peers.record_handshake_telemetry(
             peer_url,
@@ -440,6 +474,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
             cursor,
             rtt_ms,
         );
+        council_round(state, peer_url, true, round_started_ms).await;
         return Ok(0);
     }
 
@@ -494,6 +529,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         cursor,
         rtt_ms,
     );
+    council_round(state, peer_url, cursor >= info.latest_seq, round_started_ms).await;
     // Nothing in a whole page or more was of any use to this node. That is not an offence, but it
     // is not worth fetching every few seconds either: report it as a failed round so the ordinary
     // exponential backoff applies (the cursor has already moved on).
@@ -709,8 +745,8 @@ pub async fn handshake_and_add_peer(state: &AppState, peer_url: &str, claimed_pu
     {
         return false;
     }
-    if state.config.federation.require_genesis_match
-        && info.genesis_hash != *state.db.genesis_hash
+    if state.config.federation.require_same_network
+        && info.network_id != state.db.network.network_id
     {
         return false;
     }
@@ -758,12 +794,30 @@ pub async fn sync_all_peers_stats_rollups(state: &AppState) {
 /// Pull signed daily stats rollups from a peer, page by page along the peer's `recv_seq` cursor,
 /// run the Byzantine defense funnel, and merge deterministically via LWW-CRDT.
 pub async fn sync_one_peer_stats_rollups(state: &AppState, peer_url: &str) -> Result<usize> {
-    let age = state.config.stats.max_rollup_age_days.max(1) as i64;
-    let since_idx = unix_ms_to_cst_day_index(now_unix_ms()) - age;
-    let since_date = day_index_to_cst_date(since_idx);
+    let (accepted, rewound) = sync_stats_rollups_pass(state, peer_url).await?;
+    if rewound {
+        // The set of anchor nodes changed since this peer's reports were last read in full: read them
+        // again right away instead of waiting for the next round.
+        return Ok(accepted + sync_stats_rollups_pass(state, peer_url).await?.0);
+    }
+    Ok(accepted)
+}
+
+/// One pass over a peer's rollups from this node's cursor. Returns how many were accepted and
+/// whether the cursor was rewound for a full re-read.
+async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(usize, bool)> {
+    // Reports of every day are exchanged: a node that joins late must end up with the same reports
+    // (and therefore the same totals) as one that was there from the start.
+    let since_date = db_stats::EARLIEST_STAT_DATE;
     let mut cursor = state.peers.rollup_cursor(peer_url);
     let mut total_accepted = 0usize;
     let mut caught_up = false;
+    // What decides which reports change hands: who this node takes the anchor nodes to be (it
+    // only keeps theirs), and who the peer does (it only hands out theirs). The peer's half is
+    // known once its first page is here.
+    let own_view = state.db.current_trust().members_digest();
+    let mut members = own_view.clone();
+    let mut full_read_pending = cursor == 0;
 
     for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
         let url =
@@ -771,11 +825,18 @@ pub async fn sync_one_peer_stats_rollups(state: &AppState, peer_url: &str) -> Re
         let resp = state.http.get(&url).send().await?.error_for_status()?;
         let page: FedStatsRollupsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
 
+        members = format!("{own_view}|{}", page.anchors_digest);
         if page.latest_seq < cursor {
             // The peer rebuilt its database: start over from the beginning.
             cursor = 0;
             state.peers.set_rollup_cursor(peer_url, 0);
+            full_read_pending = true;
             continue;
+        }
+        if full_read_pending {
+            // A read from the very beginning: remember under which views it was made.
+            state.peers.note_rollup_full_read(peer_url, ROLLUP_FULL_REREAD_MS, &members);
+            full_read_pending = false;
         }
 
         if page_no == 0 && !page.stats_root_hash.is_empty() {
@@ -786,7 +847,7 @@ pub async fn sync_one_peer_stats_rollups(state: &AppState, peer_url: &str) -> Re
                 .with_conn(move |conn| db_stats::query_stats_root_hash(conn, &policy))
                 .await?;
             if page.stats_root_hash == local_root {
-                return Ok(0);
+                return Ok((0, false));
             }
         }
 
@@ -820,15 +881,23 @@ pub async fn sync_one_peer_stats_rollups(state: &AppState, peer_url: &str) -> Re
         }
     }
 
-    // The cursor has passed everything the peer has, this pass brought nothing, and yet the two
-    // sides do not agree (otherwise the root-hash shortcut above would have returned). What this
-    // node accepts can change after the cursor moved on (a trust list arrived, a node became
-    // trusted, a clock was fixed), so every so often the window is read again from the start.
-    // Duplicates are free, and the rewind is rate-limited per peer.
-    if caught_up && total_accepted == 0 && state.peers.rewind_rollup_cursor(peer_url, ROLLUP_RESCAN_MIN_GAP_MS) {
-        debug!("Stats roots still differ with {peer_url}; next round re-reads its rollup window");
+    // The cursor has passed everything the peer has, and yet the two sides do not agree
+    // (otherwise the root-hash shortcut above would have returned). That is the normal state
+    // whenever one side has a report the other has not fetched yet, and then there is nothing
+    // to do here. But what this node accepts, and what the peer hands out,
+    // depends on who each of them takes the anchor nodes to be, and that can change after the
+    // cursor moved on: when either view is not the one of the last full read (or none happened
+    // yet), the peer's reports are read again from the start.
+    // Duplicates are free; the rewind is rate-limited per peer and otherwise happens once a day.
+    let mut rewound = false;
+    if caught_up {
+        // (Whether or not this pass brought something: on a busy link every pass does.)
+        rewound = state.peers.rewind_rollup_cursor(peer_url, ROLLUP_RESCAN_MIN_GAP_MS, &members);
+        if rewound {
+            debug!("Stats roots differ with {peer_url}: re-reading all of its rollups (the anchor nodes changed on one side, or the daily re-read is due)");
+        }
     }
-    Ok(total_accepted)
+    Ok((total_accepted, rewound))
 }
 
 pub fn build_fed_info(state: &AppState) -> FedInfoResponse {
@@ -837,6 +906,7 @@ pub fn build_fed_info(state: &AppState) -> FedInfoResponse {
         node_pubkey: state.node_kp.pubkey_hex(),
         bridge_pubkey: state.bridge_kp.pubkey_hex(),
         genesis_hash: state.db.genesis_hash.as_ref().clone(),
+        network_id: state.db.network.network_id.clone(),
         event_count: state.db.reconcile_index.read().unwrap().total_count(),
         latest_seq: state.db.latest_seq.load(Ordering::Relaxed),
         known_peers: state.peers.healthy_urls(16),

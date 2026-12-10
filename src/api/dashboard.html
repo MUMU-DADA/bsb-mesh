@@ -126,11 +126,11 @@
     </div>
 
     <div class="card section">
-      <h2>可订阅签名审核源 (Web of Trust)</h2>
+      <h2>锚点节点（由网络定义和创世密钥的任命决定，全网相同）</h2>
       <div class="kpi-sub" id="trust-sum" style="margin-bottom:10px">-</div>
       <table>
-        <thead><tr><th>名称</th><th>权重</th><th>规则数</th><th>状态</th></tr></thead>
-        <tbody id="tb-trust"><tr><td colspan="4" style="color:var(--muted)">未配置外部审核源</td></tr></tbody>
+        <thead><tr><th>公钥</th><th>身份</th><th>备注</th><th>状态</th></tr></thead>
+        <tbody id="tb-trust"><tr><td colspan="4" style="color:var(--muted)">-</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -369,25 +369,32 @@ async function refreshNetwork() {
   ].map(([k, v]) => `<div class="k">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join('');
 
   $('stats-sec-kv').innerHTML = [
-    ['可信模式 (trusted_only)', sf.trusted_nodes_only ? 'ON (仅可信节点)' : 'OFF (开放+PoW+封顶)'],
+    ['统计口径', '只计锚点节点的上报（全网同一规则）'],
     ['Rollup 接受 / 幂等去重', `${sf.rollups_accepted || 0} / ${sf.rollups_duplicates || 0}`],
     ['坏签名拦截 (bad_sig)', sf.rollups_rejected_bad_sig || 0],
-    ['低 PoW 拦截 (low_pow)', sf.rollups_rejected_low_pow || 0],
-    ['超额刷量封顶拦截 (cap)', sf.rollups_rejected_cap_exceeded || 0],
-    ['黑名单/非信任策略拦截', `${sf.rollups_rejected_banned_node || 0} / ${sf.rollups_rejected_untrusted_policy || 0}`],
+        ['超额刷量封顶拦截 (cap)', sf.rollups_rejected_cap_exceeded || 0],
+    ['被封禁/非锚点节点上报拦截', `${sf.rollups_rejected_banned_node || 0} / ${sf.rollups_rejected_untrusted_policy || 0}`],
     ['日期/结构异常拦截', `${sf.rollups_rejected_date_or_skew || 0} / ${sf.rollups_rejected_bad_structure || 0}`],
     ['双花/回缩检测 / IP 去重', `${sf.rollups_equivocations_detected || 0} / ${sf.views_deduped_or_limited || 0}`],
   ].map(([k, v]) => `<div class="k">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join('');
 
-  $('trust-sum').textContent = `信任公钥 ${d.trust.trusted_pubkeys} · 封禁公钥 ${d.trust.banned_pubkeys} · 封禁旧用户 ${d.trust.banned_legacy_users} · 隐藏片段 ${d.trust.hidden_segments} · 锁分类 ${d.trust.locked_categories}`;
+  $('trust-sum').textContent = `网络 ${(d.self_node.network_id || '').slice(0, 12)}… · ${d.trust.established === false ? '⚠ 本节点尚未确立锚点名单（正在向置顶节点核对，暂不提供片段）' : (d.trust.appointment_seq ? '第 ' + d.trust.appointment_seq + ' 号创世任命' : '起始名单') + (d.trust.council_steps ? ' + 锚点节点自行调整 ' + d.trust.council_steps + ' 次' : '')}${d.trust.council_pending ? ' · 有 ' + d.trust.council_pending + ' 项名单变更在公示期' : ''}${d.trust.council_alarms ? ' · ⚠ 名单告警 ' + d.trust.council_alarms + ' 条' : ''} · 本节点${d.trust.self_is_anchor ? '是' : '不是'}锚点节点 · 锚点节点 ${(d.trust.anchor_nodes || []).length} · 封禁公钥 ${d.trust.banned_pubkeys} · 封禁旧用户 ${d.trust.banned_legacy_users} · 隐藏片段 ${d.trust.hidden_segments} · 锁分类 ${d.trust.locked_categories}`;
   const tbt = $('tb-trust');
-  if (!d.trust.sources.length) {
-    tbt.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">未配置外部审核源</td></tr>';
+  const anchorNodes = d.trust.anchor_nodes || [];
+  if (!anchorNodes.length) {
+    tbt.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">本网络没有锚点节点（起始名单为空且没有任命）：所有投票都按匿名人群计</td></tr>';
   } else {
-    tbt.innerHTML = d.trust.sources.map(s => `<tr>
-      <td>${esc(s.name)}</td><td>${esc(s.weight)}</td><td>${esc(s.rules_count)}</td>
-      <td>${s.last_fetch_error ? `<span class="pill warn">${s.using_cached_snapshot ? '缓存容灾' : '拉取失败'}</span>` : '<span class="pill ok">正常</span>'}</td>
-    </tr>`).join('');
+    tbt.innerHTML = anchorNodes.map(m => `<tr>
+      <td class="mono">${esc(m.pubkey.slice(0, 16))}…</td>
+      <td>${m.seed ? '锚点节点（起始名单）' : '锚点节点'}</td>
+      <td>${m.pubkey === d.self_node.node_pubkey ? '本节点' : ''}</td>
+      <td><span class="pill ok">有效</span></td>
+    </tr>` + (m.bridges || []).map(b => `<tr>
+      <td class="mono">&nbsp;&nbsp;└ ${esc(b.slice(0, 16))}…</td>
+      <td>它的桥</td>
+      <td>${b === d.self_node.bridge_pubkey ? '本节点的桥' : ''}</td>
+      <td><span class="pill ok">有效</span></td>
+    </tr>`).join('')).join('');
   }
 }
 
@@ -420,7 +427,7 @@ async function refreshOverview() {
 
   $('ov-fed-kv').innerHTML = [
     ['参与汇总节点数', d.federation.reportingNodes],
-    ['防女巫策略', d.federation.trustedNodesOnly ? '仅可信节点 (trusted_nodes_only)' : '开放节点 (PoW + 每日封顶 + Web of Trust)'],
+    ['统计口径', '只计锚点节点的上报（全网同一规则）'],
     ['Stats Root Hash', d.federation.statsRootHash],
     ['Events Root XOR', d.federation.eventsRootXor || '-'],
   ].map(([k, v]) => `<div class="k">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join('');

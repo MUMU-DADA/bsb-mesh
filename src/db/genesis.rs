@@ -1,9 +1,9 @@
 use crate::crypto::video_id_sha256_hex;
 use crate::db::init_schema;
-use anyhow::{Context, Result};
-use rusqlite::Connection;
+use anyhow::{bail, Context, Result};
+use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -18,9 +18,140 @@ pub struct GenesisImportReport {
     pub genesis_hash: String,
 }
 
+/// Version of the genesis fingerprint format (see [`compute_genesis_fingerprint`]).
+pub const GENESIS_FINGERPRINT_VERSION: &str = "2";
+
+/// The genesis tables and the order of their rows the fingerprint is taken over. Every column is
+/// covered: what a segment is, who submitted it, its votes, views, locked and hidden state, the VIP
+/// list, the locked categories and the user names.
+const FINGERPRINT_TABLES: [(&str, &str); 4] = [
+    (
+        "genesis_segments",
+        "SELECT segment_id, video_id, cid, hash_full, hash_prefix4, start_ms, end_ms,
+                video_duration_ms, category, action_type, description, service, legacy_user_id,
+                time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+         FROM genesis_segments ORDER BY segment_id",
+    ),
+    (
+        "genesis_vip_users",
+        "SELECT legacy_user_id FROM genesis_vip_users ORDER BY legacy_user_id",
+    ),
+    (
+        "genesis_lock_categories",
+        "SELECT video_id, category, action_type, reason, service
+         FROM genesis_lock_categories ORDER BY video_id, category, action_type, service",
+    ),
+    (
+        "user_names",
+        "SELECT public_user_id, user_name FROM user_names ORDER BY public_user_id",
+    ),
+];
+
+/// Fingerprint of the genesis data as it sits in the database: SHA-256 over every row of the four
+/// genesis tables in primary-key order (byte-wise). It does not depend on how the source file was
+/// packed or in which order its rows came, and any node can recompute it at any time
+/// (`bsb-mesh verify-genesis`).
+///
+/// Byte stream: `"bsb-mesh-genesis-fingerprint-v2\n"`, then for each table in the order above
+/// `"table:" name "\n"`, every row as its columns each written as a 4-byte little-endian length
+/// followed by the value (text as UTF-8, integers in decimal), then `"rows:"` and the row count as
+/// 8 bytes little-endian.
+///
+/// Returns `None` when no genesis data was imported.
+pub fn compute_genesis_fingerprint(conn: &Connection) -> Result<Option<String>> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"bsb-mesh-genesis-fingerprint-v2\n");
+    let mut total_rows = 0u64;
+    for (name, sql) in FINGERPRINT_TABLES {
+        hasher.update(b"table:");
+        hasher.update(name.as_bytes());
+        hasher.update(b"\n");
+        let mut stmt = conn.prepare(sql)?;
+        let cols = stmt.column_count();
+        let mut rows = stmt.query([])?;
+        let mut n = 0u64;
+        while let Some(row) = rows.next()? {
+            for i in 0..cols {
+                let owned;
+                let bytes: &[u8] = match row.get_ref(i)? {
+                    rusqlite::types::ValueRef::Text(t) => t,
+                    rusqlite::types::ValueRef::Blob(b) => b,
+                    rusqlite::types::ValueRef::Integer(v) => {
+                        owned = v.to_string();
+                        owned.as_bytes()
+                    }
+                    rusqlite::types::ValueRef::Real(v) => {
+                        owned = v.to_string();
+                        owned.as_bytes()
+                    }
+                    rusqlite::types::ValueRef::Null => b"",
+                };
+                hasher.update((bytes.len() as u32).to_le_bytes());
+                hasher.update(bytes);
+            }
+            n += 1;
+        }
+        hasher.update(b"rows:");
+        hasher.update(n.to_le_bytes());
+        total_rows += n;
+    }
+    if total_rows == 0 {
+        return Ok(None);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
+}
+
+/// Recompute the fingerprint from the tables, store it, and return it (`"none"` without genesis
+/// data). Called at every start: the network a node belongs to must follow from the genesis data
+/// it actually holds, not from a value written down earlier (by an older version in another
+/// format, by an import that was interrupted, or before someone edited the tables).
+pub fn refresh_genesis_fingerprint(conn: &Connection) -> Result<String> {
+    let fp = compute_genesis_fingerprint(conn)?.unwrap_or_else(|| "none".to_string());
+    let stored: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'genesis_hash'", [], |r| r.get(0))
+        .optional()?;
+    let version: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'genesis_hash_v'", [], |r| r.get(0))
+        .optional()?;
+    if stored.as_deref() != Some(fp.as_str()) || version.as_deref() != Some(GENESIS_FINGERPRINT_VERSION) {
+        if version.as_deref() == Some(GENESIS_FINGERPRINT_VERSION) && stored.is_some() {
+            tracing::warn!(
+                "The genesis tables no longer match the fingerprint stored at import ({} -> {fp}). \
+                 The node goes by what the tables hold.",
+                stored.as_deref().unwrap_or("none")
+            );
+        }
+        store_genesis_fingerprint(conn, &fp)?;
+    }
+    Ok(fp)
+}
+
+fn store_genesis_fingerprint(conn: &Connection, fp: &str) -> Result<()> {
+    for (k, v) in [("genesis_hash", fp), ("genesis_hash_v", GENESIS_FINGERPRINT_VERSION)] {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [k, v],
+        )?;
+    }
+    Ok(())
+}
+
 /// Stream-import an official BilibiliSponsorBlock `database.zip` into the SQLite genesis baseline
-/// and initialize `segments_view` directly. Memory usage stays O(1) (< 30 MB even for 500k+ rows).
-pub fn import_database_zip(db_path: &Path, zip_path: &Path) -> Result<GenesisImportReport> {
+/// and initialize `segments_view` directly.
+///
+/// The genesis data is the one root every node of a network continues from, so the import either
+/// produces exactly that or nothing at all. Everything happens in ONE transaction, and the
+/// fingerprint of the result is checked before it is committed:
+/// - with `expected` (the fingerprint the network pins), any other result is rolled back;
+/// - a database that already holds genesis data only accepts a file that changes nothing in it
+///   (the same data again); two snapshots cannot be mixed;
+/// - a failure halfway (bad file, full disk, killed process) leaves the database as it was.
+pub fn import_database_zip(
+    db_path: &Path,
+    zip_path: &Path,
+    expected: Option<&str>,
+) -> Result<GenesisImportReport> {
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -32,16 +163,80 @@ pub fn import_database_zip(db_path: &Path, zip_path: &Path) -> Result<GenesisImp
     // Use 64 MB SQLite page cache during bulk 480k+ row import to eliminate B-Tree thrashing
     let _ = conn.execute_batch("PRAGMA cache_size = -65536;");
 
+    let expected = expected.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+    let already_there = compute_genesis_fingerprint(&conn)?;
+
+    let result = (|| -> Result<GenesisImportReport> {
+        let tx = conn.transaction()?;
+        let mut report = import_tables(&tx, zip_path)?;
+        let fingerprint = compute_genesis_fingerprint(&tx)?
+            .context("the file contained no usable genesis rows")?;
+        if let Some(cur) = &already_there {
+            if *cur != fingerprint {
+                bail!(
+                    "the database already holds different genesis data\n  \
+                     in the database:\n    {cur}\n  with {} added it would be:\n    {fingerprint}\n\
+                     Two snapshots cannot be mixed. Nothing was imported; start from an empty \
+                     database to use this file.",
+                    zip_path.display()
+                );
+            }
+        }
+        if let Some(exp) = &expected {
+            if *exp != fingerprint {
+                bail!(
+                    "this is not the genesis data the network was started from\n  \
+                     fingerprint of {}:\n    {fingerprint}\n  expected:\n    {exp}\n\
+                     Nothing was imported.",
+                    zip_path.display()
+                );
+            }
+        }
+        report.genesis_hash = fingerprint;
+        store_genesis_fingerprint(&tx, &report.genesis_hash)?;
+
+        // The import rewrote `segments_view` rows to their plain genesis state without knowing any
+        // rules, so the node recomputes what events and rules say about them the next time it starts.
+        // (Set in the same transaction: an import can never be half-applied without this flag.)
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(report)
+    })();
+    // Whether it was committed or rolled back, do not leave a write-ahead log the size of the
+    // whole import lying next to the database.
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let report = result?;
+
+    if already_there.is_some() {
+        info!(
+            "The database already held this genesis data; the file changed nothing in it (fingerprint {})",
+            report.genesis_hash
+        );
+    } else {
+        info!(
+            "Genesis import finished: {} segments, {} locks, {} vips, hash={}",
+            report.segments_imported, report.locks_imported, report.vips_imported, report.genesis_hash
+        );
+    }
+    Ok(report)
+}
+
+/// Read the CSV files of a `database.zip` into the genesis tables and `segments_view`, inside the
+/// caller's transaction.
+fn import_tables(conn: &Connection, zip_path: &Path) -> Result<GenesisImportReport> {
     let file = File::open(zip_path)
         .with_context(|| format!("failed to open zip {}", zip_path.display()))?;
     let mut archive = ZipArchive::new(BufReader::new(file))?;
 
     let mut report = GenesisImportReport::default();
-    let mut hasher = Sha256::new();
 
     // 1. Optional vipUsers.csv
     if let Ok(entry) = archive.by_name("vipUsers.csv") {
-        let tx = conn.transaction()?;
+        let tx = conn;
         let mut rdr = csv::ReaderBuilder::new().from_reader(entry);
         let headers = header_map(rdr.headers()?);
         let mut stmt =
@@ -56,12 +251,11 @@ pub fn import_database_zip(db_path: &Path, zip_path: &Path) -> Result<GenesisImp
             }
         }
         drop(stmt);
-        tx.commit()?;
     }
 
     // 2. Optional lockCategories.csv
     if let Ok(entry) = archive.by_name("lockCategories.csv") {
-        let tx = conn.transaction()?;
+        let tx = conn;
         let mut rdr = csv::ReaderBuilder::new().from_reader(entry);
         let headers = header_map(rdr.headers()?);
         let mut stmt = tx.prepare(
@@ -82,12 +276,11 @@ pub fn import_database_zip(db_path: &Path, zip_path: &Path) -> Result<GenesisImp
             report.locks_imported += 1;
         }
         drop(stmt);
-        tx.commit()?;
     }
 
     // 2b. Optional userNames.csv (contributor display names for /api/leaderboard)
     if let Ok(entry) = archive.by_name("userNames.csv") {
-        let tx = conn.transaction()?;
+        let tx = conn;
         let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(entry);
         let headers = header_map(rdr.headers()?);
         let mut stmt = tx.prepare(
@@ -102,69 +295,20 @@ pub fn import_database_zip(db_path: &Path, zip_path: &Path) -> Result<GenesisImp
             }
         }
         drop(stmt);
-        tx.commit()?;
     }
 
     // 3. Required sponsorTimes.csv (streamed in 50k-row batches)
     let entry = archive
         .by_name("sponsorTimes.csv")
         .context("database.zip missing sponsorTimes.csv")?;
-    import_sponsor_times_stream(&mut conn, entry, &mut hasher, &mut report)?;
+    import_sponsor_times_stream(conn, entry, &mut report)?;
 
-    report.genesis_hash = hex::encode(hasher.finalize());
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('genesis_hash', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [&report.genesis_hash],
-    )?;
-
-    // If federated events already exist in this DB, rematerialize touched segments so re-importing
-    // genesis never clobbers federated votes, CID migrations, or moderation rules.
-    let existing_targets: HashSet<String> = {
-        let mut set = HashSet::new();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT target_uuid FROM events WHERE target_uuid IS NOT NULL",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            set.insert(r.get::<_, String>(0)?);
-        }
-        set
-    };
-    if !existing_targets.is_empty() {
-        // The importer has no node identity or trust rules, so this pass is only provisional:
-        // the flag below makes the node recompute these segments with its real trust snapshot and
-        // vote-weight configuration the next time it starts.
-        let empty_trust = crate::trust::TrustSnapshot::default();
-        let mat = crate::db::repo::MaterializeParams::offline_defaults();
-        let list: Vec<String> = existing_targets.into_iter().collect();
-        for chunk in list.chunks(200) {
-            let tx = conn.transaction()?;
-            for seg_id in chunk {
-                crate::db::repo::materialize_one_segment(&tx, seg_id, &empty_trust, &mat)?;
-            }
-            tx.commit()?;
-        }
-    }
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [],
-    )?;
-
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-
-    info!(
-        "Genesis import finished: {} segments, {} locks, {} vips, hash={}",
-        report.segments_imported, report.locks_imported, report.vips_imported, report.genesis_hash
-    );
     Ok(report)
 }
 
 fn import_sponsor_times_stream<R: Read>(
-    conn: &mut Connection,
+    conn: &Connection,
     reader: R,
-    hasher: &mut Sha256,
     report: &mut GenesisImportReport,
 ) -> Result<()> {
     const BATCH_SIZE: usize = 50_000;
@@ -175,7 +319,7 @@ fn import_sponsor_times_stream<R: Read>(
 
     let mut records_iter = rdr.records().peekable();
     while records_iter.peek().is_some() {
-        let tx = conn.transaction()?;
+        let tx = conn;
         {
             let mut ins_gen = tx.prepare(
                 "INSERT OR REPLACE INTO genesis_segments (
@@ -261,13 +405,6 @@ fn import_sponsor_times_stream<R: Read>(
                 let eff_hidden = if hidden != 0 || shadow_hidden != 0 { 1 } else { 0 };
                 let virtual_author = format!("genesis:{legacy_uid}");
 
-                hasher.update(uuid.as_bytes());
-                hasher.update(b"|");
-                hasher.update(video_id.as_bytes());
-                hasher.update(b"|");
-                hasher.update(start_ms.to_le_bytes());
-                hasher.update(end_ms.to_le_bytes());
-
                 ins_gen.execute(rusqlite::params![
                     uuid,
                     video_id,
@@ -290,7 +427,7 @@ fn import_sponsor_times_stream<R: Read>(
                     views,
                 ])?;
 
-                ins_view.execute(rusqlite::params![
+ins_view.execute(rusqlite::params![
                     uuid,
                     video_id,
                     cid,
@@ -317,7 +454,6 @@ fn import_sponsor_times_stream<R: Read>(
                 in_batch += 1;
             }
         }
-        tx.commit()?;
     }
     Ok(())
 }
@@ -366,7 +502,7 @@ mod tests {
             zw.finish().unwrap();
         }
 
-        let rep = import_database_zip(&db_p, &zip_p).unwrap();
+        let rep = import_database_zip(&db_p, &zip_p, None).unwrap();
         assert_eq!(rep.segments_imported, 1);
         assert_eq!(rep.genesis_hash.len(), 64);
 

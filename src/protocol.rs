@@ -1,7 +1,6 @@
 use crate::crypto::{
     canonical_json, leading_zero_bits, parse_hex_32, parse_hex_64, sha256_bytes,
     verify_domain_signature, CryptoError, NodeKeyPair, DOMAIN_EVENT_V1, DOMAIN_STATS_ROLLUP_V1,
-    DOMAIN_TRUST_LIST_V1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -9,6 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// How far ahead of a node's own clock an event's or a rollup's date may be when the node receives
+/// it. A protocol constant: with a per-node value, nodes would keep different records.
+pub const MAX_FUTURE_SKEW_MS: u64 = 300_000;
 /// Format version of `SignedStatsRollup` (its `v` field). Version 2 hashes a fixed-size header that
 /// commits to the entry list; version 1 hashed the whole list. A node only signs, verifies, stores
 /// and serves the current version; any other is "unsupported", never "forged".
@@ -89,6 +91,9 @@ pub enum EventKind {
     SegmentCidMigrate,
     #[serde(rename = "trust.attest")]
     TrustAttest,
+    /// A genesis key names the anchor nodes of its network (docs/ANCHORS.md).
+    #[serde(rename = "council.appoint")]
+    CouncilAppoint,
 }
 
 impl EventKind {
@@ -98,6 +103,7 @@ impl EventKind {
             EventKind::SegmentVote => "segment.vote",
             EventKind::SegmentCidMigrate => "segment.cid_migrate",
             EventKind::TrustAttest => "trust.attest",
+            EventKind::CouncilAppoint => "council.appoint",
         }
     }
 }
@@ -191,6 +197,40 @@ pub struct TrustAttestPayload {
     pub expires_at: Option<u64>,
 }
 
+/// Most anchor nodes one appointment can name.
+pub const MAX_ANCHORS: usize = 32;
+
+/// Highest appointment and step number. Every JSON implementation reads integers up to here
+/// exactly (2^53 - 1), which matters for clients that check the anchor list themselves.
+pub const MAX_APPOINT_SEQ: u64 = (1 << 53) - 1;
+
+/// `council.appoint`: a signature under a list of anchor nodes for a network (docs/ANCHORS.md).
+///
+/// - `seq == 0`, signed by a genesis key of the network: the genesis appointment numbered
+///   `epoch` (from 1). It starts an epoch and overrides everything before it.
+/// - `seq >= 1`, signed by an anchor node: a signature on the proposal "after step `seq` of
+///   epoch `epoch` the anchor nodes are `anchors`" (epoch 0: the definition's own list).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CouncilAppointPayload {
+    /// The id of the network this is for. It is void anywhere else.
+    pub network: String,
+    /// The number of the genesis appointment, or the epoch a proposal belongs to.
+    pub epoch: u64,
+    /// 0: a genesis appointment. From 1: the step of the epoch.
+    pub seq: u64,
+    /// The node keys of the anchor nodes: the complete list, lowercase hex, sorted, no duplicates.
+    pub anchors: Vec<String>,
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_hex_key(s: &str) -> bool {
+    s.len() == 64 && is_lower_hex(s)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedEvent {
     pub v: u32,
@@ -210,6 +250,7 @@ pub enum ParsedPayload {
     SegmentVote(SegmentVotePayload),
     SegmentCidMigrate(CidMigratePayload),
     TrustAttest(TrustAttestPayload),
+    CouncilAppoint(CouncilAppointPayload),
 }
 
 impl SignedEvent {
@@ -489,6 +530,35 @@ pub fn validate_payload(
             p.validate(&kind_str)?;
             Ok(ParsedPayload::TrustAttest(p))
         }
+        EventKind::CouncilAppoint => {
+            let p: CouncilAppointPayload = serde_json::from_value(payload.clone())
+                .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
+            if origin != EventOrigin::Native {
+                return Err(ProtocolError::InvalidPayload(kind_str, "must be a native event".into()));
+            }
+            if !is_hex_key(&p.network) {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid network id".into()));
+            }
+            if p.epoch > MAX_APPOINT_SEQ || p.seq > MAX_APPOINT_SEQ || (p.seq == 0 && p.epoch == 0) {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!(
+                        "epoch and seq must be at most {MAX_APPOINT_SEQ}, and a genesis appointment (seq 0) is numbered from 1"
+                    ),
+                ));
+            }
+            let well_formed = !p.anchors.is_empty()
+                && p.anchors.len() <= MAX_ANCHORS
+                && p.anchors.iter().all(|k| is_hex_key(k))
+                && p.anchors.windows(2).all(|w| w[0] < w[1]);
+            if !well_formed {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("anchors must be 1..={MAX_ANCHORS} node keys, sorted, without duplicates"),
+                ));
+            }
+            Ok(ParsedPayload::CouncilAppoint(p))
+        }
     }
 }
 
@@ -542,80 +612,6 @@ impl TrustAttestPayload {
                 ));
             }
         }
-        Ok(())
-    }
-}
-
-/// Signed static/dynamic moderation TrustList (uBlock-style subscription format)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedTrustList {
-    pub v: u32,
-    pub issuer: String,
-    pub updated_at: u64,
-    pub rules: Vec<TrustAttestPayload>,
-    pub list_hash: String,
-    pub sig: String,
-}
-
-impl SignedTrustList {
-    pub fn build_and_sign(
-        kp: &NodeKeyPair,
-        updated_at: u64,
-        rules: Vec<TrustAttestPayload>,
-    ) -> Result<Self, ProtocolError> {
-        for r in &rules {
-            r.validate("trust_list")?;
-        }
-        let issuer = kp.pubkey_hex();
-        let unsigned = json!({
-            "v": PROTOCOL_VERSION,
-            "issuer": issuer,
-            "updated_at": updated_at,
-            "rules": rules,
-        });
-        let canon = canonical_json(&unsigned)?;
-        let hash_bytes = sha256_bytes(canon.as_bytes());
-        let list_hash = hex::encode(hash_bytes);
-        let sig = kp.sign_domain(DOMAIN_TRUST_LIST_V1, &hash_bytes);
-        Ok(Self {
-            v: PROTOCOL_VERSION,
-            issuer,
-            updated_at,
-            rules,
-            list_hash,
-            sig,
-        })
-    }
-
-    pub fn verify(&self, expected_pubkey: &str) -> Result<(), ProtocolError> {
-        if self.v != PROTOCOL_VERSION {
-            return Err(ProtocolError::UnsupportedVersion(self.v));
-        }
-        if self.issuer != expected_pubkey {
-            return Err(ProtocolError::InvalidPayload(
-                "trust_list".into(),
-                "issuer pubkey mismatch".into(),
-            ));
-        }
-        for r in &self.rules {
-            r.validate("trust_list")?;
-        }
-        let unsigned = json!({
-            "v": self.v,
-            "issuer": self.issuer,
-            "updated_at": self.updated_at,
-            "rules": self.rules,
-        });
-        let canon = canonical_json(&unsigned)?;
-        let computed = sha256_bytes(canon.as_bytes());
-        let computed_hex = hex::encode(computed);
-        if computed_hex != self.list_hash {
-            return Err(ProtocolError::EventIdMismatch {
-                computed: computed_hex,
-                got: self.list_hash.clone(),
-            });
-        }
-        verify_domain_signature(&self.issuer, DOMAIN_TRUST_LIST_V1, &computed, &self.sig)?;
         Ok(())
     }
 }
@@ -1127,6 +1123,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn appointment_payload_rules() {
+        let kp = NodeKeyPair::generate();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let build = |origin: EventOrigin, payload: serde_json::Value| {
+            // Signing refuses a payload that breaks the rules, and so does reading one.
+            SignedEvent::build_and_sign(&kp, origin, EventKind::CouncilAppoint, payload, now_unix_ms(), 0)
+                .map_err(|e| e.to_string())
+                .and_then(|ev| ev.parse_and_validate_payload().map_err(|e| e.to_string()))
+        };
+        // A genesis appointment (epoch 1, seq 0) ...
+        let ok = json!({"network": "1".repeat(64), "epoch": 1, "seq": 0, "anchors": [a, b]});
+        assert!(matches!(build(EventOrigin::Native, ok.clone()), Ok(ParsedPayload::CouncilAppoint(_))));
+        // Not through a bridge.
+        assert!(build(EventOrigin::Bridge, ok.clone()).is_err());
+        let with = |k: &str, v: serde_json::Value| {
+            let mut p = ok.clone();
+            p[k] = v;
+            p
+        };
+        // ... and an anchor node's signature for a step, also in epoch 0 (the definition's list).
+        for (epoch, seq) in [(0, 1), (1, 1), (MAX_APPOINT_SEQ, MAX_APPOINT_SEQ)] {
+            let step = with("epoch", json!(epoch));
+            let mut step = step.clone();
+            step["seq"] = json!(seq);
+            assert!(build(EventOrigin::Native, step).is_ok(), "epoch {epoch} step {seq}");
+        }
+        for bad in [
+            with("epoch", json!(0)),
+            with("epoch", json!(MAX_APPOINT_SEQ + 1)),
+            with("seq", json!(MAX_APPOINT_SEQ + 1)),
+            with("network", json!("net")),
+            with("anchors", json!([])),
+            with("anchors", json!([b, a])),
+            with("anchors", json!([a, a])),
+            with("anchors", json!(["A".repeat(64)])),
+            with("anchors", json!((0..=MAX_ANCHORS).map(|i| format!("{i:064x}")).collect::<Vec<_>>())),
+            with("extra", json!(1)),
+        ] {
+            assert!(build(EventOrigin::Native, bad.clone()).is_err(), "{bad}");
+        }
+        assert!(build(EventOrigin::Native, with("seq", json!(MAX_APPOINT_SEQ))).is_ok());
+    }
+
+    #[test]
     fn sign_verify_and_pow_event() {
         let kp = NodeKeyPair::generate();
         let payload = serde_json::to_value(SegmentSubmitPayload {
@@ -1195,24 +1235,6 @@ mod tests {
         assert_eq!(l3[0xd].count, 1);
         assert_eq!(l3[0xe].count, 1);
         assert_eq!(l3[0xd].xor_hash, hex::encode(a));
-    }
-
-    #[test]
-    fn trust_list_sign_and_verify() {
-        let kp = NodeKeyPair::generate();
-        let rules = vec![TrustAttestPayload {
-            subject_type: TrustSubjectType::Segment,
-            subject_id: "fake-uuid-123".into(),
-            action: TrustAction::Hide,
-            category: None,
-            reason: "spam".into(),
-            expires_at: None,
-        }];
-        let tl = SignedTrustList::build_and_sign(&kp, 1_796_835_600_000, rules).unwrap();
-        tl.verify(&kp.pubkey_hex()).unwrap();
-
-        let other = NodeKeyPair::generate();
-        assert!(tl.verify(&other.pubkey_hex()).is_err());
     }
 
     #[test]

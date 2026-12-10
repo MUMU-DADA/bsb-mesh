@@ -1,8 +1,10 @@
 pub mod api;
 pub mod config;
+pub mod council;
 pub mod crypto;
 pub mod db;
 pub mod federation;
+pub mod network;
 pub mod protocol;
 pub mod state;
 pub mod trust;

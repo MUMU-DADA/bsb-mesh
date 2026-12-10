@@ -1,6 +1,6 @@
 use crate::db::repo::{self, DbNetworkBreakdown};
 use crate::db::stats as db_stats;
-use crate::state::{AppState, TrustSourceRuntimeStatus};
+use crate::state::AppState;
 use axum::{
     extract::State,
     http::{header, HeaderValue, StatusCode},
@@ -56,6 +56,8 @@ pub struct SelfNodeStats {
     pub bridge_pubkey: String,
     pub public_url: String,
     pub genesis_hash: String,
+    /// Identifies the network definition this node works under; equal on all nodes of a network.
+    pub network_id: String,
     pub uptime_secs: u64,
     pub latest_seq: u64,
     pub total_events: u64,
@@ -128,7 +130,34 @@ pub struct TrustSummaryStats {
     pub banned_legacy_users: usize,
     pub hidden_segments: usize,
     pub locked_categories: usize,
-    pub sources: Vec<TrustSourceRuntimeStatus>,
+    /// Rule set the results are computed with.
+    pub rules_version: u32,
+    /// Number of the appointment in force; 0 while the starting list of the definition applies.
+    pub appointment_seq: u64,
+    /// Steps the anchor nodes have taken with their own list since that appointment.
+    pub council_steps: u64,
+    /// False: this node applies no anchor list yet (it waits for its pinned peers).
+    pub established: bool,
+    /// Complete list changes whose notice period is running.
+    pub council_pending: usize,
+    /// Conflicting list changes that arrived for steps already decided.
+    pub council_alarms: usize,
+    /// What the node is waiting for before it decides more, if anything.
+    pub council_waiting: Option<String>,
+    /// Is this node an anchor node (are its skip reports and attestations counted)?
+    pub self_is_anchor: bool,
+    /// Does this node's bridge belong to an anchor node (do its legacy users' votes count in full)?
+    pub bridge_counts_in_full: bool,
+    /// The anchor nodes in force, each with the keys (bridges) that form a unit with it.
+    pub anchor_nodes: Vec<AnchorNodeDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AnchorNodeDto {
+    pub pubkey: String,
+    /// On the starting list of the network definition.
+    pub seed: bool,
+    pub bridges: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -179,20 +208,9 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let surge = state
         .surge_monitor
         .is_currently_surging(state.config.pow.adaptive_surge_per_sec);
-    let eff_submit = if state.config.pow.submit_bits == 0 {
-        0
-    } else if surge {
-        state.config.pow.submit_bits + 4
-    } else {
-        state.config.pow.submit_bits
-    };
-    let eff_vote = if state.config.pow.vote_bits == 0 {
-        0
-    } else if surge {
-        state.config.pow.vote_bits + 4
-    } else {
-        state.config.pow.vote_bits
-    };
+    let uplift = |bits: u32| if bits > 0 && surge { bits + 4 } else { bits };
+    let eff_submit = uplift(state.db.network.submit_pow_bits);
+    let eff_vote = uplift(state.db.network.vote_pow_bits);
 
     let self_genesis = state.db.genesis_hash.as_ref();
     let raw_peers = state.peers.list_all();
@@ -240,19 +258,25 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     peer_dtos.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(a.url.cmp(&b.url)));
 
     let trust_snap = state.db.current_trust();
-    let mut sources: Vec<TrustSourceRuntimeStatus> = state
-        .trust_source_status
+    let chain = state.db.membership.chain.chain();
+    let anchor_nodes: Vec<AnchorNodeDto> = trust_snap
+        .anchors
         .iter()
-        .map(|e| {
-            let mut s = e.value().clone();
-            // This endpoint is public: do not disclose local filesystem paths.
-            if s.url.starts_with("file://") {
-                s.url = "file://<local file>".to_string();
+        .map(|a| {
+            let mut bridges: Vec<String> = trust_snap
+                .unit_of
+                .iter()
+                .filter(|(key, anchor)| *anchor == a && *key != a)
+                .map(|(key, _)| key.clone())
+                .collect();
+            bridges.sort();
+            AnchorNodeDto {
+                pubkey: a.clone(),
+                seed: trust_snap.seed_pubkeys.contains(a),
+                bridges,
             }
-            s
         })
         .collect();
-    sources.sort_by(|a, b| a.name.cmp(&b.name));
 
     NetworkStatsResponse {
         self_node: SelfNodeStats {
@@ -262,6 +286,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             bridge_pubkey: state.bridge_kp.pubkey_hex(),
             public_url: state.config.node.public_url.clone(),
             genesis_hash: self_genesis.clone(),
+            network_id: state.db.network.network_id.clone(),
             uptime_secs: state.started_at.elapsed().as_secs(),
             latest_seq: state.db.latest_seq.load(Ordering::Relaxed),
             total_events,
@@ -277,7 +302,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
         data,
         stats_federation: StatsFederationTelemetry {
             enabled: state.config.stats.enabled,
-            trusted_nodes_only: state.config.stats.trusted_nodes_only,
+            trusted_nodes_only: true,
             collection_started_date: state.db.collection_started_date(),
             reporting_nodes: rollup_summary.reporting_nodes,
             total_rollups: rollup_summary.total_rollups,
@@ -341,7 +366,16 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             banned_legacy_users: trust_snap.banned_legacy_users.len(),
             hidden_segments: trust_snap.hidden_segments.len(),
             locked_categories: trust_snap.locked_video_categories.len(),
-            sources,
+            rules_version: crate::network::RULES_VERSION,
+            appointment_seq: trust_snap.council.epoch,
+            council_steps: trust_snap.council.steps,
+            established: trust_snap.council.established,
+            council_pending: chain.pending.len(),
+            council_alarms: chain.alarms.len(),
+            council_waiting: state.db.membership.chain.waiting(),
+            self_is_anchor: trust_snap.is_anchor(&state.node_kp.pubkey_hex()),
+            bridge_counts_in_full: trust_snap.is_trusted(&state.bridge_kp.pubkey_hex()),
+            anchor_nodes,
         },
     }
 }

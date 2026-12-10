@@ -1,9 +1,13 @@
+use crate::network::NetworkConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// The network definition: must be identical on every node of one network.
+    #[serde(default)]
+    pub network: NetworkConfig,
     #[serde(default)]
     pub node: NodeConfig,
     #[serde(default)]
@@ -13,26 +17,21 @@ pub struct Config {
     #[serde(default)]
     pub pow: PowConfig,
     #[serde(default)]
-    pub votes: VotesConfig,
-    #[serde(default)]
     pub federation: FederationConfig,
     #[serde(default)]
     pub stats: StatsConfig,
-    #[serde(default)]
-    pub trust_sources: Vec<TrustSourceConfig>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            network: NetworkConfig::default(),
             node: NodeConfig::default(),
             bsb_api: BsbApiConfig::default(),
             legacy_bridge: LegacyBridgeConfig::default(),
             pow: PowConfig::default(),
-            votes: VotesConfig::default(),
             federation: FederationConfig::default(),
             stats: StatsConfig::default(),
-            trust_sources: Vec::new(),
         }
     }
 }
@@ -113,10 +112,6 @@ pub struct LegacyBridgeConfig {
     pub max_submits_per_ip_per_min: u32,
     #[serde(default = "default_bridge_votes_per_min")]
     pub max_votes_per_ip_per_min: u32,
-    #[serde(default = "default_bridge_weight")]
-    pub untrusted_bridge_vote_weight: f64,
-    #[serde(default = "default_true")]
-    pub accept_remote_bridges: bool,
     /// Cap concurrent CPU-bound PoW mining tasks for legacy bridge writes.
     #[serde(default = "default_bridge_pow_concurrency")]
     pub max_pow_concurrency: usize,
@@ -135,8 +130,6 @@ impl Default for LegacyBridgeConfig {
             enabled: true,
             max_submits_per_ip_per_min: default_bridge_submits_per_min(),
             max_votes_per_ip_per_min: default_bridge_votes_per_min(),
-            untrusted_bridge_vote_weight: default_bridge_weight(),
-            accept_remote_bridges: true,
             max_pow_concurrency: default_bridge_pow_concurrency(),
             pow_wait_timeout_secs: default_bridge_pow_wait(),
             enforce_mainline_vote_rules: true,
@@ -146,52 +139,22 @@ impl Default for LegacyBridgeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PowConfig {
-    #[serde(default = "default_submit_bits")]
-    pub submit_bits: u32,
-    #[serde(default = "default_vote_bits")]
-    pub vote_bits: u32,
+    /// While more than this many direct posts per second arrive, direct posts must carry 4 more
+    /// proof-of-work bits than the network asks for. 0 disables the uplift.
     #[serde(default = "default_adaptive_surge")]
     pub adaptive_surge_per_sec: u32,
     #[serde(default = "default_max_daily_submits")]
     pub max_daily_submits_per_untrusted: u32,
     #[serde(default = "default_max_daily_votes")]
     pub max_daily_votes_per_untrusted: u32,
-    #[serde(default = "default_future_skew")]
-    pub max_future_skew_secs: u64,
 }
 
 impl Default for PowConfig {
     fn default() -> Self {
         Self {
-            submit_bits: default_submit_bits(),
-            vote_bits: default_vote_bits(),
             adaptive_surge_per_sec: default_adaptive_surge(),
             max_daily_submits_per_untrusted: default_max_daily_submits(),
             max_daily_votes_per_untrusted: default_max_daily_votes(),
-            max_future_skew_secs: default_future_skew(),
-        }
-    }
-}
-
-/// How much votes from identities nobody vouches for may move a segment.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VotesConfig {
-    /// Cap (in votes) on the combined net effect of this node's own bridge users on one segment.
-    /// A segment stops being served at -2, so the default lets a local crowd hide a segment.
-    #[serde(default = "default_local_bridge_cap")]
-    pub local_bridge_cap: f64,
-    /// Cap (in votes) on the combined net effect of all other untrusted voters (unknown signing keys,
-    /// untrusted remote bridges) on one segment. Keys are free to create, so with the default of 1.0
-    /// such voters can nudge a score but can never hide a segment or change its category by themselves.
-    #[serde(default = "default_untrusted_remote_cap")]
-    pub untrusted_remote_cap: f64,
-}
-
-impl Default for VotesConfig {
-    fn default() -> Self {
-        Self {
-            local_bridge_cap: default_local_bridge_cap(),
-            untrusted_remote_cap: default_untrusted_remote_cap(),
         }
     }
 }
@@ -214,9 +177,11 @@ pub struct FederationConfig {
     pub reconcile_interval_secs: u64,
     #[serde(default = "default_max_outbound_pulls")]
     pub max_outbound_pulls_per_ip_per_min: u32,
-    /// Only exchange data with peers that imported the same genesis snapshot.
+    /// Only exchange data with peers of the same network (same genesis data, same genesis keys
+    /// and starting anchor nodes, same rules). Switching this off mixes records of different networks and is only meant
+    /// for experiments.
     #[serde(default = "default_true")]
-    pub require_genesis_match: bool,
+    pub require_same_network: bool,
     /// Upper bound for one peer's share of a sync round; a slow peer cannot hold up the others.
     #[serde(default = "default_peer_round_timeout")]
     pub peer_round_timeout_secs: u64,
@@ -233,7 +198,7 @@ impl Default for FederationConfig {
             sync_interval_secs: default_sync_interval(),
             reconcile_interval_secs: default_reconcile_interval(),
             max_outbound_pulls_per_ip_per_min: default_max_outbound_pulls(),
-            require_genesis_match: true,
+            require_same_network: true,
             peer_round_timeout_secs: default_peer_round_timeout(),
         }
     }
@@ -244,38 +209,12 @@ pub struct StatsConfig {
     /// Enable daily skip/view collection and federated CRDT rollup syncing.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Optional explicit Asia/Shanghai start date ("YYYY-MM-DD"). Auto-initialized if empty.
+    /// Optional explicit Asia/Shanghai start date ("YYYY-MM-DD") of this node's own collecting,
+    /// shown in this node's telemetry only. Auto-initialized if empty. (The first day the
+    /// statistics pages show is worked out from the counted reports and is the same on every
+    /// node, see `db::stats::collection_started_date`.)
     #[serde(default)]
     pub collection_started_date: String,
-    /// When true (default), only count rollups from self + trusted Web-of-Trust pubkeys.
-    /// When false, untrusted non-banned peers are also counted subject to PoW and daily caps; anyone
-    /// can then put numbers on the leaderboards up to those caps.
-    #[serde(default = "default_true")]
-    pub trusted_nodes_only: bool,
-    /// Required PoW leading-zero bits for rollups authored by non-trusted reporting nodes.
-    #[serde(default = "default_rollup_pow_bits")]
-    pub untrusted_rollup_pow_bits: u32,
-    /// Hard cap on skips a single untrusted node may report for one segment in one day.
-    #[serde(default = "default_max_untrusted_seg_skips")]
-    pub max_untrusted_skips_per_segment_per_day: u64,
-    /// Hard cap on total skips a single untrusted node may report across all segments in one day.
-    #[serde(default = "default_max_untrusted_total_skips")]
-    pub max_untrusted_total_skips_per_day: u64,
-    /// Aggregate daily cap across ALL untrusted nodes combined (Sybil fleet budget when trusted_nodes_only=false).
-    #[serde(default = "default_max_global_untrusted_skips")]
-    pub max_global_untrusted_skips_per_day: u64,
-    /// Sanity cap on skips a single trusted node may report for one segment in one day.
-    #[serde(default = "default_max_trusted_seg_skips")]
-    pub max_trusted_skips_per_segment_per_day: u64,
-    /// Sanity cap on total skips a single trusted node may report across all segments in one day.
-    #[serde(default = "default_max_trusted_total_skips")]
-    pub max_trusted_total_skips_per_day: u64,
-    /// Maximum distinct segment entries allowed in a single SignedStatsRollup.
-    #[serde(default = "default_max_rollup_entries")]
-    pub max_entries_per_rollup: usize,
-    /// Maximum age (Asia/Shanghai days) accepted for incoming rollups.
-    #[serde(default = "default_max_rollup_age_days")]
-    pub max_rollup_age_days: u32,
     /// Periodic rollup sync interval across peers (seconds).
     #[serde(default = "default_rollup_sync_interval")]
     pub rollup_sync_interval_secs: u64,
@@ -296,15 +235,6 @@ impl Default for StatsConfig {
         Self {
             enabled: true,
             collection_started_date: String::new(),
-            trusted_nodes_only: true,
-            untrusted_rollup_pow_bits: default_rollup_pow_bits(),
-            max_untrusted_skips_per_segment_per_day: default_max_untrusted_seg_skips(),
-            max_untrusted_total_skips_per_day: default_max_untrusted_total_skips(),
-            max_global_untrusted_skips_per_day: default_max_global_untrusted_skips(),
-            max_trusted_skips_per_segment_per_day: default_max_trusted_seg_skips(),
-            max_trusted_total_skips_per_day: default_max_trusted_total_skips(),
-            max_entries_per_rollup: default_max_rollup_entries(),
-            max_rollup_age_days: default_max_rollup_age_days(),
             rollup_sync_interval_secs: default_rollup_sync_interval(),
             rollup_sign_interval_secs: default_rollup_sign_interval(),
             max_views_per_ip_per_min: default_max_views_per_ip_per_min(),
@@ -313,15 +243,59 @@ impl Default for StatsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrustSourceConfig {
-    pub name: String,
-    pub url: String,
-    pub pubkey: String,
-    #[serde(default = "default_trust_weight")]
-    pub weight: f64,
-    #[serde(default = "default_trust_poll")]
-    pub poll_interval_secs: u64,
+/// Settings of earlier versions that no longer do anything, found in a config file. Each of them
+/// used to let one node compute results differently from the others; the network definition in
+/// `[network]` replaced them.
+pub fn removed_settings_in(raw: &str) -> Vec<String> {
+    let Ok(doc) = raw.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let has = |section: &str, key: &str| {
+        doc.get(section)
+            .and_then(|v| v.as_table())
+            .map(|t| t.contains_key(key))
+            .unwrap_or(false)
+    };
+    let mut out = Vec::new();
+    let has_trust_sources = doc
+        .get("trust_sources")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if has_trust_sources {
+        out.push(
+            "[[trust_sources]] is ignored: subscribed trust lists were replaced by the \
+             anchor nodes' attestations in the shared log (see `[network] seed_keys` and `bsb-mesh sign-attest`)"
+                .to_string(),
+        );
+    }
+    if doc.contains_key("votes") {
+        out.push("[votes] is ignored: vote weights are part of the network definition (`[network]`)".to_string());
+    }
+    for (section, key, instead) in [
+        ("network", "endorsements_required", "nothing (anchor nodes are named by the network definition and its genesis keys, see docs/ANCHORS.md)"),
+        ("network", "endorsement_ttl_days", "nothing (see docs/ANCHORS.md)"),
+        ("pow", "submit_bits", "`[network] submit_pow_bits`"),
+        ("pow", "vote_bits", "`[network] vote_pow_bits`"),
+        ("legacy_bridge", "untrusted_bridge_vote_weight", "`[network] bridge_crowd_vote_milli`"),
+        ("legacy_bridge", "accept_remote_bridges", "nothing (every valid record is kept; weights decide)"),
+        ("pow", "max_future_skew_secs", "a fixed protocol rule (5 minutes)"),
+        ("federation", "require_genesis_match", "`require_same_network` (on unless switched off under that name)"),
+        ("stats", "trusted_nodes_only", "nothing (only anchor nodes' reports are counted, on every node)"),
+        ("stats", "untrusted_rollup_pow_bits", "nothing"),
+        ("stats", "max_untrusted_skips_per_segment_per_day", "nothing"),
+        ("stats", "max_untrusted_total_skips_per_day", "nothing"),
+        ("stats", "max_global_untrusted_skips_per_day", "nothing"),
+        ("stats", "max_trusted_skips_per_segment_per_day", "a fixed network rule"),
+        ("stats", "max_trusted_total_skips_per_day", "a fixed network rule"),
+        ("stats", "max_entries_per_rollup", "a fixed network rule"),
+        ("stats", "max_rollup_age_days", "a fixed network rule"),
+    ] {
+        if has(section, key) {
+            out.push(format!("[{section}] {key} is ignored: replaced by {instead}"));
+        }
+    }
+    out
 }
 
 impl Config {
@@ -330,6 +304,17 @@ impl Config {
             .with_context(|| format!("failed to read config file {}", path.display()))?;
         let cfg: Config = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+        let removed = removed_settings_in(&raw);
+        if !removed.is_empty() {
+            // One line: a config written by an older `init` contains every old key.
+            tracing::warn!(
+                "{}: {} setting(s) of older versions no longer do anything, because every node of \
+                 a network now computes by the same rules (see README, section 全网统一一个结果):\n  - {}",
+                path.display(),
+                removed.len(),
+                removed.join("\n  - ")
+            );
+        }
         Ok(cfg)
     }
 
@@ -381,32 +366,17 @@ fn default_bridge_submits_per_min() -> u32 {
 fn default_bridge_votes_per_min() -> u32 {
     30
 }
-fn default_bridge_weight() -> f64 {
-    0.3
-}
 fn default_bridge_pow_concurrency() -> usize {
     4
 }
 fn default_bridge_pow_wait() -> u64 {
     10
 }
-fn default_local_bridge_cap() -> f64 {
-    2.0
-}
-fn default_untrusted_remote_cap() -> f64 {
-    1.0
-}
 fn default_peer_round_timeout() -> u64 {
     60
 }
 fn default_rollup_sign_interval() -> u64 {
     300
-}
-fn default_submit_bits() -> u32 {
-    18
-}
-fn default_vote_bits() -> u32 {
-    14
 }
 fn default_adaptive_surge() -> u32 {
     50
@@ -416,9 +386,6 @@ fn default_max_daily_submits() -> u32 {
 }
 fn default_max_daily_votes() -> u32 {
     200
-}
-fn default_future_skew() -> u64 {
-    300
 }
 fn default_max_dynamic_peers() -> usize {
     32
@@ -431,36 +398,6 @@ fn default_reconcile_interval() -> u64 {
 }
 fn default_max_outbound_pulls() -> u32 {
     60
-}
-fn default_trust_weight() -> f64 {
-    2.0
-}
-fn default_trust_poll() -> u64 {
-    300
-}
-fn default_rollup_pow_bits() -> u32 {
-    18
-}
-fn default_max_untrusted_seg_skips() -> u64 {
-    500
-}
-fn default_max_untrusted_total_skips() -> u64 {
-    5_000
-}
-fn default_max_global_untrusted_skips() -> u64 {
-    25_000
-}
-fn default_max_trusted_seg_skips() -> u64 {
-    50_000
-}
-fn default_max_trusted_total_skips() -> u64 {
-    500_000
-}
-fn default_max_rollup_entries() -> usize {
-    2_000
-}
-fn default_max_rollup_age_days() -> u32 {
-    30
 }
 fn default_rollup_sync_interval() -> u64 {
     30

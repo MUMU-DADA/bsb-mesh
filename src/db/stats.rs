@@ -1,7 +1,7 @@
-use crate::config::StatsConfig;
+use crate::network::{ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT};
 use crate::protocol::{
-    cst_date_bounds_ms, day_index_to_cst_date, last_n_cst_dates, now_unix_ms, unix_ms_to_cst_date,
-    unix_ms_to_cst_day_index, unix_ms_to_rfc3339_utc, SignedStatsRollup,
+    cst_date_bounds_ms, last_n_cst_dates, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc,
+    SignedStatsRollup,
 };
 use crate::trust::TrustSnapshot;
 use anyhow::Result;
@@ -11,84 +11,77 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 const MAX_VALID_SEG_DURATION_MS: i64 = 86_400_000;
+/// A valid date that sorts before every day a report can be about.
+pub const EARLIEST_STAT_DATE: &str = "1970-01-01";
 
-/// Policy context applied consistently across all decentralized stats queries.
-/// Enforces Web-of-Trust exclusion (banned nodes immediately vanish retroactively),
-/// optional `trusted_nodes_only` mode, active window `stats_root_hash` alignment,
-/// and deterministic per-node & global untrusted daily caps.
+/// The network-wide rule for which skip reports count, applied by every statistics query.
+///
+/// Skip counts come from anonymous viewers, so no node can check another node's numbers. What every
+/// node *can* check is who reported them: only reports signed by anchor nodes are counted (a node that
+/// stops being one vanishes from every total, retroactively), each within the same fixed caps. The rule
+/// has no per-node input, so all nodes holding the same reports show the same totals, and
+/// `stats_root_hash` lets any two nodes confirm that they do.
 #[derive(Clone)]
 pub struct StatsPolicyFilter {
+    /// Only used to split telemetry into "reported by this node" and "by others".
     pub self_pubkey: String,
-    pub trusted_only: bool,
     pub trust: TrustSnapshot,
-    pub max_untrusted_seg_skips: u64,
-    pub max_untrusted_total_skips: u64,
-    pub max_global_untrusted_skips: u64,
-    pub max_trusted_seg_skips: u64,
-    pub max_trusted_total_skips: u64,
-    /// Active sync window start date (`today_cst - max_rollup_age_days`) for `stats_root_hash` convergence
+    pub max_seg_skips: u64,
+    pub max_node_daily_skips: u64,
+    /// First day covered by `stats_root_hash`. Reports of every day count and are synced, so this
+    /// is the beginning of time: the root hash covers exactly what the totals are computed from.
     pub active_since_date: String,
 }
 
 impl StatsPolicyFilter {
-    pub fn new(self_pubkey: String, cfg: &StatsConfig, trust: TrustSnapshot) -> Self {
-        let age = cfg.max_rollup_age_days.max(1) as i64;
-        let active_since_date =
-            day_index_to_cst_date(unix_ms_to_cst_day_index(now_unix_ms()) - age);
+    pub fn new(self_pubkey: String, trust: TrustSnapshot) -> Self {
+        let active_since_date = EARLIEST_STAT_DATE.to_string();
         Self {
             self_pubkey,
-            trusted_only: cfg.trusted_nodes_only,
             trust,
-            max_untrusted_seg_skips: cfg.max_untrusted_skips_per_segment_per_day,
-            max_untrusted_total_skips: cfg.max_untrusted_total_skips_per_day,
-            max_global_untrusted_skips: cfg.max_global_untrusted_skips_per_day,
-            max_trusted_seg_skips: cfg.max_trusted_skips_per_segment_per_day,
-            max_trusted_total_skips: cfg.max_trusted_total_skips_per_day,
+            max_seg_skips: ROLLUP_MAX_SKIPS_PER_SEGMENT,
+            max_node_daily_skips: ROLLUP_MAX_SKIPS_PER_NODE_DAY,
             active_since_date,
         }
     }
 
+    /// Does this node's report count? The same answer on every node of the network.
     pub fn is_node_eligible(&self, node_pubkey: &str) -> bool {
-        if node_pubkey == self.self_pubkey {
-            return true;
-        }
-        if self.trust.is_banned(node_pubkey) {
-            return false;
-        }
-        if self.trusted_only {
-            return self.trust.is_trusted(node_pubkey);
-        }
-        true
+        self.trust.is_anchor(node_pubkey)
     }
 
-    pub fn is_node_trusted(&self, node_pubkey: &str) -> bool {
-        node_pubkey == self.self_pubkey || self.trust.is_trusted(node_pubkey)
+    pub fn clamp_skips(&self, _node_pubkey: &str, raw_skips: u64) -> u64 {
+        raw_skips.min(self.max_seg_skips)
     }
+}
 
-    pub fn effective_entry_cap(&self, node_pubkey: &str) -> u64 {
-        if self.is_node_trusted(node_pubkey) {
-            self.max_trusted_seg_skips
-        } else {
-            self.max_untrusted_seg_skips
+/// The first day skip counts exist for, as the statistics pages show it: the earliest day any
+/// counted report is about. Which reports count is a network-wide rule, so all nodes holding the
+/// same reports show the same day, and a day goes away together with the anchor node that
+/// reported it. While no report counts at all, that is today (Asia/Shanghai): nothing about the
+/// node that answers (when it was first started, how it is configured) enters into it.
+pub fn collection_started_date(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    now_ms: u64,
+) -> Result<String> {
+    let mut stmt =
+        conn.prepare("SELECT node_pubkey, MIN(stat_date) FROM stats_rollups GROUP BY node_pubkey")?;
+    let mut rows = stmt.query([])?;
+    let mut earliest: Option<String> = None;
+    while let Some(r) = rows.next()? {
+        let node: String = r.get(0)?;
+        let Some(day) = r.get::<_, Option<String>>(1)? else {
+            continue;
+        };
+        if !policy.is_node_eligible(&node) {
+            continue;
+        }
+        if earliest.as_deref().map(|e| day.as_str() < e).unwrap_or(true) {
+            earliest = Some(day);
         }
     }
-
-    pub fn effective_node_daily_cap(&self, node_pubkey: &str) -> u64 {
-        if self.is_node_trusted(node_pubkey) {
-            self.max_trusted_total_skips
-        } else {
-            self.max_untrusted_total_skips
-        }
-    }
-
-    pub fn clamp_skips(&self, node_pubkey: &str, raw_skips: u64) -> u64 {
-        let cap = self.effective_entry_cap(node_pubkey);
-        if cap == 0 {
-            raw_skips
-        } else {
-            raw_skips.min(cap)
-        }
-    }
+    Ok(earliest.unwrap_or_else(|| unix_ms_to_cst_date(now_ms)))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -434,7 +427,6 @@ pub fn query_stats_rollup_summary(
     let mut local_skips = 0u64;
     let mut federated_skips = 0u64;
     let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
-    let mut untrusted_day_total: HashMap<String, u64> = HashMap::new();
     {
         let mut stmt = conn.prepare(
             "SELECT d.stat_date, d.node_pubkey, d.segment_id, d.skip_count
@@ -456,7 +448,6 @@ pub fn query_stats_rollup_summary(
                 &node_pk,
                 r.get::<_, i64>(3)?.max(0) as u64,
                 &mut per_node_day,
-                &mut untrusted_day_total,
             );
             if cnt == 0 {
                 continue;
@@ -479,36 +470,24 @@ pub fn query_stats_rollup_summary(
     })
 }
 
-/// Apply deterministic per-entry, per-node-daily, and global-untrusted-daily Sybil budgets.
+/// Apply the per-entry and per-node-per-day caps (in the caller's deterministic row order).
 fn apply_daily_budgets(
     policy: &StatsPolicyFilter,
     stat_date: &str,
     node_pk: &str,
     raw_skips: u64,
     per_node_day: &mut HashMap<(String, String), u64>,
-    untrusted_day_total: &mut HashMap<String, u64>,
 ) -> u64 {
     let mut cnt = policy.clamp_skips(node_pk, raw_skips);
     if cnt == 0 {
         return 0;
     }
-    let node_cap = policy.effective_node_daily_cap(node_pk);
-    if node_cap > 0 {
-        let used = per_node_day
-            .entry((stat_date.to_string(), node_pk.to_string()))
-            .or_insert(0);
-        let rem = node_cap.saturating_sub(*used);
-        cnt = cnt.min(rem);
-        *used = used.saturating_add(cnt);
-    }
-    if cnt > 0 && !policy.is_node_trusted(node_pk) && policy.max_global_untrusted_skips > 0 {
-        let used_g = untrusted_day_total
-            .entry(stat_date.to_string())
-            .or_insert(0);
-        let rem_g = policy.max_global_untrusted_skips.saturating_sub(*used_g);
-        cnt = cnt.min(rem_g);
-        *used_g = used_g.saturating_add(cnt);
-    }
+    let used = per_node_day
+        .entry((stat_date.to_string(), node_pk.to_string()))
+        .or_insert(0);
+    let rem = policy.max_node_daily_skips.saturating_sub(*used);
+    cnt = cnt.min(rem);
+    *used = used.saturating_add(cnt);
     cnt
 }
 
@@ -586,7 +565,6 @@ fn load_eligible_skips_by_segment(
 ) -> Result<HashMap<String, u64>> {
     let mut by_seg: HashMap<String, u64> = HashMap::new();
     let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
-    let mut untrusted_day_total: HashMap<String, u64> = HashMap::new();
     let mut stmt = conn.prepare(
         "SELECT stat_date, node_pubkey, segment_id, skip_count
          FROM daily_skip_counters
@@ -607,7 +585,6 @@ fn load_eligible_skips_by_segment(
             &node_pk,
             r.get::<_, i64>(3)?.max(0) as u64,
             &mut per_node_day,
-            &mut untrusted_day_total,
         );
         if cnt > 0 {
             let e = by_seg.entry(seg_id).or_insert(0);
@@ -819,7 +796,7 @@ pub fn query_bsb_overview(
         categories,
         federation: BsbStatsFederationMeta {
             reporting_nodes: rollup_summary.reporting_nodes,
-            trusted_nodes_only: policy.trusted_only,
+            trusted_nodes_only: true,
             stats_root_hash: rollup_summary.stats_root_hash,
             events_root_xor: Some(events_root_xor),
         },
@@ -937,7 +914,7 @@ pub fn query_bsb_leaderboard(
         },
         federation: BsbStatsFederationMeta {
             reporting_nodes: rollup_summary.reporting_nodes,
-            trusted_nodes_only: policy.trusted_only,
+            trusted_nodes_only: true,
             stats_root_hash: rollup_summary.stats_root_hash,
             events_root_xor: None,
         },
@@ -1134,7 +1111,7 @@ pub fn query_bsb_community_stats(
         top_submissions,
         federation: BsbStatsFederationMeta {
             reporting_nodes: rollup_summary.reporting_nodes,
-            trusted_nodes_only: policy.trusted_only,
+            trusted_nodes_only: true,
             stats_root_hash: rollup_summary.stats_root_hash,
             events_root_xor: None,
         },
@@ -1168,10 +1145,16 @@ fn query_eligible_skips_for_one_segment(
 
 /// Mainline-compatible `GET /api/contributionStats?publicUserID=<id>`.
 /// Uses indexed `UNION` + per-segment skip lookups so single-user queries stay O(user_segments).
+///
+/// `door_alias` is the ID this node's own bridge files the same user under while no anchor node
+/// answers for the bridge (see `repo::bridge_namespaced_id`). The bridge checked that user's private ID
+/// itself, so at its own door those submissions are shown as the user's; no other node does this
+/// for them, and no network-wide table (segments, votes, leaderboards, totals) is affected.
 pub fn query_bsb_contribution_stats(
     conn: &Connection,
     policy: &StatsPolicyFilter,
     public_user_id: &str,
+    door_alias: &str,
     now_ms: u64,
 ) -> Result<BsbContributionStatsResponse> {
     let today = unix_ms_to_cst_date(now_ms);
@@ -1193,6 +1176,10 @@ pub fn query_bsb_contribution_stats(
              SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
                     votes, hidden, views, time_submitted_ms
              FROM segments_view WHERE author = ?2
+             UNION
+             SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                    votes, hidden, views, time_submitted_ms
+             FROM segments_view WHERE contributor_id = ?3
          )
          ORDER BY time_submitted_ms DESC, segment_id ASC",
     )?;
@@ -1208,7 +1195,7 @@ pub fn query_bsb_contribution_stats(
     };
     let mut recent_submissions = Vec::new();
 
-    let mut rows = stmt.query(rusqlite::params![public_user_id, legacy_prefixed])?;
+    let mut rows = stmt.query(rusqlite::params![public_user_id, legacy_prefixed, door_alias])?;
     while let Some(r) = rows.next()? {
         let uuid: String = r.get(0)?;
         let video_id: String = r.get(1)?;
@@ -1319,10 +1306,12 @@ pub fn query_bsb_username(conn: &Connection, public_user_id: &str) -> Result<Str
     Ok(uname.unwrap_or_else(|| public_user_id.to_string()))
 }
 
+/// Mainline-compatible `GET /api/userInfo`. For `door_alias` see `query_bsb_contribution_stats`.
 pub fn query_bsb_user_info(
     conn: &Connection,
     policy: &StatsPolicyFilter,
     public_user_id: &str,
+    door_alias: &str,
 ) -> Result<BsbUserInfoSummary> {
     let user_name = query_bsb_username(conn, public_user_id)?;
     let is_genesis_vip: bool = conn
@@ -1334,8 +1323,9 @@ pub fn query_bsb_user_info(
         .optional()?
         .unwrap_or(false);
     let vip = is_genesis_vip || policy.trust.is_trusted(public_user_id);
-    let banned =
-        policy.trust.is_banned(public_user_id) || policy.trust.is_legacy_user_banned(public_user_id);
+    let banned = policy.trust.is_banned(public_user_id)
+        || policy.trust.is_legacy_user_banned(public_user_id)
+        || policy.trust.is_legacy_user_banned(door_alias);
 
     let legacy_prefixed = format!("genesis:{public_user_id}");
     let mut stmt = conn.prepare(
@@ -1349,6 +1339,9 @@ pub fn query_bsb_user_info(
              UNION
              SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
              FROM segments_view WHERE author = ?2
+             UNION
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
+             FROM segments_view WHERE contributor_id = ?3
          )
          ORDER BY time_submitted_ms DESC, segment_id ASC",
     )?;
@@ -1360,7 +1353,7 @@ pub fn query_bsb_user_info(
     let mut saved_ms = 0u64;
     let mut last_segment_id: Option<String> = None;
 
-    let mut rows = stmt.query(rusqlite::params![public_user_id, legacy_prefixed])?;
+    let mut rows = stmt.query(rusqlite::params![public_user_id, legacy_prefixed, door_alias])?;
     while let Some(r) = rows.next()? {
         let seg_id: String = r.get(0)?;
         if last_segment_id.is_none() {

@@ -1,4 +1,5 @@
 use crate::crypto::sha256_hex;
+use crate::db::repo;
 use crate::db::stats::{self as db_stats, LeaderboardSort};
 use crate::protocol::now_unix_ms;
 use crate::state::AppState;
@@ -59,7 +60,6 @@ pub async fn get_overview(
         .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
             let policy = st.stats_policy();
             let enabled = st.config.stats.enabled;
-            let started_date = st.db.collection_started_date();
             let now_ms = now_unix_ms();
             let (_, _, events_root_xor) = st.db.reconcile_index.read().unwrap().summary();
 
@@ -67,6 +67,7 @@ pub async fn get_overview(
                 .db
                 .reader
                 .with_conn(move |conn| {
+                    let started_date = db_stats::collection_started_date(conn, &policy, now_ms)?;
                     db_stats::query_bsb_overview(
                         conn,
                         &policy,
@@ -155,12 +156,12 @@ pub async fn get_community_stats(State(state): State<AppState>) -> Response {
         .get_or_compute_cached_json("communityStats", STATS_CACHE_TTL_SECS, true, move || async move {
             let policy = st.stats_policy();
             let enabled = st.config.stats.enabled;
-            let started_date = st.db.collection_started_date();
             let now_ms = now_unix_ms();
             let cs = st
                 .db
                 .reader
                 .with_conn(move |conn| {
+                    let started_date = db_stats::collection_started_date(conn, &policy, now_ms)?;
                     db_stats::query_bsb_community_stats(conn, &policy, enabled, &started_date, now_ms)
                 })
                 .await?;
@@ -198,10 +199,14 @@ pub async fn get_contribution_stats(
 
     let policy = state.stats_policy();
     let now_ms = now_unix_ms();
+    // Submissions this node's own bridge filed for the user while no anchor node answers for the bridge.
+    let door_alias = repo::bridge_namespaced_id(&state.bridge_kp.pubkey_hex(), &uid);
     let res = state
         .db
         .reader
-        .with_conn(move |conn| db_stats::query_bsb_contribution_stats(conn, &policy, &uid, now_ms))
+        .with_conn(move |conn| {
+            db_stats::query_bsb_contribution_stats(conn, &policy, &uid, &door_alias, now_ms)
+        })
         .await;
 
     match res {

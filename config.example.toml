@@ -1,5 +1,58 @@
 # BSB-Mesh Node Configuration Example
 
+# ---------------------------------------------------------------------------------------------
+# The network definition. EVERYTHING in this section must be identical on every node of one
+# network: together with the rules built into the program it decides what result a node computes
+# from the records it holds. A node with any other value here is on a different network and is not
+# synced with. `bsb-mesh network --config config.toml` prints the definition and its network id.
+# Everything outside this section only decides what THIS node accepts at its own door and how
+# fast it works; it cannot change results.
+# ---------------------------------------------------------------------------------------------
+[network]
+# Fingerprint of the genesis data this network continues from (printed by `import-genesis`).
+# With it set, `import-genesis` refuses any other file and the node refuses to start on other data.
+# Empty: not pinned (fine for a private test network).
+genesis_hash = ""
+# The genesis keys of this network (public keys). Whoever holds the private half of one can name
+# the network's anchor nodes outright (`bsb-mesh appoint`, docs/ANCHORS.md): the way out in an
+# emergency, not used in normal running; a genesis key does nothing else. They are part of the
+# network id: the same program under another genesis key is another network, unrelated to this
+# one. Make the key on a machine that is not a node (`bsb-mesh keygen`) and give `bsb-mesh init
+# --new-network --genesis-key` its public half; no node ever reads the private half.
+# Empty: nobody can override the anchor nodes.
+genesis_keys = [
+  # "<64-char lower-hex ed25519 pubkey>",
+]
+# How many of the genesis keys have to sign the same appointment (1 to the number of keys).
+genesis_keys_required = 1
+# The anchor nodes the network starts with (node public keys): the nodes whose attestations,
+# bridges and skip reports count. After the start the anchor nodes change their own list
+# (`bsb-mesh council`), and a genesis key can name it in an emergency. For a new network the
+# founder's node key (`bsb-mesh init` fills it in). Note that a node that stops being an anchor
+# node loses its weight for everything it ever signed (its hides are undone, its reports are no
+# longer counted), not only for new records. Empty and no appointment: no anchor nodes, every
+# voter is part of the anonymous crowd.
+seed_keys = [
+  # "<64-char lower-hex ed25519 pubkey>",
+]
+# Required leading zero bits on SHA-256(event_id), for every event from anyone
+submit_pow_bits = 18
+vote_pow_bits = 14
+# Weight of one legacy user's vote behind a bridge that belongs to no anchor node (1000 = one vote)
+bridge_crowd_vote_milli = 300
+# Cap on the combined net effect of all voters outside the anchor nodes' units on one segment
+# (1000 = one vote). Whatever the value, the crowd never takes a segment out of service (-2000)
+# and never brings one back; the cap bounds how far it moves a score on its side of that line.
+# Its say on a segment's category is one vote at most, which is a tie and changes nothing.
+# (With several anchor nodes both limits are under half of one anchor node's own.)
+crowd_cap_milli = 1000
+# The notice period, in seconds, for changes the anchor nodes make to their own list: a change
+# that more than two thirds of them signed takes effect once it has been public this long without
+# a second complete proposal turning up (docs/ANCHORS.md section 3). Default 3 days.
+# 0: no notice period; the list then follows from the records alone and old keys can rewrite it.
+# Only for tests and for private networks whose anchor keys are all in one hand.
+council_notice_secs = 259200
+
 [node]
 # Listening address for both BSB compatible /api/* and Federation /fed/v1/*
 listen = "127.0.0.1:9876"
@@ -37,42 +90,33 @@ enabled = true
 # Per-IP token bucket limits for bridge writes
 max_submits_per_ip_per_min = 6
 max_votes_per_ip_per_min = 30
-# Vote weight applied to remote untrusted bridge events (0.0 .. 1.0)
-untrusted_bridge_vote_weight = 0.3
-# Whether to accept events with origin="bridge" from remote peers
-accept_remote_bridges = true
 # Concurrent proof-of-work jobs for bridge writes, and how long a request may wait for a slot (then 503)
 max_pow_concurrency = 4
 pow_wait_timeout_secs = 10
-# Mainline voting rules for bridge users: a vote only takes effect if the user already has a visible
-# submission in the same category, and only one user per client IP may vote on a segment.
+# Mainline voting rules at this node's bridge: a vote is only passed on if the user already has a
+# visible submission in the same category, and only one user per client IP may vote on a segment.
 enforce_mainline_vote_rules = true
 
 [pow]
-# Required leading zero bits on SHA-256(event_id) for untrusted authors (0 disables PoW for local dev)
-submit_bits = 18
-vote_bits = 14
+# (The proof-of-work level itself is part of the network definition: see [network].)
 # Adaptive PoW surge protection: raise PoW by +4 bits for direct posts while more than this many
-# properly mined untrusted events per second are being pushed at this node (0 disables)
+# properly mined events per second from keys without authority are being pushed at this node (0 disables)
 adaptive_surge_per_sec = 50
-# Maximum daily events one untrusted author may PUSH to this node directly (POST /fed/v1/events).
+# Maximum daily events one author without authority may PUSH to this node directly (POST /fed/v1/events).
 # Events pulled from peers are not counted: every node would count differently and reject history.
 max_daily_submits_per_untrusted = 50
 max_daily_votes_per_untrusted = 200
-# Maximum allowed future clock skew in seconds (default 5 minutes)
-max_future_skew_secs = 300
-
-[votes]
-# Votes from identities nobody vouches for are capped per segment. A segment stops being served at -2.
-# Combined net effect of THIS node's own bridge users (0.3 each, see untrusted_bridge_vote_weight):
-local_bridge_cap = 2.0
-# Combined net effect of everyone else who is not trusted (unknown signing keys, untrusted remote
-# bridges). Keys are free to create, so at 1.0 they can never hide a segment or change its category alone:
-untrusted_remote_cap = 1.0
 
 [federation]
 enabled = true
-# Static pinned peers (never evicted by dynamic peer discovery)
+# Static pinned peers (never evicted by dynamic peer discovery).
+# They are also the nodes this node asks about the list of anchor nodes (docs/ANCHORS.md 3.4,
+# 3.5): a new node takes the list's history from more than half of them, and a running node
+# follows a change of the list only when more than half of them answer and agree. Pin at least
+# three, run by different people, over https; the anchor nodes are the natural choice. A node
+# without pinned peers follows changes of the list only while it is the only anchor node (the
+# creator of a network at its start): as soon as the list names a second anchor node, pin the
+# other anchor nodes here.
 pinned_peers = [
   # "https://peer-a.example.com",
   # "https://peer-b.example.com",
@@ -88,23 +132,14 @@ sync_interval_secs = 15
 reconcile_interval_secs = 300
 # Outbound /fed/v1/events rate limit per client IP per minute
 max_outbound_pulls_per_ip_per_min = 60
-# Only exchange data with peers that imported the same genesis snapshot
-require_genesis_match = true
+# Only exchange data with peers of the same network (same network id). Leave this on: switching it
+# off mixes the records of different networks and is only meant for experiments.
+require_same_network = true
 # One peer's share of a sync round; peers are synced concurrently, a slow one cannot hold up the rest
 peer_round_timeout_secs = 60
 
 [stats]
 enabled = true
-# Count only rollups from this node and from trusted keys (default). With false, any node may add
-# numbers to totals and leaderboards up to the untrusted caps.
-trusted_nodes_only = true
+# (Which skip reports count is a network rule: only anchor nodes' reports, within fixed caps.)
 # Minimum seconds between two signed rollups for the same day
 rollup_sign_interval_secs = 300
-
-# Subscribed signed trust / moderation lists (uBlock-style Web of Trust)
-# [[trust_sources]]
-# name = "community-core"
-# url = "https://example.org/bsb-trust-list.json"
-# pubkey = "<64-char lower-hex ed25519 pubkey>"
-# weight = 2.0
-# poll_interval_secs = 300

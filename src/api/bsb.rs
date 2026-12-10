@@ -37,8 +37,31 @@ async fn cached_total_stats_summary(state: &AppState) -> db_stats::TotalStatsSum
     }
 }
 
-pub async fn get_ready() -> impl IntoResponse {
-    (StatusCode::OK, "OK")
+pub async fn get_ready(State(state): State<AppState>) -> impl IntoResponse {
+    if state.db.is_established() {
+        (StatusCode::OK, "OK")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not established: waiting for the anchor list's history")
+    }
+}
+
+/// A node that applies no anchor list yet (council.rs: not established) would serve what the
+/// anchor nodes hid or banned. It serves no segments until it knows the list.
+pub async fn refuse_until_established(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.db.is_established() {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "60")],
+            "this node is not established yet (it is taking the anchor list's history from its pinned peers)",
+        )
+            .into_response()
+    }
 }
 
 pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -59,6 +82,7 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         "role": "federated-peer",
         "nodePubkey": state.node_kp.pubkey_hex(),
         "genesisHash": state.db.genesis_hash.as_ref(),
+        "networkId": state.db.network.network_id,
         "totalSegments": summary.segments,
         "totalEvents": summary.total_events,
         "totalViews": summary.skips,
@@ -806,12 +830,18 @@ pub async fn post_vote_on_sponsor_time(
                 return Ok(None);
             };
             let voter = repo::voter_state(conn, &bridge_pk, &t_clone, Some(&lh_clone))?;
+            // This bridge checked the user's private ID itself, so at its own door it knows the
+            // user under both identities: the plain legacy ID (genesis history, and everything
+            // submitted here once an anchor node answers for the bridge) and the namespaced one that submissions
+            // through a bridge no anchor node answers for are filed under.
+            let namespaced = repo::bridge_namespaced_id(&bridge_pk, &lh_clone);
             Ok(Some(VoteContext {
                 voter,
-                is_own_segment: brief.contributor_id == lh_clone,
+                is_own_segment: brief.contributor_id == lh_clone
+                    || brief.contributor_id == namespaced,
                 has_submission_in_category: repo::user_has_visible_submission(
                     conn,
-                    &lh_clone,
+                    &[lh_clone.as_str(), namespaced.as_str()],
                     &brief.category,
                 )?,
                 is_genesis_vip: db_stats::is_genesis_vip(conn, &lh_clone)?,
@@ -994,10 +1024,14 @@ pub async fn get_user_info(
 
     let policy = state.stats_policy();
     let uid_clone = resolved_uid.clone();
+    // Submissions this node's own bridge filed for the user while no anchor node answers for the bridge.
+    let door_alias = repo::bridge_namespaced_id(&state.bridge_kp.pubkey_hex(), &resolved_uid);
     let res = state
         .db
         .reader
-        .with_conn(move |conn| db_stats::query_bsb_user_info(conn, &policy, &uid_clone))
+        .with_conn(move |conn| {
+            db_stats::query_bsb_user_info(conn, &policy, &uid_clone, &door_alias)
+        })
         .await;
 
     let info = match res {

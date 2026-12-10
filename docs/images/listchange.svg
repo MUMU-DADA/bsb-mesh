@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif" role="img" aria-label="锚点名单怎么改">
+<title>锚点名单怎么改</title>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
+<marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/></marker>
+<marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b45309"/></marker>
+<marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+<marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
+<marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker>
+</defs>
+<rect x="0" y="0" width="960" height="560" rx="14" fill="#ffffff" stroke="#d1d5db"/>
+<text x="480" y="40" font-size="22" fill="#1f2937" font-weight="bold" text-anchor="middle">锚点名单怎么改：提议、联署、公示、生效</text>
+<rect x="30" y="70" width="164" height="150" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+<text x="112.0" y="120.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">1  提议</text>
+<text x="112.0" y="140.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="112.0" y="160.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">一个锚点节点签名</text>
+<text x="112.0" y="180.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">提出完整的新名单</text>
+<line x1="196" y1="145" x2="212" y2="145" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="214" y="70" width="164" height="150" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+<text x="296.0" y="110.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">2  联署</text>
+<text x="296.0" y="130.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="296.0" y="150.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">超过三分之二的</text>
+<text x="296.0" y="170.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">现任锚点节点</text>
+<text x="296.0" y="190.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">签同一份名单</text>
+<line x1="380" y1="145" x2="396" y2="145" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="398" y="70" width="164" height="150" rx="10" fill="#f3f4f6" stroke="#1f2937" stroke-width="1.5"/>
+<text x="480.0" y="110.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">3  公示 3 天</text>
+<text x="480.0" y="130.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="480.0" y="150.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">全网可见，尚不生效</text>
+<text x="480.0" y="170.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">每个节点按</text>
+<text x="480.0" y="190.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">自己的时钟计时</text>
+<line x1="564" y1="145" x2="580" y2="145" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="582" y="70" width="164" height="150" rx="10" fill="#f3f4f6" stroke="#1f2937" stroke-width="1.5"/>
+<text x="664.0" y="120.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">4  确认约 1 小时</text>
+<text x="664.0" y="140.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="664.0" y="160.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">和自己信任的节点</text>
+<text x="664.0" y="180.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">核对结论是否一致</text>
+<line x1="748" y1="145" x2="764" y2="145" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="766" y="70" width="164" height="150" rx="10" fill="#d1fae5" stroke="#047857" stroke-width="1.5"/>
+<text x="848.0" y="110.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">5  生效，记入档案</text>
+<text x="848.0" y="130.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="848.0" y="150.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">新名单开始算数</text>
+<text x="848.0" y="170.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">此后谁也改写不了</text>
+<text x="848.0" y="190.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">这一步</text>
+<text x="480" y="262" font-size="16" fill="#1f2937" font-weight="bold" text-anchor="middle">中途和事后可能发生的三件事</text>
+<rect x="30" y="282" width="290" height="170" rx="12" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="175" y="312" font-size="15" fill="#b91c1c" font-weight="bold" text-anchor="middle">公示期内出现第二份签够的名单</text>
+<text x="175" y="344" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">这一步作废，名单不变。</text>
+<text x="175" y="369" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">想改就用下一个序号重新提议。</text>
+<text x="175" y="394" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">（成员想反悔：联署“名单不变”，</text>
+<text x="175" y="419" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">凑够同样的人数即可否决。）</text>
+<rect x="335" y="282" width="290" height="170" rx="12" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="480" y="312" font-size="15" fill="#b91c1c" font-weight="bold" text-anchor="middle">生效以后才冒出“另一份”</text>
+<text x="480" y="344" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">比如很久以后旧密钥被盗，</text>
+<text x="480" y="369" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">或被换下的成员想翻案。</text>
+<text x="480" y="394" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">各节点早已记入档案：一律无效，</text>
+<text x="480" y="419" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">并且亮出告警。</text>
+<rect x="640" y="282" width="290" height="170" rx="12" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+<text x="785" y="312" font-size="15" fill="#6d28d9" font-weight="bold" text-anchor="middle">任何时候：创世密钥出手</text>
+<text x="785" y="344" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">超过三分之二的锚点节点串通、</text>
+<text x="785" y="369" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">名单僵住、密钥大面积被盗时，</text>
+<text x="785" y="394" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">创世密钥重新指定名单，</text>
+<text x="785" y="419" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">立即生效，压过以上一切。</text>
+<rect x="30" y="474" width="900" height="62" rx="12" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5"/>
+<text x="480" y="500" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">要几个人签：1 个里 1 个，2 个里 2 个，3 个里 3 个，4 个里 3 个，5 个里 4 个，7 个里 5 个，9 个里 7 个。</text>
+<text x="480" y="524" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">公示的意义：改名单这件事做不到悄悄进行。三天里所有人都看得见，来得及反对，也来得及请创世密钥出面。</text>
+</svg>

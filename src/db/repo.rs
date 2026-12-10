@@ -1,15 +1,16 @@
 use crate::crypto::{parse_hex_32, video_id_sha256_hex};
 use crate::db::{IngestOutcome, IngestSource};
 use crate::protocol::{
-    event_bucket4, now_unix_ms, CidMigratePayload, EventKind, EventOrigin, ParsedPayload,
-    ReconcileIndex, SegmentSubmitPayload, SegmentVotePayload, SignedEvent, TrustAttestPayload,
+    event_bucket4, now_unix_ms, CidMigratePayload, CouncilAppointPayload, EventKind, EventOrigin,
+    ParsedPayload, ReconcileIndex, SegmentSubmitPayload, SegmentVotePayload, SignedEvent, TrustAttestPayload,
     VoteType,
 };
-use crate::trust::{AuthorStanding, LoadedTrustSource, TrustDiff, TrustSnapshot};
+use crate::council::Record as CouncilRecord;
+use crate::trust::{Attestation, AuthorStanding, MembershipRules, TrustDiff, TrustSnapshot};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -63,30 +64,221 @@ impl ViewSegmentRow {
     }
 }
 
-/// Inputs of materialization that are neither events nor trust rules.
-#[derive(Debug, Clone)]
+/// The vote-weighting part of the network definition. Together with the genesis data, the stored
+/// events and the trust snapshot (itself computed from the network definition and stored events)
+/// this is everything materialization depends on, so every node of a network gets the same result.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterializeParams {
-    /// This node's own legacy-bridge key. Its users sit behind this node's own IP limits.
-    pub local_bridge_pubkey: String,
-    /// Weight of one legacy user's vote through a bridge that is not trusted (milli-votes).
+    /// Weight of one legacy user's vote behind a bridge no anchor node answers for (milli-votes).
     pub bridge_weight_milli: i64,
-    /// Cap on the combined net effect of this node's own bridge users on one segment (milli-votes).
-    pub local_crowd_cap_milli: i64,
-    /// Cap on the combined net effect of every other untrusted voter (unknown native keys and
-    /// untrusted remote bridges) on one segment (milli-votes).
-    pub remote_crowd_cap_milli: i64,
+    /// Cap on the combined net effect of all voters outside the anchor nodes' units on one segment (milli-votes).
+    pub crowd_cap_milli: i64,
 }
 
 impl MaterializeParams {
-    /// Parameters for offline tools that have no node identity (genesis import).
-    pub fn offline_defaults() -> Self {
+    pub fn from_network(net: &crate::network::NetworkParams) -> Self {
         Self {
-            local_bridge_pubkey: String::new(),
-            bridge_weight_milli: 300,
-            local_crowd_cap_milli: 2000,
-            remote_crowd_cap_milli: 1000,
+            bridge_weight_milli: net.bridge_crowd_vote_milli as i64,
+            crowd_cap_milli: net.crowd_cap_milli as i64,
         }
     }
+
+    /// The default rules, for offline tools that have no config file (genesis import).
+    pub fn offline_defaults() -> Self {
+        Self::from_network(&crate::network::NetworkParams::offline_defaults("none"))
+    }
+}
+
+/// Every stored `council.appoint` record signed by one of the given keys.
+pub fn load_council_records<'a, I>(conn: &Connection, authors: I) -> Result<Vec<CouncilRecord>>
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT event_id, payload_json FROM events WHERE kind = 'council.appoint' AND author = ?1",
+    )?;
+    for key in authors {
+        let mut rows = stmt.query([key])?;
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(1)?;
+            if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
+                out.push(CouncilRecord {
+                    event_id: r.get(0)?,
+                    author: key.clone(),
+                    network: p.network,
+                    epoch: p.epoch,
+                    seq: p.seq,
+                    anchors: p.anchors,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every stored `council.appoint` record, whoever signed it (offline tools only: a running node
+/// reads the records of the keys that can matter).
+pub fn load_all_council_records(conn: &Connection) -> Result<Vec<CouncilRecord>> {
+    let mut out = Vec::new();
+    let mut stmt =
+        conn.prepare("SELECT event_id, author, payload_json FROM events WHERE kind = 'council.appoint'")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let raw: String = r.get(2)?;
+        if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
+            out.push(CouncilRecord {
+                event_id: r.get(0)?,
+                author: r.get(1)?,
+                network: p.network,
+                epoch: p.epoch,
+                seq: p.seq,
+                anchors: p.anchors,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The three statements [`load_council_wanted`] runs: every genesis appointment of a key (an
+/// appointment is numbered from 1; its step is 0), a key's signatures for the steps of an epoch
+/// from one step on, and a key's signature for one exact proposal. All three go through the
+/// index on (author, epoch, step, list).
+pub fn council_statements() -> [(&'static str, String); 3] {
+    const EPOCH: &str = "json_extract(payload_json, '$.epoch')";
+    const SEQ: &str = "json_extract(payload_json, '$.seq')";
+    const LIST: &str = "json_extract(payload_json, '$.anchors')";
+    [
+        (
+            "genesis appointments",
+            format!(
+                "SELECT event_id, payload_json FROM events INDEXED BY idx_ev_council
+                 WHERE kind = 'council.appoint' AND author = ?1 AND {EPOCH} >= 1 AND {SEQ} = 0"
+            ),
+        ),
+        (
+            "steps from the one in progress",
+            format!(
+                "SELECT event_id, payload_json FROM events
+                 WHERE kind = 'council.appoint' AND author = ?1 AND {EPOCH} = ?2 AND {SEQ} >= ?3"
+            ),
+        ),
+        (
+            "one proposal for a decided step",
+            format!(
+                "SELECT event_id, payload_json FROM events
+                 WHERE kind = 'council.appoint' AND author = ?1 AND {EPOCH} = ?2 AND {SEQ} = ?3 AND {LIST} = json(?4)"
+            ),
+        ),
+    ]
+}
+
+/// The stored `council.appoint` records a pass over the node's chain asks for (council.rs):
+/// every genesis appointment, the signatures of the current members for the steps that are not
+/// final yet, and, for a step that is final and got a new signature, every signature for exactly
+/// that proposal. Read through the index on (author, epoch, step, list), so what former members
+/// and strangers stored costs nothing, and no number of other lists a key signed for a step can
+/// hide a signature.
+pub fn load_council_wanted(conn: &Connection, w: &crate::council::Wanted) -> Result<Vec<CouncilRecord>> {
+    let mut out = Vec::new();
+    let mut push = |rows: &mut rusqlite::Rows<'_>, author: &String| -> Result<()> {
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(1)?;
+            if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
+                out.push(CouncilRecord {
+                    event_id: r.get(0)?,
+                    author: author.clone(),
+                    network: p.network,
+                    epoch: p.epoch,
+                    seq: p.seq,
+                    anchors: p.anchors,
+                });
+            }
+        }
+        Ok(())
+    };
+    let [(_, genesis_sql), (_, steps_sql), (_, old_sql)] = council_statements();
+    let mut genesis = conn.prepare(&genesis_sql)?;
+    for key in &w.genesis_keys {
+        push(&mut genesis.query([key])?, key)?;
+    }
+    let mut steps = conn.prepare(&steps_sql)?;
+    for key in &w.members {
+        push(&mut steps.query(rusqlite::params![key, w.epoch as i64, w.from_seq.max(1) as i64])?, key)?;
+    }
+    if !w.old.is_empty() {
+        let mut old = conn.prepare(&old_sql)?;
+        for p in &w.old {
+            let list = serde_json::to_string(&p.anchors)?;
+            for key in &p.signers {
+                push(&mut old.query(rusqlite::params![key, w.epoch as i64, p.seq as i64, list])?, key)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Compile the network-wide trust snapshot: the anchor nodes in force on this node
+/// (docs/ANCHORS.md; this also brings the node's chain up to date with the records and the
+/// clock) and what they have decided.
+pub fn compile_trust(
+    conn: &Connection,
+    rules: &MembershipRules,
+    now_ms: u64,
+) -> Result<TrustSnapshot> {
+    let council = rules
+        .chain
+        .advance(&rules.council, now_ms, |wanted| load_council_wanted(conn, wanted))?;
+    let mut stmt = conn.prepare(
+        "SELECT created_at, event_id, payload_json FROM events
+         WHERE kind = 'trust.attest' AND author = ?1",
+    )?;
+    TrustSnapshot::compile_network(rules, now_ms, council, |author| {
+        let mut rows = stmt.query([author])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(2)?;
+            if let Ok(rule) = serde_json::from_str::<TrustAttestPayload>(&raw) {
+                out.push(Attestation {
+                    created_at: r.get::<_, i64>(0)?.max(0) as u64,
+                    event_id: r.get(1)?,
+                    rule,
+                });
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// The newest attestation `author` made about the public key `subject`: `(created_at, action)`.
+pub fn latest_pubkey_attestation(
+    conn: &Connection,
+    author: &str,
+    subject: &str,
+) -> Result<Option<(u64, crate::protocol::TrustAction)>> {
+    let mut stmt = conn.prepare(
+        "SELECT created_at, event_id, payload_json FROM events
+         WHERE kind = 'trust.attest' AND author = ?1",
+    )?;
+    let mut rows = stmt.query([author])?;
+    let mut best: Option<(u64, String, crate::protocol::TrustAction)> = None;
+    while let Some(r) = rows.next()? {
+        let raw: String = r.get(2)?;
+        let Ok(p) = serde_json::from_str::<TrustAttestPayload>(&raw) else {
+            continue;
+        };
+        if p.subject_type != crate::protocol::TrustSubjectType::Pubkey
+            || !p.subject_id.eq_ignore_ascii_case(subject)
+        {
+            continue;
+        }
+        let at = r.get::<_, i64>(0)?.max(0) as u64;
+        let id: String = r.get(1)?;
+        if best.as_ref().map(|(bat, bid, _)| (at, &id) > (*bat, bid)).unwrap_or(true) {
+            best = Some((at, id, p.action));
+        }
+    }
+    Ok(best.map(|(at, _, action)| (at, action)))
 }
 
 fn legacy_hash_of(parsed: &ParsedPayload, origin: EventOrigin) -> Option<&str> {
@@ -119,6 +311,7 @@ pub fn ingest_batch_tx(
     known_segment_ids: &Arc<RwLock<HashSet<String>>>,
     latest_seq: &Arc<AtomicU64>,
     node_pubkey: &str,
+    rules: &MembershipRules,
     mat: &MaterializeParams,
     max_daily_submits: u32,
     max_daily_votes: u32,
@@ -131,7 +324,7 @@ pub fn ingest_batch_tx(
     let mut new_segment_ids = Vec::new();
     let mut dirty_segments: HashSet<String> = HashSet::new();
     let mut dirty_cid_migrations: Vec<(String, CidMigratePayload)> = Vec::new();
-    let mut local_trust_changed = false;
+    let mut trust_changed = false;
     let mut max_seq = latest_seq.load(Ordering::Relaxed);
 
     let now_ms = now_unix_ms();
@@ -244,32 +437,55 @@ pub fn ingest_batch_tx(
                 ParsedPayload::SegmentCidMigrate(m) => {
                     dirty_cid_migrations.push((ev.author.clone(), m));
                 }
-                ParsedPayload::TrustAttest(_) => {
-                    if ev.author == node_pubkey {
-                        local_trust_changed = true;
+                ParsedPayload::TrustAttest(p) => {
+                    // An anchor node's attestation can change what is decided. A statement about
+                    // an anchor node by a key some anchor node signed for can change which unit
+                    // that key belongs to. Anything else is kept without recomputing: it is read
+                    // the moment its author becomes an anchor node, or an anchor node signs for
+                    // its author (both of which recompile). So a stranger's statements cost
+                    // storage and nothing else.
+                    let forms_a_unit = p.subject_type == crate::protocol::TrustSubjectType::Pubkey
+                        && trust_snap.claimed_keys.contains(&ev.author)
+                        && trust_snap.is_anchor(&p.subject_id.to_ascii_lowercase());
+                    if trust_snap.is_trusted(&ev.author) || forms_a_unit {
+                        trust_changed = true;
+                    }
+                }
+                ParsedPayload::CouncilAppoint(p) => {
+                    // A genesis key's appointment, or the signature of a member of the list
+                    // under a change of it, can change who the anchor nodes are. Anybody else's
+                    // costs storage and nothing more.
+                    if rules.chain.concerns(&rules.council, &ev.author, p.epoch, p.seq, &p.anchors) {
+                        trust_changed = true;
                     }
                 }
             }
         }
     }
 
-    // If local node published a new trust.attest event, recompile trust snapshot inside writer flow
+    // An attestation that can change who or what counts arrived: recompile the network-wide snapshot inside the writer flow.
     let mut trust_diff = TrustDiff::default();
-    if local_trust_changed {
-        let local = load_local_rules_tx(&tx, node_pubkey)?;
-        let sources = load_sources_tx(&tx)?;
-        let new_snap = TrustSnapshot::compile(node_pubkey, &local, &sources, now_unix_ms());
+    let mut view_was_in_line = false;
+    if trust_changed {
+        let new_snap = compile_trust(&tx, rules, now_unix_ms())?;
         trust_diff = trust_snap.diff_affected(&new_snap);
+        if !trust_diff.is_empty() {
+            // Was the view in line with the snapshot this batch started from? If an earlier
+            // change is still waiting to be applied, this batch must not declare the view fine.
+            view_was_in_line =
+                get_view_trust_digest(&tx)?.as_deref() == Some(trust_snap.digest().as_str());
+        }
         trust_snap = new_snap;
     }
 
-    // Apply trusted CID migrations (v0.1: only trusted pubkeys may trigger CID migration)
+    // A CID migration: recompute EVERY segment of that video. (Looking only at segments
+    // that sit on `old_cid` right now would make the result depend on the order in which
+    // competing migrations arrived: an earlier-dated one that arrives late finds nothing left to
+    // move. Materialization replays all migrations of the video in their own order.)
     for (author, mig) in dirty_cid_migrations {
-        if trust_snap.is_trusted(&author) {
-            let mut stmt = tx.prepare(
-                "SELECT segment_id FROM segments_view WHERE video_id = ?1 AND cid = ?2",
-            )?;
-            let mut rows = stmt.query(rusqlite::params![mig.video_id, mig.old_cid])?;
+        if trust_snap.is_anchor(&author) {
+            let mut stmt = tx.prepare("SELECT segment_id FROM segments_view WHERE video_id = ?1")?;
+            let mut rows = stmt.query([&mig.video_id])?;
             while let Some(r) = rows.next()? {
                 dirty_segments.insert(r.get::<_, String>(0)?);
             }
@@ -279,6 +495,12 @@ pub fn ingest_batch_tx(
     // Materialize dirty segments inside same transaction (Read-Your-Own-Writes guarantee)
     for seg_id in &dirty_segments {
         materialize_one_segment(&tx, seg_id, &trust_snap, mat)?;
+    }
+    // The segments a trust change affects are recomputed after this commit, in short batches. The
+    // marker is written in the same transaction as the attestation, so if the process dies in
+    // between (or the recomputation fails), the next sweep or start sees it and repairs the view.
+    if !trust_diff.is_empty() {
+        set_view_trust_digest(&tx, VIEW_DIGEST_PENDING)?;
     }
 
     tx.commit()?;
@@ -302,10 +524,14 @@ pub fn ingest_batch_tx(
         }
     }
 
-    if local_trust_changed {
+    if trust_changed {
         *trust_snapshot.write().unwrap() = trust_snap.clone();
         if !trust_diff.is_empty() {
             let _ = rematerialize_dirty_from_trust_diff(conn, &trust_diff, &trust_snap, mat)?;
+            if view_was_in_line {
+                set_view_trust_digest(conn, &trust_snap.digest())?;
+            }
+            // Otherwise the marker stays `pending` and the next sweep repairs the whole view.
         }
     }
 
@@ -355,6 +581,155 @@ pub fn rematerialize_all_event_targets(
     materialize_in_batches(conn, ids, trust, mat)
 }
 
+/// `meta.view_trust_digest` while a trust change is committed but its segments are not yet recomputed.
+pub const VIEW_DIGEST_PENDING: &str = "pending";
+
+/// Record which trust snapshot `segments_view` is in line with (see `TrustSnapshot::digest`).
+pub fn set_view_trust_digest(conn: &Connection, digest: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('view_trust_digest', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [digest],
+    )?;
+    Ok(())
+}
+
+pub fn get_view_trust_digest(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key = 'view_trust_digest'", [], |r| r.get(0))
+        .optional()?)
+}
+
+/// Bring `segments_view` in line with the stored records and the given snapshot without knowing
+/// what it was computed from before: every segment an event points at, everything a current rule
+/// is about, and every genesis segment that is not in its plain genesis state. Rows of submissions
+/// whose event is no longer stored are removed. This is what a from-scratch recomputation would
+/// change, at a fraction of the cost on a database that is mostly untouched genesis rows.
+pub fn repair_view_fully(
+    conn: &mut Connection,
+    trust: &TrustSnapshot,
+    mat: &MaterializeParams,
+) -> Result<usize> {
+    let orphans = conn.execute(
+        "DELETE FROM segments_view
+         WHERE origin != 'genesis'
+           AND segment_id NOT IN (SELECT event_id FROM events WHERE kind = 'segment.submit')",
+        [],
+    )?;
+    let mut n = orphans;
+    n += rematerialize_all_event_targets(conn, trust, mat)?;
+    let all_rule_subjects = TrustSnapshot::default().diff_affected(trust);
+    n += rematerialize_dirty_from_trust_diff(conn, &all_rule_subjects, trust, mat)?;
+    n += rematerialize_deviating_genesis_rows(conn, trust, mat)?;
+    Ok(n)
+}
+
+const EVENT_COLUMNS: &str = "event_id, v, kind, origin, author, created_at, received_at, bucket4, \
+     payload_json, pow_nonce, sig, target_uuid, video_id, legacy_user_hash";
+
+fn event_meets_pow(net: &crate::network::NetworkParams, event_id: &str, kind: &str) -> bool {
+    let need = if kind == "segment.vote" {
+        net.vote_pow_bits
+    } else {
+        net.submit_pow_bits
+    };
+    match parse_hex_32(event_id) {
+        Ok(bytes) => crate::crypto::leading_zero_bits(&bytes) >= need,
+        Err(_) => false,
+    }
+}
+
+/// Make the event log satisfy the network definition this node now works under. Only needed when
+/// the rules or the network definition changed.
+///
+/// Stored events without the proof-of-work the network asks for are moved to `events_set_aside`:
+/// earlier versions let a node waive proof-of-work for its own keys and for keys it trusted, and
+/// let every node choose its own level; no other node of the network accepts such events, so
+/// counting them would make this node differ for good. They are set aside, not deleted: if the
+/// definition changes again (for instance the operator sets `[network] submit_pow_bits` to the
+/// level the node always ran with), the ones that now qualify are put back.
+/// With `set_aside_too = false` only the putting back is done (cheap: it reads the set-aside table
+/// only); that runs at every start, so events never stay aside under a definition that allows them.
+/// Returns `(set aside, put back)`.
+pub fn align_events_with_network_pow(
+    conn: &mut Connection,
+    net: &crate::network::NetworkParams,
+    set_aside_too: bool,
+) -> Result<(usize, usize)> {
+    let scan = |conn: &Connection, table: &str, want_ok: bool| -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(&format!("SELECT event_id, kind FROM {table}"))?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let kind: String = r.get(1)?;
+            if event_meets_pow(net, &id, &kind) == want_ok {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    };
+    let back = scan(conn, "events_set_aside", true)?;
+    let aside = if set_aside_too {
+        scan(conn, "events", false)?
+    } else {
+        Vec::new()
+    };
+    for (ids, from, to) in [
+        (&back, "events_set_aside", "events"),
+        (&aside, "events", "events_set_aside"),
+    ] {
+        for chunk in ids.chunks(500) {
+            let tx = conn.transaction()?;
+            {
+                let mut copy = tx.prepare(&format!(
+                    "INSERT OR IGNORE INTO {to} ({EVENT_COLUMNS})
+                     SELECT {EVENT_COLUMNS} FROM {from} WHERE event_id = ?1"
+                ))?;
+                let mut del = tx.prepare(&format!("DELETE FROM {from} WHERE event_id = ?1"))?;
+                for id in chunk {
+                    copy.execute([id])?;
+                    del.execute([id])?;
+                }
+            }
+            tx.commit()?;
+        }
+    }
+    Ok((aside.len(), back.len()))
+}
+
+/// Recompute every genesis segment whose materialized state is not its plain genesis state. After
+/// the rules or the network definition changed, such a row may still carry the effect of something
+/// that no longer applies (a hide or ban from a trust list an older version subscribed to, a key
+/// that used to count on this node only), and nothing in the current rules points at it any more.
+/// Without this, nodes with different pasts would keep serving different results.
+pub fn rematerialize_deviating_genesis_rows(
+    conn: &mut Connection,
+    trust: &TrustSnapshot,
+    mat: &MaterializeParams,
+) -> Result<usize> {
+    let mut ids = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT g.segment_id
+             FROM genesis_segments g
+             LEFT JOIN segments_view v ON v.segment_id = g.segment_id
+             WHERE v.segment_id IS NULL
+                OR v.votes != g.base_votes
+                OR v.vote_score != g.base_votes
+                OR v.category != g.category
+                OR v.cid != g.cid
+                OR v.locked != (g.base_locked != 0)
+                OR v.hidden != (g.base_hidden != 0 OR g.base_shadow_hidden != 0)",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            ids.push(r.get::<_, String>(0)?);
+        }
+    }
+    materialize_in_batches(conn, ids, trust, mat)
+}
+
 /// Incrementally rematerialize only segments impacted by a trust-source update in short batches of 200.
 pub fn rematerialize_dirty_from_trust_diff(
     conn: &mut Connection,
@@ -364,6 +739,32 @@ pub fn rematerialize_dirty_from_trust_diff(
 ) -> Result<usize> {
     let mut dirty: HashSet<String> = diff.changed_segments.clone();
     let mut dirty_videos: HashSet<String> = diff.changed_videos.clone();
+
+    if diff.weights_changed {
+        // The caps on vote sums moved (the number of anchor nodes changed class): every segment
+        // somebody voted on can come out differently.
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT target_uuid FROM events
+             WHERE kind = 'segment.vote' AND target_uuid IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            dirty.insert(r.get::<_, String>(0)?);
+        }
+    }
+
+    if diff.majority_changed {
+        // A cid migration counts once more than half of the anchor nodes signed it, and that
+        // number moved: a migration can start or stop applying without any signer changing.
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT video_id FROM events
+             WHERE kind = 'segment.cid_migrate' AND video_id IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            dirty_videos.insert(r.get::<_, String>(0)?);
+        }
+    }
 
     for pk in &diff.changed_pubkeys {
         {
@@ -389,6 +790,23 @@ pub fn rematerialize_dirty_from_trust_diff(
     }
 
     for lu in &diff.changed_legacy {
+        // A namespaced ID (`bridge:<start of the bridge key>:<legacy id>`) names one bridge's
+        // user: everything that bridge signed for that legacy ID.
+        if let Some(rest) = lu.strip_prefix("bridge:") {
+            if let Some((bridge_prefix, lh)) = rest.split_once(':') {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT target_uuid FROM events
+                     WHERE legacy_user_hash = ?1 AND substr(author, 1, ?2) = ?3
+                       AND target_uuid IS NOT NULL",
+                )?;
+                let mut rows =
+                    stmt.query(rusqlite::params![lh, bridge_prefix.len() as i64, bridge_prefix])?;
+                while let Some(r) = rows.next()? {
+                    dirty.insert(r.get::<_, String>(0)?);
+                }
+            }
+            continue;
+        }
         let stripped = lu.strip_prefix("genesis:").unwrap_or(lu);
         {
             let mut stmt = conn.prepare(
@@ -431,56 +849,75 @@ enum Identity<'a> {
     Genesis(&'a str),
 }
 
-/// A bridge whose claims about legacy user identities this node accepts: its own, or a trusted one.
-fn bridge_is_vouched(bridge: &str, trust: &TrustSnapshot, mat: &MaterializeParams) -> bool {
-    (!mat.local_bridge_pubkey.is_empty() && bridge == mat.local_bridge_pubkey)
-        || trust.is_trusted(bridge)
+/// How a legacy user behind a bridge no anchor node answers for is identified network-wide: the claim
+/// "this is legacy user X" is only that bridge's word, so it stays inside that bridge's namespace.
+pub fn bridge_namespaced_id(bridge_pubkey: &str, legacy_user_hash: &str) -> String {
+    let short = &bridge_pubkey[..bridge_pubkey.len().min(12)];
+    format!("bridge:{short}:{legacy_user_hash}")
 }
 
-fn is_same_identity(
-    submitter: &Identity<'_>,
-    voter: &Identity<'_>,
-    trust: &TrustSnapshot,
-    mat: &MaterializeParams,
-) -> bool {
+/// A bridge whose word about who its legacy users are the network takes: one that forms a unit
+/// with an anchor node.
+fn bridge_is_vouched(bridge: &str, trust: &TrustSnapshot) -> bool {
+    trust.is_trusted(bridge)
+}
+
+fn is_same_identity(submitter: &Identity<'_>, voter: &Identity<'_>, trust: &TrustSnapshot) -> bool {
     match (submitter, voter) {
         (Identity::Native(a), Identity::Native(b)) => a == b,
         (
             Identity::Bridged { bridge: b1, legacy: l1 },
             Identity::Bridged { bridge: b2, legacy: l2 },
         ) => {
+            // Through the same bridge key that filed the submission. (Where a single anchor node
+            // is the whole authority, any of its bridges will do, as before.)
             l1 == l2
                 && (b1 == b2
-                    || (bridge_is_vouched(b1, trust, mat) && bridge_is_vouched(b2, trust, mat)))
+                    || (trust.anchors.len() == 1
+                        && bridge_is_vouched(b1, trust)
+                        && bridge_is_vouched(b2, trust)))
         }
         (Identity::Genesis(l1), Identity::Bridged { bridge: b2, legacy: l2 }) => {
-            l1 == l2 && bridge_is_vouched(b2, trust, mat)
+            // A genesis identity can only be shown to the bridge the user talks to. With several
+            // anchor nodes none of them may speak for it alone (it would let one anchor withdraw
+            // any genesis segment); with a single one that anchor is the authority anyway.
+            l1 == l2 && trust.anchors.len() == 1 && bridge_is_vouched(b2, trust)
         }
         _ => false,
     }
 }
 
 /// Deterministic reduction: `genesis_segments + events(submit/vote/cid_migrate) + TrustSnapshot -> segments_view`.
-/// Uses `BTreeMap` + fixed-point milli-units (`i64`) so the result is a pure function of the stored
-/// events, the trust snapshot and `MaterializeParams`.
+/// Uses `BTreeMap` + fixed-point milli-units (`i64`). The result is a pure function of the genesis
+/// data, the stored events, the trust snapshot and `MaterializeParams`: nothing about the node doing
+/// the computing (its keys, its config, the order in which events reached it) enters into it.
 ///
 /// Vote weighting (milli-votes):
-/// - trusted native key 2000, legacy user behind a trusted bridge 1000: counted in full;
-/// - legacy users of this node's own bridge: `bridge_weight_milli` each, their combined net effect
-///   on one segment clamped to `±local_crowd_cap_milli`;
-/// - everyone else (unknown native keys 1000 each; each untrusted remote bridge clamped to ±1000):
-///   combined net effect clamped to `±remote_crowd_cap_milli`. With the default cap of 1000 an
-///   anonymous crowd alone can neither hide a segment nor change its category, however many
-///   throw-away keys it mints;
+/// - full votes: an anchor node's own key 2000; a legacy user behind an anchor node's bridge 1000,
+///   or 2000 if the user is on the genesis VIP list. They are summed per unit (an anchor node and
+///   its bridges) and each unit's sum is clamped to `±unit_cap_milli()`: with several anchor nodes
+///   no unit alone takes a segment out of service (a bridge can claim any number of users); with
+///   a single anchor node there is no cap. One legacy user counts once per unit;
+/// - everyone else is the crowd: an unknown key 1000, a legacy user behind a bridge no anchor node
+///   answers for `bridge_weight_milli`, each such bridge clamped to ±1000 in total, and the whole
+///   crowd's net effect on one segment clamped to `±crowd_cap_milli` (never more than half a
+///   unit's cap). A crowd alone can neither hide a segment nor change its category, however many
+///   throw-away keys or bridges it brings;
 /// - the submitter's own downvote withdraws the segment at once, their own category vote wins at
 ///   once, their own upvote is ignored (mainline behaviour);
 /// - a segment that is locked (moderator-confirmed) can only be pulled down or re-categorised by
-///   trusted votes;
-/// - once the snapshot score plus trusted votes put a segment at -2 or below, untrusted votes
-///   cannot raise it again.
+///   votes that count in full;
+/// - a segment is out of service at -2000 or lower. Votes take it across that line, in either
+///   direction, only when `k(n)` units are on that side (so a segment the genesis data left at
+///   -1 does not fall to one unit of several, and one it left at -2 does not come back with
+///   one), and the crowd never takes a segment across the line;
+/// - a challenging category has to beat the original one's head start
+///   (`TrustSnapshot::original_category_milli`): fewer than `k(n)` units cannot, even with the
+///   whole crowd, and the crowd cannot stop `k(n)` units (`crowd_category_cap_milli`).
 ///
 /// A locked `(video, category[, action])` hides every submission in it that is neither part of the
-/// genesis snapshot nor a native submission by a trusted key, whenever it was made.
+/// genesis snapshot nor (where there is a single anchor node) a native submission by that node's key,
+/// whenever it was made.
 pub fn materialize_one_segment(
     tx: &rusqlite::Transaction<'_>,
     segment_id: &str,
@@ -570,14 +1007,11 @@ pub fn materialize_one_segment(
                 let hash_full = video_id_sha256_hex(&p.video_id);
                 let hash_prefix4 = hash_full[..4].to_string();
                 let contributor_id = match (&origin[..], p.legacy_user_hash.as_deref()) {
-                    ("bridge", Some(lh)) if !lh.is_empty() && bridge_is_vouched(&author, trust, mat) => {
+                    ("bridge", Some(lh)) if !lh.is_empty() && bridge_is_vouched(&author, trust) => {
                         lh.to_string()
                     }
-                    // Untrusted remote bridges are namespaced so they cannot impersonate genesis VIPs
-                    ("bridge", Some(lh)) if !lh.is_empty() => {
-                        let short_a = &author[..author.len().min(12)];
-                        format!("bridge:{short_a}:{lh}")
-                    }
+                    // Bridges no anchor node answers for are namespaced so they cannot impersonate genesis users
+                    ("bridge", Some(lh)) if !lh.is_empty() => bridge_namespaced_id(&author, lh),
                     _ => author.clone(),
                 };
                 Some(BaseSeg {
@@ -621,14 +1055,20 @@ pub fn materialize_one_segment(
              ORDER BY created_at ASC, event_id ASC",
         )?;
         let mut rows = stmt.query([&seg.video_id])?;
+        // A migration moves segments once more than half of the anchor nodes have signed the
+        // same one; it takes its place in the order at the signature that completes that.
+        let need = trust.majority();
+        let mut signers: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         while let Some(r) = rows.next()? {
             let author: String = r.get(0)?;
-            if !trust.is_trusted(&author) {
+            if !trust.is_anchor(&author) {
                 continue;
             }
             let raw: String = r.get(1)?;
             if let Ok(mig) = serde_json::from_str::<CidMigratePayload>(&raw) {
-                if !seg.cid.is_empty() && seg.cid == mig.old_cid {
+                let set = signers.entry((mig.old_cid.clone(), mig.new_cid.clone())).or_default();
+                let completes = set.insert(author) && set.len() == need;
+                if completes && !seg.cid.is_empty() && seg.cid == mig.old_cid {
                     seg.cid = mig.new_cid;
                 }
             }
@@ -692,6 +1132,40 @@ pub fn materialize_one_segment(
         }
     }
 
+    // The bridges of one unit share one namespace of legacy users (their word on who a user is
+    // counts), so a user who votes at two of them is still one voter: the newest vote stands.
+    // Within one bridge the revision decides (above); across bridges revisions are unrelated, so
+    // the bridge's date and then the event id do.
+    {
+        let mut shared: BTreeMap<String, (String, u64, String)> = BTreeMap::new();
+        for (key, win) in &winners {
+            let Some(lh) = win.payload.legacy_user_hash.as_deref().filter(|l| !l.is_empty()) else {
+                continue;
+            };
+            if win.origin != EventOrigin::Bridge || !bridge_is_vouched(&win.author, trust) {
+                continue;
+            }
+            // Once per unit: the same legacy ID at two anchor nodes is two votes (each inside its
+            // unit's cap), so no anchor node can replace a vote that came in through another.
+            let unit = trust.unit(&win.author).unwrap_or(win.author.as_str());
+            let slot = format!("{unit}\u{0}{lh}");
+            let cand = (key.clone(), win.created_at, win.event_id.clone());
+            match shared.get(&slot) {
+                Some(cur) if (cur.1, &cur.2) >= (cand.1, &cand.2) => {}
+                _ => {
+                    shared.insert(slot, cand);
+                }
+            }
+        }
+        let keep: HashSet<String> = shared.into_values().map(|(key, _, _)| key).collect();
+        winners.retain(|key, win| {
+            let is_member_bridge_vote = win.origin == EventOrigin::Bridge
+                && win.payload.legacy_user_hash.as_deref().map(|l| !l.is_empty()).unwrap_or(false)
+                && bridge_is_vouched(&win.author, trust);
+            !is_member_bridge_vote || keep.contains(key)
+        });
+    }
+
     let submitter = if seg.is_genesis {
         Identity::Genesis(seg.legacy_user_hash.as_deref().unwrap_or(""))
     } else {
@@ -706,16 +1180,20 @@ pub fn materialize_one_segment(
 
     // Fixed-point milli-votes: 1000 = 1.0 vote.
     let bw = mat.bridge_weight_milli.clamp(0, 1000);
-    let mut trusted_net: i64 = 0;
-    let mut local_net: i64 = 0;
-    let mut remote_native_net: i64 = 0;
-    let mut remote_bridge_net: BTreeMap<String, i64> = BTreeMap::new();
-    let mut trusted_cat: BTreeMap<String, i64> = BTreeMap::new();
-    let mut local_cat: BTreeMap<String, i64> = BTreeMap::new();
-    let mut remote_native_cat: BTreeMap<String, i64> = BTreeMap::new();
-    let mut remote_bridge_cat: BTreeMap<(String, String), i64> = BTreeMap::new();
+    // Full votes are summed per unit (an anchor node, its own key and its bridges' users) and
+    // each unit's sum is cut to the unit cap, so no single anchor node hides a segment unless it
+    // is the only one (docs/ANCHORS.md section 4.3).
+    let unit_cap = trust.unit_cap_milli();
+    let mut unit_net: BTreeMap<String, i64> = BTreeMap::new();
+    let mut crowd_native_net: i64 = 0;
+    let mut crowd_bridge_net: BTreeMap<String, i64> = BTreeMap::new();
+    let mut unit_cat: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut crowd_native_cat: BTreeMap<String, i64> = BTreeMap::new();
+    let mut crowd_bridge_cat: BTreeMap<(String, String), i64> = BTreeMap::new();
     let mut self_removed = false;
     let mut self_category: Option<String> = None;
+    let mut vip_stmt =
+        tx.prepare_cached("SELECT 1 FROM genesis_vip_users WHERE legacy_user_id = ?1 LIMIT 1")?;
 
     for win in winners.into_values() {
         let standing = trust.standing(&win.author);
@@ -727,7 +1205,10 @@ pub fn materialize_one_segment(
             _ => None,
         };
         if let Some(lh) = legacy {
-            if trust.is_legacy_user_banned(lh) {
+            if trust.is_legacy_user_banned(lh)
+                || (standing != AuthorStanding::Trusted
+                    && trust.is_legacy_user_banned(&bridge_namespaced_id(&win.author, lh)))
+            {
                 continue;
             }
         }
@@ -739,7 +1220,7 @@ pub fn materialize_one_segment(
             },
             None => Identity::Native(&win.author),
         };
-        if is_same_identity(&submitter, &voter, trust, mat) {
+        if is_same_identity(&submitter, &voter, trust) {
             match win.payload.vote_type {
                 VoteType::Down => self_removed = true,
                 VoteType::Category => self_category = win.payload.category.clone(),
@@ -750,20 +1231,23 @@ pub fn materialize_one_segment(
 
         #[derive(Clone, Copy, PartialEq)]
         enum Bucket {
-            Trusted,
-            Local,
-            RemoteNative,
-            RemoteBridge,
+            Full,
+            CrowdNative,
+            CrowdBridge,
         }
-        let is_local_bridge = win.origin == EventOrigin::Bridge
-            && !mat.local_bridge_pubkey.is_empty()
-            && win.author == mat.local_bridge_pubkey;
         let (bucket, weight): (Bucket, i64) = match (standing, win.origin) {
-            (AuthorStanding::Trusted, EventOrigin::Native) => (Bucket::Trusted, 2000),
-            (AuthorStanding::Trusted, EventOrigin::Bridge) => (Bucket::Trusted, 1000),
-            (_, EventOrigin::Bridge) if is_local_bridge => (Bucket::Local, bw),
-            (_, EventOrigin::Bridge) => (Bucket::RemoteBridge, bw),
-            (_, EventOrigin::Native) => (Bucket::RemoteNative, 1000),
+            (AuthorStanding::Trusted, EventOrigin::Native) => (Bucket::Full, 2000),
+            (AuthorStanding::Trusted, EventOrigin::Bridge) => {
+                // An anchor node answers for the bridge, so its word on who this user is counts: a user on the
+                // genesis VIP list keeps a moderator's weight.
+                let is_vip = match legacy {
+                    Some(lh) => vip_stmt.query_row([lh], |_| Ok(())).optional()?.is_some(),
+                    None => false,
+                };
+                (Bucket::Full, if is_vip { 2000 } else { 1000 })
+            }
+            (_, EventOrigin::Bridge) => (Bucket::CrowdBridge, bw),
+            (_, EventOrigin::Native) => (Bucket::CrowdNative, 1000),
         };
 
         let signed = match win.payload.vote_type {
@@ -772,13 +1256,16 @@ pub fn materialize_one_segment(
             VoteType::Undo => 0,
             VoteType::Category => 0,
         };
+        let unit = trust.unit(&win.author).unwrap_or(win.author.as_str()).to_string();
         if signed != 0 {
             match bucket {
-                Bucket::Trusted => trusted_net = trusted_net.saturating_add(signed),
-                Bucket::Local => local_net = local_net.saturating_add(signed),
-                Bucket::RemoteNative => remote_native_net = remote_native_net.saturating_add(signed),
-                Bucket::RemoteBridge => {
-                    let e = remote_bridge_net.entry(win.author.clone()).or_insert(0);
+                Bucket::Full => {
+                    let e = unit_net.entry(unit.clone()).or_insert(0);
+                    *e = e.saturating_add(signed);
+                }
+                Bucket::CrowdNative => crowd_native_net = crowd_native_net.saturating_add(signed),
+                Bucket::CrowdBridge => {
+                    let e = crowd_bridge_net.entry(win.author.clone()).or_insert(0);
                     *e = e.saturating_add(signed);
                 }
             }
@@ -786,82 +1273,108 @@ pub fn materialize_one_segment(
         if win.payload.vote_type == VoteType::Category {
             if let Some(cat) = win.payload.category.clone() {
                 match bucket {
-                    Bucket::Trusted => {
-                        let e = trusted_cat.entry(cat).or_insert(0);
+                    Bucket::Full => {
+                        let e = unit_cat.entry((unit.clone(), cat)).or_insert(0);
                         *e = e.saturating_add(weight);
                     }
-                    Bucket::Local => {
-                        let e = local_cat.entry(cat).or_insert(0);
+                    Bucket::CrowdNative => {
+                        let e = crowd_native_cat.entry(cat).or_insert(0);
                         *e = e.saturating_add(weight);
                     }
-                    Bucket::RemoteNative => {
-                        let e = remote_native_cat.entry(cat).or_insert(0);
-                        *e = e.saturating_add(weight);
-                    }
-                    Bucket::RemoteBridge => {
-                        let e = remote_bridge_cat.entry((win.author.clone(), cat)).or_insert(0);
+                    Bucket::CrowdBridge => {
+                        let e = crowd_bridge_cat.entry((win.author.clone(), cat)).or_insert(0);
                         *e = e.saturating_add(weight);
                     }
                 }
             }
         }
     }
+    drop(vip_stmt);
 
-    let local_cap = mat.local_crowd_cap_milli.max(0);
-    let remote_cap = mat.remote_crowd_cap_milli.max(0);
-
-    // One untrusted remote bridge can claim any number of legacy users, so each is worth one vote at most.
-    let mut remote_net = remote_native_net;
-    for net in remote_bridge_net.into_values() {
-        remote_net = remote_net.saturating_add(net.clamp(-1000, 1000));
+    let crowd_cap = trust.crowd_cap_milli(mat.crowd_cap_milli).max(0);
+    let mut trusted_net: i64 = 0;
+    // Units whose votes, taken together, are against the segment, and units that are for it.
+    let (mut units_against, mut units_for) = (0usize, 0usize);
+    for net in unit_net.into_values() {
+        let net = net.clamp(-unit_cap, unit_cap);
+        if net < 0 {
+            units_against += 1;
+        } else if net > 0 {
+            units_for += 1;
+        }
+        trusted_net = trusted_net.saturating_add(net);
     }
-    let mut remote_net = remote_net.clamp(-remote_cap, remote_cap);
-    let mut local_net = local_net.clamp(-local_cap, local_cap);
+    let mut trusted_cat: BTreeMap<String, i64> = BTreeMap::new();
+    for ((_unit, cat), sc) in unit_cat {
+        let e = trusted_cat.entry(cat).or_insert(0);
+        *e = e.saturating_add(sc.clamp(0, unit_cap));
+    }
+
+    // A bridge no anchor node answers for can claim any number of legacy users, so each is worth one vote at most.
+    let mut crowd_net = crowd_native_net;
+    for net in crowd_bridge_net.into_values() {
+        crowd_net = crowd_net.saturating_add(net.clamp(-1000, 1000));
+    }
+    let mut crowd_net = crowd_net.clamp(-crowd_cap, crowd_cap);
 
     let locked = if seg.base_locked != 0 { 1 } else { 0 };
     if locked != 0 {
-        // A locked segment was confirmed by a moderator: only trusted votes can pull it down or
-        // change its category. That includes its own submitter and this node's bridge users.
-        remote_net = remote_net.max(0);
-        local_net = local_net.max(0);
+        // A locked segment was confirmed by a moderator: only votes that count in full can pull it
+        // down or change its category. That includes its own submitter.
+        crowd_net = crowd_net.max(0);
         self_removed = false;
         self_category = None;
-        local_cat.clear();
-        remote_native_cat.clear();
-        remote_bridge_cat.clear();
+        crowd_native_cat.clear();
+        crowd_bridge_cat.clear();
     }
 
-    let trusted_part = seg.base_votes.saturating_mul(1000).saturating_add(trusted_net);
-    let mut untrusted_part = local_net.saturating_add(remote_net);
-    if trusted_part <= -2000 {
-        // The snapshot score plus trusted votes already take this segment out of service. Votes
-        // nobody vouches for may push it further down but can never bring it back.
-        untrusted_part = untrusted_part.min(0);
+    // The service line: a segment is out of service at -2000 or lower. Votes take a segment
+    // across that line, in either direction, only when `k(n)` units are on that side. (The sum
+    // alone does not say that: a segment the genesis data left at -1 would fall to a single
+    // unit, and one it left at -2 would come back with a single unit's vote.) And the crowd
+    // never takes a segment across the line: keys and bridges are free to make.
+    const OUT_OF_SERVICE: i64 = -2000;
+    let base_part = seg.base_votes.saturating_mul(1000);
+    let mut trusted_part = base_part.saturating_add(trusted_net);
+    let needed = trust.units_needed();
+    if base_part > OUT_OF_SERVICE && trusted_part <= OUT_OF_SERVICE && units_against < needed {
+        trusted_part = OUT_OF_SERVICE + 1;
+    } else if base_part <= OUT_OF_SERVICE && trusted_part > OUT_OF_SERVICE && units_for < needed {
+        trusted_part = OUT_OF_SERVICE;
     }
-    let mut vote_score_milli: i64 = trusted_part.saturating_add(untrusted_part);
+    if trusted_part <= OUT_OF_SERVICE {
+        // The snapshot score plus full votes already take this segment out of service. The crowd
+        // may push it further down but can never bring it back.
+        crowd_net = crowd_net.min(0);
+    } else {
+        // In service by full votes: the crowd may pull it down to the line, not across.
+        crowd_net = crowd_net.max(OUT_OF_SERVICE + 1 - trusted_part);
+    }
+    let mut vote_score_milli: i64 = trusted_part.saturating_add(crowd_net);
     if self_removed {
         vote_score_milli = vote_score_milli.min(-2000);
     }
 
-    // Category scores: the original category starts at 1000.
+    // Category scores. The original category starts with a score a challenger has to beat: one
+    // vote where a single anchor node is the authority; where there are several, more than
+    // `k(n) - 1` units and the whole crowd can bring together (`original_category_milli`).
+    let original_cat = trust.original_category_milli();
     let mut cat_scores_milli: BTreeMap<String, i64> = BTreeMap::new();
-    *cat_scores_milli.entry(seg.category.clone()).or_insert(0) += 1000;
+    *cat_scores_milli.entry(seg.category.clone()).or_insert(0) += original_cat;
     for (cat, sc) in trusted_cat {
         let e = cat_scores_milli.entry(cat).or_insert(0);
         *e = e.saturating_add(sc);
     }
-    for (cat, sc) in local_cat {
-        let e = cat_scores_milli.entry(cat).or_insert(0);
-        *e = e.saturating_add(sc.clamp(0, local_cap));
-    }
-    let mut remote_cat_total: BTreeMap<String, i64> = remote_native_cat;
-    for ((_bridge, cat), sc) in remote_bridge_cat {
-        let e = remote_cat_total.entry(cat).or_insert(0);
+    let mut crowd_cat_total: BTreeMap<String, i64> = crowd_native_cat;
+    for ((_bridge, cat), sc) in crowd_bridge_cat {
+        let e = crowd_cat_total.entry(cat).or_insert(0);
         *e = e.saturating_add(sc.clamp(0, 1000));
     }
-    for (cat, sc) in remote_cat_total {
+    // (The crowd's say on categories has a cap of its own, see `crowd_category_cap_milli`.)
+    let crowd_cat_cap = trust.crowd_category_cap_milli(crowd_cap);
+    for (cat, sc) in crowd_cat_total {
         let e = cat_scores_milli.entry(cat).or_insert(0);
-        *e = e.saturating_add(sc.clamp(0, remote_cap));
+        *e = e.saturating_add(sc.clamp(0, crowd_cat_cap));
     }
     if let Some(cat) = self_category {
         let e = cat_scores_milli.entry(cat).or_insert(0);
@@ -872,7 +1385,7 @@ pub fn materialize_one_segment(
     // its place on a tie, and among challengers the lexicographically smallest wins a tie
     // (`BTreeMap` iterates in ascending name order and only a strictly higher score replaces).
     let mut final_category = seg.category.clone();
-    let mut best_cat_score = *cat_scores_milli.get(&final_category).unwrap_or(&1000);
+    let mut best_cat_score = *cat_scores_milli.get(&final_category).unwrap_or(&original_cat);
     for (cat, sc) in cat_scores_milli {
         if sc > best_cat_score {
             best_cat_score = sc;
@@ -884,17 +1397,20 @@ pub fn materialize_one_segment(
     let author_banned = if seg.is_genesis {
         trust.is_legacy_user_banned(&seg.author)
     } else if seg.origin == "bridge" {
+        // A legacy user can be banned under the plain ID, or (behind a bridge no anchor node answers for)
+        // under the namespaced ID it is listed with, which leaves the genuine user alone.
         trust.is_banned(&seg.author)
             || seg
                 .legacy_user_hash
                 .as_deref()
                 .map(|lh| trust.is_legacy_user_banned(lh))
                 .unwrap_or(false)
+            || trust.is_legacy_user_banned(&seg.contributor_id)
     } else {
         trust.is_banned(&seg.author)
     };
     // A locked (video, category) means moderators decided what belongs there: submissions that are
-    // not part of the genesis snapshot and do not come from a trusted key are not served.
+    // not part of the genesis snapshot and do not come from the single anchor node's own key are not served.
     let category_locked = trust.is_category_locked(&seg.video_id, &final_category)
         || tx
             .query_row(
@@ -905,7 +1421,10 @@ pub fn materialize_one_segment(
             )
             .optional()?
             .unwrap_or(false);
-    let submitted_by_trusted_key = seg.origin == "native" && trust.is_trusted(&seg.author);
+    // (Only where a single anchor node is the whole authority can its own key write into a
+    // locked category; with several, no anchor node has powers of its own.)
+    let submitted_by_trusted_key =
+        seg.origin == "native" && trust.anchors.len() == 1 && trust.is_anchor(&seg.author);
     let lock_suppressed = category_locked && !seg.is_genesis && !submitted_by_trusted_key;
     let hidden = if seg.base_hidden != 0
         || author_banned
@@ -917,11 +1436,14 @@ pub fn materialize_one_segment(
         0
     };
 
-    // Deterministic integer half-away-from-zero rounding from milli-votes
+    // The integer that is stored and served. Above zero it is rounded to the nearest vote. Below
+    // zero it is rounded toward zero, so that `votes <= -2` (what every query filters on) holds
+    // exactly when the score is -2000 milli-votes or lower, and a score of -1.5 does not pass
+    // for -2.
     let votes_int = if vote_score_milli >= 0 {
         (vote_score_milli + 500) / 1000
     } else {
-        (vote_score_milli - 500) / 1000
+        vote_score_milli / 1000
     };
     let vote_score = vote_score_milli as f64 / 1000.0;
 
@@ -1371,20 +1893,26 @@ pub fn segment_brief(conn: &Connection, segment_id: &str) -> Result<Option<Segme
 }
 
 /// Mainline rule for ordinary voters: the user must already have a visible submission in the same category.
+/// `contributor_ids`: every identity the asking bridge knows this user under.
 pub fn user_has_visible_submission(
     conn: &Connection,
-    contributor_id: &str,
+    contributor_ids: &[&str],
     category: &str,
 ) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM segments_view
-             WHERE contributor_id = ?1 AND category = ?2 AND hidden = 0 AND votes > -2 LIMIT 1",
-            rusqlite::params![contributor_id, category],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false))
+    let mut stmt = conn.prepare_cached(
+        "SELECT 1 FROM segments_view
+         WHERE contributor_id = ?1 AND category = ?2 AND hidden = 0 AND votes > -2 LIMIT 1",
+    )?;
+    for id in contributor_ids {
+        if stmt
+            .query_row(rusqlite::params![id, category], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An identical visible segment (same video, cid, times, category and action), if one exists.
@@ -1525,24 +2053,6 @@ pub fn query_total_stats(conn: &Connection) -> Result<(u64, u64, u64)> {
     Ok((total_segments as u64, total_views as u64, total_events as u64))
 }
 
-pub fn load_local_trust_rules_ro(
-    conn: &Connection,
-    node_pubkey: &str,
-) -> Result<Vec<TrustAttestPayload>> {
-    let mut stmt = conn.prepare(
-        "SELECT payload_json FROM events WHERE kind = 'trust.attest' AND author = ?1 ORDER BY ingest_seq ASC",
-    )?;
-    let mut rows = stmt.query([node_pubkey])?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        let raw: String = r.get(0)?;
-        if let Ok(p) = serde_json::from_str::<TrustAttestPayload>(&raw) {
-            out.push(p);
-        }
-    }
-    Ok(out)
-}
-
 pub fn load_peer_cursor(conn: &Connection, peer_url: &str) -> Result<(String, u64, u32, u32)> {
     let res = conn
         .query_row(
@@ -1601,49 +2111,6 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(SignedEvent, 
         },
         approx_bytes,
     )))
-}
-
-fn load_local_rules_tx(
-    tx: &rusqlite::Transaction<'_>,
-    node_pubkey: &str,
-) -> Result<Vec<TrustAttestPayload>> {
-    let mut stmt = tx.prepare(
-        "SELECT payload_json FROM events WHERE kind = 'trust.attest' AND author = ?1 ORDER BY ingest_seq ASC",
-    )?;
-    let mut rows = stmt.query([node_pubkey])?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        let raw: String = r.get(0)?;
-        if let Ok(p) = serde_json::from_str::<TrustAttestPayload>(&raw) {
-            out.push(p);
-        }
-    }
-    Ok(out)
-}
-
-fn load_sources_tx(tx: &rusqlite::Transaction<'_>) -> Result<Vec<LoadedTrustSource>> {
-    let mut stmt = tx.prepare(
-        "SELECT source_name, source_pubkey, weight, raw_json FROM trust_source_snapshots",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        let name: String = r.get(0)?;
-        let pubkey: String = r.get(1)?;
-        let weight: f64 = r.get(2)?;
-        let raw_json: String = r.get(3)?;
-        if let Ok(list) = serde_json::from_str::<crate::protocol::SignedTrustList>(&raw_json) {
-            if list.verify(&pubkey).is_ok() {
-                out.push(LoadedTrustSource {
-                    name,
-                    pubkey,
-                    weight,
-                    rules: list.rules,
-                });
-            }
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

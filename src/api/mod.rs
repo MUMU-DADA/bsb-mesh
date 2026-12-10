@@ -20,21 +20,10 @@ pub fn build_router(state: AppState) -> Router {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    Router::new()
-        // Built-in live decentralized network & BSB statistics console + Prometheus metrics
-        .route("/", get(telemetry::get_dashboard))
-        .route("/dashboard", get(telemetry::get_dashboard))
-        .route("/stats", get(telemetry::get_dashboard))
-        .route("/stats/", get(telemetry::get_dashboard))
-        .route("/stats/overview", get(telemetry::get_dashboard))
-        .route("/stats/overview/", get(telemetry::get_dashboard))
-        .route("/metrics", get(telemetry::get_prometheus_metrics))
-        // Drop-in BilibiliSponsorBlock compatible REST API (/api/*)
-        .route("/api/ready", get(bsb::get_ready))
-        .route("/api/status", get(bsb::get_status))
+    // What depends on the anchor list is not served by a node that does not know the list yet.
+    let needs_the_list = Router::new()
         .route("/api/getTotalStats", get(bsb::get_total_stats))
         .route("/api/userInfo", get(bsb::get_user_info))
-        .route("/api/getUsername", get(bsb::get_username))
         .route("/api/overview", get(stats::get_overview))
         .route("/api/leaderboard", get(stats::get_leaderboard))
         .route("/api/communityStats", get(stats::get_community_stats))
@@ -48,11 +37,27 @@ pub fn build_router(state: AppState) -> Router {
             "/api/voteOnSponsorTime",
             get(bsb::post_vote_on_sponsor_time).post(bsb::post_vote_on_sponsor_time),
         )
+        .route("/api/lockCategories", get(bsb::get_lock_categories))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), bsb::refuse_until_established));
+
+    Router::new()
+        .merge(needs_the_list)
+        // Built-in live decentralized network & BSB statistics console + Prometheus metrics
+        .route("/", get(telemetry::get_dashboard))
+        .route("/dashboard", get(telemetry::get_dashboard))
+        .route("/stats", get(telemetry::get_dashboard))
+        .route("/stats/", get(telemetry::get_dashboard))
+        .route("/stats/overview", get(telemetry::get_dashboard))
+        .route("/stats/overview/", get(telemetry::get_dashboard))
+        .route("/metrics", get(telemetry::get_prometheus_metrics))
+        // Drop-in BilibiliSponsorBlock compatible REST API (/api/*)
+        .route("/api/ready", get(bsb::get_ready))
+        .route("/api/status", get(bsb::get_status))
+        .route("/api/getUsername", get(bsb::get_username))
         .route(
             "/api/viewedVideoSponsorTime",
             get(bsb::post_viewed_video_sponsor_time).post(bsb::post_viewed_video_sponsor_time),
         )
-        .route("/api/lockCategories", get(bsb::get_lock_categories))
         .route("/api/lockCategories/{prefix}", get(bsb::get_empty_list_stub))
         .route("/api/videoLabels/{prefix}", get(bsb::get_empty_list_stub))
         // Decentralized Federation Sync & Telemetry API (/fed/v1/*)
@@ -68,7 +73,8 @@ pub fn build_router(state: AppState) -> Router {
             get(fed::get_fed_stats_rollups).post(fed::post_fed_stats_rollups),
         )
         .route("/fed/v1/announce", post(fed::post_fed_announce))
-        .route("/fed/v1/trust-list", get(fed::get_fed_trust_list))
+        .route("/fed/v1/network-definition", get(fed::get_fed_network_definition))
+        .route("/fed/v1/council", get(fed::get_fed_council))
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(256 * 1024)) // Hard 256 KB Ingress cap
         .layer(CompressionLayer::new())

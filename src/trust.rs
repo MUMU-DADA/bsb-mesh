@@ -1,6 +1,37 @@
-use crate::config::TrustSourceConfig;
-use crate::protocol::{now_unix_ms, SignedTrustList, TrustAction, TrustAttestPayload, TrustSubjectType};
-use std::collections::{HashMap, HashSet};
+//! Who carries authority, network-wide, and what they have decided.
+//!
+//! The answer is computed from the list of anchor nodes and the signed records in the shared
+//! log. No node, including the one doing the computing, gets a say of its own.
+//!
+//! - The **anchor nodes** are the ones the network definition starts with, the ones its genesis
+//!   keys appointed since, or what the anchor nodes made of their own list after that
+//!   (`council.rs`, docs/ANCHORS.md section 3). How a node arrives at the list is the one thing
+//!   here that is not a function of the records alone; everything below is a function of the
+//!   records and the list.
+//! - An anchor node forms a **unit** with a key (its bridge) when each has signed `trust` for the
+//!   other and the key has signed for no other anchor node. Units matter for vote weighting: all
+//!   votes of one unit together move a segment by a capped amount.
+//! - `hide` on a segment, `lock` on a `(video, category)`, `ban` on a legacy user or on a key that
+//!   is not an anchor node take effect when **more than half** of the current anchor nodes say so
+//!   in their newest statement about that subject. An anchor takes its statement back with
+//!   `revoke`.
+//! - For each author only the newest attestation about a subject counts (by `created_at`, then
+//!   `event_id`), so the outcome does not depend on the order in which events arrived. If that
+//!   newest one has expired, the author has no say about the subject (an older, superseded
+//!   statement does not come back).
+//! - Nothing a key signed counts with authority while that key is not an anchor node (or the
+//!   bridge of one), whenever it was signed.
+//!
+//! Time enters in exactly one way: `expires_at` is compared with the node's own clock, so around
+//! an expiry two nodes can disagree for as long as their clocks (and their once-a-minute sweeps)
+//! differ.
+
+use crate::council::{ChainStore, Council, CouncilRules};
+use crate::protocol::{TrustAction, TrustAttestPayload, TrustSubjectType};
+use anyhow::Result;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorStanding {
@@ -9,234 +40,383 @@ pub enum AuthorStanding {
     Trusted,
 }
 
-#[derive(Debug, Clone)]
-pub struct LoadedTrustSource {
-    #[allow(dead_code)]
-    pub name: String,
-    #[allow(dead_code)]
-    pub pubkey: String,
-    pub weight: f64,
-    pub rules: Vec<TrustAttestPayload>,
+/// The part of the network definition that decides who the anchor nodes are, and this node's
+/// memory of how their list came about (`council::ChainStore`).
+#[derive(Debug, Clone, Default)]
+pub struct MembershipRules {
+    pub council: CouncilRules,
+    pub chain: Arc<ChainStore>,
 }
 
-/// Immutable compiled snapshot of Web-of-Trust decisions for O(1) concurrent reads & deterministic materialization.
+impl MembershipRules {
+    /// With a chain kept in memory only, for a node that counts as having been there from the
+    /// start (tests, offline tools). A running node sets `chain` to the store of its chain file.
+    pub fn from_network(net: &crate::network::NetworkParams) -> Self {
+        Self {
+            council: CouncilRules {
+                network_id: net.network_id.clone(),
+                genesis_keys: net.genesis_keys.clone(),
+                required: net.genesis_keys_required as usize,
+                seeds: net.seed_keys.clone(),
+                notice_secs: net.council_notice_secs,
+            },
+            chain: Arc::new(ChainStore::in_memory()),
+        }
+    }
+}
+
+/// One stored `trust.attest` event of an author.
+#[derive(Debug, Clone)]
+pub struct Attestation {
+    pub created_at: u64,
+    pub event_id: String,
+    pub rule: TrustAttestPayload,
+}
+
+/// Immutable compiled answer to "who carries authority, who and what is ruled out".
 #[derive(Debug, Clone, Default)]
 pub struct TrustSnapshot {
-    #[allow(dead_code)]
-    pub node_pubkey: String,
+    /// The anchor nodes in force.
+    pub anchors: BTreeSet<String>,
+    /// The anchor nodes the network definition starts with (shown in the dashboard only).
+    pub seed_pubkeys: HashSet<String>,
+    /// Every key that belongs to a unit -> the anchor node of that unit (anchors map to themselves).
+    pub unit_of: HashMap<String, String>,
     pub pubkey_standing: HashMap<String, AuthorStanding>,
     pub banned_pubkeys: HashSet<String>,
+    /// The anchor nodes and their bridges.
     pub trusted_pubkeys: HashSet<String>,
     pub banned_legacy_users: HashSet<String>,
     pub hidden_segments: HashSet<String>,
     pub locked_video_categories: HashMap<(String, String), bool>,
+    /// How the list of anchor nodes came about: the appointment in force and who signed it.
+    pub council: Arc<Council>,
+    /// The keys anchor nodes signed `trust` for that are among an anchor node's first
+    /// `MAX_UNIT_KEYS`, whether or not a unit came of it. Only such a key's own statement about
+    /// an anchor node can change the snapshot. (Bounded by `MAX_UNIT_KEYS` per anchor node; not
+    /// part of the digest.)
+    pub claimed_keys: HashSet<String>,
+}
+
+/// The newest live rule of one author per subject.
+#[derive(Debug, Default)]
+struct AuthorRules {
+    pubkey: BTreeMap<String, TrustAction>,
+    legacy: BTreeMap<String, TrustAction>,
+    segment: BTreeMap<String, TrustAction>,
+    lock: BTreeMap<(String, String), TrustAction>,
+}
+
+fn reduce_author_rules(mut list: Vec<Attestation>, now_ms: u64) -> AuthorRules {
+    // Arrival order differs from node to node; the author's own clock plus the event id does not.
+    list.sort_by(|a, b| (a.created_at, &a.event_id).cmp(&(b.created_at, &b.event_id)));
+    // The newest statement per subject wins first; only then is it asked whether it still applies.
+    // (Skipping expired ones before picking would bring an older, superseded statement back.)
+    let mut out = AuthorRules::default();
+    for att in list {
+        let r = att.rule;
+        let live = !is_expired(&r, now_ms);
+        match r.subject_type {
+            TrustSubjectType::Pubkey => {
+                let key = r.subject_id.to_ascii_lowercase();
+                if live {
+                    out.pubkey.insert(key, r.action);
+                } else {
+                    out.pubkey.remove(&key);
+                }
+            }
+            TrustSubjectType::LegacyUser => {
+                let key = normalize_legacy_user_id(&r.subject_id);
+                if live {
+                    out.legacy.insert(key, r.action);
+                } else {
+                    out.legacy.remove(&key);
+                }
+            }
+            TrustSubjectType::Segment => {
+                if live {
+                    out.segment.insert(r.subject_id, r.action);
+                } else {
+                    out.segment.remove(&r.subject_id);
+                }
+            }
+            TrustSubjectType::VideoCategory => {
+                let key = (r.subject_id, r.category.unwrap_or_default());
+                if live {
+                    out.lock.insert(key, r.action);
+                } else {
+                    out.lock.remove(&key);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Most keys per anchor node that are considered for its unit.
+pub const MAX_UNIT_KEYS: usize = 16;
+
+/// "No cap", as a number that can still be added to without overflowing.
+pub const NO_CAP_MILLI: i64 = i64::MAX / 4;
+
+/// How many anchor units have to agree before their votes take a segment out of service or
+/// change its category (`k(n)` of docs/ANCHORS.md section 4.3).
+pub fn units_needed(anchors: usize) -> usize {
+    match anchors {
+        0 | 1 => 1,
+        n => std::cmp::max(2, n.div_ceil(3)),
+    }
 }
 
 impl TrustSnapshot {
-    /// Deterministic asymmetric trust arbitration:
-    /// - Local rules signed by `node_pubkey` have infinite precedence (W_local = ∞).
-    /// - Subscribed sources contribute `Score(P) = Σ W_s * (+1 if trust else -2 if ban)`.
-    ///   Score < 0 => Banned; Score >= 1.0 => Trusted; otherwise Neutral.
-    /// - `hide_segment`: hidden if local hide OR Σ W_s(hide) > 0.
-    pub fn compile(
-        node_pubkey: &str,
-        local_rules: &[TrustAttestPayload],
-        sources: &[LoadedTrustSource],
+    /// Compile the snapshot for the moment `now_ms`. `load(author)` returns every stored
+    /// `trust.attest` event of that author; it is only called for the anchor nodes and the keys
+    /// they signed for, so attestations signed by anybody else cost nothing however many there
+    /// are.
+    ///
+    /// `council`: the anchor list that applies on this node (`ChainStore::advance`, or
+    /// `council::resolve` for a network without notice period).
+    pub fn compile_network<F>(
+        rules: &MembershipRules,
         now_ms: u64,
-    ) -> Self {
-        let mut snap = TrustSnapshot {
-            node_pubkey: node_pubkey.to_string(),
-            ..Default::default()
-        };
-
-        // Track local overrides (last rule per (subject_type, subject_id, category) wins)
-        let mut local_pk: HashMap<String, TrustAction> = HashMap::new();
-        let mut local_legacy: HashMap<String, TrustAction> = HashMap::new();
-        let mut local_seg: HashMap<String, TrustAction> = HashMap::new();
-        let mut local_lock: HashMap<(String, String), TrustAction> = HashMap::new();
-
-        for r in local_rules {
-            if is_expired(r, now_ms) {
-                continue;
-            }
-            match r.subject_type {
-                TrustSubjectType::Pubkey => {
-                    local_pk.insert(r.subject_id.clone(), r.action);
-                }
-                TrustSubjectType::LegacyUser => {
-                    local_legacy.insert(normalize_legacy_user_id(&r.subject_id), r.action);
-                }
-                TrustSubjectType::Segment => {
-                    local_seg.insert(r.subject_id.clone(), r.action);
-                }
-                TrustSubjectType::VideoCategory => {
-                    let cat = r.category.clone().unwrap_or_default();
-                    local_lock.insert((r.subject_id.clone(), cat), r.action);
-                }
-            }
+        council: Council,
+        mut load: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&str) -> Result<Vec<Attestation>>,
+    {
+        let mut snap = TrustSnapshot::default();
+        let anchors = council.anchors.clone();
+        snap.seed_pubkeys = rules.council.seeds.iter().cloned().collect();
+        snap.council = Arc::new(council);
+        if anchors.is_empty() {
+            return Ok(snap);
         }
 
-        // Accumulate external subscribed sources
-        let mut pk_scores: HashMap<String, f64> = HashMap::new();
-        let mut legacy_ban_score: HashMap<String, f64> = HashMap::new();
-        let mut seg_hide_score: HashMap<String, f64> = HashMap::new();
-        let mut lock_score: HashMap<(String, String), f64> = HashMap::new();
-
-        for src in sources {
-            let w = src.weight.clamp(0.0, 10.0);
-            if w <= 0.0 {
-                continue;
-            }
-            // Deduplicate within a single source: later rule in list overrides earlier rule for same subject
-            let mut src_pk: HashMap<String, TrustAction> = HashMap::new();
-            let mut src_legacy: HashMap<String, TrustAction> = HashMap::new();
-            let mut src_seg: HashMap<String, TrustAction> = HashMap::new();
-            let mut src_lock: HashMap<(String, String), TrustAction> = HashMap::new();
-
-            for r in &src.rules {
-                if is_expired(r, now_ms) {
+        let need = anchors.len() / 2 + 1;
+        // (Kept in step with `majority()`.)
+        // key -> the anchors that signed `trust` for it.
+        let mut bridge_claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut ban_key: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ban_legacy: BTreeMap<String, usize> = BTreeMap::new();
+        let mut hide: BTreeMap<String, usize> = BTreeMap::new();
+        let mut lock: BTreeMap<(String, String), usize> = BTreeMap::new();
+        // Anchors in key order, so "the smallest anchor key that trusts it" is the first one seen.
+        for a in &anchors {
+            let r = reduce_author_rules(load(a)?, now_ms);
+            for (key, action) in r.pubkey {
+                // Anchor nodes are named and removed by appointment, not by each other; and the
+                // key that appoints is out of the anchor nodes' reach (a banned key is turned
+                // away at the door, which must never happen to an appointment).
+                if anchors.contains(&key) || rules.council.genesis_keys.contains(&key) {
                     continue;
                 }
-                match r.subject_type {
-                    TrustSubjectType::Pubkey => {
-                        src_pk.insert(r.subject_id.clone(), r.action);
+                match action {
+                    TrustAction::Trust => {
+                        bridge_claims.entry(key).or_default().push(a.clone());
                     }
-                    TrustSubjectType::LegacyUser => {
-                        src_legacy.insert(normalize_legacy_user_id(&r.subject_id), r.action);
-                    }
-                    TrustSubjectType::Segment => {
-                        src_seg.insert(r.subject_id.clone(), r.action);
-                    }
-                    TrustSubjectType::VideoCategory => {
-                        let cat = r.category.clone().unwrap_or_default();
-                        src_lock.insert((r.subject_id.clone(), cat), r.action);
-                    }
-                }
-            }
-
-            for (pk, act) in src_pk {
-                match act {
-                    TrustAction::Trust => *pk_scores.entry(pk).or_insert(0.0) += w,
-                    TrustAction::Ban => *pk_scores.entry(pk).or_insert(0.0) -= 2.0 * w,
+                    TrustAction::Ban => *ban_key.entry(key).or_default() += 1,
                     _ => {}
                 }
             }
-            for (lu, act) in src_legacy {
-                match act {
-                    TrustAction::Ban => *legacy_ban_score.entry(lu).or_insert(0.0) += w,
-                    TrustAction::Trust => *legacy_ban_score.entry(lu).or_insert(0.0) -= w,
-                    _ => {}
+            for (user, action) in r.legacy {
+                if action == TrustAction::Ban {
+                    *ban_legacy.entry(user).or_default() += 1;
                 }
             }
-            for (seg, act) in src_seg {
-                if act == TrustAction::Hide {
-                    *seg_hide_score.entry(seg).or_insert(0.0) += w;
+            for (seg, action) in r.segment {
+                if action == TrustAction::Hide {
+                    *hide.entry(seg).or_default() += 1;
                 }
             }
-            for (k, act) in src_lock {
-                if act == TrustAction::Lock {
-                    *lock_score.entry(k).or_insert(0.0) += w;
+            for (key, action) in r.lock {
+                if action == TrustAction::Lock {
+                    *lock.entry(key).or_default() += 1;
                 }
             }
         }
 
-        // Apply external pubkey scores first
-        for (pk, score) in pk_scores {
-            let standing = if score < 0.0 {
-                AuthorStanding::Banned
-            } else if score >= 1.0 {
-                AuthorStanding::Trusted
-            } else {
-                AuthorStanding::Neutral
+        for (k, n) in ban_key {
+            if n >= need {
+                snap.pubkey_standing.insert(k.clone(), AuthorStanding::Banned);
+                snap.banned_pubkeys.insert(k);
+            }
+        }
+        snap.banned_legacy_users = ban_legacy.into_iter().filter(|(_, n)| *n >= need).map(|(k, _)| k).collect();
+        snap.hidden_segments = hide.into_iter().filter(|(_, n)| *n >= need).map(|(k, _)| k).collect();
+        snap.locked_video_categories =
+            lock.into_iter().filter(|(_, n)| *n >= need).map(|(k, _)| (k, true)).collect();
+
+        for a in &anchors {
+            snap.unit_of.insert(a.clone(), a.clone());
+            snap.pubkey_standing.insert(a.clone(), AuthorStanding::Trusted);
+            snap.trusted_pubkeys.insert(a.clone());
+        }
+        // A key joins an anchor's unit when both have signed for each other, and the key has
+        // signed for no other anchor. (An anchor cannot pull somebody else's bridge into its unit
+        // by signing for it: the bridge's own statement decides.) At most `MAX_UNIT_KEYS` keys
+        // per anchor are looked at, in key order, so the cost of this step is bounded.
+        // position of each claimed key in its claimant's list (1-based, key order, banned keys
+        // not counted).
+        let mut per_anchor: BTreeMap<&str, usize> = BTreeMap::new();
+        for (bridge, claimants) in &bridge_claims {
+            if snap.banned_pubkeys.contains(bridge) {
+                continue;
+            }
+            let mut position: BTreeMap<&str, usize> = BTreeMap::new();
+            for a in claimants {
+                let n = per_anchor.entry(a.as_str()).or_default();
+                *n += 1;
+                position.insert(a.as_str(), *n);
+            }
+            // (Reading the key's own statements is what costs: only done for keys that are among
+            // the first `MAX_UNIT_KEYS` of some anchor node.)
+            if !position.values().any(|n| *n <= MAX_UNIT_KEYS) {
+                continue;
+            }
+            snap.claimed_keys.insert(bridge.clone());
+            let own = reduce_author_rules(load(bridge)?, now_ms);
+            let trusted_anchors: Vec<&String> = own
+                .pubkey
+                .iter()
+                .filter(|(k, action)| **action == TrustAction::Trust && anchors.contains(*k))
+                .map(|(k, _)| k)
+                .collect();
+            let [anchor] = trusted_anchors.as_slice() else {
+                continue;
             };
-            snap.set_standing(&pk, standing);
-        }
-
-        // Node's own pubkey is always trusted unless explicitly overridden
-        if !node_pubkey.is_empty() {
-            snap.set_standing(node_pubkey, AuthorStanding::Trusted);
-        }
-
-        // Apply local overrides (W_local = ∞)
-        for (pk, act) in local_pk {
-            match act {
-                TrustAction::Trust => snap.set_standing(&pk, AuthorStanding::Trusted),
-                TrustAction::Ban => snap.set_standing(&pk, AuthorStanding::Banned),
-                TrustAction::Revoke => snap.set_standing(&pk, AuthorStanding::Neutral),
-                _ => {}
+            // The anchor node it signed for must have signed for it, and count it among its
+            // first `MAX_UNIT_KEYS`.
+            match position.get(anchor.as_str()) {
+                Some(n) if *n <= MAX_UNIT_KEYS => {}
+                _ => continue,
             }
+            let anchor = (*anchor).clone();
+            snap.unit_of.insert(bridge.clone(), anchor);
+            snap.pubkey_standing.insert(bridge.clone(), AuthorStanding::Trusted);
+            snap.trusted_pubkeys.insert(bridge.clone());
         }
-
-        for (lu, score) in legacy_ban_score {
-            if score > 0.0 {
-                snap.banned_legacy_users.insert(lu);
-            }
-        }
-        for (lu, act) in local_legacy {
-            match act {
-                TrustAction::Ban => {
-                    snap.banned_legacy_users.insert(lu);
-                }
-                TrustAction::Revoke | TrustAction::Trust => {
-                    snap.banned_legacy_users.remove(&lu);
-                }
-                _ => {}
-            }
-        }
-
-        for (seg, score) in seg_hide_score {
-            if score > 0.0 {
-                snap.hidden_segments.insert(seg);
-            }
-        }
-        for (seg, act) in local_seg {
-            match act {
-                TrustAction::Hide => {
-                    snap.hidden_segments.insert(seg);
-                }
-                TrustAction::Revoke => {
-                    snap.hidden_segments.remove(&seg);
-                }
-                _ => {}
-            }
-        }
-
-        for (k, score) in lock_score {
-            if score > 0.0 {
-                snap.locked_video_categories.insert(k, true);
-            }
-        }
-        for (k, act) in local_lock {
-            match act {
-                TrustAction::Lock => {
-                    snap.locked_video_categories.insert(k, true);
-                }
-                TrustAction::Revoke => {
-                    snap.locked_video_categories.remove(&k);
-                }
-                _ => {}
-            }
-        }
-
-        snap
+        snap.anchors = anchors;
+        Ok(snap)
     }
 
-    fn set_standing(&mut self, pubkey: &str, standing: AuthorStanding) {
-        self.banned_pubkeys.remove(pubkey);
-        self.trusted_pubkeys.remove(pubkey);
-        match standing {
-            AuthorStanding::Banned => {
-                self.banned_pubkeys.insert(pubkey.to_string());
-                self.pubkey_standing.insert(pubkey.to_string(), standing);
+    /// The most all votes of one unit together can move a segment, in milli-votes
+    /// (`U = 2.0 / k(n)`). With a single anchor node (or none) there is nothing to cap: it is
+    /// the whole authority anyway.
+    pub fn unit_cap_milli(&self) -> i64 {
+        if self.anchors.len() <= 1 {
+            NO_CAP_MILLI
+        } else {
+            let k = units_needed(self.anchors.len()) as i64;
+            (2000 + k - 1) / k
+        }
+    }
+
+    /// The crowd's cap under this council: never more than half a unit's, so that fewer than
+    /// `k(n)` units cannot hide a segment with the crowd's help.
+    pub fn crowd_cap_milli(&self, configured: i64) -> i64 {
+        if self.anchors.is_empty() {
+            configured
+        } else {
+            configured.min(self.unit_cap_milli() / 2)
+        }
+    }
+
+    /// How many units have to vote a segment down for it to go out of service, and to back
+    /// another category for it to change (`k(n)`).
+    pub fn units_needed(&self) -> usize {
+        units_needed(self.anchors.len())
+    }
+
+    /// The score the category a segment was submitted with starts from. A challenger has to beat
+    /// it: with a single anchor node (or none) that is one vote, as in mainline; with several it
+    /// is what `k(n) - 1` units and the whole crowd can bring together at most.
+    pub fn original_category_milli(&self) -> i64 {
+        if self.anchors.len() <= 1 {
+            1000
+        } else {
+            (self.units_needed() as i64 - 1) * self.unit_cap_milli()
+                + self.crowd_category_cap_milli(i64::MAX)
+        }
+    }
+
+    /// The most the whole crowd adds to one category of a segment. It is chosen so that the
+    /// crowd never decides a category: alone it reaches a tie at best (which the original
+    /// category wins), and with several anchor nodes it stays strictly under half a unit's cap,
+    /// so that it neither completes what `k(n) - 1` units started nor stops what `k(n)` units
+    /// agreed on by backing the original category.
+    pub fn crowd_category_cap_milli(&self, configured: i64) -> i64 {
+        if self.anchors.len() <= 1 {
+            configured.min(1000)
+        } else {
+            configured.min((self.unit_cap_milli() - 1) / 2)
+        }
+    }
+
+    /// How many anchor nodes are "more than half" of them.
+    pub fn majority(&self) -> usize {
+        self.anchors.len() / 2 + 1
+    }
+
+    /// The anchor node whose unit a key belongs to.
+    pub fn unit(&self, pubkey: &str) -> Option<&str> {
+        self.unit_of.get(pubkey).map(|s| s.as_str())
+    }
+
+    pub fn is_anchor(&self, pubkey: &str) -> bool {
+        self.anchors.contains(pubkey)
+    }
+
+    /// A fingerprint of everything in this snapshot that results depend on. The database records
+    /// which snapshot its materialized view was last brought in line with; if that is not the
+    /// current one (a crash between a change and its recomputation, an appointment or an expiry
+    /// while the node was down, a changed network definition), the view is recomputed.
+    pub fn digest(&self) -> String {
+        let mut h = Sha256::new();
+        let mut feed = |tag: &str, mut items: Vec<String>| {
+            items.sort();
+            h.update(tag.as_bytes());
+            h.update((items.len() as u64).to_le_bytes());
+            for it in items {
+                h.update((it.len() as u32).to_le_bytes());
+                h.update(it.as_bytes());
             }
-            AuthorStanding::Trusted => {
-                self.trusted_pubkeys.insert(pubkey.to_string());
-                self.pubkey_standing.insert(pubkey.to_string(), standing);
-            }
-            AuthorStanding::Neutral => {
-                self.pubkey_standing.remove(pubkey);
+        };
+        feed("anchors", self.anchors.iter().cloned().collect());
+        feed(
+            "units",
+            self.unit_of.iter().map(|(k, a)| format!("{}\u{0}{}", k, a)).collect(),
+        );
+        feed("banned", self.banned_pubkeys.iter().cloned().collect());
+        feed("legacy", self.banned_legacy_users.iter().cloned().collect());
+        feed("hidden", self.hidden_segments.iter().cloned().collect());
+        feed(
+            "locks",
+            self.locked_video_categories
+                .iter()
+                .filter(|(_, on)| **on)
+                .map(|((v, c), _)| format!("{}\u{0}{}", v, c))
+                .collect(),
+        );
+        hex::encode(h.finalize())
+    }
+
+    /// A fingerprint of who the anchor nodes are and who is banned (a part of what `digest`
+    /// covers). Statistics reports are accepted from anchor nodes only, so only a change here can
+    /// make a report that was declined earlier acceptable now.
+    pub fn members_digest(&self) -> String {
+        let mut h = Sha256::new();
+        let anchors: Vec<&String> = self.anchors.iter().collect();
+        let mut banned: Vec<&String> = self.banned_pubkeys.iter().collect();
+        banned.sort();
+        for (tag, items) in [("anchors", anchors), ("banned", banned)] {
+            h.update(tag.as_bytes());
+            h.update((items.len() as u64).to_le_bytes());
+            for it in items {
+                h.update(it.as_bytes());
             }
         }
+        hex::encode(h.finalize())
     }
 
     pub fn standing(&self, pubkey: &str) -> AuthorStanding {
@@ -246,6 +426,7 @@ impl TrustSnapshot {
             .unwrap_or(AuthorStanding::Neutral)
     }
 
+    /// Does this key carry authority (an anchor node, or the bridge of one)?
     pub fn is_trusted(&self, pubkey: &str) -> bool {
         self.trusted_pubkeys.contains(pubkey)
     }
@@ -273,7 +454,7 @@ impl TrustSnapshot {
             .unwrap_or(false)
     }
 
-    /// Compute the set of pubkeys, legacy users, and segments whose effective status changed between two snapshots.
+    /// What changed between two snapshots, as far as stored results are concerned.
     pub fn diff_affected(&self, other: &TrustSnapshot) -> TrustDiff {
         let mut changed_pubkeys = HashSet::new();
         for k in self.pubkey_standing.keys().chain(other.pubkey_standing.keys()) {
@@ -301,11 +482,41 @@ impl TrustSnapshot {
                 changed_videos.insert(k.0.clone());
             }
         }
+        // "Trusted" covers two things: an anchor node, and a key in an anchor node's unit. A key
+        // that moves from one to the other, or from one unit into another, keeps its standing,
+        // but what it signed counts differently (only an anchor node's signature counts for a
+        // cid migration; votes are summed in another unit). Everything such a key signed is
+        // looked at again.
+        for k in self.anchors.symmetric_difference(&other.anchors) {
+            changed_pubkeys.insert(k.clone());
+        }
+        for k in self.unit_of.keys().chain(other.unit_of.keys()) {
+            if self.unit_of.get(k) != other.unit_of.get(k) {
+                changed_pubkeys.insert(k.clone());
+            }
+        }
+        // The caps every vote sum is cut to depend on how many anchor nodes there are: when they
+        // move, every voted-on segment can change. (A key changing unit only touches what that
+        // key signed, which is covered above.)
+        let weights_changed = self.unit_cap_milli() != other.unit_cap_milli()
+            || self.anchors.is_empty() != other.anchors.is_empty();
+        // A single anchor node has powers that one of several has not (its own submissions pass
+        // a locked category). When "there is exactly one" starts or stops being true, everything
+        // the anchor nodes of either side signed is looked at again, although their standing
+        // as such did not change.
+        if (self.anchors.len() == 1) != (other.anchors.len() == 1) {
+            changed_pubkeys.extend(self.anchors.iter().chain(other.anchors.iter()).cloned());
+        }
+        // How many anchor nodes have to sign a cid migration moved: every migration is recounted.
+        let majority_changed = self.majority() != other.majority()
+            || self.anchors.is_empty() != other.anchors.is_empty();
         TrustDiff {
             changed_pubkeys,
             changed_legacy,
             changed_segments,
             changed_videos,
+            weights_changed,
+            majority_changed,
         }
     }
 }
@@ -316,6 +527,11 @@ pub struct TrustDiff {
     pub changed_legacy: HashSet<String>,
     pub changed_segments: HashSet<String>,
     pub changed_videos: HashSet<String>,
+    /// The vote caps changed: every segment that has votes must be recomputed.
+    pub weights_changed: bool,
+    /// "More than half of the anchor nodes" became another number: every video somebody signed a
+    /// cid migration for must be recomputed.
+    pub majority_changed: bool,
 }
 
 impl TrustDiff {
@@ -324,6 +540,8 @@ impl TrustDiff {
             && self.changed_legacy.is_empty()
             && self.changed_segments.is_empty()
             && self.changed_videos.is_empty()
+            && !self.weights_changed
+            && !self.majority_changed
     }
 }
 
@@ -335,117 +553,360 @@ pub fn normalize_legacy_user_id(raw: &str) -> String {
     raw.strip_prefix("genesis:").unwrap_or(raw).to_string()
 }
 
-pub const MAX_TRUST_LIST_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_TRUST_LIST_RULES: usize = 50_000;
-
-/// Fetch and verify a signed trust list from an HTTP(S) URL or local `file://` path.
-/// Enforces a hard 2 MB streaming cap to prevent Gzip-bomb OOM attacks.
-pub async fn fetch_signed_trust_list(
-    http: &reqwest::Client,
-    src: &TrustSourceConfig,
-) -> anyhow::Result<SignedTrustList> {
-    let raw = if let Some(path) = src.url.strip_prefix("file://") {
-        let bytes = tokio::fs::read(path).await?;
-        if bytes.len() > MAX_TRUST_LIST_BYTES {
-            anyhow::bail!("trust list file exceeds max size ({MAX_TRUST_LIST_BYTES} bytes)");
-        }
-        String::from_utf8(bytes)?
-    } else {
-        let mut resp = http.get(&src.url).send().await?.error_for_status()?;
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            if buf.len().saturating_add(chunk.len()) > MAX_TRUST_LIST_BYTES {
-                anyhow::bail!("trust list HTTP response exceeds max size ({MAX_TRUST_LIST_BYTES} bytes)");
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        String::from_utf8(buf)?
-    };
-    let list: SignedTrustList = serde_json::from_str(&raw)?;
-    if list.rules.len() > MAX_TRUST_LIST_RULES {
-        anyhow::bail!("trust list exceeds max rules ({MAX_TRUST_LIST_RULES})");
-    }
-    list.verify(&src.pubkey)?;
-    // Basic sanity: reject lists claiming updated_at absurdly far in future (> 1 day)
-    let now = now_unix_ms();
-    if list.updated_at > now.saturating_add(86_400_000) {
-        anyhow::bail!("trust list updated_at is too far in the future");
-    }
-    Ok(list)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn asymmetric_ban_beats_equal_weight_trust() {
-        let alice = "a".repeat(64);
-        let src_a = LoadedTrustSource {
-            name: "A".into(),
-            pubkey: "1".repeat(64),
-            weight: 2.0,
-            rules: vec![TrustAttestPayload {
-                subject_type: TrustSubjectType::Pubkey,
-                subject_id: alice.clone(),
-                action: TrustAction::Trust,
-                category: None,
-                reason: "".into(),
-                expires_at: None,
-            }],
-        };
-        let src_b = LoadedTrustSource {
-            name: "B".into(),
-            pubkey: "2".repeat(64),
-            weight: 2.0,
-            rules: vec![TrustAttestPayload {
-                subject_type: TrustSubjectType::Pubkey,
-                subject_id: alice.clone(),
-                action: TrustAction::Ban,
-                category: None,
-                reason: "spam".into(),
-                expires_at: None,
-            }],
-        };
-        // Score = +2.0 - 4.0 = -2.0 -> Banned
-        let snap = TrustSnapshot::compile("", &[], &[src_a.clone(), src_b.clone()], 1000);
-        assert_eq!(snap.standing(&alice), AuthorStanding::Banned);
+    const NOW: u64 = 1_800_000_000_000;
 
-        // Local override wins unconditionally
-        let local = vec![TrustAttestPayload {
-            subject_type: TrustSubjectType::Pubkey,
-            subject_id: alice.clone(),
-            action: TrustAction::Trust,
-            category: None,
-            reason: "verified locally".into(),
-            expires_at: None,
-        }];
-        let snap2 = TrustSnapshot::compile("", &local, &[src_a, src_b], 1000);
-        assert_eq!(snap2.standing(&alice), AuthorStanding::Trusted);
+    fn key(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    fn rules(seeds: &[char]) -> MembershipRules {
+        MembershipRules {
+            council: CouncilRules {
+                network_id: "net".into(),
+                genesis_keys: vec![key('9')],
+                required: 1,
+                seeds: seeds.iter().map(|c| key(*c)).collect(),
+                notice_secs: 0,
+            },
+            ..MembershipRules::default()
+        }
+    }
+
+    /// A tiny in-memory log of attestations.
+    #[derive(Default, Clone)]
+    struct Log(Vec<(String, Attestation)>, Vec<crate::council::Record>);
+
+    impl Log {
+        fn add_full(
+            &mut self,
+            author: &str,
+            at: u64,
+            st: TrustSubjectType,
+            subject: &str,
+            action: TrustAction,
+            expires_at: Option<u64>,
+        ) {
+            let n = self.0.len();
+            self.0.push((
+                author.to_string(),
+                Attestation {
+                    created_at: at,
+                    event_id: format!("{n:064x}"),
+                    rule: TrustAttestPayload {
+                        subject_type: st,
+                        subject_id: subject.to_string(),
+                        action,
+                        category: (st == TrustSubjectType::VideoCategory).then(|| "sponsor".to_string()),
+                        reason: String::new(),
+                        expires_at,
+                    },
+                },
+            ));
+        }
+
+        fn add(&mut self, author: &str, at: u64, st: TrustSubjectType, subject: &str, action: TrustAction) {
+            self.add_full(author, at, st, subject, action, None);
+        }
+
+        fn compile(&self, rules: &MembershipRules) -> TrustSnapshot {
+            self.compile_at(rules, NOW)
+        }
+
+        fn compile_at(&self, rules: &MembershipRules, now: u64) -> TrustSnapshot {
+            TrustSnapshot::compile_network(rules, now, crate::council::resolve(&rules.council, &self.1), |author| {
+                Ok(self.0.iter().filter(|(a, _)| a == author).map(|(_, x)| x.clone()).collect())
+            })
+            .unwrap()
+        }
+    }
+
+    use TrustAction::{Ban, Hide, Lock, Revoke, Trust};
+    use TrustSubjectType::{LegacyUser, Pubkey, Segment, VideoCategory};
+
+    #[test]
+    fn without_a_starting_list_nobody_carries_authority() {
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Segment, "seg", Hide);
+        let snap = log.compile(&rules(&[]));
+        assert!(snap.anchors.is_empty() && snap.hidden_segments.is_empty());
+        assert_eq!(snap.crowd_cap_milli(1000), 1000);
     }
 
     #[test]
-    fn removing_trust_source_reverts_hidden_segment() {
-        let seg = "seg-uuid-1".to_string();
-        let src = LoadedTrustSource {
-            name: "mod".into(),
-            pubkey: "3".repeat(64),
-            weight: 1.0,
-            rules: vec![TrustAttestPayload {
-                subject_type: TrustSubjectType::Segment,
-                subject_id: seg.clone(),
-                action: TrustAction::Hide,
-                category: None,
-                reason: "".into(),
-                expires_at: None,
-            }],
-        };
-        let s1 = TrustSnapshot::compile("", &[], &[src], 1000);
-        assert!(s1.is_segment_hidden(&seg));
+    fn a_lone_anchor_decides_alone() {
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Segment, "seg", Hide);
+        log.add(&key('a'), 2, LegacyUser, "user", Ban);
+        log.add(&key('a'), 3, VideoCategory, "BV1", Lock);
+        log.add(&key('a'), 4, Pubkey, &key('x'), Ban);
+        let snap = log.compile(&rules(&['a']));
+        assert!(snap.is_segment_hidden("seg"));
+        assert!(snap.is_legacy_user_banned("user"));
+        assert!(snap.is_category_locked("BV1", "sponsor"));
+        assert!(snap.is_banned(&key('x')));
+        assert_eq!(snap.unit_cap_milli(), NO_CAP_MILLI);
+        assert_eq!(snap.crowd_cap_milli(1000), 1000);
+    }
 
-        let s2 = TrustSnapshot::compile("", &[], &[], 1000);
-        assert!(!s2.is_segment_hidden(&seg));
-        let diff = s1.diff_affected(&s2);
-        assert!(diff.changed_segments.contains(&seg));
+    #[test]
+    fn decisions_need_more_than_half_of_the_anchors() {
+        let r = rules(&['a', 'b', 'c']);
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Segment, "seg", Hide);
+        log.add(&key('a'), 1, LegacyUser, "user", Ban);
+        log.add(&key('a'), 1, VideoCategory, "BV1", Lock);
+        log.add(&key('a'), 1, Pubkey, &key('x'), Ban);
+        let one = log.compile(&r);
+        assert!(!one.is_segment_hidden("seg"), "one of three is not enough");
+        assert!(!one.is_legacy_user_banned("user"));
+        assert!(!one.is_category_locked("BV1", "sponsor"));
+        assert!(!one.is_banned(&key('x')));
+
+        log.add(&key('b'), 2, Segment, "seg", Hide);
+        log.add(&key('b'), 2, LegacyUser, "user", Ban);
+        log.add(&key('b'), 2, VideoCategory, "BV1", Lock);
+        log.add(&key('b'), 2, Pubkey, &key('x'), Ban);
+        let two = log.compile(&r);
+        assert!(two.is_segment_hidden("seg"));
+        assert!(two.is_legacy_user_banned("user"));
+        assert!(two.is_category_locked("BV1", "sponsor"));
+        assert!(two.is_banned(&key('x')));
+
+        // One of the two takes it back: no majority any more.
+        log.add(&key('b'), 3, Segment, "seg", Revoke);
+        assert!(!log.compile(&r).is_segment_hidden("seg"));
+
+        // With two anchors, both are needed.
+        let r2 = rules(&['a', 'b']);
+        let mut log2 = Log::default();
+        log2.add(&key('a'), 1, Segment, "seg", Hide);
+        assert!(!log2.compile(&r2).is_segment_hidden("seg"));
+        log2.add(&key('b'), 1, Segment, "seg", Hide);
+        assert!(log2.compile(&r2).is_segment_hidden("seg"));
+    }
+
+    #[test]
+    fn statements_of_keys_that_are_not_anchors_do_not_count() {
+        let mut log = Log::default();
+        for c in ['x', 'y', 'z'] {
+            log.add(&key(c), 1, Segment, "seg", Hide);
+            log.add(&key(c), 1, Pubkey, &key('q'), Trust);
+        }
+        let snap = log.compile(&rules(&['a']));
+        assert!(!snap.is_segment_hidden("seg"));
+        assert!(!snap.is_trusted(&key('q')));
+    }
+
+    #[test]
+    fn a_unit_needs_both_signatures_and_nobody_can_ban_an_anchor() {
+        let r = rules(&['a', 'b', 'c']);
+        let mut log = Log::default();
+        // Both b and c sign for p; p itself signs for c only: p is in c's unit.
+        log.add(&key('b'), 1, Pubkey, &key('p'), Trust);
+        log.add(&key('c'), 1, Pubkey, &key('p'), Trust);
+        log.add(&key('p'), 1, Pubkey, &key('c'), Trust);
+        log.add(&key('c'), 1, Pubkey, &key('q'), Trust);
+        log.add(&key('q'), 1, Pubkey, &key('c'), Trust);
+        // r is signed for by b, but has not signed for anybody: no unit.
+        log.add(&key('b'), 1, Pubkey, &key('r'), Trust);
+        // s signs for two anchors: no unit either.
+        log.add(&key('a'), 1, Pubkey, &key('s'), Trust);
+        log.add(&key('b'), 1, Pubkey, &key('s'), Trust);
+        log.add(&key('s'), 1, Pubkey, &key('a'), Trust);
+        log.add(&key('s'), 1, Pubkey, &key('b'), Trust);
+        // Trusting another anchor means nothing; banning one neither.
+        log.add(&key('a'), 1, Pubkey, &key('b'), Trust);
+        log.add(&key('a'), 1, Pubkey, &key('c'), Ban);
+        log.add(&key('b'), 1, Pubkey, &key('c'), Ban);
+        let snap = log.compile(&r);
+        assert_eq!(snap.unit(&key('p')), Some(key('c').as_str()), "the key's own statement decides");
+        assert_eq!(snap.unit(&key('q')), Some(key('c').as_str()));
+        assert_eq!(snap.unit(&key('r')), None);
+        assert_eq!(snap.unit(&key('s')), None);
+        assert!(!snap.is_trusted(&key('r')) && !snap.is_trusted(&key('s')));
+        assert_eq!(snap.unit(&key('b')), Some(key('b').as_str()));
+        assert!(snap.is_trusted(&key('p')) && snap.is_trusted(&key('q')));
+        assert!(snap.is_anchor(&key('c')) && !snap.is_banned(&key('c')));
+
+        // A majority can ban a bridge key; then it carries no authority.
+        log.add(&key('a'), 2, Pubkey, &key('q'), Ban);
+        log.add(&key('b'), 2, Pubkey, &key('q'), Ban);
+        let snap = log.compile(&r);
+        assert!(snap.is_banned(&key('q')) && !snap.is_trusted(&key('q')));
+        assert_eq!(snap.unit(&key('q')), None);
+    }
+
+    #[test]
+    fn the_newest_statement_counts_whatever_order_they_arrive_in() {
+        let r = rules(&['a']);
+        let mut log = Log::default();
+        log.add(&key('a'), 5, Segment, "seg", Revoke);
+        log.add(&key('a'), 3, Segment, "seg", Hide);
+        assert!(!log.compile(&r).is_segment_hidden("seg"));
+        let mut rev = log.clone();
+        rev.0.reverse();
+        assert_eq!(log.compile(&r).digest(), rev.compile(&r).digest());
+    }
+
+    #[test]
+    fn an_expired_newest_statement_does_not_bring_an_older_one_back() {
+        let r = rules(&['a']);
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Segment, "seg", Hide);
+        log.add_full(&key('a'), 2, Segment, "seg", Revoke, Some(NOW + 10));
+        assert!(!log.compile_at(&r, NOW).is_segment_hidden("seg"));
+        assert!(!log.compile_at(&r, NOW + 20).is_segment_hidden("seg"));
+        let mut log = Log::default();
+        log.add_full(&key('a'), 1, Segment, "seg", Hide, Some(NOW + 10));
+        assert!(log.compile_at(&r, NOW).is_segment_hidden("seg"));
+        assert!(!log.compile_at(&r, NOW + 20).is_segment_hidden("seg"));
+    }
+
+    #[test]
+    fn an_appointment_changes_who_decides_and_what_they_signed_before_counts() {
+        let r = rules(&['a']);
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Segment, "by-a", Hide);
+        log.add(&key('b'), 1, Segment, "by-b", Hide);
+        let before = log.compile(&r);
+        assert!(before.is_segment_hidden("by-a") && !before.is_segment_hidden("by-b"));
+
+        // The genesis key appoints b in a's place.
+        log.1.push(crate::council::Record {
+            event_id: "e1".into(),
+            author: key('9'),
+            network: "net".into(),
+            epoch: 1,
+            seq: 0,
+            anchors: vec![key('b')],
+        });
+        let after = log.compile(&r);
+        assert_eq!(after.anchors.iter().cloned().collect::<Vec<_>>(), vec![key('b')]);
+        assert_eq!(after.council.epoch, 1);
+        assert!(!after.is_segment_hidden("by-a"), "a is no anchor node any more");
+        assert!(after.is_segment_hidden("by-b"), "b's earlier statement applies now");
+        assert!(!before.diff_affected(&after).is_empty());
+        assert_ne!(before.digest(), after.digest());
+    }
+
+    #[test]
+    fn a_unit_holds_sixteen_keys_and_reading_them_is_bounded() {
+        // Anchor node `a` signs for 40 keys; all of them, and 200 strangers, sign for `a`.
+        let mut log = Log::default();
+        let claimed: Vec<String> = (0..40).map(|i| format!("{:064x}", 0x1000 + i)).collect();
+        for k in &claimed {
+            log.add(&key('a'), 1, Pubkey, k, Trust);
+            log.add(k, 1, Pubkey, &key('a'), Trust);
+        }
+        for i in 0..200 {
+            log.add(&format!("{:064x}", 0x9000 + i), 1, Pubkey, &key('a'), Trust);
+        }
+        // `b` signs for the 17th of them as well: that does not get it into `a`'s unit.
+        log.add(&key('b'), 1, Pubkey, &claimed[16], Trust);
+        let mut reads = 0usize;
+        let r = rules(&['a', 'b']);
+        let snap = TrustSnapshot::compile_network(&r, NOW, crate::council::resolve(&r.council, &[]), |author| {
+            reads += 1;
+            Ok(log.0.iter().filter(|(a, _)| a == author).map(|(_, x)| x.clone()).collect())
+        })
+        .unwrap();
+        let in_unit: Vec<&String> = claimed.iter().filter(|k| snap.unit(k).is_some()).collect();
+        assert_eq!(in_unit.len(), MAX_UNIT_KEYS);
+        assert_eq!(in_unit, claimed[..MAX_UNIT_KEYS].iter().collect::<Vec<_>>(), "the first sixteen in key order");
+        // Two anchor nodes, the sixteen, and the one key `b` asked about: nobody else is read.
+        assert!(reads <= 2 + MAX_UNIT_KEYS + 1, "{reads} authors read");
+        // Only keys that can still join are remembered: 16 of `a`, and the one `b` asked about.
+        assert_eq!(snap.claimed_keys.len(), MAX_UNIT_KEYS + 1);
+
+        // A genesis key is out of the anchor nodes' reach.
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Pubkey, &key('9'), Ban);
+        log.add(&key('a'), 1, Pubkey, &key('x'), Ban);
+        let snap = log.compile(&rules(&['a']));
+        assert!(!snap.is_banned(&key('9')) && snap.is_banned(&key('x')));
+    }
+
+    #[test]
+    fn a_key_that_changes_role_or_unit_is_looked_at_again() {
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Pubkey, &key('p'), Trust);
+        log.add(&key('p'), 1, Pubkey, &key('a'), Trust);
+        let in_unit = log.compile(&rules(&['a', 'b']));
+        // `p` becomes an anchor node itself: trusted before and after.
+        let promoted = log.compile(&rules(&['a', 'b', 'p']));
+        assert_eq!(in_unit.standing(&key('p')), promoted.standing(&key('p')));
+        let diff = in_unit.diff_affected(&promoted);
+        assert!(diff.changed_pubkeys.contains(&key('p')));
+        assert_ne!(in_unit.members_digest(), promoted.members_digest(), "who may report changed");
+        // `p` moves from `a`'s unit into `b`'s.
+        let mut moved = Log::default();
+        moved.add(&key('b'), 1, Pubkey, &key('p'), Trust);
+        moved.add(&key('p'), 1, Pubkey, &key('b'), Trust);
+        let other_unit = moved.compile(&rules(&['a', 'b']));
+        let diff = in_unit.diff_affected(&other_unit);
+        assert!(diff.changed_pubkeys.contains(&key('p')) && !diff.weights_changed);
+        // The category head start: one vote for a lone anchor node; with several, more than
+        // `k - 1` units and the whole crowd reach, less than `k` units do.
+        let lone = Log::default().compile(&rules(&['a']));
+        assert_eq!(lone.original_category_milli(), 1000);
+        // Alone, the crowd ties at best, whatever its configured cap.
+        assert_eq!(lone.crowd_category_cap_milli(5000), 1000);
+        assert_eq!(Log::default().compile(&rules(&[])).crowd_category_cap_milli(5000), 1000);
+        for n in 2..=32usize {
+            let seeds: Vec<String> = (0..n).map(|i| format!("{:064x}", 0x100 + i)).collect();
+            let r = MembershipRules {
+                council: CouncilRules { network_id: "net".into(), genesis_keys: vec![], required: 1, seeds, notice_secs: 0 },
+                ..MembershipRules::default()
+            };
+            let snap = TrustSnapshot::compile_network(&r, NOW, crate::council::resolve(&r.council, &[]), |_| Ok(Vec::new()))
+                .unwrap();
+            let (k, u, head) = (snap.units_needed() as i64, snap.unit_cap_milli(), snap.original_category_milli());
+            let crowd = snap.crowd_category_cap_milli(1_000_000);
+            // The crowd cannot complete what `k - 1` units started ...
+            assert!((k - 1) * u + crowd <= head, "n = {n}");
+            // ... and cannot stop what `k` units agreed on by backing the original category.
+            assert!(k * u > head + crowd, "n = {n}");
+            assert!((k - 1) * u + snap.crowd_cap_milli(1_000_000) < 2000 && k * u >= 2000, "n = {n}");
+        }
+    }
+
+    #[test]
+    fn caps_follow_the_size_of_the_council() {
+        let needed: Vec<usize> = (0..=21).map(units_needed).collect();
+        assert_eq!(&needed[..10], &[1, 1, 2, 2, 2, 2, 2, 3, 3, 3]);
+        assert_eq!(needed[21], 7);
+        let lone = Log::default().compile(&rules(&['a']));
+        assert_eq!(lone.unit_cap_milli(), NO_CAP_MILLI);
+        assert_eq!(lone.crowd_cap_milli(1000), 1000);
+        for (seeds, unit, crowd) in [
+            (vec!['a', 'b'], 1000, 500),
+            (vec!['a', 'b', 'c', 'd', 'e', 'f', '1'], 667, 333),
+        ] {
+            let snap = Log::default().compile(&rules(&seeds));
+            assert_eq!(snap.unit_cap_milli(), unit);
+            assert_eq!(snap.crowd_cap_milli(1000), crowd);
+            // Fewer than k(n) units, even with the whole crowd, stay above -2.
+            let k = units_needed(seeds.len()) as i64;
+            assert!((k - 1) * unit + crowd < 2000);
+            // k(n) units reach it.
+            assert!(k * unit >= 2000);
+        }
+    }
+
+    #[test]
+    fn the_diff_says_when_every_vote_sum_has_to_be_redone() {
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Pubkey, &key('p'), Trust);
+        log.add(&key('p'), 1, Pubkey, &key('a'), Trust);
+        let one = log.compile(&rules(&['a']));
+        let two = log.compile(&rules(&['a', 'b']));
+        assert!(one.diff_affected(&two).weights_changed);
+        assert!(!one.diff_affected(&one).weights_changed && one.diff_affected(&one).is_empty());
+        assert_ne!(one.digest(), two.digest());
+        assert_ne!(one.members_digest(), two.members_digest());
     }
 }

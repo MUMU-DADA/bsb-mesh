@@ -1,0 +1,681 @@
+//! Regression tests from the third independent review (2026-12-09), a focused look at the fixes
+//! made after the second one. Each was written by the reviewer to assert the intended property
+//! and failed (or, for the import checks, passed) against the code as it was then.
+
+use bsb_mesh::api::build_router;
+use bsb_mesh::config::Config;
+use bsb_mesh::crypto::NodeKeyPair;
+use bsb_mesh::db::genesis::import_database_zip;
+use bsb_mesh::db::stats as db_stats;
+use bsb_mesh::db::IngestSource;
+use bsb_mesh::federation::sync_one_peer_stats_rollups;
+use bsb_mesh::network::NetworkParams;
+use bsb_mesh::protocol::{
+    day_index_to_cst_date, now_unix_ms, unix_ms_to_cst_date, unix_ms_to_cst_day_index, EventKind,
+    EventOrigin, SegmentSubmitPayload, SignedEvent, SignedStatsRollup, TrustAction,
+    TrustAttestPayload, TrustSubjectType,
+};
+use bsb_mesh::state::AppState;
+use std::fs::File;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use zip::write::SimpleFileOptions;
+
+const SUBMIT_BITS: u32 = 8;
+const VOTE_BITS: u32 = 6;
+const SPONSOR_TIMES_HEADER: &str = "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n";
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bsb_mesh_review3_{}_{}_{}", tag, std::process::id(), now_unix_ms()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+
+fn node_cfg(dir: &Path, name: &str) -> Config {
+    let mut cfg = Config::default();
+    // (No notice period: the anchor list follows from the records alone, as these tests assume.)
+    cfg.network.council_notice_secs = 0;
+    let d = dir.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    cfg.node.db_path = d.join("bsb-mesh.db");
+    cfg.node.node_key_path = d.join("node.key");
+    cfg.node.bridge_key_path = d.join("bridge.key");
+    cfg.node.read_pool_size = 4;
+    cfg.federation.enabled = false;
+    cfg.federation.reject_private_peers = false;
+    cfg.pow.adaptive_surge_per_sec = 0;
+    cfg.network.submit_pow_bits = SUBMIT_BITS;
+    cfg.network.vote_pow_bits = VOTE_BITS;
+    cfg
+}
+
+fn member_node_cfg(root: &Path, name: &str, seeds: &[String]) -> Config {
+    let mut cfg = node_cfg(root, name);
+    cfg.network.seed_keys = seeds.to_vec();
+    cfg
+}
+
+fn write_zip(path: &Path, files: &[(&str, String)]) {
+    let f = File::create(path).unwrap();
+    let mut zw = zip::ZipWriter::new(f);
+    for (name, content) in files {
+        zw.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zw.write_all(content.as_bytes()).unwrap();
+    }
+    zw.finish().unwrap();
+}
+
+fn hex_id(n: u64) -> String {
+    format!("{n:064x}")
+}
+
+fn submit(kp: &NodeKeyPair, video: &str, start_ms: u64) -> SignedEvent {
+    SignedEvent::build_and_sign(
+        kp,
+        EventOrigin::Native,
+        EventKind::SegmentSubmit,
+        serde_json::to_value(SegmentSubmitPayload {
+            video_id: video.into(),
+            cid: "100".into(),
+            start_ms,
+            end_ms: start_ms + 20_000,
+            video_duration_ms: 600_000,
+            category: "sponsor".into(),
+            action_type: "skip".into(),
+            description: "".into(),
+            service: "Bilibili".into(),
+            legacy_user_hash: None,
+        })
+        .unwrap(),
+        now_unix_ms(),
+        SUBMIT_BITS,
+    )
+    .unwrap()
+}
+
+fn attest(kp: &NodeKeyPair, subject_type: TrustSubjectType, subject_id: &str, action: TrustAction) -> SignedEvent {
+    SignedEvent::build_and_sign(
+        kp,
+        EventOrigin::Native,
+        EventKind::TrustAttest,
+        serde_json::to_value(TrustAttestPayload {
+            subject_type,
+            subject_id: subject_id.into(),
+            action,
+            category: None,
+            reason: String::new(),
+            expires_at: None,
+        })
+        .unwrap(),
+        now_unix_ms(),
+        SUBMIT_BITS,
+    )
+    .unwrap()
+}
+
+async fn ingest(state: &AppState, events: Vec<SignedEvent>) -> (usize, usize) {
+    let res = state.verify_and_ingest_batch(events, IngestSource::PeerPull).await.unwrap();
+    (res.accepted, res.rejected)
+}
+
+async fn dump_view(state: &AppState) -> Vec<String> {
+    state
+        .db
+        .reader
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT segment_id, video_id, cid, category, votes, vote_score, locked, hidden,
+                        contributor_id, origin, author
+                 FROM segments_view ORDER BY segment_id",
+            )?;
+            let cols = stmt.column_count();
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let mut line = String::new();
+                for i in 0..cols {
+                    line.push_str(&format!("{:?}|", r.get_ref(i)?));
+                }
+                out.push(line);
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap()
+}
+
+async fn hidden(state: &AppState, segment_id: &str) -> i64 {
+    let id = segment_id.to_string();
+    state
+        .db
+        .reader
+        .with_conn(move |conn| Ok(conn.query_row("SELECT hidden FROM segments_view WHERE segment_id = ?1", [id], |r| r.get(0))?))
+        .await
+        .unwrap()
+}
+
+fn meta(db: &Path, key: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).ok()
+}
+
+async fn close(state: AppState) {
+    drop(state);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+async fn total_skips(state: &AppState) -> u64 {
+    let policy = state.stats_policy();
+    state
+        .db
+        .reader
+        .with_conn(move |conn| Ok(db_stats::query_total_stats_with_policy(conn, &policy)?.skips))
+        .await
+        .unwrap()
+}
+
+async fn stats_root(state: &AppState) -> String {
+    let policy = state.stats_policy();
+    state.db.reader.with_conn(move |conn| db_stats::query_stats_root_hash(conn, &policy)).await.unwrap()
+}
+
+async fn all_rollups(state: &AppState) -> Vec<SignedStatsRollup> {
+    state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            let mut stmt = conn.prepare("SELECT raw_json FROM stats_rollups ORDER BY stat_date, node_pubkey")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(serde_json::from_str::<SignedStatsRollup>(&r.get::<_, String>(0)?)?);
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap()
+}
+
+fn day(offset_back: i64) -> String {
+    day_index_to_cst_date(unix_ms_to_cst_day_index(now_unix_ms()) - offset_back)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. View consistency marker
+// ---------------------------------------------------------------------------------------------
+
+/// The marker `pending` is meant to survive until the view is repaired ("if the process dies in
+/// between, or the recomputation fails, the next sweep or start sees it"). But a later trust change
+/// that is recomputed successfully overwrites it with a digest, although the earlier change was
+/// never applied to the view. From then on marker and snapshot agree and nothing repairs the row.
+///
+/// The failure of the first recomputation is injected with a trigger (stands for a full disk, an
+/// I/O error, or SQLITE_BUSY because another process holds the database for more than 5 s).
+#[tokio::test]
+async fn a_failed_recomputation_is_not_forgotten_when_the_next_trust_change_succeeds() {
+    let root = temp_dir("marker");
+    let founder = NodeKeyPair::generate();
+    let seeds = vec![founder.pubkey_hex()];
+    let author = NodeKeyPair::generate();
+    let seg_x = submit(&author, "BVmarkX", 30_000);
+    let seg_y = submit(&author, "BVmarkY", 30_000);
+    let hide_x = attest(&founder, TrustSubjectType::Segment, &seg_x.event_id, TrustAction::Hide);
+    let hide_y = attest(&founder, TrustSubjectType::Segment, &seg_y.event_id, TrustAction::Hide);
+
+    let reference = AppState::build(member_node_cfg(&root, "ref", &seeds)).unwrap();
+    assert_eq!(ingest(&reference, vec![seg_x.clone(), seg_y.clone(), hide_x.clone(), hide_y.clone()]).await, (4, 0));
+
+    let cfg = member_node_cfg(&root, "a", &seeds);
+    let node = AppState::build(cfg.clone()).unwrap();
+    assert_eq!(ingest(&node, vec![seg_x.clone(), seg_y.clone()]).await, (2, 0));
+
+    {
+        let conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER review3_fail BEFORE INSERT ON segments_view
+             WHEN NEW.segment_id = '{}' AND NEW.hidden = 1
+             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+            seg_x.event_id
+        ))
+        .unwrap();
+    }
+    let first = node.verify_and_ingest_batch(vec![hide_x.clone()], IngestSource::PeerPull).await;
+    assert!(first.is_err(), "the injected failure did not fire: {first:?}");
+    assert!(node.db.has_event(&hide_x.event_id), "the attestation itself is committed");
+    assert_eq!(meta(&cfg.node.db_path, "view_trust_digest").as_deref(), Some("pending"));
+    assert_eq!(hidden(&node, &seg_x.event_id).await, 0, "not recomputed yet");
+    {
+        let conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch("DROP TRIGGER review3_fail;").unwrap();
+    }
+
+    // Before the next once-a-minute sweep, another member attestation arrives (during a catch-up
+    // sync attestations arrive page after page).
+    assert_eq!(ingest(&node, vec![hide_y.clone()]).await, (1, 0));
+    let marker = meta(&cfg.node.db_path, "view_trust_digest").unwrap_or_default();
+    let digest = node.db.current_trust().digest();
+    // The sweep, and a restart.
+    let swept = node.db.refresh_trust_expiry().await.unwrap();
+    let after_sweep = hidden(&node, &seg_x.event_id).await;
+    close(node).await;
+    let node = AppState::build(cfg).unwrap();
+    let after_restart = hidden(&node, &seg_x.event_id).await;
+    assert!(node.db.current_trust().is_segment_hidden(&seg_x.event_id));
+    assert_eq!(
+        dump_view(&node).await,
+        dump_view(&reference).await,
+        "same records on both nodes. After the second attestation the marker was {} (snapshot digest {}), \
+         the sweep recomputed {swept} segments; hidden(X) after sweep = {after_sweep}, after restart = {after_restart}",
+        if marker == "pending" { "still 'pending'".to_string() } else { format!("'{}…'", &marker[..12]) },
+        &digest[..12],
+    );
+}
+
+/// `import-genesis` rewrites `segments_view` rows to their plain genesis state and leaves a flag
+/// that is only read at start. Run against the database of a running node (same file again, which
+/// the importer accepts), the node serves the plain rows until it is restarted; the marker says
+/// the view is fine and the sweep does nothing.
+#[tokio::test]
+async fn reimporting_the_same_genesis_under_a_running_node_keeps_the_view_right() {
+    let root = temp_dir("reimport");
+    let founder = NodeKeyPair::generate();
+    let zip = root.join("database.zip");
+    write_zip(
+        &zip,
+        &[(
+            "sponsorTimes.csv",
+            format!("{SPONSOR_TIMES_HEADER}BVone,10.0,40.0,0,0,one-1,{},1700000000000,0,sponsor,skip,Bilibili,600.0,0,0,,100,\n", hex_id(1)),
+        )],
+    );
+    let cfg = member_node_cfg(&root, "a", &[founder.pubkey_hex()]);
+    import_database_zip(&cfg.node.db_path, &zip, None).unwrap();
+    let node = AppState::build(cfg.clone()).unwrap();
+    assert_eq!(ingest(&node, vec![attest(&founder, TrustSubjectType::Segment, "one-1", TrustAction::Hide)]).await, (1, 0));
+    assert_eq!(hidden(&node, "one-1").await, 1);
+
+    import_database_zip(&cfg.node.db_path, &zip, None).unwrap();
+    let swept = node.db.refresh_trust_expiry().await.unwrap();
+    let marker_is_digest = meta(&cfg.node.db_path, "view_trust_digest") == Some(node.db.current_trust().digest());
+    let running = hidden(&node, "one-1").await;
+    close(node).await;
+    let node = AppState::build(cfg).unwrap();
+    let restarted = hidden(&node, "one-1").await;
+    assert_eq!(
+        (running, restarted),
+        (1, 1),
+        "a member hid the segment. After the re-import: hidden = {running} on the running node \
+         (sweep recomputed {swept}, marker equals the snapshot digest: {marker_is_digest}), {restarted} after a restart"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Event log vs network proof-of-work
+// ---------------------------------------------------------------------------------------------
+
+/// Setting events aside is committed in its own transactions, long before the fingerprint of the
+/// definition they were aligned to is written (after the whole view repair). If the start under a
+/// mistaken definition is interrupted in between (the operator sees the warning and presses
+/// Ctrl-C, a crash, a kill) and the old definition is restored, the stored fingerprint matches
+/// again, nothing is put back, and nothing repairs the view.
+///
+/// The interrupted start is reproduced by running exactly the step it had completed.
+#[tokio::test]
+async fn an_interrupted_start_under_another_definition_leaves_no_trace_once_the_old_one_is_back() {
+    let root = temp_dir("aside");
+    let cfg = node_cfg(&root, "a"); // 8 / 6 bits
+    let node = AppState::build(cfg.clone()).unwrap();
+    let author = NodeKeyPair::generate();
+    let seg = (0..)
+        .map(|i| submit(&author, "BVaside", 1_000 + i * 50_000))
+        .find(|e| {
+            let id = hex::decode(&e.event_id).unwrap();
+            (u32::from(id[0]) << 8 | u32::from(id[1])).leading_zeros() - 16 < 12
+        })
+        .unwrap();
+    assert_eq!(ingest(&node, vec![seg.clone()]).await, (1, 0));
+    close(node).await;
+
+    let mut stricter = cfg.clone();
+    stricter.network.submit_pow_bits = 12;
+    {
+        let mut conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+        let net = NetworkParams::resolve(&stricter.network, "none").unwrap();
+        let moved = bsb_mesh::db::repo::align_events_with_network_pow(&mut conn, &net, true).unwrap();
+        assert_eq!(moved, (1, 0));
+        // ... and here the process stops: no repair, no `materialize_fingerprint`.
+    }
+
+    let node = AppState::build(cfg.clone()).unwrap();
+    let (in_log, served) = (node.db.has_event(&seg.event_id), node.db.has_segment(&seg.event_id));
+    let aside: i64 = {
+        let conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM events_set_aside", [], |r| r.get(0)).unwrap()
+    };
+    assert!(
+        in_log && aside == 0,
+        "back under the definition the event satisfies: in the log = {in_log}, still set aside = {aside}, \
+         segment row still in the served view = {served}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Statistics
+// ---------------------------------------------------------------------------------------------
+
+/// A node refuses every rollup signed with its own key that a peer hands it. After its database is
+/// rebuilt (lost disk; or "start from an empty database", which the genesis importer itself
+/// advises) the node therefore never gets its own published history back: its peers keep counting
+/// those days, it does not, and the two stats roots differ for good.
+#[tokio::test]
+async fn a_node_whose_database_was_rebuilt_ends_up_with_the_same_totals_as_its_peers() {
+    let root = temp_dir("rebuilt");
+    let key_a = NodeKeyPair::load_or_create(&node_cfg(&root, "a").node.node_key_path).unwrap();
+    let seeds = vec![key_a.pubkey_hex()];
+    let (cfg_a, cfg_b) = (member_node_cfg(&root, "a", &seeds), member_node_cfg(&root, "b", &seeds));
+    let a = AppState::build(cfg_a.clone()).unwrap();
+    let b = AppState::build(cfg_b).unwrap();
+    let seg = submit(&NodeKeyPair::generate(), "BVrebuilt", 30_000);
+    for n in [&a, &b] {
+        assert_eq!(ingest(n, vec![seg.clone()]).await, (1, 0));
+    }
+    // Three days ago node A counted five skips and published them; B has the report.
+    a.db.flush_views(vec![(day(3), seg.event_id.clone(), 5)], 2_000).await.unwrap();
+    a.recover_unsigned_local_rollups().await;
+    let res = b.verify_and_merge_rollups(all_rollups(&a).await).await.unwrap();
+    assert_eq!((res.accepted, res.rejected), (1, 0));
+    assert_eq!((total_skips(&a).await, total_skips(&b).await), (5, 5));
+    close(a).await;
+
+    // Node A's database is rebuilt; the node key is kept (it is what makes the node a member).
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = cfg_a.node.db_path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+    let a = AppState::build(cfg_a).unwrap();
+    assert_eq!(a.node_kp.pubkey_hex(), key_a.pubkey_hex());
+    assert_eq!(ingest(&a, vec![seg.clone()]).await, (1, 0));
+    // A syncs with B and is handed everything B holds.
+    let res = a.verify_and_merge_rollups(all_rollups(&b).await).await.unwrap();
+    let (skips_a, skips_b) = (total_skips(&a).await, total_skips(&b).await);
+    let roots_equal = stats_root(&a).await == stats_root(&b).await;
+    assert_eq!(
+        skips_a, skips_b,
+        "A was offered B's whole rollup table (accepted {}, duplicates {}, rejected {}); \
+         A shows {skips_a} skips, B shows {skips_b}; stats roots equal: {roots_equal}",
+        res.accepted, res.duplicates, res.rejected
+    );
+}
+
+/// What a node publishes for a day must never lower the counter of a segment it still lists:
+/// peers count that as misbehaviour of the author ("equivocation"). With the daily cap clipping
+/// the tail of the list, an honest busy node does exactly that as soon as one segment overtakes
+/// another.
+#[tokio::test]
+async fn a_busy_honest_node_never_publishes_a_lower_counter_for_a_listed_segment() {
+    let root = temp_dir("lowered");
+    let key_a = NodeKeyPair::load_or_create(&node_cfg(&root, "a").node.node_key_path).unwrap();
+    let seeds = vec![key_a.pubkey_hex()];
+    let cfg_a = member_node_cfg(&root, "a", &seeds);
+    let a = AppState::build(cfg_a.clone()).unwrap();
+    let b = AppState::build(member_node_cfg(&root, "b", &seeds)).unwrap();
+    let author = NodeKeyPair::generate();
+    let segs: Vec<SignedEvent> = (0..11u64).map(|i| submit(&author, &format!("BVlow{i:02}"), 30_000)).collect();
+    for n in [&a, &b] {
+        assert_eq!(ingest(n, segs.clone()).await, (11, 0));
+    }
+    let today = unix_ms_to_cst_date(now_unix_ms());
+    // Nine segments at the per-segment cap (450,000), one at 30,000, one at 25,000: 505,000 raw.
+    let mut items: Vec<(String, String, u64)> = segs[..9].iter().map(|s| (today.clone(), s.event_id.clone(), 50_000)).collect();
+    items.push((today.clone(), segs[9].event_id.clone(), 30_000));
+    items.push((today.clone(), segs[10].event_id.clone(), 25_000));
+    a.db.flush_views(items, 2_000).await.unwrap();
+    a.recover_unsigned_local_rollups().await;
+    let rev1 = all_rollups(&a).await.pop().unwrap();
+    let of = |r: &SignedStatsRollup, id: &str| r.entries.iter().find(|e| e.segment_id == id).map(|e| e.skips).unwrap_or(0);
+    let res = b.verify_and_merge_rollups(vec![rev1.clone()]).await.unwrap();
+    assert_eq!((res.accepted, res.rejected, res.equivocations), (1, 0, 0), "{:?}", res.errors);
+
+    // Ten thousand more skips of the tenth segment.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    a.db.flush_views(vec![(today.clone(), segs[9].event_id.clone(), 10_000)], 2_000).await.unwrap();
+    a.recover_unsigned_local_rollups().await;
+    let rev2 = all_rollups(&a).await.pop().unwrap();
+    assert_eq!(rev2.rev, rev1.rev + 1);
+    let res = b.verify_and_merge_rollups(vec![rev2.clone()]).await.unwrap();
+    let (before, after) = (of(&rev1, &segs[10].event_id), of(&rev2, &segs[10].event_id));
+    assert_eq!(
+        res.equivocations, 0,
+        "nobody skipped less: the eleventh segment was published as {before}, then as {after}; \
+         the peer counted {} equivocation(s) against the honest node",
+        res.equivocations
+    );
+}
+
+async fn spawn_test_node(mut cfg: Config) -> (AppState, String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    cfg.node.listen = addr.to_string();
+    cfg.node.public_url = url.clone();
+    cfg.node.trusted_proxies = vec!["127.0.0.1".into()];
+    let state = AppState::build(cfg).unwrap();
+    let router = build_router(state.clone());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+    });
+    (state, url, handle)
+}
+
+/// With the 30-day window gone, "read the peer's rollups again from the start while the roots
+/// differ" means the peer's whole history, every 30 minutes. And the roots differ in normal
+/// operation: whenever this node has signed a report of its own that the peer has not fetched yet.
+#[tokio::test]
+async fn being_one_report_ahead_does_not_make_a_node_download_its_peers_whole_history_again() {
+    let root = temp_dir("reread");
+    let key_a = NodeKeyPair::load_or_create(&node_cfg(&root, "a").node.node_key_path).unwrap();
+    let key_b = NodeKeyPair::load_or_create(&node_cfg(&root, "b").node.node_key_path).unwrap();
+    let seeds = vec![key_a.pubkey_hex(), key_b.pubkey_hex()];
+    let (a, url_a, h_a) = spawn_test_node(member_node_cfg(&root, "a", &seeds)).await;
+    let (b, _url_b, h_b) = spawn_test_node(member_node_cfg(&root, "b", &seeds)).await;
+    let seg = submit(&NodeKeyPair::generate(), "BVreread", 30_000);
+    for n in [&a, &b] {
+        assert_eq!(ingest(n, vec![seg.clone()]).await, (1, 0));
+    }
+    // Node A has published reports for forty past days.
+    const DAYS: i64 = 40;
+    for d in 1..=DAYS {
+        a.db.flush_views(vec![(day(d + 60), seg.event_id.clone(), 3)], 2_000).await.unwrap();
+    }
+    a.recover_unsigned_local_rollups().await;
+    assert!(b.peers.add_discovered(&url_a));
+
+    assert_eq!(sync_one_peer_stats_rollups(&b, &url_a).await.unwrap(), DAYS as usize);
+    let cursor_caught_up = b.peers.rollup_cursor(&url_a);
+    assert_eq!(sync_one_peer_stats_rollups(&b, &url_a).await.unwrap(), 0);
+    assert_eq!(b.peers.rollup_cursor(&url_a), cursor_caught_up, "roots equal: nothing to do");
+
+    // Node B signs a report of its own. A has not fetched it yet.
+    b.db.flush_views(vec![(day(0), seg.event_id.clone(), 1)], 2_000).await.unwrap();
+    b.recover_unsigned_local_rollups().await;
+    let dup0 = b.metrics.rollups_duplicates.load(Ordering::Relaxed);
+    assert_eq!(sync_one_peer_stats_rollups(&b, &url_a).await.unwrap(), 0);
+    let cursor_after = b.peers.rollup_cursor(&url_a);
+    assert_eq!(sync_one_peer_stats_rollups(&b, &url_a).await.unwrap(), 0);
+    let reread = b.metrics.rollups_duplicates.load(Ordering::Relaxed) - dup0;
+    h_a.abort();
+    h_b.abort();
+    assert_eq!(
+        (cursor_after, reread),
+        (cursor_caught_up, 0),
+        "B had everything A has (cursor {cursor_caught_up}). One report of its own later its cursor on A \
+         is {cursor_after} and the next round downloaded and verified {reread} of A's old reports again \
+         (all days since the beginning; repeated every 30 minutes for as long as the roots differ)"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Membership rule
+// ---------------------------------------------------------------------------------------------
+
+/// After a rebuild the node numbers its reports from 1 again, while its peers hold a higher
+/// revision for the same day: they ignore what it publishes until it has signed more often than
+/// before, and then replace the larger numbers by the smaller ones.
+#[tokio::test]
+async fn after_a_rebuild_a_nodes_new_reports_reach_its_peers() {
+    let root = temp_dir("rev");
+    let key_a = NodeKeyPair::load_or_create(&node_cfg(&root, "a").node.node_key_path).unwrap();
+    let seeds = vec![key_a.pubkey_hex()];
+    let (cfg_a, cfg_b) = (member_node_cfg(&root, "a", &seeds), member_node_cfg(&root, "b", &seeds));
+    let a = AppState::build(cfg_a.clone()).unwrap();
+    let b = AppState::build(cfg_b).unwrap();
+    let seg = submit(&NodeKeyPair::generate(), "BVrev", 30_000);
+    for n in [&a, &b] {
+        assert_eq!(ingest(n, vec![seg.clone()]).await, (1, 0));
+    }
+    for n in [5u64, 1, 1] {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        a.db.flush_views(vec![(day(0), seg.event_id.clone(), n)], 2_000).await.unwrap();
+        a.recover_unsigned_local_rollups().await;
+    }
+    let before = all_rollups(&a).await;
+    assert_eq!((before.len(), before[0].rev), (1, 3));
+    b.verify_and_merge_rollups(before).await.unwrap();
+    assert_eq!((total_skips(&a).await, total_skips(&b).await), (7, 7));
+    close(a).await;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = cfg_a.node.db_path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+    let a = AppState::build(cfg_a).unwrap();
+    assert_eq!(ingest(&a, vec![seg.clone()]).await, (1, 0));
+    // Two more skips today, counted and published by the rebuilt node as revision 1. Its peer
+    // still holds revision 3 and ignores that; so far the two differ.
+    a.db.flush_views(vec![(day(0), seg.event_id.clone(), 2)], 2_000).await.unwrap();
+    a.recover_unsigned_local_rollups().await;
+    assert_eq!(all_rollups(&a).await[0].rev, 1);
+    // The next sync hands the node its own earlier report back. It takes its word back (never
+    // counting less than it once published), signs the day again as revision 4, and its peer
+    // accepts that.
+    let own_old = all_rollups(&b).await;
+    assert_eq!(a.verify_and_merge_rollups(own_old).await.unwrap().accepted, 1);
+    a.recover_unsigned_local_rollups().await;
+    let after = all_rollups(&a).await;
+    assert_eq!(after[0].rev, 4);
+    let res = b.verify_and_merge_rollups(after.clone()).await.unwrap();
+    let (skips_a, skips_b) = (total_skips(&a).await, total_skips(&b).await);
+    assert!(
+        res.accepted == 1 && skips_a == skips_b && skips_a >= 7,
+        "the rebuilt node published rev {} for today; its peer holds rev 3 and answered accepted={} duplicates={}; \
+         A shows {skips_a} skips, B shows {skips_b}",
+        after[0].rev, res.accepted, res.duplicates
+    );
+}
+
+#[test]
+fn import_refuses_other_values_and_more_rows_and_leaves_the_database_as_it_was() {
+    let root = temp_dir("mix");
+    let db = root.join("n").join("bsb-mesh.db");
+    let row = |id: &str, votes: i64| {
+        format!("BVm{id},10.0,40.0,{votes},0,{id},{},1700000000000,0,sponsor,skip,Bilibili,600.0,0,0,,100,\n", hex_id(1))
+    };
+    let mk = |name: &str, rows: &[(&str, i64)]| {
+        let p = root.join(name);
+        let mut csv = String::from(SPONSOR_TIMES_HEADER);
+        for (id, votes) in rows {
+            csv.push_str(&row(id, *votes));
+        }
+        write_zip(&p, &[("sponsorTimes.csv", csv)]);
+        p
+    };
+    let full = mk("full.zip", &[("a", 1), ("b", 2)]);
+    let changed = mk("changed.zip", &[("a", 1), ("b", 3)]);
+    let more = mk("more.zip", &[("a", 1), ("b", 2), ("c", 0)]);
+    let subset = mk("subset.zip", &[("a", 1)]);
+    let state = |db: &Path| -> (i64, i64, i64, String) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        (
+            conn.query_row("SELECT COUNT(*) FROM genesis_segments", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT base_votes FROM genesis_segments WHERE segment_id = 'b'", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT votes FROM segments_view WHERE segment_id = 'b'", [], |r| r.get(0)).unwrap(),
+            bsb_mesh::db::genesis::compute_genesis_fingerprint(&conn).unwrap().unwrap(),
+        )
+    };
+    let fp = import_database_zip(&db, &full, None).unwrap().genesis_hash;
+    let before = state(&db);
+    assert_eq!(before.3, fp);
+    assert!(import_database_zip(&db, &changed, None).is_err(), "same rows, other values");
+    assert_eq!(state(&db), before);
+    assert!(import_database_zip(&db, &more, None).is_err(), "a superset");
+    assert_eq!(state(&db), before);
+    assert!(import_database_zip(&db, &changed, Some(&fp)).is_err());
+    assert_eq!(state(&db), before);
+    // A subset changes nothing in the tables and is taken as "the same data again".
+    let again = import_database_zip(&db, &subset, Some(&fp)).unwrap();
+    assert_eq!(again.genesis_hash, fp);
+    assert_eq!(state(&db), before);
+}
+
+/// Upgrade leftover: the one-time migration republishes the rollups the node signed with the old
+/// version as they are. The old version did not clamp what it signed, so a busy past day can be a
+/// rollup no peer accepts (above the caps). The upgraded node goes on counting it (clamped at query
+/// time), every other node counts nothing for that day, and nothing ever re-signs it.
+#[tokio::test]
+async fn an_upgraded_node_does_not_count_an_old_report_of_its_own_that_no_peer_accepts() {
+    use bsb_mesh::protocol::DailySkipEntry;
+    let root = temp_dir("oldrollup");
+    let key_a = NodeKeyPair::load_or_create(&node_cfg(&root, "a").node.node_key_path).unwrap();
+    let seeds = vec![key_a.pubkey_hex()];
+    let cfg_a = member_node_cfg(&root, "a", &seeds);
+    let a = AppState::build(cfg_a.clone()).unwrap();
+    let b = AppState::build(member_node_cfg(&root, "b", &seeds)).unwrap();
+    let seg = submit(&NodeKeyPair::generate(), "BVoldroll", 30_000);
+    for n in [&a, &b] {
+        assert_eq!(ingest(n, vec![seg.clone()]).await, (1, 0));
+    }
+    close(a).await;
+    // The database as the old version left it: raw counters in `daily_skip_counters` under the
+    // node's own key, and the rollup it signed from them (80,000 skips of one segment in a day).
+    let old_day = day(2);
+    let signed_at = now_unix_ms() - 2 * 86_400_000;
+    let old = SignedStatsRollup::build_and_sign(
+        &key_a,
+        old_day.clone(),
+        1,
+        signed_at,
+        vec![DailySkipEntry { segment_id: seg.event_id.clone(), skips: 80_000 }],
+        0,
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&cfg_a.node.db_path).unwrap();
+        conn.execute("DELETE FROM meta WHERE key = 'local_skip_counters_v'", []).unwrap();
+        conn.execute(
+            "INSERT INTO daily_skip_counters (stat_date, node_pubkey, segment_id, skip_count, updated_at) VALUES (?1, ?2, ?3, 80000, ?4)",
+            rusqlite::params![old_day, key_a.pubkey_hex(), seg.event_id, signed_at as i64 - 1000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stats_rollups (stat_date, node_pubkey, rev, updated_at, rollup_hash, raw_json, recv_seq) VALUES (?1, ?2, 1, ?3, ?4, ?5, 1)",
+            rusqlite::params![old_day, key_a.pubkey_hex(), signed_at as i64, old.rollup_hash, serde_json::to_string(&old).unwrap()],
+        )
+        .unwrap();
+    }
+    let a = AppState::build(cfg_a).unwrap();
+    a.recover_unsigned_local_rollups().await;
+    let res = b.verify_and_merge_rollups(all_rollups(&a).await).await.unwrap();
+    let (skips_a, skips_b) = (total_skips(&a).await, total_skips(&b).await);
+    assert_eq!(
+        skips_a, skips_b,
+        "B was offered everything A holds (accepted {}, rejected {}: {:?}); A shows {skips_a}, B shows {skips_b}",
+        res.accepted, res.rejected, res.errors
+    );
+}
