@@ -1,6 +1,6 @@
 # Post-Quantum Hybrid Signatures (`docs/SIGNATURES.md`)
 
-Status: Implemented in Rule Set 6 (`RULES_VERSION = 6`, `SignedEvent` `v = 2`, `SignedStatsRollup` `v = 3`).
+Status: Implemented in Rule Set 6–7 (`RULES_VERSION = 7`, `SignedEvent` `v = 2`, `SignedStatsRollup` `v = 3`, `NodeHeartbeatProof` & `SignedNodeCensusRollup` `v = 1`, `SignedDisplayProfile` `v = 1`).
 
 ## 1. Suites
 
@@ -66,13 +66,43 @@ A verifier accepts both suites for any key; which suite a key belongs to is comm
 - Both halves sign `"bsb-mesh:stats-rollup:v3:" || rollup_hash (32 raw bytes)`.
 - `sig` and optional `pubkey` follow the same rules as `SignedEvent`.
 
+### `NodeHeartbeatProof` & `SignedNodeCensusRollup` (`v = 1`)
+
+- **Live reachability probe (`GET /fed/v1/info?challenge=...`)**: `node_kp` signs `"bsb-mesh:node-ping:v1:" || SHA-256(JCS({bridge_pubkey, challenge, established, genesis_hash, network_id, node_pubkey}))`.
+- **Bilateral bridge binding**: `bridge_kp` signs `"bsb-mesh:node-bridge-bind:v1:" || SHA-256(JCS({bridge_pubkey, network_id, node_pubkey}))` (`node_pubkey != bridge_pubkey`).
+- **`NodeHeartbeatProof` (`v = 1`)**: carries both `node_sig` over `"bsb-mesh:node-heartbeat:v1:" || heartbeat_hash` (`32` raw bytes) and `bridge_sig` (bilateral bridge binding), with inline `node_pubkey_b64` and `bridge_pubkey_b64`.
+- **`SignedNodeCensusRollup` (`v = 1`)**: `anchor_pubkey` signs `"bsb-mesh:node-census:v1:" || rollup_hash (32 raw bytes)`; `sig` and optional `pubkey` follow the same rules as `SignedEvent`.
+
+### `SignedDisplayProfile` (`v = 1`)
+
+- Format version `v = 1`; signs `"bsb-mesh:display-profile:v1:" || profile_hash (32 raw bytes)` with `signer_pubkey`.
+- For `subject_kind = "pubkey"`, `signer_pubkey` must equal `subject_id` (self-signed).
+- For `subject_kind = "legacy_user"`, `signer_pubkey` is the signing bridge/node key, and ownership of `subject_id = SHA256^5000(privateUserID)` is proved independently by the Lamport hash-chain preimage `lamport_proof = SHA256^(5000 - rev)(privateUserID)` (`rev` in `1..=256`, verified via `SHA256^rev(lamport_proof) == subject_id`).
+
+### Domain Separation Registry
+
+Every hash derivation and hybrid signature uses an explicit, non-overlapping ASCII prefix (`src/crypto.rs`):
+
+| Constant | ASCII Prefix | Used for |
+| --- | --- | --- |
+| `DOMAIN_KEY_ED25519_V2` | `bsb-mesh:key:v2:ed25519:` | Ed25519 seed derivation |
+| `DOMAIN_KEY_MLDSA_V2` | `bsb-mesh:key:v2:ml-dsa:` | ML-DSA seed derivation |
+| `DOMAIN_KEY_ID_V2` | `bsb-mesh:key-id:v2:` | 64-hex `key_id` hash |
+| `DOMAIN_EVENT_V2` | `bsb-mesh:event:v2:` | `SignedEvent` (`v = 2`) |
+| `DOMAIN_STATS_ROLLUP_V3` | `bsb-mesh:stats-rollup:v3:` | `SignedStatsRollup` (`v = 3`) |
+| `DOMAIN_NODE_PING_V1` | `bsb-mesh:node-ping:v1:` | Live `/fed/v1/info?challenge=...` probe |
+| `DOMAIN_NODE_BRIDGE_BIND_V1` | `bsb-mesh:node-bridge-bind:v1:` | Bilateral `node_pubkey <-> bridge_pubkey` bind |
+| `DOMAIN_NODE_HEARTBEAT_V1` | `bsb-mesh:node-heartbeat:v1:` | `NodeHeartbeatProof` (`v = 1`) |
+| `DOMAIN_NODE_CENSUS_V1` | `bsb-mesh:node-census:v1:` | `SignedNodeCensusRollup` (`v = 1`) |
+| `DOMAIN_DISPLAY_PROFILE_V1` | `bsb-mesh:display-profile:v1:` | `SignedDisplayProfile` (`v = 1`) |
+
 ## 4. Self-Contained Public Key Distribution
 
-Each node maintains a local SQLite table `keys(key_id TEXT PRIMARY KEY, suite INTEGER NOT NULL, pubkey BLOB NOT NULL)`.
+Each node maintains a local database table `keys(key_id TEXT PRIMARY KEY, suite INTEGER NOT NULL, pubkey BLOB/BYTEA NOT NULL)` (identical semantics on SQLite and PostgreSQL).
 
-- **Self-contained batches**: Every served page (`/fed/v1/events*`, `/fed/v1/stats/rollups`) and every posted batch attaches `pubkey` on at least one record (specifically the first record) of every distinct author in that batch. There is no separate public-key fetch endpoint.
-- **Whole-batch pre-pass**: When receiving a batch, a node first scans the entire batch and collects every attached `pubkey` that decodes validly and hashes to its record's `author`, regardless of whether the carrying record is later duplicate or declined (clock, PoW, quota). Each record then resolves its key from its own attached `pubkey`, the batch pre-pass map, or `keys`.
-- **Atomic persistence invariant**: A key is written into `keys` in the **same SQLite transaction** as the first stored record of its author (`events`, `events_set_aside`, or `stats_rollups`). Every stored author always has a row in `keys`.
+- **Self-contained batches**: Every served page (`/fed/v1/events*`, `/fed/v1/stats/rollups`, `/fed/v1/stats/nodes`, `/fed/v1/profiles`) and every posted batch attaches `pubkey` on at least one record (specifically the first record) of every distinct author/signer in that batch. There is no separate public-key fetch endpoint.
+- **Whole-batch pre-pass**: When receiving a batch, a node first scans the entire batch and collects every attached `pubkey` that decodes validly and hashes to its record's `author`/`node_pubkey`/`anchor_pubkey`/`signer_pubkey`, regardless of whether the carrying record is later duplicate or declined (clock, PoW, quota). Each record then resolves its key from its own attached `pubkey`, the batch pre-pass map, or `keys`.
+- **Atomic persistence invariant**: A key is written into `keys` in the **same database transaction** as the first stored record of its author (`events`, `events_set_aside`, `stats_rollups`, `node_census_rollups`, or `display_profiles`). Every stored author always has a row in `keys`.
 - **`unknown_key`**: A record whose author has no key in either the batch or `keys` is *declined* with machine-readable reason `unknown_key`. On a direct post, the client attaches `pubkey` and retries. On a peer pull, it is a serving-rule violation (**penalty 1**), because an honest peer always has the key of everything it stored.
 
 ## 5. Verification Order and Defenses
@@ -89,7 +119,7 @@ Per event record (verdicts are **never** cached by `event_id`, since `sig` and `
 8. **ML-DSA half** (inside `catch_unwind`, using a bounded **1,024-entry LRU** of parsed verifying keys keyed by verified `key_id`): verification failure -> *invalid*; a caught panic inside the ML-DSA library -> *declined*, logged as an alarm, and never counted against a peer.
 9. Daily quota (direct posts only) -> store record and, if new, its `keys` row atomically.
 
-- Direct posts (`POST /fed/v1/events`, `POST /fed/v1/stats/rollups`, and `signed_event` on `POST /api/skipSegments`) that fail signature or key-shape/binding verification are charged against a per-IP bad-signature rate limiter (`20` failed signatures/min; valid posts spend zero budget).
+- Direct posts (`POST /fed/v1/events`, `POST /fed/v1/stats/rollups`, `POST /fed/v1/stats/nodes`, `POST /fed/v1/profiles`, `POST /fed/v1/node-heartbeat`, and `signed_event` on `POST /api/skipSegments`) that fail signature or key-shape/binding verification are charged against a per-IP bad-signature rate limiter (`20` failed signatures/min; valid posts spend zero budget).
 - Verifier pinning: RustCrypto `ml-dsa` pinned exactly to `=0.1.2` (with transitive crates pinned to releases at least two weeks old). Any future upgrade of the ML-DSA verifier is consensus-relevant and must be differential-tested against the previous release using the negative vector sets.
 
 ## 6. Wire Limits & Budgets
@@ -97,6 +127,8 @@ Per event record (verdicts are **never** cached by `event_id`, since `sig` and `
 - Page byte accounting counts `payload + 3750` bytes per record (plus extra length for Suite-2 signatures) plus the actual wire size of each attached `pubkey` (`~1808` / `~3514` bytes), keeping pages under the 1 MB soft budget and well below the 2 MB puller cap.
 - `POST /fed/v1/events`: at most **25** records per request and **512 KB** HTTP body limit (previously 100 records / 256 KB).
 - `POST /fed/v1/stats/rollups`: at most **25** rollups per request and **512 KB** HTTP body limit.
+- `POST /fed/v1/stats/nodes`: at most **25** node census rollups per request and **512 KB** HTTP body limit.
+- `POST /fed/v1/profiles`: at most **50** display profiles per request and **512 KB** HTTP body limit.
 
 ## 7. Outside the Signature Scheme
 

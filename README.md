@@ -15,22 +15,26 @@
    - 创世数据、创世公钥、起始锚点节点、全部计票与统计规则合起来是一份“网络定义”，算出一个 `network_id`；只有 `network_id` 相同的节点才互相同步。同一个网络里，任何节点拿到同样的记录，算出的结果逐字节相同：结果不取决于节点自己的密钥、本地配置或记录到达的先后。详见下文“[全网统一一个结果](#全网统一一个结果)”。
    - 谁的话算数：**锚点节点**。起始的锚点节点写在网络定义里；之后**锚点节点通过独立决议事件（`council.propose` / `council.vote`）自己改名单**（可并行表决、支持自定义 3–30 天默认 7 天投票窗口，达到全体现任锚点超过三分之二赞成即进入 3 天公示期，并自动统计每个锚点的历史履职率与超时缺席次数），该网络的**创世密钥**只在出事时出面重新指定名单（没有任何节点能自己指定自己）。程序本身不带任何私钥：每个人都可以用自己的创世密钥部署自己的网络，不同创世密钥的网络互不相干。变更时仅对受影响脏集合增量微批重算，读写零阻塞。图文说明见 [docs/GOVERNANCE.md](docs/GOVERNANCE.md)，完整规则见 [docs/ANCHORS.md](docs/ANCHORS.md)。
    - 多层入站漏斗（[docs/SIGNATURES.md](docs/SIGNATURES.md) §5）：512 KB / 25 条硬截断 + 单 IP 错签限流 → 形状校验（`v = 2`）→ 内存去重 → 信封哈希 → 时间窗与载荷 → PoW（提交 18 bits / 投票 14 bits，对所有人一视同仁）→ 公钥查表与绑定 → 先验 Ed25519（严格 RFC 8032）再验 ML-DSA（独立线程池 + `catch_unwind` + 1024 槽 LRU 缓存）。
-4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板）**
-   - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；整个导入是一个事务，要么全部写入要么什么都不写，实测约半分钟），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。创世数据是整个网络唯一的根：导入后得到一个覆盖全部内容（片段、票数、播放数、锁定与隐藏状态、VIP 名单、锁定分类、用户名）的指纹，写进配置后，指纹不同的文件会被拒绝导入。
-   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/segmentInfo`、`/api/userInfo`、`/api/userStats`、`/api/ready`、`/api/status`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/contributionStats`、`/api/getTotalStats`。
-5. **去中心化防作弊全网统计（跳过统计汇总 + 节点普查汇总 CRDT）**
+4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板 + 节点直投）**
+   - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；全新 SQLite 启用原子暂存极速导入，1C1G 实测 17 秒、零双倍 WAL 峰值；整个导入要么全部提交要么原子回滚），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。创世数据（4 张只读创世表）是整个网络唯一不可变的根：导入后得到覆盖全部内容的指纹 `genesis_hash`，写进配置后，指纹不同的文件会被拒绝导入。
+   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/segmentInfo`、`/api/userInfo`、`/api/userStats`、`/api/getUsername`、`/api/setUsername`、`/api/ready`、`/api/status`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`（支持 `filter=all|users|nodes`）、`/api/contributionStats`、`/api/getTotalStats`。
+   - **可变展示名称叠加层（`display_profiles`，`profiles_root_hash`）**：节点与原生公钥可通过 `[node] name` / `POST /api/node/profile` / `bsb-mesh sign-profile` 随时设置或清空展示名称；主线插件老用户可通过 `POST /api/setUsername` 改名，由 **Lamport 哈希链零信任证明**（`SHA256^(5000 - rev)(privateUserID)`，单账号最多 256 次改名，不向联邦泄露原始 `userID`）防冒改并通过 `/fed/v1/profiles` 全网同步。名称仅作界面展示，**绝不修改不可变创世表 `user_names` 与 `genesis_hash`，核心识别与权限仍严格以 `pubkey` / `publicUserID` 为准**。
+   - **节点本机自动化直投（`/api/node/*` + `bsb-mesh node` CLI）**：面向无人值守/自动化视频打标场景，节点可使用自身 `node.key` 原生身份（`origin = "native"`）通过 `POST /api/node/submitSegments`、`POST /api/node/vote`、`POST /api/node/profile` 直接签名入库并广播（批内与库内自动幂等去重，返回 `duplicate: true/false`）。默认仅放行**直连且无反代转发头**的本机回环连接，配置 `[node] local_api_token` 后启用常量时间 Bearer 鉴权。
+5. **去中心化防作弊全网统计与五项一致性根指纹**
    - **跳过统计汇总（Stats Rollup，`stats_root_hash`）**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（`v = 3`，域分离 `bsb-mesh:stats-rollup:v3:`，混合签名），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成跳过统计根指纹 `stats_root_hash`，任意重放、乱序、多跳中继绝不重复计数。`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；仅采信锚点节点上报并按每日单片段/单节点刷量封顶；节点不再是锚点节点后，其历史上报**在所有节点同时溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
-   - **节点普查与贡献统计（Node Census Rollup，`nodes_root_hash`）**：通过 `NodeHeartbeatProof`（节点公钥 + 绑定桥接公钥双向联署与每日 PoW）、锚点节点实时挑战探活（区分 `公网可达` / `NAT 出站` 与子网女巫日限额）及 `/fed/v1/stats/nodes` 长期按日同步 `SignedNodeCensusRollup`，生成节点普查根指纹 `nodes_root_hash`；公开缓存接口 `/api/nodeStats`、`/api/nodeContribution` 展示全网节点规模历史曲线与各节点（锚点节点 / 社区节点）的贡献总榜与明细。
+   - **节点普查与贡献统计（Node Census Rollup，`nodes_root_hash`）**：通过 `NodeHeartbeatProof`（节点公钥 + 绑定桥接公钥双向联署与每日 PoW）、锚点节点实时挑战探活（区分 `公网可达` / `NAT 出站` 与子网女巫日限额）及 `/fed/v1/stats/nodes` 长期按日同步 `SignedNodeCensusRollup`，生成节点普查根指纹 `nodes_root_hash`；公开缓存接口 `/api/nodeStats`、`/api/nodeContribution` 展示全网节点规模历史曲线与各节点（锚点节点 / 曾任锚点 / 社区节点）的桥接与原生贡献总榜与明细。
+   - **五项跨节点一致性根指纹**：全网任意节点（无论 SQLite 还是 PostgreSQL）可通过 `genesis_hash`、`events_root_xor`、`stats_root_hash`、`nodes_root_hash`、`profiles_root_hash`（以及锚点链 `chain_digest`）逐字节核验一致。
 6. **内置零依赖 6 页 Web 控制台**
-   - `/dashboard`（网络拓扑与安全：本机身份、三项一致性根指纹 `events_root_xor` / `stats_root_hash` / `nodes_root_hash`、对等节点与事件/统计双安全漏斗）
+   - `/dashboard`（网络拓扑与安全：本机名称与身份、五项一致性根指纹、对等节点名称与状态、事件/统计双安全漏斗）
    - `/stats/overview`（对标原主线 `/stats/overview/`：全网 KPI、近 14 日趋势图、分类分布）
-   - `/stats`（对标原主线 `/stats/`：今日热门片段 / 省时榜 / 提交榜 + 总贡献排行榜与个人明细查询）
-   - `/stats/nodes`（或 `/nodes`：全网节点规模历史曲线、版本/签名套件分布、节点贡献总榜与单节点明细）
-   - `/council`（议会与治理：当前任命纪元、锚点节点与绑定桥单元、独立决议与逐票明细）
-   - `/monitor`（实时监控与本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与最新事件流，不同步全网）
-7. **灵活存储与极简部署（[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）**
-   - 默认零外置依赖单二进制：Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index + 原子暂存极速 `import-genesis`），1C1G 低内存主机稳态仅约 70 MB RSS。
-   - 原生支持 `[storage]` 多数据库切换：通过抽象仓储层支持 `sqlite`（默认）与 `postgres`（纯 Rust `postgres` 驱动、零 OpenSSL 依赖、全列 `TEXT COLLATE "C"` 保证跨引擎四项根指纹逐字节一致），高流量节点可直接接入 PostgreSQL 并配合 Cloudflare 边缘缓存横向扩展。
+   - `/stats`（对标原主线 `/stats/`：今日社区动态、贡献者总排行榜支持 **`全部 / 仅用户 / 仅节点`** 筛选、可读名称展示与可点击跳转节点详情的 `[锚点节点]`/`[曾任锚点]`/`[社区节点]` 徽章、个人历史明细）
+   - `/stats/nodes`（或 `/nodes`：全网节点规模历史曲线、版本/签名套件分布、今日活跃节点、节点贡献总榜与单节点明细，含节点名称、桥接提交与节点原生直投拆分）
+   - `/council`（议会与治理：当前任命纪元、锚点节点可读名称与绑定桥单元、独立决议与逐票明细）
+   - `/monitor`（实时监控与本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与带可读作者名的最新事件流，不同步全网）
+7. **灵活存储、原生 IPv6 双栈与生产级自愈（[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）**
+   - 默认零外置依赖单二进制：Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index + 启动创世统计基线预计算 + 原子暂存极速 `import-genesis`），1C1G 低内存主机稳态仅约 70 MB RSS。
+   - 原生支持 `[storage]` 多数据库切换：通过抽象仓储层支持 `sqlite`（默认）与 `postgres`（纯 Rust `postgres` 驱动、零 OpenSSL 依赖、全列 `TEXT COLLATE "C"` 保证跨引擎五项根指纹逐字节一致、断线自动重连自愈、单连接 Prepared Statement 缓存与多行批量 `VALUES` 写入），高流量节点可直接接入 PostgreSQL 并配合 Cloudflare 边缘缓存横向扩展。
+   - 原生 IPv6 双栈与运维自愈：监听 `[::]:9876` 时自动启用 `IPV6_V6ONLY = false` 同时服务 IPv4/IPv6，完备覆盖 IPv6 过渡/保留段 SSRF 拦截；议会链文件 `*.council.json` 自动镜像至数据库 `meta` 表兜底恢复；每 30 分钟后台自动清理早于 7 日且已签名归档的本机草稿行并对 SQLite 执行非阻塞 `wal_checkpoint(PASSIVE)` 与 `optimize`。
 
 ---
 
@@ -100,6 +104,13 @@ bsb-mesh council list --all                            # 查看全部独立决�
 bsb-mesh council show <决议编号>                        # 查看单条决议详情与逐人投票/缺席明细
 bsb-mesh council stats                                 # 查看各锚点节点治理参与率（赞成/反对/弃权/超时缺席）
 
+# 节点展示名称与本机自动化直投（使用节点 node.key 原生身份，支持回环直连或 local_api_token）
+bsb-mesh node set-name --config config.toml --name "社区志愿节点"        # 运行期修改节点可读名称（--clear 可清空）
+bsb-mesh node submit --config config.toml --video-id BV14741127BN \
+  --cid 168885122 --start-sec 177.0 --end-sec 226.0 --category sponsor   # 节点直投单个片段（也支持 --batch-json 批量）
+bsb-mesh node vote --config config.toml --uuid <UUID> --vote-type up     # 节点直投投票（up|down|undo|category）
+bsb-mesh sign-profile --key ./author.key --name "独立贡献者" --rev 1     # 离线签发独立公钥展示名称（POST /fed/v1/profiles）
+
 # 出事时用创世密钥重新指定锚点名单（在保管创世密钥的机器上执行，不需要联网；
 # --number 比当前生效的编号大 1，立即生效并压过锚点节点此前的决定）
 bsb-mesh appoint --network-id <network_id> --key /安全的地方/genesis.key \
@@ -168,13 +179,15 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 
 ## 与主线的兼容范围
 
-已对照主线服务端与当前插件源码核对：按哈希前缀拉取片段、提交、投票、上报跳过、`/api/ready`、`/api/userInfo`、`/api/userStats`、`/api/segmentInfo`、`/api/getUsername`、`/api/lockCategories?videoID=`、`/api/lockCategories/<前缀>`，以及用户 ID / 视频哈希算法。
+已对照主线服务端与当前插件源码核对：按哈希前缀拉取片段、提交、投票、上报跳过、`/api/ready`、`/api/userInfo`、`/api/userStats`、`/api/segmentInfo`、`/api/getUsername`、`/api/setUsername`（Lamport 哈希链零信任防冒改，最多 256 次改名并全网同步）、`/api/lockCategories?videoID=`、`/api/lockCategories/<前缀>`，以及用户 ID / 视频哈希算法。
+
+此外，节点还提供面向本机或授权自动化流水线的原生写接口：`POST /api/node/submitSegments`（自动幂等去重）、`POST /api/node/vote`、`POST /api/node/profile`。该组接口默认仅接受直连本机回环且不含任何反代转发头的请求；若需跨机调用，请在配置中设置 `[node] local_api_token` 并携带 `Authorization: Bearer <token>`（详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §5）。
 
 节点是不是锚点节点，不影响插件的用法，只影响分量（`tests/client_compat.rs` 按插件源码里的请求在两种节点上各走一遍）。在一个不是锚点节点的节点上：用户照常提交、拉取、投票、撤回，也能在“我的贡献”里看到自己经本节点的提交（只有本节点这样显示，全网的片段、票数、排行榜、合计不受影响）；但他们的票按匿名人群计（默认每票 0.3，整个人群合计封顶 1 票），本节点上报的跳过数不计入任何合计。节点成为锚点节点后，这些用户此前的提交和投票自动按完整分量重算。
 
-尚未实现（插件调用时会得到 404 或空结果）：`/api/capabilities`、`/api/cidReplacement`、`/api/portVideo`、`/api/votePort`、`/api/updatePortedSegments`、`/api/setUsername`、`/api/chapterNames`、`/api/ota`；`/api/videoLabels/<前缀>` 目前恒返回空数组。
+尚未实现（插件调用时会得到 404 或空结果）：`/api/capabilities`、`/api/cidReplacement`、`/api/portVideo`、`/api/votePort`、`/api/updatePortedSegments`、`/api/chapterNames`、`/api/ota`；`/api/videoLabels/<前缀>` 目前恒返回空数组。
 
-部署提示：节点只监听明文 HTTP，生产环境请放在 HTTPS 反向代理或 Cloudflare 橙色云之后，开启抗量子混合 TLS 密钥交换（`X25519MLKEM768`），并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；PostgreSQL 切换、1C1G 调优、systemd 模板与 Cloudflare 边缘缓存规则详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
+部署提示：节点只监听明文 HTTP（支持 `[::]:9876` 原生 IPv4/IPv6 双栈监听），生产环境请放在 HTTPS 反向代理或 Cloudflare 橙色云之后，开启抗量子混合 TLS 密钥交换（`X25519MLKEM768`），并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；PostgreSQL 切换、1C1G 调优、原生 IPv6、节点直投鉴权、`systemd` 模板与 Cloudflare 边缘缓存规则详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 详细协议与签名规范见 [docs/PROTOCOL.md](docs/PROTOCOL.md) 与 [docs/SIGNATURES.md](docs/SIGNATURES.md)。
 

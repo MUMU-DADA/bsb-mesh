@@ -169,8 +169,8 @@ def records():
     s.text(60, 300, "为什么可以相信结果", 16, INK, "bold", "start")
     s.lines(60, 330, [
         "· 规则是公开的：票怎么算、谁的话算数，都写在 docs/ANCHORS.md，任何人都可以重算核验。",
-        "· 每个节点公开四项一致性指纹：创世 genesis_hash、事件 events_root_xor、跳过 stats_root_hash、",
-        "  节点普查 nodes_root_hash（以及锚点链 chain_digest），不同数据库引擎（SQLite / PostgreSQL）也逐字节一致。",
+        "· 每个节点公开五项一致性指纹：创世 genesis_hash、事件 events_root_xor、跳过 stats_root_hash、",
+        "  节点普查 nodes_root_hash、展示名 profiles_root_hash（及 chain_digest），SQLite / PG 逐字节一致。",
         "· 节点没有“自己说了算”的地方：本地配置只决定门口收不收、跑多快，不改变共识计算结果。",
     ], 13.5, INK, anchor="start", gap=25)
     s.save("records.svg")

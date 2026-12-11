@@ -332,11 +332,14 @@ no anchor nodes as far as it is concerned), serves no segments or statistics (`5
   In a network with other genesis keys or other starting anchor nodes that file counts for
   nothing.
 - **The chain is a file of its own** next to the database (for `bsb-mesh.db`:
-  `bsb-mesh.council.json`; deleting `bsb-mesh.db*` to rebuild a database leaves it alone), so it
-  survives the database being rebuilt; the node then applies its list before it holds a single
-  record. A chain file that cannot be read stops a node that is starting; a running node goes on
-  with the copy it holds in memory, writes the file again and says so. A chain made under
-  another network id does not carry over: under a new definition the node starts as not
+  `bsb-mesh.council.json`; deleting `bsb-mesh.db*` to rebuild a database leaves it alone), and is
+  also automatically mirrored to `meta.council_chain_json` inside the database (SQLite or
+  PostgreSQL, leaving the four immutable genesis tables untouched). It therefore survives both a
+  database rebuild (when `.council.json` is kept) and a stateless container/host rebuild against an
+  intact database (when `.council.json` is absent, restored automatically if `network_id` and
+  definition match). A corrupted chain file that cannot be read stops a node that is starting; a
+  running node goes on with the copy it holds in memory, writes the file again and says so. A chain
+  made under another network id does not carry over: under a new definition the node starts as not
   established (section 7).
 
 ### 3.6 A network without notice period
@@ -684,8 +687,9 @@ bsb-mesh council establish --yes             # "nothing has been decided in this
   choice); a node needs answers from more than half of them. **The creator of a network pins
   the other anchor nodes as soon as the list names one**: without pinned peers a node follows
   changes of the list only while it is the only anchor node (3.8, limit 6).
-- Keep `bsb-mesh.council.json` (next to the database) when you rebuild or move a node. It is small. A node that
-  loses it takes the history back from its pinned peers by itself, or from a node that has it
+- Keep `bsb-mesh.council.json` (next to the database) when you rebuild or move a node. It is small
+  and is also mirrored automatically into the database's `meta` table (`council_chain_json`). A node
+  that loses both takes the history back from its pinned peers by itself, or from a node that has it
   (`council adopt`), or from its backup (`council import`).
 - `curl https://any-node.example/fed/v1/network-definition` shows `anchors`, `appointment_seq`,
   `council_steps` and under `council` the chain digest, pending changes, alarms and how the node
