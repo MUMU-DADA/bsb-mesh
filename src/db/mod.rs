@@ -21,20 +21,44 @@ use tracing::{error, info, warn};
 
 pub fn apply_pragmas(conn: &Connection, read_only: bool) -> rusqlite::Result<()> {
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    if read_only {
-        conn.execute_batch(
-            "PRAGMA query_only = ON;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA mmap_size = 268435456;",
-        )?;
-    } else {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA mmap_size = 268435456;
-             PRAGMA foreign_keys = OFF;",
-        )?;
+    let low_mem = crate::config::is_low_memory_host();
+    match (read_only, low_mem) {
+        (true, true) => {
+            conn.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA temp_store = FILE;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA cache_size = -2048;",
+            )?;
+        }
+        (false, true) => {
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA temp_store = FILE;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA cache_size = -4096;
+                 PRAGMA foreign_keys = OFF;",
+            )?;
+        }
+        (true, false) => {
+            conn.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA mmap_size = 67108864;
+                 PRAGMA cache_size = -8192;",
+            )?;
+        }
+        (false, false) => {
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA mmap_size = 67108864;
+                 PRAGMA cache_size = -8192;
+                 PRAGMA foreign_keys = OFF;",
+            )?;
+        }
     }
     Ok(())
 }
@@ -174,6 +198,8 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;
         CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
             ON segments_view(video_id, cid) WHERE hidden = 0 AND votes > -2;
+        CREATE INDEX IF NOT EXISTS idx_seg_non_genesis
+            ON segments_view(segment_id) WHERE origin != 'genesis';
 
         -- Optional contributor display names (imported from userNames.csv if present)
         CREATE TABLE IF NOT EXISTS user_names (
@@ -595,6 +621,45 @@ impl Drop for WriterInner {
     }
 }
 
+/// Compact 128-bit cryptographic tag set for O(1) `has_segment` pre-filtering.
+/// Stores 480k+ segment IDs in ~9 MB contiguous memory instead of ~48 MB of individual heap strings.
+#[derive(Debug, Default)]
+pub struct SegmentIdSet {
+    tags: HashSet<[u8; 16]>,
+}
+
+impl SegmentIdSet {
+    #[inline]
+    fn tag(segment_id: &str) -> [u8; 16] {
+        let digest = crate::crypto::sha256_bytes(segment_id.as_bytes());
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            tags: HashSet::with_capacity(cap),
+        }
+    }
+
+    pub fn insert(&mut self, segment_id: &str) -> bool {
+        self.tags.insert(Self::tag(segment_id))
+    }
+
+    pub fn contains(&self, segment_id: &str) -> bool {
+        self.tags.contains(&Self::tag(segment_id))
+    }
+
+    pub fn len(&self) -> usize {
+        self.tags.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+    }
+}
+
 /// Dedicated single-writer SQLite Actor: eliminates SQLITE_BUSY completely while keeping
 /// in-memory 65,536-bucket XOR reconcile index and TrustSnapshot strictly consistent.
 #[derive(Clone)]
@@ -604,12 +669,14 @@ pub struct DbHandle {
     pub reconcile_index: Arc<RwLock<ReconcileIndex>>,
     pub trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     pub known_event_ids: Arc<RwLock<HashSet<String>>>,
-    pub known_segment_ids: Arc<RwLock<HashSet<String>>>,
+    pub known_segment_ids: Arc<RwLock<SegmentIdSet>>,
     pub known_keys: Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
     pub latest_seq: Arc<AtomicU64>,
     pub stats_epoch: Arc<AtomicU64>,
     pub stats_collection_started_date: Arc<RwLock<String>>,
     pub genesis_hash: Arc<String>,
+    /// Precomputed immutable aggregates over `genesis_segments` & `user_names` (built once at open).
+    pub genesis_baseline: Option<Arc<stats::GenesisStatsBaseline>>,
     /// The network definition this node works under (same on every node of the network).
     pub network: Arc<NetworkParams>,
     /// Who the anchor nodes are: the rule's inputs from the definition, and this node's chain.
@@ -647,11 +714,9 @@ impl DbHandle {
             )?;
         }
 
-        // The fingerprint of the genesis data in this database, recomputed from the tables at every
-        // start (about two seconds for half a million rows) so that it is what the tables hold and
-        // not what some earlier run wrote down; and with it the network this node belongs to. A
-        // node whose config pins other genesis data than it holds does not start.
-        let genesis_hash: String = genesis::refresh_genesis_fingerprint(&conn)?;
+        // Load the stored v2 genesis fingerprint (recomputing only when missing/older format or
+        // when empty/"none" disagrees with table presence); full verification is `verify-genesis`.
+        let genesis_hash: String = genesis::load_or_refresh_genesis_fingerprint(&conn)?;
         let network = NetworkParams::resolve(&cfg.network, &genesis_hash)?;
         let mat = repo::MaterializeParams::from_network(&network);
         // This node's memory of how the anchor list came about: a file of its own next to the
@@ -852,14 +917,19 @@ impl DbHandle {
         }
 
         // (Read after the repair above, which may have removed rows.)
-        let mut known_segs = HashSet::new();
+        let seg_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM segments_view", [], |r| r.get(0))?;
+        let mut known_segs = SegmentIdSet::with_capacity(seg_count.max(0) as usize);
         {
             let mut stmt = conn.prepare("SELECT segment_id FROM segments_view")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                known_segs.insert(row.get::<_, String>(0)?);
+                let sid = row.get_ref(0)?.as_str()?;
+                known_segs.insert(sid);
             }
         }
+
+        let genesis_baseline = stats::GenesisStatsBaseline::build(&conn)?;
 
         let reader = Arc::new(ReadPool::open(db_path, cfg.node.read_pool_size)?);
         let reconcile_index = Arc::new(RwLock::new(reconcile));
@@ -936,6 +1006,7 @@ impl DbHandle {
             stats_epoch,
             stats_collection_started_date,
             genesis_hash: Arc::new(genesis_hash),
+            genesis_baseline,
             network: Arc::new(network),
             membership,
             clock_offset_ms,
@@ -1107,7 +1178,7 @@ fn writer_loop(
     reconcile_index: Arc<RwLock<ReconcileIndex>>,
     trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     known_event_ids: Arc<RwLock<HashSet<String>>>,
-    known_segment_ids: Arc<RwLock<HashSet<String>>>,
+    known_segment_ids: Arc<RwLock<SegmentIdSet>>,
     known_keys: Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
     latest_seq: Arc<AtomicU64>,
     stats_epoch: Arc<AtomicU64>,

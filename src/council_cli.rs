@@ -251,11 +251,32 @@ fn local(config: &Path) -> Result<(CouncilRules, rusqlite::Connection, PathBuf)>
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .with_context(|| format!("cannot open {}", cfg.node.db_path.display()))?;
-    let genesis = db::genesis::refresh_genesis_fingerprint(&conn)?;
+    let genesis = db::genesis::read_or_compute_genesis_fingerprint_readonly(&conn)?;
     let net = NetworkParams::resolve(&cfg.network, &genesis)?;
     let rules = MembershipRules::from_network(&net).council;
     let path = ChainStore::path_for(&cfg.node.db_path);
     Ok((rules, conn, path))
+}
+
+fn local_rules(config: &Path) -> Result<CouncilRules> {
+    let cfg = Config::load(config)?;
+    let genesis = if cfg.node.db_path.exists() {
+        let conn = rusqlite::Connection::open_with_flags(
+            &cfg.node.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .with_context(|| format!("cannot open {}", cfg.node.db_path.display()))?;
+        db::genesis::read_or_compute_genesis_fingerprint_readonly(&conn)?
+    } else if !cfg.network.genesis_hash.trim().is_empty() {
+        cfg.network.genesis_hash.trim().to_ascii_lowercase()
+    } else {
+        bail!(
+            "database {} does not exist yet: start the node once first, or pin [network] genesis_hash",
+            cfg.node.db_path.display()
+        );
+    };
+    let net = NetworkParams::resolve(&cfg.network, &genesis)?;
+    Ok(MembershipRules::from_network(&net).council)
 }
 
 #[derive(Debug, Deserialize)]
@@ -707,7 +728,7 @@ async fn propose(
     };
     let client = http()?;
     let (st, _) = fetch_status(&client, &base, Some(&me), None, false).await?;
-    let (rules, _conn, _path) = local(&at.config)?;
+    let rules = local_rules(&at.config)?;
     check_signing_preconditions(&st, &rules, &base, &me, at.force)?;
 
     let parse_keys = |raws: Vec<String>| -> Result<Vec<String>> {
@@ -794,7 +815,7 @@ async fn vote(at: SignArgs, res_prefix: String, choice: CouncilVoteChoice, reaso
     }
     let client = http()?;
     let (st, _) = fetch_status(&client, &base, Some(&me), Some(&wanted), true).await?;
-    let (rules, _conn, _path) = local(&at.config)?;
+    let rules = local_rules(&at.config)?;
     check_signing_preconditions(&st, &rules, &base, &me, at.force)?;
 
     let hits: Vec<&ResolutionView> = st

@@ -21,12 +21,15 @@ use tracing::error;
 async fn cached_total_stats_summary(state: &AppState) -> db_stats::TotalStatsSummary {
     let st = state.clone();
     let res = state
-        .get_or_compute_cached_json("internal:total_stats_summary", 15, true, move || async move {
+        .get_or_compute_cached_json("internal:total_stats_summary", 30, true, move || async move {
             let policy = st.stats_policy();
+            let baseline = st.db.genesis_baseline.clone();
             let s = st
                 .db
                 .reader
-                .with_conn(move |conn| db_stats::query_total_stats_with_policy(conn, &policy))
+                .with_conn(move |conn| {
+                    db_stats::query_total_stats_with_baseline(conn, &policy, baseline.as_deref())
+                })
                 .await?;
             Ok(serde_json::to_vec(&s)?)
         })

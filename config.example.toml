@@ -88,8 +88,8 @@ view_flush_interval_secs = 30
 # Allow existing unsigned BSB extensions (v0.18 / BiliFlashDrop / LSPosed) to submit & vote via this node
 enabled = true
 # Per-IP token bucket limits for bridge writes
-max_submits_per_ip_per_min = 6
-max_votes_per_ip_per_min = 30
+max_submits_per_ip_per_min = 60
+max_votes_per_ip_per_min = 120
 # Concurrent proof-of-work jobs for bridge writes, and how long a request may wait for a slot (then 503)
 max_pow_concurrency = 4
 pow_wait_timeout_secs = 10
@@ -143,3 +143,6 @@ enabled = true
 # (Which skip reports count is a network rule: only anchor nodes' reports, within fixed caps.)
 # Minimum seconds between two signed rollups for the same day
 rollup_sign_interval_secs = 300
+# Per-IP rate limit and dedup window for POST /api/viewedVideoSponsorTime
+max_views_per_ip_per_min = 120
+view_dedup_window_secs = 300

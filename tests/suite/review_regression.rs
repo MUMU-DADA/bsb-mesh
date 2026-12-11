@@ -672,13 +672,13 @@ async fn forwarded_for_spoofing_does_not_skip_the_rate_limit() {
     let (state, url) = spawn(cfg).await;
     let http = reqwest::Client::new();
     let (mut not_found, mut limited, mut ok) = (0, 0, 0);
-    for i in 0..40 {
+    for i in 0..130 {
         let st = http
             .post(format!(
                 "{url}/api/voteOnSponsorTime?UUID=no-such-segment-{i}&userID=throwaway-user-{i:04}&type=0"
             ))
             // what a reverse proxy forwards when the client itself sent "X-Forwarded-For: 10.9.8.<i>"
-            .header("X-Forwarded-For", format!("10.9.8.{i}, 203.0.113.7"))
+            .header("X-Forwarded-For", format!("10.9.8.{}, 203.0.113.7", i % 250))
             .send()
             .await
             .unwrap()
@@ -692,7 +692,7 @@ async fn forwarded_for_spoofing_does_not_skip_the_rate_limit() {
         }
     }
     assert_eq!(ok, 0);
-    assert_eq!(not_found, 30, "the shipped limit is 30 votes per minute per client");
+    assert_eq!(not_found, 120, "the shipped limit is 120 votes per minute per client");
     assert_eq!(limited, 10);
     assert_eq!(event_count(&state), 0);
 }

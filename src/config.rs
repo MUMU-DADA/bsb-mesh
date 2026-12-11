@@ -334,6 +334,46 @@ impl Config {
     }
 }
 
+use std::sync::OnceLock;
+
+/// Detect total usable host RAM in MiB (checking Linux `/proc/meminfo` and cgroup v2 `memory.max`).
+/// Returns `None` on platforms where detection is omitted, falling back to the standard profile.
+pub fn detect_host_ram_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo_mb = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemTotal:")?;
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    Some(kb / 1024)
+                })
+            });
+        let cgroup_mb = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .filter(|&bytes| bytes > 0 && bytes < (1u64 << 50))
+            .map(|bytes| bytes / (1024 * 1024));
+        match (meminfo_mb, cgroup_mb) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// True on constrained hosts (<= 2 GiB RAM) where SQLite mmap/cache and default pool size should stay frugal.
+pub fn is_low_memory_host() -> bool {
+    static LOW_MEM: OnceLock<bool> = OnceLock::new();
+    *LOW_MEM.get_or_init(|| detect_host_ram_mb().is_some_and(|mb| mb <= 2048))
+}
+
 fn default_listen() -> String {
     "127.0.0.1:9876".to_string()
 }
@@ -347,7 +387,11 @@ fn default_bridge_key_path() -> PathBuf {
     PathBuf::from("./data/bridge.key")
 }
 fn default_read_pool_size() -> usize {
-    8
+    if is_low_memory_host() {
+        4
+    } else {
+        8
+    }
 }
 fn default_empty_status() -> u16 {
     200
@@ -365,10 +409,10 @@ fn default_true() -> bool {
     true
 }
 fn default_bridge_submits_per_min() -> u32 {
-    6
+    60
 }
 fn default_bridge_votes_per_min() -> u32 {
-    30
+    120
 }
 fn default_bridge_pow_concurrency() -> usize {
     4
@@ -407,7 +451,7 @@ fn default_rollup_sync_interval() -> u64 {
     30
 }
 fn default_max_views_per_ip_per_min() -> u32 {
-    60
+    120
 }
 fn default_view_dedup_window() -> u64 {
     300

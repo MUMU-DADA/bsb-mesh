@@ -1,14 +1,15 @@
 use crate::network::{ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT};
 use crate::protocol::{
     cst_date_bounds_ms, last_n_cst_dates, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc,
-    SignedStatsRollup,
+    SignedStatsRollup, TrustAttestPayload, TrustSubjectType,
 };
-use crate::trust::TrustSnapshot;
+use crate::trust::{normalize_legacy_user_id, TrustSnapshot};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 const MAX_VALID_SEG_DURATION_MS: i64 = 86_400_000;
 /// A valid date that sorts before every day a report can be about.
@@ -374,6 +375,543 @@ fn display_name(user_names: &HashMap<String, String>, public_user_id: &str) -> S
         .unwrap_or_else(|| public_user_id.to_string())
 }
 
+fn display_name_boxed(user_names: &HashMap<Box<str>, Box<str>>, public_user_id: &str) -> String {
+    user_names
+        .get(public_user_id)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| public_user_id.to_string())
+}
+
+/// RAII SQLite read snapshot via `SAVEPOINT` so multi-statement stats queries read one consistent
+/// MVCC WAL snapshot and never leak a savepoint back into the read connection pool on early error.
+pub(crate) struct ReadSnapshotGuard<'a>(&'a Connection);
+
+impl<'a> ReadSnapshotGuard<'a> {
+    pub(crate) fn enter(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("SAVEPOINT stats_snap;")?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for ReadSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("RELEASE stats_snap;");
+    }
+}
+
+/// Immutable aggregates precomputed once at `DbHandle::open` over `genesis_segments` & `user_names`.
+/// Eliminates 480k-row SQLite full scans on every cold `/api/overview`, `/api/leaderboard`,
+/// `/api/getTotalStats`, and `/fed/v1/network` query while keeping memory footprint ~10 MB.
+#[derive(Debug)]
+pub struct GenesisStatsBaseline {
+    pub all_segments: u64,
+    pub not_hidden_segments: u64,
+    pub all_base_views: i128,
+    pub visible_segments: u64,
+    pub visible_base_skips: u64,
+    pub visible_base_saved_ms: u64,
+    pub all_videos_count: u64,
+    pub visible_videos_count: u64,
+    /// `video_id -> (all_genesis_count, visible_genesis_count)`
+    pub video_counts: HashMap<Box<str>, (u32, u32)>,
+    /// `category -> visible_genesis_count`
+    pub category_counts: HashMap<String, u64>,
+    /// `legacy_user_id -> (visible_submissions, base_skips, base_saved_ms)` (non-empty IDs only)
+    pub contributors: HashMap<Box<str>, (u64, u64, u64)>,
+    /// `Asia/Shanghai YYYY-MM-DD -> visible_genesis_count` (for `time_submitted_ms > 0`)
+    pub daily_submissions: HashMap<Box<str>, u64>,
+    /// `public_user_id -> user_name`
+    pub user_names: HashMap<Box<str>, Box<str>>,
+}
+
+impl GenesisStatsBaseline {
+    /// Build baseline aggregates in one sequential scan of `genesis_segments` + `user_names`.
+    /// Returns `Ok(None)` when the database has no genesis rows or when `segments_view` contains
+    /// synthetic `origin = 'genesis'` rows that do not come from `genesis_segments`.
+    pub fn build(conn: &Connection) -> Result<Option<Arc<Self>>> {
+        let gen_cnt: i64 =
+            conn.query_row("SELECT COUNT(*) FROM genesis_segments", [], |r| r.get(0))?;
+        if gen_cnt <= 0 {
+            return Ok(None);
+        }
+        let view_gen_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM segments_view WHERE origin = 'genesis'",
+            [],
+            |r| r.get(0),
+        )?;
+        if gen_cnt != view_gen_cnt {
+            return Ok(None);
+        }
+
+        let mut all_segments = 0u64;
+        let mut not_hidden_segments = 0u64;
+        let mut all_base_views = 0i128;
+        let mut visible_segments = 0u64;
+        let mut visible_base_skips = 0u64;
+        let mut visible_base_saved_ms = 0u64;
+        let mut video_counts: HashMap<Box<str>, (u32, u32)> = HashMap::new();
+        let mut category_counts: HashMap<String, u64> = HashMap::new();
+        let mut contributors: HashMap<Box<str>, (u64, u64, u64)> = HashMap::new();
+        let mut daily_submissions: HashMap<Box<str>, u64> = HashMap::new();
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT video_id, category, action_type, start_ms, end_ms, legacy_user_id,
+                        time_submitted_ms, base_votes, base_hidden, base_shadow_hidden, base_views
+                 FROM genesis_segments",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let vid = r.get_ref(0)?.as_str()?;
+                let cat = r.get_ref(1)?.as_str()?;
+                let act = r.get_ref(2)?.as_str()?;
+                let start_ms: i64 = r.get(3)?;
+                let end_ms: i64 = r.get(4)?;
+                let luid = r.get_ref(5)?.as_str()?;
+                let submitted_ms: i64 = r.get(6)?;
+                let base_votes: i64 = r.get(7)?;
+                let base_hidden: i64 = r.get(8)?;
+                let base_shadow_hidden: i64 = r.get(9)?;
+                let raw_views: i64 = r.get(10)?;
+
+                let is_not_hidden = base_hidden == 0 && base_shadow_hidden == 0;
+                let is_visible = is_not_hidden && base_votes > -2;
+                let clamped_views = raw_views.max(0) as u64;
+
+                all_segments += 1;
+                all_base_views += raw_views as i128;
+                if is_not_hidden {
+                    not_hidden_segments += 1;
+                }
+
+                if let Some(vc) = video_counts.get_mut(vid) {
+                    vc.0 += 1;
+                    if is_visible {
+                        vc.1 += 1;
+                    }
+                } else {
+                    video_counts.insert(vid.into(), (1, u32::from(is_visible)));
+                }
+
+                if is_visible {
+                    visible_segments += 1;
+                    let dur = skip_duration_ms(act, start_ms, end_ms);
+                    let saved = clamped_views.saturating_mul(dur);
+                    visible_base_skips = visible_base_skips.saturating_add(clamped_views);
+                    visible_base_saved_ms = visible_base_saved_ms.saturating_add(saved);
+
+                    if let Some(c) = category_counts.get_mut(cat) {
+                        *c += 1;
+                    } else {
+                        category_counts.insert(cat.to_string(), 1);
+                    }
+
+                    if !luid.is_empty() {
+                        if let Some(e) = contributors.get_mut(luid) {
+                            e.0 = e.0.saturating_add(1);
+                            e.1 = e.1.saturating_add(clamped_views);
+                            e.2 = e.2.saturating_add(saved);
+                        } else {
+                            contributors.insert(luid.into(), (1, clamped_views, saved));
+                        }
+                    }
+
+                    if submitted_ms > 0 {
+                        let d = unix_ms_to_cst_date(submitted_ms as u64);
+                        if let Some(cnt) = daily_submissions.get_mut(d.as_str()) {
+                            *cnt += 1;
+                        } else {
+                            daily_submissions.insert(d.into_boxed_str(), 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut user_names: HashMap<Box<str>, Box<str>> = HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT public_user_id, user_name FROM user_names")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let uid = r.get_ref(0)?.as_str()?;
+                let uname = r.get_ref(1)?.as_str()?;
+                user_names.insert(uid.into(), uname.into());
+            }
+        }
+
+        let all_videos_count = video_counts.len() as u64;
+        let visible_videos_count = video_counts.values().filter(|&&(_, vis)| vis > 0).count() as u64;
+
+        video_counts.shrink_to_fit();
+        category_counts.shrink_to_fit();
+        contributors.shrink_to_fit();
+        daily_submissions.shrink_to_fit();
+        user_names.shrink_to_fit();
+
+        Ok(Some(Arc::new(Self {
+            all_segments,
+            not_hidden_segments,
+            all_base_views,
+            visible_segments,
+            visible_base_skips,
+            visible_base_saved_ms,
+            all_videos_count,
+            visible_videos_count,
+            video_counts,
+            category_counts,
+            contributors,
+            daily_submissions,
+            user_names,
+        })))
+    }
+}
+
+/// Exact delta from `GenesisStatsBaseline` to the live `segments_view` state inside one snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct ViewDelta {
+    pub federated_total_count: u64,
+    pub d_not_hidden_segments: i64,
+    pub d_all_views: i128,
+    pub d_visible_segments: i64,
+    pub d_base_skips: i128,
+    pub d_base_saved_ms: i128,
+    /// `video_id -> (d_all_count, d_visible_count)`
+    pub video_deltas: HashMap<String, (i32, i32)>,
+    /// `category -> d_visible_count`
+    pub cat_deltas: HashMap<String, i64>,
+    /// `contributor_id -> (d_visible_subs, d_base_skips, d_base_saved_ms)`
+    pub contrib_deltas: HashMap<String, (i64, i128, i128)>,
+    /// `CST YYYY-MM-DD -> d_visible_subs`
+    pub daily_sub_deltas: HashMap<String, i64>,
+}
+
+impl ViewDelta {
+    #[allow(clippy::too_many_arguments)]
+    fn apply_row(
+        &mut self,
+        sign: i64,
+        video_id: &str,
+        contrib: &str,
+        category: &str,
+        action_type: &str,
+        start_ms: i64,
+        end_ms: i64,
+        raw_views: i64,
+        submitted_ms: i64,
+        is_not_hidden: bool,
+        is_visible: bool,
+        count_in_all_videos: bool,
+    ) {
+        let s128 = sign as i128;
+        let s32 = sign as i32;
+        self.d_all_views += s128 * (raw_views as i128);
+        if is_not_hidden {
+            self.d_not_hidden_segments += sign;
+        }
+        if count_in_all_videos || is_visible {
+            let ve = self.video_deltas.entry(video_id.to_string()).or_insert((0, 0));
+            if count_in_all_videos {
+                ve.0 += s32;
+            }
+            if is_visible {
+                ve.1 += s32;
+            }
+        }
+        if is_visible {
+            self.d_visible_segments += sign;
+            let clamped_views = raw_views.max(0) as u64;
+            let dur = skip_duration_ms(action_type, start_ms, end_ms);
+            let saved = clamped_views.saturating_mul(dur);
+            self.d_base_skips += s128 * (clamped_views as i128);
+            self.d_base_saved_ms += s128 * (saved as i128);
+            *self.cat_deltas.entry(category.to_string()).or_insert(0) += sign;
+            if !contrib.is_empty() {
+                let ce = self
+                    .contrib_deltas
+                    .entry(contrib.to_string())
+                    .or_insert((0, 0, 0));
+                ce.0 += sign;
+                ce.1 += s128 * (clamped_views as i128);
+                ce.2 += s128 * (saved as i128);
+            }
+            if submitted_ms > 0 {
+                let d = unix_ms_to_cst_date(submitted_ms as u64);
+                *self.daily_sub_deltas.entry(d).or_insert(0) += sign;
+            }
+        }
+    }
+
+    pub(crate) fn adjust_all_videos(&self, baseline: &GenesisStatsBaseline) -> u64 {
+        let mut total = baseline.all_videos_count as i64;
+        for (vid, &(d_all, _)) in &self.video_deltas {
+            if d_all == 0 {
+                continue;
+            }
+            let base = baseline.video_counts.get(vid.as_str()).map(|c| c.0).unwrap_or(0) as i32;
+            let after = base + d_all;
+            if base == 0 && after > 0 {
+                total += 1;
+            } else if base > 0 && after <= 0 {
+                total -= 1;
+            }
+        }
+        total.max(0) as u64
+    }
+
+    pub(crate) fn adjust_visible_videos(&self, baseline: &GenesisStatsBaseline) -> u64 {
+        let mut total = baseline.visible_videos_count as i64;
+        for (vid, &(_, d_vis)) in &self.video_deltas {
+            if d_vis == 0 {
+                continue;
+            }
+            let base = baseline.video_counts.get(vid.as_str()).map(|c| c.1).unwrap_or(0) as i32;
+            let after = base + d_vis;
+            if base == 0 && after > 0 {
+                total += 1;
+            } else if base > 0 && after <= 0 {
+                total -= 1;
+            }
+        }
+        total.max(0) as u64
+    }
+
+    pub(crate) fn adjust_contributors(&self, baseline: &GenesisStatsBaseline) -> u64 {
+        let mut total = baseline.contributors.len() as i64;
+        for (uid, &(d_sub, _, _)) in &self.contrib_deltas {
+            if d_sub == 0 {
+                continue;
+            }
+            let base = baseline
+                .contributors
+                .get(uid.as_str())
+                .map(|c| c.0 as i64)
+                .unwrap_or(0);
+            let after = base + d_sub;
+            if base == 0 && after > 0 {
+                total += 1;
+            } else if base > 0 && after <= 0 {
+                total -= 1;
+            }
+        }
+        total.max(0) as u64
+    }
+}
+
+/// Collect exact delta between `genesis_segments` baseline and current `segments_view` rows
+/// without scanning untouched genesis rows.
+pub(crate) fn collect_view_delta(conn: &Connection) -> Result<ViewDelta> {
+    let mut deviating_genesis_ids: BTreeSet<String> = BTreeSet::new();
+
+    // 1. All segments ever voted on (superset of vote/category-altered genesis segments)
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT target_uuid FROM events
+             WHERE kind = 'segment.vote' AND target_uuid IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            deviating_genesis_ids.insert(r.get(0)?);
+        }
+    }
+
+    // 2. All segments & legacy users ever referenced by `trust.attest` (superset across revokes/expiries)
+    let mut legacy_users: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = conn.prepare("SELECT payload_json FROM events WHERE kind = 'trust.attest'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(0)?;
+            if let Ok(p) = serde_json::from_str::<TrustAttestPayload>(&raw) {
+                match p.subject_type {
+                    TrustSubjectType::Segment => {
+                        deviating_genesis_ids.insert(p.subject_id);
+                    }
+                    TrustSubjectType::LegacyUser => {
+                        let uid = normalize_legacy_user_id(&p.subject_id);
+                        if !uid.is_empty() {
+                            legacy_users.insert(uid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !legacy_users.is_empty() {
+        let mut stmt =
+            conn.prepare("SELECT segment_id FROM genesis_segments WHERE legacy_user_id = ?1")?;
+        for uid in legacy_users {
+            let mut rows = stmt.query([&uid])?;
+            while let Some(r) = rows.next()? {
+                deviating_genesis_ids.insert(r.get(0)?);
+            }
+        }
+    }
+
+    let mut delta = ViewDelta::default();
+
+    // 3. For each candidate deviating genesis segment, subtract plain genesis row & add materialized view row
+    if !deviating_genesis_ids.is_empty() {
+        let mut g_stmt = conn.prepare(
+            "SELECT video_id, category, action_type, start_ms, end_ms, legacy_user_id,
+                    time_submitted_ms, base_votes, base_hidden, base_shadow_hidden, base_views
+             FROM genesis_segments WHERE segment_id = ?1",
+        )?;
+        let mut v_stmt = conn.prepare(
+            "SELECT video_id, author, contributor_id, category, action_type, start_ms, end_ms,
+                    views, time_submitted_ms, hidden, votes
+             FROM segments_view WHERE segment_id = ?1",
+        )?;
+
+        for sid in &deviating_genesis_ids {
+            let g_opt = g_stmt
+                .query_row([sid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                })
+                .optional()?;
+            let Some((
+                g_vid,
+                g_cat,
+                g_act,
+                g_start,
+                g_end,
+                g_luid,
+                g_sub_ms,
+                g_votes,
+                g_hid,
+                g_shid,
+                g_views,
+            )) = g_opt
+            else {
+                continue;
+            };
+            let g_not_hidden = g_hid == 0 && g_shid == 0;
+            let g_visible = g_not_hidden && g_votes > -2;
+            delta.apply_row(
+                -1,
+                &g_vid,
+                &g_luid,
+                &g_cat,
+                &g_act,
+                g_start,
+                g_end,
+                g_views,
+                g_sub_ms,
+                g_not_hidden,
+                g_visible,
+                true,
+            );
+
+            let v_opt = v_stmt
+                .query_row([sid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((
+                v_vid,
+                v_author,
+                v_cid,
+                v_cat,
+                v_act,
+                v_start,
+                v_end,
+                v_views,
+                v_sub_ms,
+                v_hid,
+                v_votes,
+            )) = v_opt
+            {
+                let v_not_hidden = v_hid == 0;
+                let v_visible = v_not_hidden && v_votes > -2;
+                let contrib = effective_contributor_id(v_cid, v_author);
+                delta.apply_row(
+                    1,
+                    &v_vid,
+                    &contrib,
+                    &v_cat,
+                    &v_act,
+                    v_start,
+                    v_end,
+                    v_views,
+                    v_sub_ms,
+                    v_not_hidden,
+                    v_visible,
+                    true,
+                );
+            }
+        }
+    }
+
+    // 4. Add all federated segments via partial index `idx_seg_non_genesis` (0 genesis rows touched)
+    {
+        let mut stmt = conn.prepare(
+            "SELECT video_id, author, contributor_id, category, action_type, start_ms, end_ms,
+                    views, time_submitted_ms, hidden, votes
+             FROM segments_view
+             WHERE origin != 'genesis'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let vid: String = r.get(0)?;
+            let author: String = r.get(1)?;
+            let cid: String = r.get(2)?;
+            let cat: String = r.get(3)?;
+            let act: String = r.get(4)?;
+            let start_ms: i64 = r.get(5)?;
+            let end_ms: i64 = r.get(6)?;
+            let views: i64 = r.get(7)?;
+            let sub_ms: i64 = r.get(8)?;
+            let hidden: i64 = r.get(9)?;
+            let votes: i64 = r.get(10)?;
+
+            delta.federated_total_count += 1;
+            let is_not_hidden = hidden == 0;
+            let is_visible = is_not_hidden && votes > -2;
+            let contrib = effective_contributor_id(cid, author);
+            delta.apply_row(
+                1,
+                &vid,
+                &contrib,
+                &cat,
+                &act,
+                start_ms,
+                end_ms,
+                views,
+                sub_ms,
+                is_not_hidden,
+                is_visible,
+                true,
+            );
+        }
+    }
+
+    Ok(delta)
+}
+
 /// Deterministic `stats_root_hash` over all policy-eligible rollups inside the active sync window
 /// (`stat_date >= policy.active_since_date`), plus the reporting nodes and rollup count.
 /// Reads only the small `stats_rollups` table, so it is cheap enough for every sync request.
@@ -625,6 +1163,57 @@ pub fn query_total_stats_with_policy(
     conn: &Connection,
     policy: &StatsPolicyFilter,
 ) -> Result<TotalStatsSummary> {
+    query_total_stats_with_baseline(conn, policy, None)
+}
+
+/// Fast `query_total_stats_with_policy` backed by immutable `GenesisStatsBaseline` when present.
+pub fn query_total_stats_with_baseline(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    baseline: Option<&GenesisStatsBaseline>,
+) -> Result<TotalStatsSummary> {
+    if let Some(base) = baseline {
+        let _snap = ReadSnapshotGuard::enter(conn)?;
+        let delta = collect_view_delta(conn)?;
+        let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+
+        let mut extra_skips = 0u64;
+        let mut extra_saved_ms = 0u64;
+        if !daily_by_seg.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT action_type, start_ms, end_ms
+                 FROM segments_view
+                 WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
+            )?;
+            for (seg_id, sk) in &daily_by_seg {
+                if let Some((act, start_ms, end_ms)) = stmt
+                    .query_row([seg_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    })
+                    .optional()?
+                {
+                    let dur = skip_duration_ms(&act, start_ms, end_ms);
+                    extra_skips = extra_skips.saturating_add(*sk);
+                    extra_saved_ms = extra_saved_ms.saturating_add(sk.saturating_mul(dur));
+                }
+            }
+        }
+
+        let segments = (base.visible_segments as i64 + delta.d_visible_segments).max(0) as u64;
+        let base_skips = (base.visible_base_skips as i128 + delta.d_base_skips).max(0) as u64;
+        let base_saved = (base.visible_base_saved_ms as i128 + delta.d_base_saved_ms).max(0) as u64;
+        let total_events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+
+        return Ok(TotalStatsSummary {
+            contributors: delta.adjust_contributors(base),
+            segments,
+            videos: delta.adjust_visible_videos(base),
+            skips: base_skips.saturating_add(extra_skips),
+            saved_ms: base_saved.saturating_add(extra_saved_ms),
+            total_events: total_events as u64,
+        });
+    }
+
     let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
     let mut contributors: HashSet<String> = HashSet::new();
     let mut videos: HashSet<String> = HashSet::new();
@@ -684,6 +1273,181 @@ pub fn query_bsb_overview(
     days: usize,
     events_root_xor: String,
 ) -> Result<BsbOverviewResponse> {
+    query_bsb_overview_with_baseline(
+        conn,
+        policy,
+        collection_enabled,
+        collection_started_date,
+        now_ms,
+        days,
+        events_root_xor,
+        None,
+    )
+}
+
+/// Fast `GET /api/overview` backed by precomputed `GenesisStatsBaseline` when present.
+#[allow(clippy::too_many_arguments)]
+pub fn query_bsb_overview_with_baseline(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    collection_enabled: bool,
+    collection_started_date: &str,
+    now_ms: u64,
+    days: usize,
+    events_root_xor: String,
+    baseline: Option<&GenesisStatsBaseline>,
+) -> Result<BsbOverviewResponse> {
+    if let Some(base) = baseline {
+        let _snap = ReadSnapshotGuard::enter(conn)?;
+        let days = days.clamp(1, 90);
+        let dates = last_n_cst_dates(now_ms, days);
+        let first_date = dates.first().cloned().unwrap_or_default();
+
+        let rollup_summary = query_stats_rollup_summary(conn, policy)?;
+        let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+        let delta = collect_view_delta(conn)?;
+
+        let mut seg_dur_cache: HashMap<String, Option<u64>> = HashMap::new();
+        let mut extra_skips = 0u64;
+        let mut extra_saved_ms = 0u64;
+        {
+            let mut dur_stmt = conn.prepare(
+                "SELECT action_type, start_ms, end_ms
+                 FROM segments_view
+                 WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
+            )?;
+            let mut lookup_dur = |seg_id: &str,
+                                  cache: &mut HashMap<String, Option<u64>>|
+             -> Result<Option<u64>> {
+                if let Some(&cached) = cache.get(seg_id) {
+                    return Ok(cached);
+                }
+                let found = dur_stmt
+                    .query_row([seg_id], |r| {
+                        let act: String = r.get(0)?;
+                        let start_ms: i64 = r.get(1)?;
+                        let end_ms: i64 = r.get(2)?;
+                        Ok(skip_duration_ms(&act, start_ms, end_ms))
+                    })
+                    .optional()?;
+                cache.insert(seg_id.to_string(), found);
+                Ok(found)
+            };
+
+            for (seg_id, sk) in &daily_by_seg {
+                if let Some(dur) = lookup_dur(seg_id, &mut seg_dur_cache)? {
+                    extra_skips = extra_skips.saturating_add(*sk);
+                    extra_saved_ms = extra_saved_ms.saturating_add(sk.saturating_mul(dur));
+                }
+            }
+
+            let mut daily_skips_saved: HashMap<String, (u64, u64)> = HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT stat_date, node_pubkey, segment_id, skip_count
+                     FROM daily_skip_counters
+                     WHERE stat_date >= ?1 AND skip_count > 0",
+                )?;
+                let mut rows = stmt.query([&first_date])?;
+                while let Some(r) = rows.next()? {
+                    let d: String = r.get(0)?;
+                    let node_pk: String = r.get(1)?;
+                    if !policy.is_node_eligible(&node_pk) {
+                        continue;
+                    }
+                    let seg_id: String = r.get(2)?;
+                    let Some(dur) = lookup_dur(&seg_id, &mut seg_dur_cache)? else {
+                        continue;
+                    };
+                    let cnt = policy.clamp_skips(&node_pk, r.get::<_, i64>(3)?.max(0) as u64);
+                    let entry = daily_skips_saved.entry(d).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(cnt);
+                    entry.1 = entry.1.saturating_add(cnt.saturating_mul(dur));
+                }
+            }
+
+            let history: Vec<BsbOverviewHistoryRow> = dates
+                .into_iter()
+                .map(|d| {
+                    let base_s = base.daily_submissions.get(d.as_str()).copied().unwrap_or(0) as i64;
+                    let delta_s = delta.daily_sub_deltas.get(&d).copied().unwrap_or(0);
+                    let subs = (base_s + delta_s).max(0) as u64;
+                    if !collection_enabled || d.as_str() < collection_started_date {
+                        BsbOverviewHistoryRow {
+                            date: d,
+                            submissions: subs,
+                            skips: None,
+                            saved_ms: None,
+                        }
+                    } else {
+                        let (sk, sv) = daily_skips_saved.get(&d).copied().unwrap_or((0, 0));
+                        BsbOverviewHistoryRow {
+                            date: d,
+                            submissions: subs,
+                            skips: Some(sk),
+                            saved_ms: Some(sv),
+                        }
+                    }
+                })
+                .collect();
+
+            let mut cat_counts: HashMap<String, i64> = base
+                .category_counts
+                .iter()
+                .map(|(k, &v)| (k.clone(), v as i64))
+                .collect();
+            for (k, &dv) in &delta.cat_deltas {
+                *cat_counts.entry(k.clone()).or_insert(0) += dv;
+            }
+            let mut categories: Vec<BsbOverviewCategoryRow> = cat_counts
+                .into_iter()
+                .filter_map(|(category, cnt)| {
+                    (cnt > 0).then_some(BsbOverviewCategoryRow {
+                        category,
+                        segments: cnt as u64,
+                    })
+                })
+                .collect();
+            categories.sort_by(|a, b| b.segments.cmp(&a.segments).then(a.category.cmp(&b.category)));
+
+            let started_at = if collection_enabled && !collection_started_date.is_empty() {
+                Some(format!("{collection_started_date}T00:00:00+08:00"))
+            } else {
+                None
+            };
+
+            let total_segments =
+                (base.visible_segments as i64 + delta.d_visible_segments).max(0) as u64;
+            let base_skips = (base.visible_base_skips as i128 + delta.d_base_skips).max(0) as u64;
+            let base_saved =
+                (base.visible_base_saved_ms as i128 + delta.d_base_saved_ms).max(0) as u64;
+
+            return Ok(BsbOverviewResponse {
+                api_version: 1,
+                generated_at: unix_ms_to_rfc3339_utc(now_ms),
+                totals: BsbOverviewTotals {
+                    contributors: delta.adjust_contributors(base),
+                    segments: total_segments,
+                    videos: delta.adjust_visible_videos(base),
+                    skips: base_skips.saturating_add(extra_skips),
+                    saved_ms: base_saved.saturating_add(extra_saved_ms),
+                },
+                collection: BsbOverviewCollection {
+                    enabled: collection_enabled,
+                    started_at,
+                },
+                history,
+                categories,
+                federation: BsbStatsFederationMeta {
+                    reporting_nodes: rollup_summary.reporting_nodes,
+                    trusted_nodes_only: true,
+                    stats_root_hash: rollup_summary.stats_root_hash,
+                    events_root_xor: Some(events_root_xor),
+                },
+            });
+        }
+    }
+
     let days = days.clamp(1, 90);
     let dates = last_n_cst_dates(now_ms, days);
     let first_date = dates.first().cloned().unwrap_or_default();
@@ -838,6 +1602,153 @@ pub fn query_bsb_leaderboard(
     limit: usize,
     now_ms: u64,
 ) -> Result<BsbLeaderboardResponse> {
+    query_bsb_leaderboard_with_baseline(conn, policy, sort, page, limit, now_ms, None)
+}
+
+/// Fast `GET /api/leaderboard` backed by precomputed `GenesisStatsBaseline` when present.
+pub fn query_bsb_leaderboard_with_baseline(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    sort: LeaderboardSort,
+    page: usize,
+    limit: usize,
+    now_ms: u64,
+    baseline: Option<&GenesisStatsBaseline>,
+) -> Result<BsbLeaderboardResponse> {
+    if let Some(base) = baseline {
+        let _snap = ReadSnapshotGuard::enter(conn)?;
+        let page = page.max(1);
+        let limit = limit.clamp(1, 50);
+
+        let rollup_summary = query_stats_rollup_summary(conn, policy)?;
+        let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+        let mut delta = collect_view_delta(conn)?;
+
+        if !daily_by_seg.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT author, contributor_id, action_type, start_ms, end_ms
+                 FROM segments_view
+                 WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
+            )?;
+            for (seg_id, sk) in &daily_by_seg {
+                let row_opt = stmt
+                    .query_row([seg_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
+                    .optional()?;
+                let Some((author, cid, act, start_ms, end_ms)) = row_opt else {
+                    continue;
+                };
+                let contrib = effective_contributor_id(cid, author);
+                if contrib.is_empty() {
+                    continue;
+                }
+                let dur = skip_duration_ms(&act, start_ms, end_ms);
+                let saved = sk.saturating_mul(dur);
+                let e = delta.contrib_deltas.entry(contrib).or_insert((0, 0, 0));
+                e.1 += *sk as i128;
+                e.2 += saved as i128;
+            }
+        }
+
+        let mut list: Vec<(&str, u64, u64, u64)> =
+            Vec::with_capacity(base.contributors.len() + delta.contrib_deltas.len());
+        for (uid, &(b_sub, b_sk, b_sv)) in &base.contributors {
+            let (subs, skips, saved_ms) = if let Some(&(d_sub, d_sk, d_sv)) =
+                delta.contrib_deltas.get(uid.as_ref())
+            {
+                (
+                    (b_sub as i64 + d_sub).max(0) as u64,
+                    (b_sk as i128 + d_sk).max(0) as u64,
+                    (b_sv as i128 + d_sv).max(0) as u64,
+                )
+            } else {
+                (b_sub, b_sk, b_sv)
+            };
+            if subs > 0 {
+                list.push((uid.as_ref(), subs, skips, saved_ms));
+            }
+        }
+        for (uid, &(d_sub, d_sk, d_sv)) in &delta.contrib_deltas {
+            if !base.contributors.contains_key(uid.as_str()) && d_sub > 0 {
+                list.push((
+                    uid.as_str(),
+                    d_sub as u64,
+                    d_sk.max(0) as u64,
+                    d_sv.max(0) as u64,
+                ));
+            }
+        }
+
+        list.sort_unstable_by(|a, b| match sort {
+            LeaderboardSort::Submissions => b
+                .1
+                .cmp(&a.1)
+                .then(b.3.cmp(&a.3))
+                .then(b.2.cmp(&a.2))
+                .then(a.0.cmp(b.0)),
+            LeaderboardSort::Saved => b
+                .3
+                .cmp(&a.3)
+                .then(b.2.cmp(&a.2))
+                .then(b.1.cmp(&a.1))
+                .then(a.0.cmp(b.0)),
+            LeaderboardSort::Skips => b
+                .2
+                .cmp(&a.2)
+                .then(b.3.cmp(&a.3))
+                .then(b.1.cmp(&a.1))
+                .then(a.0.cmp(b.0)),
+        });
+
+        let total = list.len();
+        let total_pages = if total == 0 {
+            0
+        } else {
+            total.div_ceil(limit)
+        };
+        let offset = (page - 1).saturating_mul(limit);
+        let rows: Vec<BsbLeaderboardRow> = list
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .enumerate()
+            .map(|(idx, (uid, submissions, skips, saved_ms))| BsbLeaderboardRow {
+                rank: offset + idx + 1,
+                user_name: display_name_boxed(&base.user_names, uid),
+                public_user_id: uid.to_string(),
+                submissions,
+                skips,
+                saved_ms,
+            })
+            .collect();
+
+        return Ok(BsbLeaderboardResponse {
+            api_version: 1,
+            generated_at: unix_ms_to_rfc3339_utc(now_ms),
+            sort: sort.as_str().to_string(),
+            rows,
+            pagination: BsbLeaderboardPagination {
+                page,
+                limit,
+                total,
+                total_pages,
+            },
+            federation: BsbStatsFederationMeta {
+                reporting_nodes: rollup_summary.reporting_nodes,
+                trusted_nodes_only: true,
+                stats_root_hash: rollup_summary.stats_root_hash,
+                events_root_xor: None,
+            },
+        });
+    }
+
     let page = page.max(1);
     let limit = limit.clamp(1, 50);
 
@@ -955,10 +1866,42 @@ pub fn query_bsb_community_stats(
     collection_started_date: &str,
     now_ms: u64,
 ) -> Result<BsbCommunityStatsResponse> {
+    query_bsb_community_stats_with_baseline(
+        conn,
+        policy,
+        collection_enabled,
+        collection_started_date,
+        now_ms,
+        None,
+    )
+}
+
+/// `GET /api/communityStats` reusing preloaded `user_names` from `GenesisStatsBaseline` when present.
+pub fn query_bsb_community_stats_with_baseline(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    collection_enabled: bool,
+    collection_started_date: &str,
+    now_ms: u64,
+    baseline: Option<&GenesisStatsBaseline>,
+) -> Result<BsbCommunityStatsResponse> {
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
     let rollup_summary = query_stats_rollup_summary(conn, policy)?;
-    let user_names = load_user_names_map(conn)?;
+    let loaded_names = if baseline.is_some() {
+        None
+    } else {
+        Some(load_user_names_map(conn)?)
+    };
+    let resolve_name = |uid: &str| -> String {
+        if let Some(base) = baseline {
+            display_name_boxed(&base.user_names, uid)
+        } else if let Some(ref map) = loaded_names {
+            display_name(map, uid)
+        } else {
+            uid.to_string()
+        }
+    };
 
     // 1. Aggregate today's eligible skips per segment_id
     let mut today_skips_by_seg: HashMap<String, u64> = HashMap::new();
@@ -1057,7 +2000,7 @@ pub fn query_bsb_community_stats(
     let mut top_saved: Vec<BsbCommunityTopSaved> = today_saved_by_user
         .into_iter()
         .map(|(uid, (skips, saved_ms))| BsbCommunityTopSaved {
-            user_name: display_name(&user_names, &uid),
+            user_name: resolve_name(&uid),
             public_user_id: uid,
             skips,
             saved_ms,
@@ -1101,7 +2044,7 @@ pub fn query_bsb_community_stats(
     let mut top_submissions: Vec<BsbCommunityTopSubmission> = subs_by_user
         .into_iter()
         .map(|(uid, (submissions, vids))| BsbCommunityTopSubmission {
-            user_name: display_name(&user_names, &uid),
+            user_name: resolve_name(&uid),
             public_user_id: uid,
             submissions,
             videos: vids.len() as u64,
@@ -1783,4 +2726,548 @@ pub fn query_bsb_user_stats(
         obj.insert("actionTypeCount".into(), serde_json::json!(action_counts));
     }
     Ok(serde_json::Value::Object(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::crypto::NodeKeyPair;
+    use crate::db::{genesis, repo, IngestSource, SegmentIdSet};
+    use crate::protocol::{
+        now_unix_ms, DailySkipEntry, EventKind, EventOrigin, SegmentSubmitPayload,
+        SegmentVotePayload, SignedEvent, SignedStatsRollup, TrustAction, TrustAttestPayload,
+        TrustSubjectType, VoteType,
+    };
+    use crate::state::AppState;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn write_test_zip(path: &Path, files: &[(&str, String)]) {
+        let f = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, body) in files {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn p0_defaults_segment_id_set_and_fast_genesis_fingerprint() {
+        let cfg = Config::default();
+        assert_eq!(cfg.legacy_bridge.max_submits_per_ip_per_min, 60);
+        assert_eq!(cfg.legacy_bridge.max_votes_per_ip_per_min, 120);
+        assert_eq!(cfg.stats.max_views_per_ip_per_min, 120);
+
+        let mut set = SegmentIdSet::with_capacity(4);
+        assert!(set.is_empty());
+        assert!(set.insert("seg-alpha"));
+        assert!(!set.insert("seg-alpha"));
+        assert!(set.contains("seg-alpha"));
+        assert!(!set.contains("seg-beta"));
+        assert_eq!(set.len(), 1);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bsb-mesh-p0-fp-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let db_path = tmp.join("test.db");
+        let zip_path = tmp.join("genesis.zip");
+        let csv = "videoID,cid,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,reputation,shadowHidden,hashedVideoID,description\n\
+                   BV1fp0001,101,10,25,2,0,g-seg-b,userA,1700000000000,5,sponsor,skip,Bilibili,120,0,0,0,,\n\
+                   BV1fp0002,102,5,15,1,0,g-seg-a,userB,1700000001000,3,intro,skip,Bilibili,120,0,0,0,,\n";
+        write_test_zip(&zip_path, &[("sponsorTimes.csv", csv.to_string())]);
+        let rep = genesis::import_database_zip(&db_path, &zip_path, None).unwrap();
+
+        let ro = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            genesis::read_stored_genesis_fingerprint(&ro).unwrap().as_deref(),
+            Some(rep.genesis_hash.as_str())
+        );
+        assert_eq!(
+            genesis::read_or_compute_genesis_fingerprint_readonly(&ro).unwrap(),
+            rep.genesis_hash
+        );
+        // Tamper directly in SQLite and verify explicit full compute detects it while stored stays old.
+        drop(ro);
+        {
+            let rw = rusqlite::Connection::open(&db_path).unwrap();
+            rw.execute("UPDATE genesis_segments SET base_views = 999 WHERE segment_id = 'g-seg-a'", [])
+                .unwrap();
+            let actual = genesis::compute_genesis_fingerprint(&rw).unwrap().unwrap();
+            assert_ne!(actual, rep.genesis_hash);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn genesis_baseline_matches_full_scan_under_all_mutations() {
+        let now_ms = now_unix_ms();
+        let today = unix_ms_to_cst_date(now_ms);
+        let two_days_ago_ms = now_ms.saturating_sub(2 * 86_400_000);
+        let old_ms = 1_650_000_000_000u64;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bsb-mesh-baseline-eq-{}-{}",
+            std::process::id(),
+            now_ms
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("node.db");
+        let zip_path = tmp.join("db.zip");
+
+        let u1 = "1".repeat(64);
+        let u2 = "2".repeat(64);
+        let u3 = "3".repeat(64);
+        let u99 = "9".repeat(64);
+
+        let sponsor_csv = format!(
+            "videoID,cid,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,reputation,shadowHidden,hashedVideoID,description\n\
+             BV1vid0001,1,10,30,1,0,g-vis-1,{u1},{two_days_ago_ms},12,sponsor,skip,Bilibili,300,0,0,0,,\n\
+             BV1vid0001,1,40,55,0,0,g-mute-1,{u1},{old_ms},5,music_offtopic,mute,Bilibili,300,0,0,0,,\n\
+             BV1vid0002,2,5,25,-1,0,g-borderline,{u2},{two_days_ago_ms},7,intro,skip,Bilibili,200,0,0,0,,\n\
+             BV1vid0002,2,30,50,-2,0,g-downvoted,{u2},{old_ms},4,outro,skip,Bilibili,200,0,0,0,,\n\
+             BV1vid0003,3,15,45,2,0,g-sole-vid3,{u1},{two_days_ago_ms},9,sponsor,skip,Bilibili,250,0,0,0,,\n\
+             BV1vid0004,4,20,40,1,0,g-u3-ban,{u3},{two_days_ago_ms},6,selfpromo,skip,Bilibili,250,0,0,0,,\n\
+             BV1vid0005,5,10,20,1,0,g-hidden-base,{u1},{old_ms},3,preview,skip,Bilibili,100,1,0,0,,\n\
+             BV1vid0005,5,25,35,1,0,g-shadow-base,{u2},{old_ms},2,filler,skip,Bilibili,100,0,0,1,,\n\
+             BV1vid0006,6,0,10,1,0,g-anon-user,,{two_days_ago_ms},4,poi_highlight,poi,Bilibili,100,0,0,0,,\n\
+             BV1vid0007,7,5,25,1,0,g-hide-revoke,{u2},{old_ms},8,sponsor,skip,Bilibili,180,0,0,0,,\n"
+        );
+        let user_names_csv = format!("userID,userName\n{u1},Alice\n{u2},Bob\n{u3},Charlie\n");
+        let vip_csv = format!("userID\n{u1}\n");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("sponsorTimes.csv", sponsor_csv),
+                ("userNames.csv", user_names_csv),
+                ("vipUsers.csv", vip_csv),
+            ],
+        );
+        let rep = genesis::import_database_zip(&db_path, &zip_path, None).unwrap();
+
+        let anchor_kp = NodeKeyPair::generate();
+        let bridge_kp = NodeKeyPair::generate();
+        let untrusted_bridge_kp = NodeKeyPair::generate();
+        let native_kp = NodeKeyPair::generate();
+
+        let node_key_path = tmp.join("node.key");
+        let bridge_key_path = tmp.join("bridge.key");
+        anchor_kp.save_to_file(&node_key_path).unwrap();
+        bridge_kp.save_to_file(&bridge_key_path).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.node.db_path = db_path.clone();
+        cfg.node.node_key_path = node_key_path;
+        cfg.node.bridge_key_path = bridge_key_path;
+        cfg.node.read_pool_size = 2;
+        cfg.federation.enabled = false;
+        cfg.network.genesis_hash = rep.genesis_hash;
+        cfg.network.seed_keys = vec![anchor_kp.pubkey_hex()];
+        cfg.network.submit_pow_bits = 0;
+        cfg.network.vote_pow_bits = 0;
+        cfg.network.council_notice_secs = 0;
+
+        let state = AppState::build(cfg).unwrap();
+        assert!(
+            state.db.genesis_baseline.is_some(),
+            "GenesisStatsBaseline must be populated for real genesis DB"
+        );
+        assert!(state.db.has_segment("g-vis-1"));
+        assert!(!state.db.has_segment("nonexistent-seg"));
+
+        // Vouch anchor <-> bridge so vouched bridge submissions map to plain legacy IDs
+        let mut events = Vec::new();
+        for (signer, subj) in [
+            (&anchor_kp, bridge_kp.pubkey_hex()),
+            (&bridge_kp, anchor_kp.pubkey_hex()),
+        ] {
+            events.push(
+                SignedEvent::build_and_sign(
+                    signer,
+                    EventOrigin::Native,
+                    EventKind::TrustAttest,
+                    serde_json::to_value(TrustAttestPayload {
+                        subject_type: TrustSubjectType::Pubkey,
+                        subject_id: subj,
+                        action: TrustAction::Trust,
+                        category: None,
+                        reason: "unit".into(),
+                        expires_at: None,
+                    })
+                    .unwrap(),
+                    now_ms.saturating_sub(5_000),
+                    0,
+                )
+                .unwrap(),
+            );
+        }
+
+        // Federated submissions: native (new video), vouched bridge (existing user u1), untrusted bridge
+        let fed_native = SignedEvent::build_and_sign(
+            &native_kp,
+            EventOrigin::Native,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "BV1newFed1".into(),
+                cid: "9".into(),
+                start_ms: 10_000,
+                end_ms: 40_000,
+                video_duration_ms: 120_000,
+                category: "sponsor".into(),
+                action_type: "skip".into(),
+                description: "".into(),
+                service: "Bilibili".into(),
+                legacy_user_hash: None,
+            })
+            .unwrap(),
+            now_ms.saturating_sub(4_000),
+            0,
+        )
+        .unwrap();
+        let fed_native_id = fed_native.event_id.clone();
+        events.push(fed_native);
+
+        events.push(
+            SignedEvent::build_and_sign(
+                &bridge_kp,
+                EventOrigin::Bridge,
+                EventKind::SegmentSubmit,
+                serde_json::to_value(SegmentSubmitPayload {
+                    video_id: "BV1vid0001".into(),
+                    cid: "1".into(),
+                    start_ms: 60_000,
+                    end_ms: 80_000,
+                    video_duration_ms: 300_000,
+                    category: "interaction".into(),
+                    action_type: "skip".into(),
+                    description: "".into(),
+                    service: "Bilibili".into(),
+                    legacy_user_hash: Some(u1.clone()),
+                })
+                .unwrap(),
+                now_ms.saturating_sub(3_500),
+                0,
+            )
+            .unwrap(),
+        );
+
+        events.push(
+            SignedEvent::build_and_sign(
+                &untrusted_bridge_kp,
+                EventOrigin::Bridge,
+                EventKind::SegmentSubmit,
+                serde_json::to_value(SegmentSubmitPayload {
+                    video_id: "BV1newFed2".into(),
+                    cid: "10".into(),
+                    start_ms: 5_000,
+                    end_ms: 15_000,
+                    video_duration_ms: 100_000,
+                    category: "intro".into(),
+                    action_type: "skip".into(),
+                    description: "".into(),
+                    service: "Bilibili".into(),
+                    legacy_user_hash: Some(u99.clone()),
+                })
+                .unwrap(),
+                now_ms.saturating_sub(3_000),
+                0,
+            )
+            .unwrap(),
+        );
+
+        // Votes mutating genesis segments:
+        // 1) Downvote g-borderline (-1 -> <= -2, becomes invisible)
+        events.push(
+            SignedEvent::build_and_sign(
+                &anchor_kp,
+                EventOrigin::Native,
+                EventKind::SegmentVote,
+                serde_json::to_value(SegmentVotePayload {
+                    target_uuid: "g-borderline".into(),
+                    rev: 1,
+                    vote_type: VoteType::Down,
+                    category: None,
+                    legacy_user_hash: None,
+                })
+                .unwrap(),
+                now_ms.saturating_sub(2_500),
+                0,
+            )
+            .unwrap(),
+        );
+        // 2) Upvote g-downvoted (-2 -> >= 0, resurrects into visible!)
+        events.push(
+            SignedEvent::build_and_sign(
+                &anchor_kp,
+                EventOrigin::Native,
+                EventKind::SegmentVote,
+                serde_json::to_value(SegmentVotePayload {
+                    target_uuid: "g-downvoted".into(),
+                    rev: 1,
+                    vote_type: VoteType::Up,
+                    category: None,
+                    legacy_user_hash: None,
+                })
+                .unwrap(),
+                now_ms.saturating_sub(2_400),
+                0,
+            )
+            .unwrap(),
+        );
+        // 3) Re-categorize g-vis-1 (sponsor -> intro)
+        events.push(
+            SignedEvent::build_and_sign(
+                &anchor_kp,
+                EventOrigin::Native,
+                EventKind::SegmentVote,
+                serde_json::to_value(SegmentVotePayload {
+                    target_uuid: "g-vis-1".into(),
+                    rev: 1,
+                    vote_type: VoteType::Category,
+                    category: Some("intro".into()),
+                    legacy_user_hash: None,
+                })
+                .unwrap(),
+                now_ms.saturating_sub(2_300),
+                0,
+            )
+            .unwrap(),
+        );
+
+        // Trust mutations on genesis rows:
+        // 4) Hide sole visible segment of BV1vid0003 (visible_videos drops by 1)
+        events.push(
+            SignedEvent::build_and_sign(
+                &anchor_kp,
+                EventOrigin::Native,
+                EventKind::TrustAttest,
+                serde_json::to_value(TrustAttestPayload {
+                    subject_type: TrustSubjectType::Segment,
+                    subject_id: "g-sole-vid3".into(),
+                    action: TrustAction::Hide,
+                    category: None,
+                    reason: "hide test".into(),
+                    expires_at: None,
+                })
+                .unwrap(),
+                now_ms.saturating_sub(2_200),
+                0,
+            )
+            .unwrap(),
+        );
+        // 5) Hide then revoke g-hide-revoke (net no-op: tests -g + v == 0 cancellation)
+        events.push(
+            SignedEvent::build_and_sign(
+                &anchor_kp,
+                EventOrigin::Native,
+                EventKind::TrustAttest,
+                serde_json::to_value(TrustAttestPayload {
+                    subject_type: TrustSubjectType::Segment,
+                    subject_id: "g-hide-revoke".into(),
+                    action: TrustAction::Hide,
+                    category: None,
+                    reason: "temp hide".into(),
+                    expires_at: None,
+                })
+                .unwrap(),
+                now_ms.saturating_sub(2_100),
+                0,
+            )
+            .unwrap(),
+        );
+        events.push(
+            SignedEvent::build_and_sign(
+                &anchor_kp,
+                EventOrigin::Native,
+                EventKind::TrustAttest,
+                serde_json::to_value(TrustAttestPayload {
+                    subject_type: TrustSubjectType::Segment,
+                    subject_id: "g-hide-revoke".into(),
+                    action: TrustAction::Revoke,
+                    category: None,
+                    reason: "unhide".into(),
+                    expires_at: None,
+                })
+                .unwrap(),
+                now_ms.saturating_sub(2_000),
+                0,
+            )
+            .unwrap(),
+        );
+        // 6) Ban legacy user u3 (removes u3 from contributors & leaderboard)
+        events.push(
+            SignedEvent::build_and_sign(
+                &anchor_kp,
+                EventOrigin::Native,
+                EventKind::TrustAttest,
+                serde_json::to_value(TrustAttestPayload {
+                    subject_type: TrustSubjectType::LegacyUser,
+                    subject_id: u3.clone(),
+                    action: TrustAction::Ban,
+                    category: None,
+                    reason: "ban u3".into(),
+                    expires_at: None,
+                })
+                .unwrap(),
+                now_ms.saturating_sub(1_900),
+                0,
+            )
+            .unwrap(),
+        );
+
+        let ingest = state
+            .verify_and_ingest_batch(events, IngestSource::Local)
+            .await
+            .unwrap();
+        assert_eq!(ingest.rejected, 0, "errors: {:?}", ingest.errors);
+        assert!(state.db.has_segment(&fed_native_id));
+
+        // Merge daily stats rollup covering untouched genesis, hidden genesis, and federated segment
+        let rollup = SignedStatsRollup::build_and_sign(
+            &anchor_kp,
+            today.clone(),
+            1,
+            now_ms.saturating_sub(1_000),
+            vec![
+                DailySkipEntry {
+                    segment_id: "g-vis-1".into(),
+                    skips: 15,
+                },
+                DailySkipEntry {
+                    segment_id: "g-sole-vid3".into(), // hidden -> must be ignored!
+                    skips: 99,
+                },
+                DailySkipEntry {
+                    segment_id: fed_native_id.clone(),
+                    skips: 25,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let rm = state.verify_and_merge_rollups(vec![rollup]).await.unwrap();
+        assert_eq!(rm.accepted, 1);
+
+        let policy = state.stats_policy();
+        let baseline = state.db.genesis_baseline.clone().unwrap();
+        let (_, _, root_xor) = state.db.reconcile_index.read().unwrap().summary();
+
+        state
+            .db
+            .reader
+            .with_conn(move |conn| {
+                let b_net = repo::query_network_breakdown_with_baseline(conn, Some(&baseline))?;
+                let f_net = repo::query_network_breakdown_with_baseline(conn, None)?;
+                assert_eq!(
+                    serde_json::to_value(&b_net)?,
+                    serde_json::to_value(&f_net)?,
+                    "network_breakdown mismatch"
+                );
+
+                let b_tot = query_total_stats_with_baseline(conn, &policy, Some(&baseline))?;
+                let f_tot = query_total_stats_with_baseline(conn, &policy, None)?;
+                assert_eq!(
+                    serde_json::to_value(&b_tot)?,
+                    serde_json::to_value(&f_tot)?,
+                    "total_stats mismatch"
+                );
+
+                let started = collection_started_date(conn, &policy, now_ms)?;
+                let b_ov = query_bsb_overview_with_baseline(
+                    conn,
+                    &policy,
+                    true,
+                    &started,
+                    now_ms,
+                    14,
+                    root_xor.clone(),
+                    Some(&baseline),
+                )?;
+                let f_ov = query_bsb_overview_with_baseline(
+                    conn,
+                    &policy,
+                    true,
+                    &started,
+                    now_ms,
+                    14,
+                    root_xor,
+                    None,
+                )?;
+                assert_eq!(
+                    serde_json::to_value(&b_ov)?,
+                    serde_json::to_value(&f_ov)?,
+                    "overview mismatch"
+                );
+
+                for sort in [
+                    LeaderboardSort::Submissions,
+                    LeaderboardSort::Saved,
+                    LeaderboardSort::Skips,
+                ] {
+                    for page in [1, 2] {
+                        let b_lb = query_bsb_leaderboard_with_baseline(
+                            conn,
+                            &policy,
+                            sort,
+                            page,
+                            2,
+                            now_ms,
+                            Some(&baseline),
+                        )?;
+                        let f_lb = query_bsb_leaderboard_with_baseline(
+                            conn,
+                            &policy,
+                            sort,
+                            page,
+                            2,
+                            now_ms,
+                            None,
+                        )?;
+                        assert_eq!(
+                            serde_json::to_value(&b_lb)?,
+                            serde_json::to_value(&f_lb)?,
+                            "leaderboard mismatch sort={sort:?} page={page}"
+                        );
+                    }
+                }
+
+                let b_cs = query_bsb_community_stats_with_baseline(
+                    conn,
+                    &policy,
+                    true,
+                    &started,
+                    now_ms,
+                    Some(&baseline),
+                )?;
+                let f_cs = query_bsb_community_stats_with_baseline(
+                    conn,
+                    &policy,
+                    true,
+                    &started,
+                    now_ms,
+                    None,
+                )?;
+                assert_eq!(
+                    serde_json::to_value(&b_cs)?,
+                    serde_json::to_value(&f_cs)?,
+                    "community_stats mismatch"
+                );
+
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

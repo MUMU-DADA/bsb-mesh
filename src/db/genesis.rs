@@ -24,26 +24,30 @@ pub const GENESIS_FINGERPRINT_VERSION: &str = "2";
 /// The genesis tables and the order of their rows the fingerprint is taken over. Every column is
 /// covered: what a segment is, who submitted it, its votes, views, locked and hidden state, the VIP
 /// list, the locked categories and the user names.
+///
+/// Unary `+` on `ORDER BY` columns preserves SQLite's exact `BINARY` column collation while forcing
+/// a sequential table scan + merge sort instead of walking the non-clustered `TEXT PRIMARY KEY`
+/// index with 480k random rowid lookups on low-RAM hosts.
 const FINGERPRINT_TABLES: [(&str, &str); 4] = [
     (
         "genesis_segments",
         "SELECT segment_id, video_id, cid, hash_full, hash_prefix4, start_ms, end_ms,
                 video_duration_ms, category, action_type, description, service, legacy_user_id,
                 time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
-         FROM genesis_segments ORDER BY segment_id",
+         FROM genesis_segments ORDER BY +segment_id",
     ),
     (
         "genesis_vip_users",
-        "SELECT legacy_user_id FROM genesis_vip_users ORDER BY legacy_user_id",
+        "SELECT legacy_user_id FROM genesis_vip_users ORDER BY +legacy_user_id",
     ),
     (
         "genesis_lock_categories",
         "SELECT video_id, category, action_type, reason, service
-         FROM genesis_lock_categories ORDER BY video_id, category, action_type, service",
+         FROM genesis_lock_categories ORDER BY +video_id, +category, +action_type, +service",
     ),
     (
         "user_names",
-        "SELECT public_user_id, user_name FROM user_names ORDER BY public_user_id",
+        "SELECT public_user_id, user_name FROM user_names ORDER BY +public_user_id",
     ),
 ];
 
@@ -101,10 +105,74 @@ pub fn compute_genesis_fingerprint(conn: &Connection) -> Result<Option<String>> 
     Ok(Some(hex::encode(hasher.finalize())))
 }
 
+/// Fast O(1) check whether any of the four genesis tables contains at least one row.
+pub fn genesis_tables_have_any_rows(conn: &Connection) -> Result<bool> {
+    for table in [
+        "genesis_segments",
+        "genesis_vip_users",
+        "genesis_lock_categories",
+        "user_names",
+    ] {
+        let has: bool = conn
+            .query_row(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if has {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Read the cached v2 genesis fingerprint from `meta` if present, well-formed, and consistent with
+/// whether the genesis tables hold any rows. Returns `None` if recomputation is needed (older
+/// format, missing `genesis_hash_v`, or `"none"` disagreeing with table presence).
+pub fn read_stored_genesis_fingerprint(conn: &Connection) -> Result<Option<String>> {
+    let stored: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'genesis_hash'", [], |r| r.get(0))
+        .optional()?;
+    let version: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'genesis_hash_v'", [], |r| r.get(0))
+        .optional()?;
+    if version.as_deref() != Some(GENESIS_FINGERPRINT_VERSION) {
+        return Ok(None);
+    }
+    let Some(fp) = stored else {
+        return Ok(None);
+    };
+    let has_rows = genesis_tables_have_any_rows(conn)?;
+    if fp == "none" && !has_rows {
+        return Ok(Some(fp));
+    }
+    if has_rows
+        && fp.len() == 64
+        && fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Ok(Some(fp));
+    }
+    Ok(None)
+}
+
+/// Load the stored v2 genesis fingerprint in O(1), recomputing and persisting it only when `meta`
+/// lacks a valid v2 entry or disagrees with table emptiness. Full verification is `verify-genesis`.
+pub fn load_or_refresh_genesis_fingerprint(conn: &Connection) -> Result<String> {
+    if let Some(fp) = read_stored_genesis_fingerprint(conn)? {
+        return Ok(fp);
+    }
+    refresh_genesis_fingerprint(conn)
+}
+
+/// Read the stored v2 genesis fingerprint on a read-only connection without writing to `meta`,
+/// falling back to a full computation only when `meta` lacks a valid v2 entry.
+pub fn read_or_compute_genesis_fingerprint_readonly(conn: &Connection) -> Result<String> {
+    if let Some(fp) = read_stored_genesis_fingerprint(conn)? {
+        return Ok(fp);
+    }
+    Ok(compute_genesis_fingerprint(conn)?.unwrap_or_else(|| "none".to_string()))
+}
+
 /// Recompute the fingerprint from the tables, store it, and return it (`"none"` without genesis
-/// data). Called at every start: the network a node belongs to must follow from the genesis data
-/// it actually holds, not from a value written down earlier (by an older version in another
-/// format, by an import that was interrupted, or before someone edited the tables).
+/// data).
 pub fn refresh_genesis_fingerprint(conn: &Connection) -> Result<String> {
     let fp = compute_genesis_fingerprint(conn)?.unwrap_or_else(|| "none".to_string());
     let stored: Option<String> = conn

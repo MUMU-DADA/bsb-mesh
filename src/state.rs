@@ -1225,12 +1225,21 @@ impl AppState {
             self.stats_cache
                 .retain(|_, (_, cat, _)| now.duration_since(*cat).as_secs() < ttl_secs);
             if self.stats_cache.len() >= MAX_STATS_CACHE_ENTRIES {
-                if let Some(oldest) = self
+                // Prefer evicting oldest per-user `user:*` entry first so user-profile lookups
+                // never evict global overview/leaderboard/telemetry caches.
+                let victim = self
                     .stats_cache
                     .iter()
+                    .filter(|e| e.key().starts_with("user:"))
                     .min_by_key(|e| e.value().1)
                     .map(|e| e.key().clone())
-                {
+                    .or_else(|| {
+                        self.stats_cache
+                            .iter()
+                            .min_by_key(|e| e.value().1)
+                            .map(|e| e.key().clone())
+                    });
+                if let Some(oldest) = victim {
                     self.stats_cache.remove(&oldest);
                 }
             }

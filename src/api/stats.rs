@@ -10,7 +10,7 @@ use axum::{
 use serde::Deserialize;
 use tracing::error;
 
-const STATS_CACHE_TTL_SECS: u64 = 15;
+const STATS_CACHE_TTL_SECS: u64 = 30;
 const MAX_LEADERBOARD_PAGE: usize = 200;
 
 fn json_bytes_response(state: &AppState, serialized: Vec<u8>) -> Response {
@@ -62,12 +62,13 @@ pub async fn get_overview(
             let now_ms = st.now_ms();
             let (_, _, events_root_xor) = st.db.reconcile_index.read().unwrap().summary();
 
+            let baseline = st.db.genesis_baseline.clone();
             let overview = st
                 .db
                 .reader
                 .with_conn(move |conn| {
                     let started_date = db_stats::collection_started_date(conn, &policy, now_ms)?;
-                    db_stats::query_bsb_overview(
+                    db_stats::query_bsb_overview_with_baseline(
                         conn,
                         &policy,
                         enabled,
@@ -75,6 +76,7 @@ pub async fn get_overview(
                         now_ms,
                         days,
                         events_root_xor,
+                        baseline.as_deref(),
                     )
                 })
                 .await?;
@@ -128,11 +130,20 @@ pub async fn get_leaderboard(
         .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
             let policy = st.stats_policy();
             let now_ms = st.now_ms();
+            let baseline = st.db.genesis_baseline.clone();
             let lb = st
                 .db
                 .reader
                 .with_conn(move |conn| {
-                    db_stats::query_bsb_leaderboard(conn, &policy, sort, page, limit, now_ms)
+                    db_stats::query_bsb_leaderboard_with_baseline(
+                        conn,
+                        &policy,
+                        sort,
+                        page,
+                        limit,
+                        now_ms,
+                        baseline.as_deref(),
+                    )
                 })
                 .await?;
             Ok(serde_json::to_vec(&lb)?)
@@ -156,12 +167,20 @@ pub async fn get_community_stats(State(state): State<AppState>) -> Response {
             let policy = st.stats_policy();
             let enabled = st.config.stats.enabled;
             let now_ms = st.now_ms();
+            let baseline = st.db.genesis_baseline.clone();
             let cs = st
                 .db
                 .reader
                 .with_conn(move |conn| {
                     let started_date = db_stats::collection_started_date(conn, &policy, now_ms)?;
-                    db_stats::query_bsb_community_stats(conn, &policy, enabled, &started_date, now_ms)
+                    db_stats::query_bsb_community_stats_with_baseline(
+                        conn,
+                        &policy,
+                        enabled,
+                        &started_date,
+                        now_ms,
+                        baseline.as_deref(),
+                    )
                 })
                 .await?;
             Ok(serde_json::to_vec(&cs)?)
@@ -196,26 +215,27 @@ pub async fn get_contribution_stats(
         return (StatusCode::BAD_REQUEST, "publicUserID is required").into_response();
     };
 
-    let policy = state.stats_policy();
-    let now_ms = state.now_ms();
-    // Submissions this node's own bridge filed for the user while no anchor node answers for the bridge.
-    let door_alias = repo::bridge_namespaced_id(&state.bridge_kp.pubkey_hex(), &uid);
+    let cache_key = format!("user:contributionStats:{uid}");
+    let st = state.clone();
     let res = state
-        .db
-        .reader
-        .with_conn(move |conn| {
-            db_stats::query_bsb_contribution_stats(conn, &policy, &uid, &door_alias, now_ms)
+        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, true, move || async move {
+            let policy = st.stats_policy();
+            let now_ms = st.now_ms();
+            // Submissions this node's own bridge filed for the user while no anchor node answers for the bridge.
+            let door_alias = repo::bridge_namespaced_id(&st.bridge_kp.pubkey_hex(), &uid);
+            let cs = st
+                .db
+                .reader
+                .with_conn(move |conn| {
+                    db_stats::query_bsb_contribution_stats(conn, &policy, &uid, &door_alias, now_ms)
+                })
+                .await?;
+            Ok(serde_json::to_vec(&cs)?)
         })
         .await;
 
     match res {
-        Ok(cs) => match serde_json::to_vec(&cs) {
-            Ok(bytes) => json_bytes_response(&state, bytes),
-            Err(e) => {
-                error!("get_contribution_stats serialize error: {e}");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
-            }
-        },
+        Ok(bytes) => json_bytes_response(&state, bytes),
         Err(e) => {
             error!("get_contribution_stats db error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()

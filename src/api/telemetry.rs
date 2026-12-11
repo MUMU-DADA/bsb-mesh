@@ -178,13 +178,15 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
         .get_or_compute_cached_json("internal:network_db_snapshot", 10, true, move || async move {
             let policy = st_clone.stats_policy();
             let policy2 = policy.clone();
+            let baseline = st_clone.db.genesis_baseline.clone();
             let snap = st_clone
                 .db
                 .reader
                 .with_conn(move |conn| {
-                    let data = repo::query_network_breakdown(conn)?;
+                    let data = repo::query_network_breakdown_with_baseline(conn, baseline.as_deref())?;
                     let rollup_summary = db_stats::query_stats_rollup_summary(conn, &policy)?;
-                    let total_summary = db_stats::query_total_stats_with_policy(conn, &policy2)?;
+                    let total_summary =
+                        db_stats::query_total_stats_with_baseline(conn, &policy2, baseline.as_deref())?;
                     Ok(CachedNetworkDbSnapshot {
                         data,
                         rollup_summary,

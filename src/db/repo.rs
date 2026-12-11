@@ -454,7 +454,7 @@ pub fn ingest_batch_tx(
     reconcile_index: &Arc<RwLock<ReconcileIndex>>,
     trust_snapshot: &Arc<RwLock<TrustSnapshot>>,
     known_event_ids: &Arc<RwLock<HashSet<String>>>,
-    known_segment_ids: &Arc<RwLock<HashSet<String>>>,
+    known_segment_ids: &Arc<RwLock<crate::db::SegmentIdSet>>,
     known_keys: &Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
     latest_seq: &Arc<AtomicU64>,
     node_pubkey: &str,
@@ -701,7 +701,7 @@ pub fn ingest_batch_tx(
     if !new_segment_ids.is_empty() {
         let mut k_segs = known_segment_ids.write().unwrap();
         for sid in new_segment_ids {
-            k_segs.insert(sid);
+            k_segs.insert(&sid);
         }
     }
 
@@ -2201,32 +2201,52 @@ pub struct DbNetworkBreakdown {
 }
 
 pub fn query_network_breakdown(conn: &Connection) -> Result<DbNetworkBreakdown> {
-    let mut b = DbNetworkBreakdown::default();
-    let (vis, hid, views, vids): (i64, i64, i64, i64) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN hidden = 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN hidden != 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(views), 0),
-            COUNT(DISTINCT video_id)
-         FROM segments_view",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-    b.visible_segments = vis as u64;
-    b.hidden_segments = hid as u64;
-    b.total_views = views as u64;
-    b.unique_videos = vids as u64;
+    query_network_breakdown_with_baseline(conn, None)
+}
 
-    let (gen_cnt, fed_cnt): (i64, i64) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN origin = 'genesis' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN origin != 'genesis' THEN 1 ELSE 0 END), 0)
-         FROM segments_view",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    b.genesis_segments = gen_cnt as u64;
-    b.federated_segments = fed_cnt as u64;
+pub fn query_network_breakdown_with_baseline(
+    conn: &Connection,
+    baseline: Option<&crate::db::stats::GenesisStatsBaseline>,
+) -> Result<DbNetworkBreakdown> {
+    let mut b = DbNetworkBreakdown::default();
+    if let Some(base) = baseline {
+        let _snap = crate::db::stats::ReadSnapshotGuard::enter(conn)?;
+        let delta = crate::db::stats::collect_view_delta(conn)?;
+        let total_segs = base.all_segments.saturating_add(delta.federated_total_count);
+        let vis = (base.not_hidden_segments as i64 + delta.d_not_hidden_segments).max(0) as u64;
+        b.visible_segments = vis;
+        b.hidden_segments = total_segs.saturating_sub(vis);
+        b.total_views = (base.all_base_views + delta.d_all_views).max(0) as u64;
+        b.unique_videos = delta.adjust_all_videos(base);
+        b.genesis_segments = base.all_segments;
+        b.federated_segments = delta.federated_total_count;
+    } else {
+        let (vis, hid, views, vids): (i64, i64, i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN hidden = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN hidden != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(views), 0),
+                COUNT(DISTINCT video_id)
+             FROM segments_view",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        b.visible_segments = vis as u64;
+        b.hidden_segments = hid as u64;
+        b.total_views = views as u64;
+        b.unique_videos = vids as u64;
+
+        let (gen_cnt, fed_cnt): (i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN origin = 'genesis' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN origin != 'genesis' THEN 1 ELSE 0 END), 0)
+             FROM segments_view",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        b.genesis_segments = gen_cnt as u64;
+        b.federated_segments = fed_cnt as u64;
+    }
 
     let authors: i64 = conn.query_row("SELECT COUNT(DISTINCT author) FROM events", [], |r| r.get(0))?;
     b.unique_authors = authors as u64;

@@ -435,11 +435,16 @@ async fn main() -> Result<()> {
                 &cfg.node.db_path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             ) {
-                Ok(conn) => db::genesis::compute_genesis_fingerprint(&conn)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "none".to_string()),
-                Err(_) => "none".to_string(),
+                Ok(conn) => db::genesis::read_or_compute_genesis_fingerprint_readonly(&conn)
+                    .unwrap_or_else(|_| "none".to_string()),
+                Err(_) => {
+                    let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
+                    if pinned.is_empty() {
+                        "none".to_string()
+                    } else {
+                        pinned
+                    }
+                }
             };
             let net = bsb_mesh::network::NetworkParams::resolve(&cfg.network, &genesis)?;
             let main = main_network()?;
@@ -720,7 +725,11 @@ async fn main() -> Result<()> {
                         cfg.node.db_path.display()
                     );
                 }
-                let from_db = from_db.map(|conn| db::genesis::compute_genesis_fingerprint(&conn).ok().flatten());
+                let from_db = from_db.map(|conn| {
+                    db::genesis::read_or_compute_genesis_fingerprint_readonly(&conn)
+                        .ok()
+                        .filter(|s| s != "none")
+                });
                 let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
                 let genesis = match from_db {
                     Some(found) => found.unwrap_or_else(|| "none".to_string()),
