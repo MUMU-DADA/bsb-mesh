@@ -505,6 +505,31 @@ pub fn spawn_background_loops(state: AppState) {
         });
     }
 
+    // 1c. Periodic database maintenance: prune signed local draft rows older than 7 CST days and
+    //     run non-blocking SQLite passive WAL checkpoint + `PRAGMA optimize`.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(1800));
+            loop {
+                ticker.tick().await;
+                match st.db.run_maintenance().await {
+                    Ok(rep)
+                        if rep.pruned_skip_drafts > 0 || rep.pruned_witness_drafts > 0 =>
+                    {
+                        debug!(
+                            "DB maintenance pruned {} skip draft(s) and {} witness draft(s)",
+                            rep.pruned_skip_drafts, rep.pruned_witness_drafts
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!("DB maintenance failed: {e:#}"),
+                }
+            }
+        });
+    }
+
     // 2. An anchor node signs for its own bridge.
     if state.config.legacy_bridge.enabled {
         let st = state.clone();

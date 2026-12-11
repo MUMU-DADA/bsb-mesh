@@ -491,7 +491,7 @@ async fn main() -> Result<()> {
             federation::spawn_background_loops(state.clone());
 
             let router = api::build_router(state.clone());
-            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let listener = bsb_mesh::state::bind_tcp_listener(addr)?;
             axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),

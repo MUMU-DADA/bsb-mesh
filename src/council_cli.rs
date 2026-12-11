@@ -230,7 +230,7 @@ fn node_url(config: &Path, url: Option<String>) -> Result<String> {
         return Ok(u.trim_end_matches('/').to_string());
     }
     let cfg = Config::load(config)?;
-    Ok(format!("http://{}", cfg.node.listen))
+    Ok(bsb_mesh::state::local_connect_url_for_listen(&cfg.node.listen))
 }
 
 fn http() -> Result<reqwest::Client> {
@@ -719,7 +719,7 @@ async fn propose(
     let me = kp.pubkey_hex();
     let base = match &at.url {
         Some(url) => url.trim_end_matches('/').to_string(),
-        None => format!("http://{}", cfg.node.listen),
+        None => bsb_mesh::state::local_connect_url_for_listen(&cfg.node.listen),
     };
     let client = http()?;
     let (st, _) = fetch_status(&client, &base, Some(&me), None, false).await?;
@@ -802,7 +802,7 @@ async fn vote(at: SignArgs, res_prefix: String, choice: CouncilVoteChoice, reaso
     let me = kp.pubkey_hex();
     let base = match &at.url {
         Some(url) => url.trim_end_matches('/').to_string(),
-        None => format!("http://{}", cfg.node.listen),
+        None => bsb_mesh::state::local_connect_url_for_listen(&cfg.node.listen),
     };
     let wanted = res_prefix.trim().to_ascii_lowercase();
     if wanted.is_empty() || !wanted.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -901,11 +901,14 @@ async fn adopt(config: &Path, from: &str, yes: bool) -> Result<()> {
             out.replaced
         );
     }
-    ChainStore::update_file(&path, |existing| {
+    let updated_chain = ChainStore::update_file(&path, |existing| {
         let mut chain = existing.unwrap_or_else(|| ChainState::new(&rules, false, now));
-        let done = chain.adopt_from(&rules, &events, &report, now)?;
-        Ok((chain, done))
+        let _done = chain.adopt_from(&rules, &events, &report, now)?;
+        Ok((chain.clone(), chain))
     })?;
+    if let Ok(cfg) = Config::load(config) {
+        let _ = db::mirror_council_chain_for_config(&cfg, &updated_chain);
+    }
     println!(
         "Adopted {} finalized resolution(s) from {from} ({} anchor node(s) in force; chain digest {}).",
         out.taken,
@@ -939,6 +942,9 @@ fn establish(config: &Path, yes: bool) -> Result<()> {
         c.establish();
         Ok((c.clone(), c))
     })?;
+    if let Ok(cfg) = Config::load(config) {
+        let _ = db::mirror_council_chain_for_config(&cfg, &chain);
+    }
     println!(
         "Established chain at epoch {} ({} anchor node(s); digest {}).",
         chain.epoch,
@@ -974,6 +980,9 @@ fn import(config: &Path, file: &Path) -> Result<()> {
         c.import(&rules, incoming, now)?;
         Ok((c.clone(), c))
     })?;
+    if let Ok(cfg) = Config::load(config) {
+        let _ = db::mirror_council_chain_for_config(&cfg, &chain);
+    }
     println!(
         "Imported chain from {} ({} finalized step(s); digest {}).",
         file.display(),

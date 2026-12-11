@@ -8,7 +8,7 @@ pub mod traits;
 use crate::config::Config;
 use crate::council::{ChainState, CouncilEvent, CouncilRules};
 use crate::crypto::parse_hex_32;
-use crate::db::backend::{DbConn, DbConnExt, SqlDialect, StorageBackendKind};
+use crate::db::backend::{DbConn, DbConnExt, SqlDialect, SqlParam, StorageBackendKind};
 use crate::db::genesis::{GenesisImportReport, GenesisVerifyReport};
 use crate::db::node_census::{
     LocalNodeCensusDraft, NodeCensusRollupPage, NodeCensusSummary, NodeContributionResponse,
@@ -35,7 +35,7 @@ use crate::trust::{MembershipRules, TrustSnapshot};
 use anyhow::bail;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -729,6 +729,54 @@ pub struct RollupMergeOutcome {
     pub equivocations: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MaintenanceReport {
+    pub pruned_skip_drafts: u64,
+    pub pruned_witness_drafts: u64,
+}
+
+pub(crate) const META_COUNCIL_CHAIN_JSON: &str = "council_chain_json";
+
+/// Mirror a [`ChainState`] snapshot into the database `meta` table (never touches the 4 genesis
+/// tables or `genesis_hash`), returning its serialized JSON string.
+pub(crate) fn mirror_council_chain_to_meta<C: DbConn + ?Sized>(
+    conn: &C,
+    chain: &ChainState,
+) -> Result<String> {
+    let raw = serde_json::to_string(chain)?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        sql_params![META_COUNCIL_CHAIN_JSON, &raw],
+    )?;
+    Ok(raw)
+}
+
+/// Best-effort mirror of an offline CLI council chain update (`adopt` / `establish` / `import`)
+/// into the configured SQLite or PostgreSQL database's `meta` table.
+pub fn mirror_council_chain_for_config(cfg: &Config, chain: &ChainState) -> Result<()> {
+    backend::run_outside_tokio(|| match cfg.storage_backend_kind()? {
+        StorageBackendKind::Sqlite => {
+            if !cfg.node.db_path.exists() {
+                return Ok(());
+            }
+            let conn = Connection::open(&cfg.node.db_path)?;
+            apply_pragmas(&conn, false)?;
+            let _ = mirror_council_chain_to_meta(&conn, chain)?;
+            Ok(())
+        }
+        #[cfg(feature = "postgres")]
+        StorageBackendKind::Postgres => {
+            let conn = backend::pg::PgConn::connect(&cfg.storage.url)?;
+            backend::pg::init_postgres_schema(&conn)?;
+            let _ = mirror_council_chain_to_meta(&conn, chain)?;
+            Ok(())
+        }
+        #[cfg(not(feature = "postgres"))]
+        StorageBackendKind::Postgres => unreachable!(),
+    })
+}
+
 /// Upsert a signed rollup and stamp it with a fresh local `recv_seq`, the cursor peers page by.
 /// (A rollup's own `updated_at` is the author's clock and can arrive out of order over several hops.)
 const UPSERT_ROLLUP_SQL: &str =
@@ -797,6 +845,9 @@ pub enum WriteCommand {
         fail_count: u32,
         bad_score: u32,
         reply: oneshot::Sender<Result<()>>,
+    },
+    RunMaintenance {
+        reply: oneshot::Sender<Result<MaintenanceReport>>,
     },
 }
 
@@ -946,10 +997,39 @@ impl DbHandle {
         let mat = repo::MaterializeParams::from_network(&network);
         // This node's memory of how the anchor list came about: a file of its own next to the
         // database, so that it survives the database being rebuilt (council.rs).
+        // When the local file is missing (e.g. remote PostgreSQL / container disk recreation),
+        // restore it from the `meta` mirror if one was recorded for this network.
+        let chain_path = crate::council::ChainStore::path_for(db_path);
+        if !chain_path.exists() {
+            if let Ok(Some(raw)) = conn.query_opt(
+                "SELECT value FROM meta WHERE key = ?1",
+                sql_params![META_COUNCIL_CHAIN_JSON],
+                |r| r.get::<String>(0),
+            ) {
+                if let Ok(mirrored) = serde_json::from_str::<ChainState>(&raw) {
+                    let same_net = mirrored.network_id == network.network_id
+                        || (!mirrored.creator_of.is_empty()
+                            && mirrored.creator_of == network.definition_id);
+                    if same_net && mirrored.check().is_ok() {
+                        if let Err(e) = crate::council::ChainStore::write_file(&chain_path, &mirrored) {
+                            warn!(
+                                "Could not restore council chain file {} from database mirror: {e:#}",
+                                chain_path.display()
+                            );
+                        } else {
+                            info!(
+                                "Restored missing council chain file {} from database mirror (epoch {}, established={})",
+                                chain_path.display(),
+                                mirrored.epoch,
+                                mirrored.established
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let mut rules = MembershipRules::from_network(&network);
-        rules.chain = Arc::new(crate::council::ChainStore::open(
-            &crate::council::ChainStore::path_for(db_path),
-        )?);
+        rules.chain = Arc::new(crate::council::ChainStore::open(&chain_path)?);
         // The peers whose word it takes about the list (before the chain is first brought up to
         // date below: a restarted node must not decide by its own clock what it would otherwise
         // have asked them about).
@@ -1101,6 +1181,8 @@ impl DbHandle {
         // otherwise: the rules are the ones it was computed under, no genesis re-import is waiting
         // to be folded in, and the trust snapshot is the one it was last brought in line with.
         let trust_snap = repo::compile_trust(conn.as_ref(), &rules, open_now_ms())?;
+        let initial_chain_json = mirror_council_chain_to_meta(conn.as_ref(), &rules.chain.chain())
+            .unwrap_or_default();
         let trust_digest = trust_snap.digest();
         let import_pending: bool = conn
             .query_opt(
@@ -1198,6 +1280,7 @@ impl DbHandle {
         let w_rules = rules;
         let w_db_path = PathBuf::from(db_path);
         let w_clock = clock_offset_ms.clone();
+        let w_chain_json = initial_chain_json;
 
         let join = std::thread::Builder::new()
             .name("bsb-mesh-writer".into())
@@ -1221,6 +1304,7 @@ impl DbHandle {
                         max_daily_submits,
                         max_daily_votes,
                         w_clock,
+                        w_chain_json,
                     );
                 });
                 if std::panic::catch_unwind(run).is_err() {
@@ -1464,6 +1548,15 @@ impl DbHandle {
         rx.await?
     }
 
+    pub async fn run_maintenance(&self) -> Result<MaintenanceReport> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::RunMaintenance { reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
     pub fn has_event(&self, event_id: &str) -> bool {
         self.known_event_ids.read().unwrap().contains(event_id)
     }
@@ -1500,6 +1593,7 @@ fn writer_loop(
     max_daily_submits: u32,
     max_daily_votes: u32,
     clock_offset_ms: Arc<AtomicU64>,
+    mut last_mirrored_chain_json: String,
 ) {
     let clock_now = || now_unix_ms().saturating_add(clock_offset_ms.load(Ordering::Relaxed));
     while let Some(cmd) = rx.blocking_recv() {
@@ -1536,6 +1630,14 @@ fn writer_loop(
                     if out.inserted > 0 {
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }
+                    let cur_chain = rules.chain.chain();
+                    if let Ok(cur_json) = serde_json::to_string(&cur_chain) {
+                        if cur_json != last_mirrored_chain_json {
+                            if mirror_council_chain_to_meta(conn.as_ref(), &cur_chain).is_ok() {
+                                last_mirrored_chain_json = cur_json;
+                            }
+                        }
+                    }
                 }
                 let _ = reply.send(res);
             }
@@ -1543,6 +1645,14 @@ fn writer_loop(
                 let res = (|| -> Result<usize> {
                     let old_snap = trust_snapshot.read().unwrap().clone();
                     let new_snap = repo::compile_trust(conn.as_ref(), &rules, clock_now())?;
+                    let cur_chain = rules.chain.chain();
+                    if let Ok(cur_json) = serde_json::to_string(&cur_chain) {
+                        if cur_json != last_mirrored_chain_json {
+                            if mirror_council_chain_to_meta(conn.as_ref(), &cur_chain).is_ok() {
+                                last_mirrored_chain_json = cur_json;
+                            }
+                        }
+                    }
                     let diff = old_snap.diff_affected(&new_snap);
                     // A change that was committed but whose segments were never recomputed (the
                     // recomputation failed, or this is the first sweep after such a failure), or
@@ -1596,6 +1706,7 @@ fn writer_loop(
                     let now = clock_now() as i64;
                     let max_entries = max_entries.max(1);
                     let drafts = conn.with_tx(|tx| {
+                        let mut aggregated: BTreeMap<(String, String), u64> = BTreeMap::new();
                         let mut touched_dates: HashSet<String> = HashSet::new();
                         for (stat_date, uuid, delta) in &items {
                             if *delta > 0
@@ -1603,23 +1714,49 @@ fn writer_loop(
                                 && uuid.len() <= 128
                                 && parse_cst_date(stat_date).is_some()
                             {
-                                tx.execute(
-                                    "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
-                                     VALUES (?1, ?2, ?3, ?4)
-                                     ON CONFLICT(stat_date, segment_id) DO UPDATE SET
-                                       skip_count = local_skip_counters.skip_count + excluded.skip_count,
-                                       updated_at = CASE
-                                         WHEN local_skip_counters.updated_at >= excluded.updated_at
-                                         THEN local_skip_counters.updated_at
-                                         ELSE excluded.updated_at
-                                       END",
-                                    sql_params![stat_date, uuid, *delta as i64, now],
-                                )?;
+                                let entry = aggregated
+                                    .entry((stat_date.clone(), uuid.clone()))
+                                    .or_insert(0);
+                                *entry = entry.saturating_add(*delta);
                                 touched_dates.insert(stat_date.clone());
                             }
                         }
                         if touched_dates.is_empty() {
                             return Ok(Vec::new());
+                        }
+                        let rows: Vec<((String, String), u64)> = aggregated.into_iter().collect();
+                        for chunk in rows.chunks(400) {
+                            let mut sql = String::from(
+                                "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at) VALUES ",
+                            );
+                            let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 4);
+                            for (i, ((stat_date, uuid), delta)) in chunk.iter().enumerate() {
+                                if i > 0 {
+                                    sql.push(',');
+                                }
+                                let b = i * 4;
+                                sql.push_str(&format!(
+                                    "(?{},?{},?{},?{})",
+                                    b + 1,
+                                    b + 2,
+                                    b + 3,
+                                    b + 4
+                                ));
+                                params.push(SqlParam::Text(stat_date.as_str()));
+                                params.push(SqlParam::Text(uuid.as_str()));
+                                params.push(SqlParam::Int(*delta as i64));
+                                params.push(SqlParam::Int(now));
+                            }
+                            sql.push_str(
+                                " ON CONFLICT(stat_date, segment_id) DO UPDATE SET
+                                    skip_count = local_skip_counters.skip_count + excluded.skip_count,
+                                    updated_at = CASE
+                                      WHEN local_skip_counters.updated_at >= excluded.updated_at
+                                      THEN local_skip_counters.updated_at
+                                      ELSE excluded.updated_at
+                                    END",
+                            );
+                            tx.execute(&sql, &params)?;
                         }
                         let mut sorted_dates: Vec<String> = touched_dates.into_iter().collect();
                         sorted_dates.sort();
@@ -1782,24 +1919,39 @@ fn writer_loop(
                                     ],
                                 )?;
                                 publish_rollup_entries(tx, rollup)?;
-                                // Raw counters never fall below what was published.
-                                for e in &rollup.entries {
-                                    tx.execute(
-                                        "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
-                                         VALUES (?1, ?2, ?3, ?4)
-                                         ON CONFLICT(stat_date, segment_id) DO UPDATE SET
-                                           skip_count = CASE
-                                             WHEN local_skip_counters.skip_count >= excluded.skip_count
-                                             THEN local_skip_counters.skip_count
-                                             ELSE excluded.skip_count
-                                           END",
-                                        sql_params![
-                                            &rollup.stat_date,
-                                            &e.segment_id,
-                                            e.skips as i64,
-                                            rollup.updated_at as i64,
-                                        ],
-                                    )?;
+                                // Raw counters never fall below what was published (batched).
+                                for chunk in rollup.entries.chunks(400) {
+                                    let mut sql = String::from(
+                                        "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at) VALUES ",
+                                    );
+                                    let mut params: Vec<SqlParam<'_>> =
+                                        Vec::with_capacity(chunk.len() * 4);
+                                    for (i, e) in chunk.iter().enumerate() {
+                                        if i > 0 {
+                                            sql.push(',');
+                                        }
+                                        let b = i * 4;
+                                        sql.push_str(&format!(
+                                            "(?{},?{},?{},?{})",
+                                            b + 1,
+                                            b + 2,
+                                            b + 3,
+                                            b + 4
+                                        ));
+                                        params.push(SqlParam::Text(rollup.stat_date.as_str()));
+                                        params.push(SqlParam::Text(e.segment_id.as_str()));
+                                        params.push(SqlParam::Int(e.skips as i64));
+                                        params.push(SqlParam::Int(rollup.updated_at as i64));
+                                    }
+                                    sql.push_str(
+                                        " ON CONFLICT(stat_date, segment_id) DO UPDATE SET
+                                            skip_count = CASE
+                                              WHEN local_skip_counters.skip_count >= excluded.skip_count
+                                              THEN local_skip_counters.skip_count
+                                              ELSE excluded.skip_count
+                                            END",
+                                    );
+                                    tx.execute(&sql, &params)?;
                                 }
                                 maybe_lower_collection_started_date(
                                     tx,
@@ -1996,11 +2148,63 @@ fn writer_loop(
                 }
                 let _ = reply.send(res);
             }
+            WriteCommand::RunMaintenance { reply } => {
+                let res = (|| -> Result<MaintenanceReport> {
+                    let cutoff_date = crate::protocol::last_n_cst_dates(clock_now(), 8)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    let report = conn.with_tx(|tx| {
+                        let pruned_skip_drafts = if cutoff_date.is_empty() {
+                            0
+                        } else {
+                            tx.execute(
+                                "DELETE FROM local_skip_counters
+                                 WHERE stat_date < ?1
+                                   AND EXISTS (
+                                     SELECT 1 FROM stats_rollups r
+                                     WHERE r.stat_date = local_skip_counters.stat_date
+                                       AND r.node_pubkey = ?2
+                                       AND r.updated_at >= local_skip_counters.updated_at
+                                       AND r.updated_at > 0
+                                   )",
+                                sql_params![&cutoff_date, &node_pubkey],
+                            )?
+                        };
+                        let pruned_witness_drafts = if cutoff_date.is_empty() {
+                            0
+                        } else {
+                            tx.execute(
+                                "DELETE FROM local_node_witnesses
+                                 WHERE stat_date < ?1
+                                   AND dirty = 0
+                                   AND EXISTS (
+                                     SELECT 1 FROM node_census_rollups r
+                                     WHERE r.stat_date = local_node_witnesses.stat_date
+                                       AND r.anchor_pubkey = ?2
+                                   )",
+                                sql_params![&cutoff_date, &node_pubkey],
+                            )?
+                        };
+                        Ok(MaintenanceReport {
+                            pruned_skip_drafts,
+                            pruned_witness_drafts,
+                        })
+                    })?;
+                    if conn.dialect() == SqlDialect::Sqlite {
+                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
+                    }
+                    Ok(report)
+                })();
+                let _ = reply.send(res);
+            }
         }
     }
 }
 
 /// Make `daily_skip_counters` for `(stat_date, node)` hold exactly the entries of a signed rollup.
+/// Uses multi-row batched `VALUES` chunks (400 rows/statement) to eliminate thousands of per-row
+/// round-trips on remote PostgreSQL deployments.
 fn publish_rollup_entries<C: DbConn + ?Sized>(
     tx: &C,
     rollup: &SignedStatsRollup,
@@ -2009,18 +2213,36 @@ fn publish_rollup_entries<C: DbConn + ?Sized>(
         "DELETE FROM daily_skip_counters WHERE stat_date = ?1 AND node_pubkey = ?2",
         sql_params![&rollup.stat_date, &rollup.node_pubkey],
     )?;
-    for e in &rollup.entries {
-        tx.execute(
-            "INSERT INTO daily_skip_counters (stat_date, node_pubkey, segment_id, skip_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            sql_params![
-                &rollup.stat_date,
-                &rollup.node_pubkey,
-                &e.segment_id,
-                e.skips as i64,
-                rollup.updated_at as i64,
-            ],
-        )?;
+    for chunk in rollup.entries.chunks(400) {
+        let mut sql = String::from(
+            "INSERT INTO daily_skip_counters (stat_date, node_pubkey, segment_id, skip_count, updated_at) VALUES ",
+        );
+        let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 5);
+        for (i, e) in chunk.iter().enumerate() {
+            if i > 0 {
+                sql.push(',');
+            }
+            let b = i * 5;
+            sql.push_str(&format!(
+                "(?{},?{},?{},?{},?{})",
+                b + 1,
+                b + 2,
+                b + 3,
+                b + 4,
+                b + 5
+            ));
+            params.push(SqlParam::Text(rollup.stat_date.as_str()));
+            params.push(SqlParam::Text(rollup.node_pubkey.as_str()));
+            params.push(SqlParam::Text(e.segment_id.as_str()));
+            params.push(SqlParam::Int(e.skips as i64));
+            params.push(SqlParam::Int(rollup.updated_at as i64));
+        }
+        sql.push_str(
+            " ON CONFLICT(stat_date, node_pubkey, segment_id) DO UPDATE SET
+                skip_count = excluded.skip_count,
+                updated_at = excluded.updated_at",
+        );
+        tx.execute(&sql, &params)?;
     }
     Ok(())
 }

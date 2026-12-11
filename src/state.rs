@@ -842,6 +842,47 @@ impl PeerRegistry {
 }
 
 /// Strictly normalize peer URL to `scheme://host[:port]` (strips path, query, fragment, userinfo)
+/// Bind a TCP listener with dual-stack support when listening on the IPv6 wildcard `[::]:port`.
+///
+/// `tokio::net::TcpListener::bind` leaves `IPV6_V6ONLY` at the OS kernel default, which rejects
+/// IPv4 clients on systems with `bindv6only=1` (Windows, BSD, hardened Linux). Explicitly setting
+/// `IPV6_V6ONLY = false` for `[::]:port` guarantees dual-stack IPv6 + IPv4 service while keeping
+/// explicit interface bindings (such as `[::1]:port` or a single global IPv6) untouched.
+pub fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    sock.set_reuse_address(true)?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let _ = sock.set_only_v6(false);
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    tokio::net::TcpListener::from_std(std_listener)
+}
+
+/// Convert a configured `[node] listen` address into a loopback-reachable local HTTP URL for CLI
+/// commands (`council status`, `propose`, `vote`, etc.). Unspecified wildcards `0.0.0.0:port` and
+/// `[::]:port` are mapped to `http://127.0.0.1:port` and `http://[::1]:port`.
+pub fn local_connect_url_for_listen(listen: &str) -> String {
+    let trimmed = listen.trim();
+    match trimmed.parse::<SocketAddr>() {
+        Ok(SocketAddr::V4(v4)) if v4.ip().is_unspecified() => {
+            format!("http://127.0.0.1:{}", v4.port())
+        }
+        Ok(SocketAddr::V6(v6)) if v6.ip().is_unspecified() => {
+            format!("http://[::1]:{}", v6.port())
+        }
+        Ok(sa) => format!("http://{sa}"),
+        Err(_) => format!("http://{trimmed}"),
+    }
+}
+
+/// Normalize a peer URL to `scheme://host[:port]` (stripping paths, queries, fragments)
 /// so a single malicious host cannot eclipse `max_dynamic_peers` with `/1`, `/2`, ... paths.
 pub fn normalize_peer_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -917,7 +958,11 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
                 return is_private_ip(IpAddr::V4(v4));
             }
             let s = v6.segments();
-            // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address
+            // Deprecated IPv4-compatible IPv6 `::x.y.z.w` (RFC 4291)
+            if s[0..6].iter().all(|&x| x == 0) && !v6.is_unspecified() && !v6.is_loopback() {
+                return true;
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address (RFC 6052)
             if s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
                 let v4 = std::net::Ipv4Addr::new(
                     (s[6] >> 8) as u8,
@@ -927,12 +972,50 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
                 );
                 return is_private_ip(IpAddr::V4(v4));
             }
+            // NAT64 local-use translation prefix 64:ff9b:1::/48 (RFC 8215)
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+                return true;
+            }
+            // 6to4 prefix 2002::/16 embeds an IPv4 address in bits 16..48 (RFC 3056)
+            if s[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    s[1] as u8,
+                    (s[2] >> 8) as u8,
+                    s[2] as u8,
+                );
+                if is_private_ip(IpAddr::V4(v4)) {
+                    return true;
+                }
+            }
+            // Teredo prefix 2001:0000::/32 embeds server IPv4 in s[2..4] and obfuscated client IPv4 in !s[6..8] (RFC 4380)
+            if s[0] == 0x2001 && s[1] == 0x0000 {
+                let server_v4 = std::net::Ipv4Addr::new(
+                    (s[2] >> 8) as u8,
+                    s[2] as u8,
+                    (s[3] >> 8) as u8,
+                    s[3] as u8,
+                );
+                let client_v4 = std::net::Ipv4Addr::new(
+                    (!s[6] >> 8) as u8,
+                    !s[6] as u8,
+                    (!s[7] >> 8) as u8,
+                    !s[7] as u8,
+                );
+                if is_private_ip(IpAddr::V4(server_v4)) || is_private_ip(IpAddr::V4(client_v4)) {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
                 || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
                 || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // 100::/64 discard-only (RFC 6666)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // 2001:2::/48 benchmarking (RFC 5180)
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation (RFC 3849)
+                || (s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020)) // ORCHID / ORCHIDv2
         }
     }
 }

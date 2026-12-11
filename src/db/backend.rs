@@ -792,11 +792,98 @@ impl DbConn for rusqlite::Transaction<'_> {
 pub mod pg {
     use super::*;
     use postgres::fallible_iterator::FallibleIterator;
-    use postgres::{Client, NoTls, Transaction};
+    use postgres::{Client, NoTls, Statement, Transaction};
+    use std::collections::HashMap;
+    use std::error::Error as StdError;
+
+    const MAX_PG_CACHED_STMTS: usize = 256;
+    const MAX_PG_CACHEABLE_SQL_LEN: usize = 2048;
+
+    fn is_reconnectable_pg_err(err: &postgres::Error) -> bool {
+        if err.is_closed() {
+            return true;
+        }
+        if let Some(code) = err.code() {
+            if matches!(
+                code.code(),
+                "08000" | "08001" | "08003" | "08004" | "08006" | "57P01" | "57P02" | "57P03"
+            ) {
+                return true;
+            }
+        }
+        let mut src: Option<&(dyn StdError + 'static)> = err.source();
+        while let Some(s) = src {
+            if s.is::<std::io::Error>() {
+                return true;
+            }
+            src = s.source();
+        }
+        false
+    }
+
+    struct PgSession {
+        client: Client,
+        stmts: HashMap<String, Statement>,
+    }
+
+    impl PgSession {
+        fn connect(url: &str) -> Result<Self> {
+            let client = Client::connect(url, NoTls)
+                .with_context(|| "failed to connect to PostgreSQL server")?;
+            Ok(Self {
+                client,
+                stmts: HashMap::with_capacity(64),
+            })
+        }
+
+        fn reconnect(&mut self, url: &str) -> Result<()> {
+            self.stmts.clear();
+            self.client = Client::connect(url, NoTls)
+                .with_context(|| "failed to reconnect to PostgreSQL server")?;
+            Ok(())
+        }
+
+        fn prepare_cached(
+            &mut self,
+            pg_sql: &str,
+        ) -> std::result::Result<Option<Statement>, postgres::Error> {
+            if pg_sql.len() > MAX_PG_CACHEABLE_SQL_LEN {
+                return Ok(None);
+            }
+            if let Some(st) = self.stmts.get(pg_sql) {
+                return Ok(Some(st.clone()));
+            }
+            let st = self.client.prepare(pg_sql)?;
+            if self.stmts.len() >= MAX_PG_CACHED_STMTS {
+                self.stmts.clear();
+            }
+            self.stmts.insert(pg_sql.to_string(), st.clone());
+            Ok(Some(st))
+        }
+    }
+
+    fn prepare_cached_tx(
+        tx: &mut Transaction<'_>,
+        stmts: &mut HashMap<String, Statement>,
+        pg_sql: &str,
+    ) -> std::result::Result<Option<Statement>, postgres::Error> {
+        if pg_sql.len() > MAX_PG_CACHEABLE_SQL_LEN {
+            return Ok(None);
+        }
+        if let Some(st) = stmts.get(pg_sql) {
+            return Ok(Some(st.clone()));
+        }
+        let st = tx.prepare(pg_sql)?;
+        if stmts.len() >= MAX_PG_CACHED_STMTS {
+            stmts.clear();
+        }
+        stmts.insert(pg_sql.to_string(), st.clone());
+        Ok(Some(st))
+    }
 
     pub struct PgConn {
         url: String,
-        client: Mutex<Client>,
+        session: Mutex<PgSession>,
     }
 
     impl PgConn {
@@ -805,26 +892,39 @@ pub mod pg {
             if url.is_empty() {
                 bail!("[storage] backend = 'postgres' requires a non-empty [storage] url");
             }
-            let client = Client::connect(url, NoTls)
-                .with_context(|| "failed to connect to PostgreSQL server")?;
+            let session = PgSession::connect(url)?;
             Ok(Self {
                 url: url.to_string(),
-                client: Mutex::new(client),
+                session: Mutex::new(session),
             })
         }
 
-        fn ensure_live(&self) -> Result<std::sync::MutexGuard<'_, Client>> {
-            let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_closed() {
-                *guard = Client::connect(&self.url, NoTls)
-                    .with_context(|| "failed to reconnect to PostgreSQL server")?;
+        fn with_retry<T>(
+            &self,
+            mut op: impl FnMut(&mut PgSession) -> std::result::Result<T, postgres::Error>,
+        ) -> Result<T> {
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if sess.client.is_closed() {
+                sess.reconnect(&self.url)?;
             }
-            Ok(guard)
+            match op(&mut sess) {
+                Ok(v) => Ok(v),
+                Err(e) if is_reconnectable_pg_err(&e) || sess.client.is_closed() => {
+                    sess.reconnect(&self.url)?;
+                    Ok(op(&mut sess)?)
+                }
+                Err(e) => Err(e.into()),
+            }
         }
     }
 
-    pub struct PgTxConn<'a> {
-        tx: Mutex<Transaction<'a>>,
+    struct PgTxState<'a, 'b> {
+        tx: Transaction<'a>,
+        stmts: &'b mut HashMap<String, Statement>,
+    }
+
+    pub struct PgTxConn<'a, 'b> {
+        state: Mutex<PgTxState<'a, 'b>>,
     }
 
     fn to_pg_refs<'a>(params: &'a [SqlParam<'a>]) -> Vec<&'a (dyn postgres::types::ToSql + Sync)> {
@@ -832,6 +932,31 @@ pub mod pg {
             .iter()
             .map(|p| p as &(dyn postgres::types::ToSql + Sync))
             .collect()
+    }
+
+    enum TxRunErr {
+        Begin(postgres::Error),
+        Body(anyhow::Error),
+        Commit(postgres::Error),
+    }
+
+    fn run_pg_tx_once(
+        sess: &mut PgSession,
+        f: &mut dyn FnMut(&dyn DbConn) -> Result<()>,
+    ) -> std::result::Result<(), TxRunErr> {
+        let PgSession { client, stmts } = sess;
+        let tx = client.transaction().map_err(TxRunErr::Begin)?;
+        let wrapper = PgTxConn {
+            state: Mutex::new(PgTxState { tx, stmts }),
+        };
+        f(&wrapper).map_err(TxRunErr::Body)?;
+        let tx = wrapper
+            .state
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .tx;
+        tx.commit().map_err(TxRunErr::Commit)?;
+        Ok(())
     }
 
     impl DbConn for PgConn {
@@ -842,14 +967,14 @@ pub mod pg {
         fn execute(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<u64> {
             let pg_sql = to_pg_sql(sql);
             let refs = to_pg_refs(params);
-            let mut client = self.ensure_live()?;
-            Ok(client.execute(pg_sql.as_ref(), &refs)?)
+            self.with_retry(|sess| match sess.prepare_cached(pg_sql.as_ref())? {
+                Some(st) => sess.client.execute(&st, &refs),
+                None => sess.client.execute(pg_sql.as_ref(), &refs),
+            })
         }
 
         fn execute_batch(&self, sql: &str) -> Result<()> {
-            let mut client = self.ensure_live()?;
-            client.batch_execute(sql)?;
-            Ok(())
+            self.with_retry(|sess| sess.client.batch_execute(sql))
         }
 
         fn query_opt_raw(
@@ -860,10 +985,10 @@ pub mod pg {
         ) -> Result<bool> {
             let pg_sql = to_pg_sql(sql);
             let refs = to_pg_refs(params);
-            let row_opt = {
-                let mut client = self.ensure_live()?;
-                client.query_opt(pg_sql.as_ref(), &refs)?
-            };
+            let row_opt = self.with_retry(|sess| match sess.prepare_cached(pg_sql.as_ref())? {
+                Some(st) => sess.client.query_opt(&st, &refs),
+                None => sess.client.query_opt(pg_sql.as_ref(), &refs),
+            })?;
             if let Some(row) = row_opt {
                 f(&DbRow::Pg(&row))?;
                 Ok(true)
@@ -881,10 +1006,10 @@ pub mod pg {
             let pg_sql = to_pg_sql(sql);
             let refs = to_pg_refs(params);
             // Release Mutex BEFORE invoking `f` so re-entrant queries on `self` never deadlock.
-            let rows = {
-                let mut client = self.ensure_live()?;
-                client.query(pg_sql.as_ref(), &refs)?
-            };
+            let rows = self.with_retry(|sess| match sess.prepare_cached(pg_sql.as_ref())? {
+                Some(st) => sess.client.query(&st, &refs),
+                None => sess.client.query(pg_sql.as_ref(), &refs),
+            })?;
             for row in &rows {
                 f(&DbRow::Pg(row))?;
             }
@@ -897,27 +1022,113 @@ pub mod pg {
             params: &[SqlParam<'_>],
             f: &mut dyn FnMut(&DbRow<'_>) -> Result<()>,
         ) -> Result<()> {
-            let pg_sql = to_pg_sql(sql);
-            let mut client = self.ensure_live()?;
-            let mut iter = client.query_raw(pg_sql.as_ref(), params.iter())?;
-            while let Some(row) = iter.next()? {
-                f(&DbRow::Pg(&row))?;
+            enum StreamOnce {
+                Done,
+                Retryable(postgres::Error),
+                Fatal(anyhow::Error),
             }
-            Ok(())
+            fn stream_once(
+                sess: &mut PgSession,
+                pg_sql: &str,
+                params: &[SqlParam<'_>],
+                f: &mut dyn FnMut(&DbRow<'_>) -> Result<()>,
+            ) -> StreamOnce {
+                let st_opt = match sess.prepare_cached(pg_sql) {
+                    Ok(s) => s,
+                    Err(e) if is_reconnectable_pg_err(&e) => return StreamOnce::Retryable(e),
+                    Err(e) => return StreamOnce::Fatal(e.into()),
+                };
+                let mut iter = match match &st_opt {
+                    Some(st) => sess.client.query_raw(st, params.iter()),
+                    None => sess.client.query_raw(pg_sql, params.iter()),
+                } {
+                    Ok(it) => it,
+                    Err(e) if is_reconnectable_pg_err(&e) => return StreamOnce::Retryable(e),
+                    Err(e) => return StreamOnce::Fatal(e.into()),
+                };
+                let mut yielded = false;
+                loop {
+                    match iter.next() {
+                        Ok(Some(row)) => {
+                            yielded = true;
+                            if let Err(e) = f(&DbRow::Pg(&row)) {
+                                return StreamOnce::Fatal(e);
+                            }
+                        }
+                        Ok(None) => return StreamOnce::Done,
+                        Err(e) if !yielded && is_reconnectable_pg_err(&e) => {
+                            return StreamOnce::Retryable(e);
+                        }
+                        Err(e) => return StreamOnce::Fatal(e.into()),
+                    }
+                }
+            }
+
+            let pg_sql = to_pg_sql(sql);
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if sess.client.is_closed() {
+                sess.reconnect(&self.url)?;
+            }
+            match stream_once(&mut sess, pg_sql.as_ref(), params, f) {
+                StreamOnce::Done => Ok(()),
+                StreamOnce::Retryable(_) => {
+                    sess.reconnect(&self.url)?;
+                    match stream_once(&mut sess, pg_sql.as_ref(), params, f) {
+                        StreamOnce::Done => Ok(()),
+                        StreamOnce::Retryable(e) => Err(e.into()),
+                        StreamOnce::Fatal(e) => Err(e),
+                    }
+                }
+                StreamOnce::Fatal(e) => Err(e),
+            }
         }
 
         fn with_tx_raw(&self, f: &mut dyn FnMut(&dyn DbConn) -> Result<()>) -> Result<()> {
-            let mut client = self.ensure_live()?;
-            let tx = client.transaction()?;
-            let wrapper = PgTxConn { tx: Mutex::new(tx) };
-            f(&wrapper)?;
-            let tx = wrapper.tx.into_inner().unwrap_or_else(|e| e.into_inner());
-            tx.commit()?;
-            Ok(())
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if sess.client.is_closed() {
+                sess.reconnect(&self.url)?;
+            }
+            match run_pg_tx_once(&mut sess, f) {
+                Ok(()) => Ok(()),
+                Err(TxRunErr::Begin(e))
+                    if is_reconnectable_pg_err(&e) || sess.client.is_closed() =>
+                {
+                    sess.reconnect(&self.url)?;
+                    match run_pg_tx_once(&mut sess, f) {
+                        Ok(()) => Ok(()),
+                        Err(TxRunErr::Begin(e2)) => Err(e2.into()),
+                        Err(TxRunErr::Body(e2)) => {
+                            if sess.client.is_closed() {
+                                sess.stmts.clear();
+                            }
+                            Err(e2)
+                        }
+                        Err(TxRunErr::Commit(e2)) => {
+                            if is_reconnectable_pg_err(&e2) || sess.client.is_closed() {
+                                sess.stmts.clear();
+                            }
+                            Err(e2.into())
+                        }
+                    }
+                }
+                Err(TxRunErr::Begin(e)) => Err(e.into()),
+                Err(TxRunErr::Body(e)) => {
+                    if sess.client.is_closed() {
+                        sess.stmts.clear();
+                    }
+                    Err(e)
+                }
+                Err(TxRunErr::Commit(e)) => {
+                    if is_reconnectable_pg_err(&e) || sess.client.is_closed() {
+                        sess.stmts.clear();
+                    }
+                    Err(e.into())
+                }
+            }
         }
     }
 
-    impl DbConn for PgTxConn<'_> {
+    impl DbConn for PgTxConn<'_, '_> {
         fn dialect(&self) -> SqlDialect {
             SqlDialect::Postgres
         }
@@ -925,13 +1136,18 @@ pub mod pg {
         fn execute(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<u64> {
             let pg_sql = to_pg_sql(sql);
             let refs = to_pg_refs(params);
-            let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            Ok(tx.execute(pg_sql.as_ref(), &refs)?)
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let PgTxState { tx, stmts } = &mut *g;
+            let n = match prepare_cached_tx(tx, stmts, pg_sql.as_ref())? {
+                Some(st) => tx.execute(&st, &refs)?,
+                None => tx.execute(pg_sql.as_ref(), &refs)?,
+            };
+            Ok(n)
         }
 
         fn execute_batch(&self, sql: &str) -> Result<()> {
-            let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            tx.batch_execute(sql)?;
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.tx.batch_execute(sql)?;
             Ok(())
         }
 
@@ -944,8 +1160,12 @@ pub mod pg {
             let pg_sql = to_pg_sql(sql);
             let refs = to_pg_refs(params);
             let row_opt = {
-                let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-                tx.query_opt(pg_sql.as_ref(), &refs)?
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let PgTxState { tx, stmts } = &mut *g;
+                match prepare_cached_tx(tx, stmts, pg_sql.as_ref())? {
+                    Some(st) => tx.query_opt(&st, &refs)?,
+                    None => tx.query_opt(pg_sql.as_ref(), &refs)?,
+                }
             };
             if let Some(row) = row_opt {
                 f(&DbRow::Pg(&row))?;
@@ -964,8 +1184,12 @@ pub mod pg {
             let pg_sql = to_pg_sql(sql);
             let refs = to_pg_refs(params);
             let rows = {
-                let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-                tx.query(pg_sql.as_ref(), &refs)?
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let PgTxState { tx, stmts } = &mut *g;
+                match prepare_cached_tx(tx, stmts, pg_sql.as_ref())? {
+                    Some(st) => tx.query(&st, &refs)?,
+                    None => tx.query(pg_sql.as_ref(), &refs)?,
+                }
             };
             for row in &rows {
                 f(&DbRow::Pg(row))?;
@@ -980,8 +1204,13 @@ pub mod pg {
             f: &mut dyn FnMut(&DbRow<'_>) -> Result<()>,
         ) -> Result<()> {
             let pg_sql = to_pg_sql(sql);
-            let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            let mut iter = tx.query_raw(pg_sql.as_ref(), params.iter())?;
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let PgTxState { tx, stmts } = &mut *g;
+            let st_opt = prepare_cached_tx(tx, stmts, pg_sql.as_ref())?;
+            let mut iter = match &st_opt {
+                Some(st) => tx.query_raw(st, params.iter())?,
+                None => tx.query_raw(pg_sql.as_ref(), params.iter())?,
+            };
             while let Some(row) = iter.next()? {
                 f(&DbRow::Pg(&row))?;
             }
@@ -989,11 +1218,18 @@ pub mod pg {
         }
 
         fn with_tx_raw(&self, f: &mut dyn FnMut(&dyn DbConn) -> Result<()>) -> Result<()> {
-            let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let PgTxState { tx, stmts } = &mut *g;
             let sp = tx.transaction()?;
-            let wrapper = PgTxConn { tx: Mutex::new(sp) };
+            let wrapper = PgTxConn {
+                state: Mutex::new(PgTxState { tx: sp, stmts }),
+            };
             f(&wrapper)?;
-            let sp = wrapper.tx.into_inner().unwrap_or_else(|e| e.into_inner());
+            let sp = wrapper
+                .state
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .tx;
             sp.commit()?;
             Ok(())
         }

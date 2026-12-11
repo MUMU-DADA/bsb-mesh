@@ -1,4 +1,4 @@
-use crate::db::backend::{DbConn, DbConnExt};
+use crate::db::backend::{DbConn, DbConnExt, SqlParam};
 use crate::db::stats::{
     apply_daily_budgets, effective_contributor_id, skip_duration_ms, ReadSnapshotGuard,
     StatsPolicyFilter,
@@ -298,24 +298,51 @@ fn publish_census_entries<C: DbConn + ?Sized>(tx: &C, rollup: &SignedNodeCensusR
         "DELETE FROM daily_node_census WHERE stat_date = ?1 AND anchor_pubkey = ?2",
         sql_params![rollup.stat_date, rollup.anchor_pubkey],
     )?;
-    for e in &rollup.entries {
-        tx.execute(
+    for chunk in rollup.entries.chunks(300) {
+        let mut sql = String::from(
             "INSERT INTO daily_node_census (
                 stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
                 suite, version, reachability, public_url, last_seen_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            sql_params![
-                rollup.stat_date,
-                rollup.anchor_pubkey,
-                e.node_pubkey,
-                e.bridge_pubkey,
-                e.suite as i64,
-                e.version,
-                e.reachability.as_str(),
-                e.public_url,
-                e.last_seen_ms as i64,
-            ],
-        )?;
+             ) VALUES ",
+        );
+        let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 9);
+        for (i, e) in chunk.iter().enumerate() {
+            if i > 0 {
+                sql.push(',');
+            }
+            let b = i * 9;
+            sql.push_str(&format!(
+                "(?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                b + 1,
+                b + 2,
+                b + 3,
+                b + 4,
+                b + 5,
+                b + 6,
+                b + 7,
+                b + 8,
+                b + 9
+            ));
+            params.push(SqlParam::Text(rollup.stat_date.as_str()));
+            params.push(SqlParam::Text(rollup.anchor_pubkey.as_str()));
+            params.push(SqlParam::Text(e.node_pubkey.as_str()));
+            params.push(SqlParam::Text(e.bridge_pubkey.as_str()));
+            params.push(SqlParam::Int(e.suite as i64));
+            params.push(SqlParam::Text(e.version.as_str()));
+            params.push(SqlParam::Text(e.reachability.as_str()));
+            params.push(SqlParam::Text(e.public_url.as_str()));
+            params.push(SqlParam::Int(e.last_seen_ms as i64));
+        }
+        sql.push_str(
+            " ON CONFLICT(stat_date, anchor_pubkey, node_pubkey) DO UPDATE SET
+                bridge_pubkey = excluded.bridge_pubkey,
+                suite = excluded.suite,
+                version = excluded.version,
+                reachability = excluded.reachability,
+                public_url = excluded.public_url,
+                last_seen_ms = excluded.last_seen_ms",
+        );
+        tx.execute(&sql, &params)?;
     }
     Ok(())
 }
@@ -380,63 +407,132 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
     max_entries: usize,
 ) -> Result<Vec<LocalNodeCensusDraft>> {
     let max_entries = max_entries.max(1);
+    // Deduplicate incoming batch per `(stat_date, node_pubkey)` preserving `Public` dominance
+    // and latest `last_seen_ms` so multi-row PG `ON CONFLICT DO UPDATE` never collides within a batch.
+    let mut dedup: BTreeMap<(String, String), NodeCensusEntry> = BTreeMap::new();
+    let mut touched_dates: BTreeSet<String> = BTreeSet::new();
+    for (stat_date, mut entry) in items {
+        if parse_cst_date(&stat_date).is_none() {
+            continue;
+        }
+        if entry.reachability == NodeReachability::Nat {
+            entry.public_url.clear();
+        }
+        touched_dates.insert(stat_date.clone());
+        let key = (stat_date, entry.node_pubkey.clone());
+        match dedup.get_mut(&key) {
+            Some(prev) => {
+                if prev.reachability == NodeReachability::Public
+                    && entry.reachability == NodeReachability::Nat
+                {
+                    entry.reachability = NodeReachability::Public;
+                    entry.public_url = prev.public_url.clone();
+                }
+                entry.last_seen_ms = prev.last_seen_ms.max(entry.last_seen_ms);
+                *prev = entry;
+            }
+            None => {
+                dedup.insert(key, entry);
+            }
+        }
+    }
+    if touched_dates.is_empty() {
+        return Ok(Vec::new());
+    }
+
     conn.with_tx(|tx| {
-        let mut touched_dates: BTreeSet<String> = BTreeSet::new();
-        for (stat_date, mut entry) in items {
-            if parse_cst_date(&stat_date).is_none() {
-                continue;
-            }
-            if entry.reachability == NodeReachability::Nat {
-                entry.public_url.clear();
-            }
-            let existing = tx.query_opt(
-                "SELECT bridge_pubkey, suite, version, reachability, public_url, last_seen_ms, dirty
+        // Preload existing rows for all touched dates in 1 query per date instead of N+1 queries.
+        type ExistingRow = (String, u8, String, NodeReachability, String, u64, bool);
+        let mut existing_map: HashMap<(String, String), ExistingRow> = HashMap::new();
+        for stat_date in &touched_dates {
+            tx.query_each(
+                "SELECT node_pubkey, bridge_pubkey, suite, version, reachability, public_url, last_seen_ms, dirty
                  FROM local_node_witnesses
-                 WHERE stat_date = ?1 AND node_pubkey = ?2",
-                sql_params![&stat_date, &entry.node_pubkey],
+                 WHERE stat_date = ?1",
+                sql_params![stat_date],
                 |r| {
-                    Ok((
-                        r.get::<String>(0)?,
-                        r.get::<i64>(1)? as u8,
-                        r.get::<String>(2)?,
-                        NodeReachability::from_db_str(&r.get::<String>(3)?),
-                        r.get::<String>(4)?,
-                        r.get::<i64>(5)? as u64,
-                        r.get::<i64>(6)? != 0,
-                    ))
+                    let npk: String = r.get(0)?;
+                    existing_map.insert(
+                        (stat_date.clone(), npk),
+                        (
+                            r.get::<String>(1)?,
+                            r.get::<i64>(2)? as u8,
+                            r.get::<String>(3)?,
+                            NodeReachability::from_db_str(&r.get::<String>(4)?),
+                            r.get::<String>(5)?,
+                            r.get::<i64>(6)? as u64,
+                            r.get::<i64>(7)? != 0,
+                        ),
+                    );
+                    Ok(())
                 },
             )?;
+        }
 
-            let (final_reach, final_url, final_last_seen, next_dirty) =
-                if let Some((eb, es, ev, er, eu, el, edirty)) = existing {
-                    let (reach, url) = if er == NodeReachability::Public
-                        && entry.reachability == NodeReachability::Nat
-                    {
-                        (NodeReachability::Public, eu.clone())
-                    } else {
-                        (entry.reachability, entry.public_url.clone())
-                    };
-                    let changed = eb != entry.bridge_pubkey
-                        || es != entry.suite
-                        || ev != entry.version
-                        || er != reach
-                        || eu != url;
-                    (reach, url, el.max(entry.last_seen_ms), edirty || changed)
+        let mut merged_rows: Vec<(String, NodeCensusEntry, bool)> = Vec::with_capacity(dedup.len());
+        for ((stat_date, _), mut entry) in dedup {
+            let next_dirty = if let Some((eb, es, ev, er, eu, el, edirty)) =
+                existing_map.get(&(stat_date.clone(), entry.node_pubkey.clone()))
+            {
+                let (reach, url) = if *er == NodeReachability::Public
+                    && entry.reachability == NodeReachability::Nat
+                {
+                    (NodeReachability::Public, eu.clone())
                 } else {
-                    (
-                        entry.reachability,
-                        entry.public_url.clone(),
-                        entry.last_seen_ms,
-                        true,
-                    )
+                    (entry.reachability, entry.public_url.clone())
                 };
+                let changed = *eb != entry.bridge_pubkey
+                    || *es != entry.suite
+                    || *ev != entry.version
+                    || *er != reach
+                    || *eu != url;
+                entry.reachability = reach;
+                entry.public_url = url;
+                entry.last_seen_ms = (*el).max(entry.last_seen_ms);
+                *edirty || changed
+            } else {
+                true
+            };
+            merged_rows.push((stat_date, entry, next_dirty));
+        }
 
-            tx.execute(
+        for chunk in merged_rows.chunks(300) {
+            let mut sql = String::from(
                 "INSERT INTO local_node_witnesses (
                     stat_date, node_pubkey, bridge_pubkey, suite, version,
                     reachability, public_url, last_seen_ms, dirty
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
+                 ) VALUES ",
+            );
+            let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 9);
+            for (i, (stat_date, entry, next_dirty)) in chunk.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                let b = i * 9;
+                sql.push_str(&format!(
+                    "(?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                    b + 1,
+                    b + 2,
+                    b + 3,
+                    b + 4,
+                    b + 5,
+                    b + 6,
+                    b + 7,
+                    b + 8,
+                    b + 9
+                ));
+                params.push(SqlParam::Text(stat_date.as_str()));
+                params.push(SqlParam::Text(entry.node_pubkey.as_str()));
+                params.push(SqlParam::Text(entry.bridge_pubkey.as_str()));
+                params.push(SqlParam::Int(entry.suite as i64));
+                params.push(SqlParam::Text(entry.version.as_str()));
+                params.push(SqlParam::Text(entry.reachability.as_str()));
+                params.push(SqlParam::Text(entry.public_url.as_str()));
+                params.push(SqlParam::Int(entry.last_seen_ms as i64));
+                params.push(SqlParam::Int(if *next_dirty { 1 } else { 0 }));
+            }
+            sql.push_str(
+                " ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
                    bridge_pubkey = excluded.bridge_pubkey,
                    suite = excluded.suite,
                    version = excluded.version,
@@ -444,19 +540,8 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
                    public_url = excluded.public_url,
                    last_seen_ms = excluded.last_seen_ms,
                    dirty = excluded.dirty",
-                sql_params![
-                    &stat_date,
-                    &entry.node_pubkey,
-                    &entry.bridge_pubkey,
-                    entry.suite as i64,
-                    &entry.version,
-                    final_reach.as_str(),
-                    &final_url,
-                    final_last_seen as i64,
-                    if next_dirty { 1i64 } else { 0i64 },
-                ],
-            )?;
-            touched_dates.insert(stat_date);
+            );
+            tx.execute(&sql, &params)?;
         }
 
         let mut drafts = Vec::new();
@@ -608,24 +693,41 @@ pub fn merge_node_census_rollups_tx<C: DbConn + ?Sized>(
             )?;
             publish_census_entries(tx, &rollup)?;
             if rollup.anchor_pubkey == self_pubkey {
-                for e in &rollup.entries {
-                    tx.execute(
+                for chunk in rollup.entries.chunks(300) {
+                    let mut sql = String::from(
                         "INSERT INTO local_node_witnesses (
                             stat_date, node_pubkey, bridge_pubkey, suite, version,
                             reachability, public_url, last_seen_ms, dirty
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
-                         ON CONFLICT DO NOTHING",
-                        sql_params![
-                            rollup.stat_date,
-                            e.node_pubkey,
-                            e.bridge_pubkey,
-                            e.suite as i64,
-                            e.version,
-                            e.reachability.as_str(),
-                            e.public_url,
-                            e.last_seen_ms as i64,
-                        ],
-                    )?;
+                         ) VALUES ",
+                    );
+                    let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 8);
+                    for (i, e) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let b = i * 8;
+                        sql.push_str(&format!(
+                            "(?{},?{},?{},?{},?{},?{},?{},?{},0)",
+                            b + 1,
+                            b + 2,
+                            b + 3,
+                            b + 4,
+                            b + 5,
+                            b + 6,
+                            b + 7,
+                            b + 8
+                        ));
+                        params.push(SqlParam::Text(rollup.stat_date.as_str()));
+                        params.push(SqlParam::Text(e.node_pubkey.as_str()));
+                        params.push(SqlParam::Text(e.bridge_pubkey.as_str()));
+                        params.push(SqlParam::Int(e.suite as i64));
+                        params.push(SqlParam::Text(e.version.as_str()));
+                        params.push(SqlParam::Text(e.reachability.as_str()));
+                        params.push(SqlParam::Text(e.public_url.as_str()));
+                        params.push(SqlParam::Int(e.last_seen_ms as i64));
+                    }
+                    sql.push_str(" ON CONFLICT(stat_date, node_pubkey) DO NOTHING");
+                    tx.execute(&sql, &params)?;
                 }
             }
             out.accepted += 1;
