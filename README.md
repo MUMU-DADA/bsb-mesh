@@ -18,13 +18,16 @@
 4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板）**
    - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；整个导入是一个事务，要么全部写入要么什么都不写，实测约半分钟），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。创世数据是整个网络唯一的根：导入后得到一个覆盖全部内容（片段、票数、播放数、锁定与隐藏状态、VIP 名单、锁定分类、用户名）的指纹，写进配置后，指纹不同的文件会被拒绝导入。
    - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/segmentInfo`、`/api/userInfo`、`/api/userStats`、`/api/ready`、`/api/status`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/contributionStats`、`/api/getTotalStats`。
-5. **去中心化防作弊全网统计（CRDT 签名 Rollup）**
-   - **强最终一致性 + 严格幂等性**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（`v = 3`，域分离 `bsb-mesh:stats-rollup:v3:`，混合签名），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成 `stats_root_hash` 一致性根指纹，任意重放、乱序、多跳中继绝不重复计数。
-   - **防恶意节点与防刷量**：`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；多层 Rollup 安全漏斗（只收锚点节点的上报 → 时间窗校验 → JCS 规范结构验证 → 每日单片段/单节点刷量封顶 → Ed25519 + ML-DSA 混合验签），全部是全网统一的规则；节点不再是锚点节点后，其历史上报**在所有节点同时溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
-6. **内置零依赖统计与监控页面**
-   - `/dashboard`（网络拓扑、双一致性指纹、事件与统计双安全漏斗）
+5. **去中心化防作弊全网统计（跳过统计汇总 + 节点普查汇总 CRDT）**
+   - **跳过统计汇总（Stats Rollup，`stats_root_hash`）**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（`v = 3`，域分离 `bsb-mesh:stats-rollup:v3:`，混合签名），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成跳过统计根指纹 `stats_root_hash`，任意重放、乱序、多跳中继绝不重复计数。`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；仅采信锚点节点上报并按每日单片段/单节点刷量封顶；节点不再是锚点节点后，其历史上报**在所有节点同时溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
+   - **节点普查与贡献统计（Node Census Rollup，`nodes_root_hash`）**：通过 `NodeHeartbeatProof`（节点公钥 + 绑定桥接公钥双向联署与每日 PoW）、锚点节点实时挑战探活（区分 `公网可达` / `NAT 出站` 与子网女巫日限额）及 `/fed/v1/stats/nodes` 长期按日同步 `SignedNodeCensusRollup`，生成节点普查根指纹 `nodes_root_hash`；公开缓存接口 `/api/nodeStats`、`/api/nodeContribution` 展示全网节点规模历史曲线与各节点（锚点节点 / 社区节点）的贡献总榜与明细。
+6. **内置零依赖 6 页 Web 控制台**
+   - `/dashboard`（网络拓扑与安全：本机身份、三项一致性根指纹 `events_root_xor` / `stats_root_hash` / `nodes_root_hash`、对等节点与事件/统计双安全漏斗）
    - `/stats/overview`（对标原主线 `/stats/overview/`：全网 KPI、近 14 日趋势图、分类分布）
    - `/stats`（对标原主线 `/stats/`：今日热门片段 / 省时榜 / 提交榜 + 总贡献排行榜与个人明细查询）
+   - `/stats/nodes`（或 `/nodes`：全网节点规模历史曲线、版本/签名套件分布、节点贡献总榜与单节点明细）
+   - `/council`（议会与治理：当前任命纪元、锚点节点与绑定桥单元、独立决议与逐票明细）
+   - `/monitor`（实时监控与本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与最新事件流，不同步全网）
 7. **极简单二进制部署**
    - Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index）+ `reqwest (rustls-tls)`，无 OpenSSL / PostgreSQL / Redis 依赖。
 

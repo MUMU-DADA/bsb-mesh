@@ -1371,7 +1371,7 @@ pub async fn get_empty_list_stub(Path(prefix): Path<String>) -> Response {
 
 /// Rate-limit key for an address: IPv4 as-is, IPv6 by its /64 (one subscriber owns a whole /64, so
 /// per-address keys would give every IPv6 user an unlimited number of buckets).
-fn rate_limit_key_for_ip(ip: IpAddr) -> String {
+pub(crate) fn rate_limit_key_for_ip(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

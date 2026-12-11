@@ -15,6 +15,8 @@ mod council_rules;
 mod e2e_federation;
 #[path = "suite/network_rules.rs"]
 mod network_rules;
+#[path = "suite/node_census.rs"]
+mod node_census;
 #[path = "suite/pq_signatures.rs"]
 mod pq_signatures;
 #[path = "suite/review6_node.rs"]

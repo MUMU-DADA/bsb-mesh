@@ -30,6 +30,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/leaderboard", get(stats::get_leaderboard))
         .route("/api/communityStats", get(stats::get_community_stats))
         .route("/api/contributionStats", get(stats::get_contribution_stats))
+        .route("/api/nodeStats", get(stats::get_node_stats))
+        .route("/api/nodeContribution", get(stats::get_node_contribution))
         .route(
             "/api/skipSegments",
             get(bsb::get_skip_segments).post(bsb::post_skip_segments),
@@ -43,6 +45,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/lockCategories/{prefix}", get(bsb::get_lock_categories_by_hash))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), bsb::refuse_until_established));
 
+    let traffic_state = state.clone();
     Router::new()
         .merge(needs_the_list)
         // Built-in live decentralized network & BSB statistics console + Prometheus metrics
@@ -52,10 +55,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/stats/", get(telemetry::get_dashboard))
         .route("/stats/overview", get(telemetry::get_dashboard))
         .route("/stats/overview/", get(telemetry::get_dashboard))
+        .route("/stats/nodes", get(telemetry::get_dashboard))
+        .route("/stats/nodes/", get(telemetry::get_dashboard))
+        .route("/nodes", get(telemetry::get_dashboard))
+        .route("/nodes/", get(telemetry::get_dashboard))
+        .route("/council", get(telemetry::get_dashboard))
+        .route("/council/", get(telemetry::get_dashboard))
+        .route("/monitor", get(telemetry::get_dashboard))
+        .route("/monitor/", get(telemetry::get_dashboard))
         .route("/metrics", get(telemetry::get_prometheus_metrics))
         // Drop-in BilibiliSponsorBlock compatible REST API (/api/*)
         .route("/api/ready", get(bsb::get_ready))
         .route("/api/status", get(bsb::get_status))
+        .route("/api/localMonitor", get(telemetry::get_local_monitor))
         .route("/api/getUsername", get(bsb::get_username))
         .route(
             "/api/viewedVideoSponsorTime",
@@ -74,11 +86,21 @@ pub fn build_router(state: AppState) -> Router {
             "/fed/v1/stats/rollups",
             get(fed::get_fed_stats_rollups).post(fed::post_fed_stats_rollups),
         )
+        .route(
+            "/fed/v1/stats/nodes",
+            get(fed::get_fed_node_census_rollups).post(fed::post_fed_node_census_rollups),
+        )
+        .route("/fed/v1/node-challenge", get(fed::get_fed_node_challenge))
+        .route("/fed/v1/node-heartbeat", post(fed::post_fed_node_heartbeat))
         .route("/fed/v1/announce", post(fed::post_fed_announce))
         .route("/fed/v1/network-definition", get(fed::get_fed_network_definition))
         .route("/fed/v1/council", get(fed::get_fed_council))
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(512 * 1024)) // Hard 512 KB Ingress cap (docs/SIGNATURES.md §6)
+        .layer(axum::middleware::from_fn_with_state(
+            traffic_state,
+            telemetry::track_local_http_traffic,
+        ))
         .layer(CompressionLayer::new())
         .layer(cors)
 }

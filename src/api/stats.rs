@@ -1,4 +1,5 @@
-use crate::crypto::sha256_hex;
+use crate::crypto::{parse_hex_32, sha256_hex};
+use crate::db::node_census::{self as db_census, NodeLeaderboardSort};
 use crate::db::repo;
 use crate::db::stats::{self as db_stats, LeaderboardSort};
 use crate::state::AppState;
@@ -238,6 +239,136 @@ pub async fn get_contribution_stats(
         Ok(bytes) => json_bytes_response(&state, bytes),
         Err(e) => {
             error!("get_contribution_stats db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NodeStatsQuery {
+    #[serde(default = "default_overview_days")]
+    pub days: usize,
+    pub sort: Option<String>,
+    #[serde(default = "default_page")]
+    pub page: usize,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+/// Network-wide verified node scale & per-node historical contribution leaderboard (`GET /api/nodeStats`).
+pub async fn get_node_stats(
+    State(state): State<AppState>,
+    Query(q): Query<NodeStatsQuery>,
+) -> Response {
+    let sort = match NodeLeaderboardSort::parse(q.sort.as_deref()) {
+        Ok(s) => s,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let days = q.days.clamp(1, 90);
+    let page = q.page.clamp(1, MAX_LEADERBOARD_PAGE);
+    let limit = q.limit.clamp(1, 50);
+    let allow_cache =
+        matches!(days, 7 | 14 | 30 | 90) && page <= 10 && matches!(limit, 10 | 20 | 50);
+    let cache_key = format!("nodeStats:{}:{}:{}:{}", days, sort.as_str(), page, limit);
+    let st = state.clone();
+
+    let res = state
+        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
+            let policy = st.stats_policy();
+            let now_ms = st.now_ms();
+            let (_, _, events_root_xor) = st.db.reconcile_index.read().unwrap().summary();
+            let resp = st
+                .db
+                .reader
+                .with_conn(move |conn| {
+                    let stats_root_hash = db_stats::query_stats_root_hash(conn, &policy)?;
+                    db_census::query_node_stats(
+                        conn,
+                        &policy,
+                        now_ms,
+                        days,
+                        sort,
+                        page,
+                        limit,
+                        events_root_xor,
+                        stats_root_hash,
+                    )
+                })
+                .await?;
+            Ok(serde_json::to_vec(&resp)?)
+        })
+        .await;
+
+    match res {
+        Ok(bytes) => json_bytes_response(&state, bytes),
+        Err(e) => {
+            error!("get_node_stats error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NodeContributionQuery {
+    #[serde(rename = "nodePubkey")]
+    pub node_pubkey: Option<String>,
+    #[serde(default = "default_node_contrib_days")]
+    pub days: usize,
+}
+
+fn default_node_contrib_days() -> usize {
+    30
+}
+
+const NODE_NOT_FOUND_SENTINEL: &str = "__BSB_NODE_NOT_FOUND__";
+
+/// Single-node daily history & recent relayed segments (`GET /api/nodeContribution?nodePubkey=<hex>&days=30`).
+pub async fn get_node_contribution(
+    State(state): State<AppState>,
+    Query(q): Query<NodeContributionQuery>,
+) -> Response {
+    let Some(node_pk) = q
+        .node_pubkey
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| parse_hex_32(s).is_ok())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "nodePubkey must be a 64-character lowercase hex key id",
+        )
+            .into_response();
+    };
+    let days = q.days.clamp(1, 90);
+    let allow_cache = matches!(days, 7 | 14 | 30 | 90);
+    let cache_key = format!("user:nodeContribution:{node_pk}:{days}");
+    let st = state.clone();
+
+    let res = state
+        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
+            let policy = st.stats_policy();
+            let now_ms = st.now_ms();
+            let pk = node_pk.clone();
+            let found = st
+                .db
+                .reader
+                .with_conn(move |conn| {
+                    db_census::query_node_contribution(conn, &policy, &pk, now_ms, days)
+                })
+                .await?;
+            match found {
+                Some(resp) => Ok(serde_json::to_vec(&resp)?),
+                None => Err(anyhow::anyhow!(NODE_NOT_FOUND_SENTINEL)),
+            }
+        })
+        .await;
+
+    match res {
+        Ok(bytes) => json_bytes_response(&state, bytes),
+        Err(e) if e.to_string() == NODE_NOT_FOUND_SENTINEL => {
+            (StatusCode::NOT_FOUND, "node not found").into_response()
+        }
+        Err(e) => {
+            error!("get_node_contribution error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }

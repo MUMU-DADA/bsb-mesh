@@ -146,6 +146,8 @@ pub struct BsbStatsFederationMeta {
     pub stats_root_hash: String,
     #[serde(rename = "eventsRootXor", skip_serializing_if = "Option::is_none")]
     pub events_root_xor: Option<String>,
+    #[serde(rename = "nodesRootHash", skip_serializing_if = "Option::is_none")]
+    pub nodes_root_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -339,7 +341,7 @@ pub struct BsbContributionStatsResponse {
 
 /// Deterministic duration contributing to `savedMs` (only `action_type == "skip"` saves watch time).
 #[inline]
-fn skip_duration_ms(action_type: &str, start_ms: i64, end_ms: i64) -> u64 {
+pub(crate) fn skip_duration_ms(action_type: &str, start_ms: i64, end_ms: i64) -> u64 {
     if action_type == "skip" && end_ms > start_ms {
         (end_ms - start_ms).min(MAX_VALID_SEG_DURATION_MS) as u64
     } else {
@@ -348,7 +350,7 @@ fn skip_duration_ms(action_type: &str, start_ms: i64, end_ms: i64) -> u64 {
 }
 
 #[inline]
-fn effective_contributor_id(contributor_id: String, author: String) -> String {
+pub(crate) fn effective_contributor_id(contributor_id: String, author: String) -> String {
     if !contributor_id.is_empty() {
         contributor_id
     } else if let Some(stripped) = author.strip_prefix("genesis:") {
@@ -428,18 +430,21 @@ impl GenesisStatsBaseline {
     /// Build baseline aggregates in one sequential scan of `genesis_segments` + `user_names`.
     /// Returns `Ok(None)` when the database has no genesis rows or when `segments_view` contains
     /// synthetic `origin = 'genesis'` rows that do not come from `genesis_segments`.
-    pub fn build(conn: &Connection) -> Result<Option<Arc<Self>>> {
+    pub fn build(conn: &Connection, total_view_segments: u64) -> Result<Option<Arc<Self>>> {
         let gen_cnt: i64 =
             conn.query_row("SELECT COUNT(*) FROM genesis_segments", [], |r| r.get(0))?;
         if gen_cnt <= 0 {
             return Ok(None);
         }
-        let view_gen_cnt: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM segments_view WHERE origin = 'genesis'",
+        // Uses partial index `idx_seg_non_genesis` (0 genesis rows touched) instead of scanning all
+        // 480k `segments_view` rows on slow-disk cold startups.
+        let non_gen_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM segments_view WHERE origin != 'genesis'",
             [],
             |r| r.get(0),
         )?;
-        if gen_cnt != view_gen_cnt {
+        let view_gen_cnt = total_view_segments.saturating_sub(non_gen_cnt.max(0) as u64);
+        if gen_cnt as u64 != view_gen_cnt {
             return Ok(None);
         }
 
@@ -1009,7 +1014,7 @@ pub fn query_stats_rollup_summary(
 }
 
 /// Apply the per-entry and per-node-per-day caps (in the caller's deterministic row order).
-fn apply_daily_budgets(
+pub(crate) fn apply_daily_budgets(
     policy: &StatsPolicyFilter,
     stat_date: &str,
     node_pk: &str,
@@ -1443,6 +1448,9 @@ pub fn query_bsb_overview_with_baseline(
                     trusted_nodes_only: true,
                     stats_root_hash: rollup_summary.stats_root_hash,
                     events_root_xor: Some(events_root_xor),
+                    nodes_root_hash: Some(crate::db::node_census::query_nodes_root_hash(
+                        conn, policy,
+                    )?),
                 },
             });
         }
@@ -1589,6 +1597,9 @@ pub fn query_bsb_overview_with_baseline(
             trusted_nodes_only: true,
             stats_root_hash: rollup_summary.stats_root_hash,
             events_root_xor: Some(events_root_xor),
+            nodes_root_hash: Some(crate::db::node_census::query_nodes_root_hash(
+                conn, policy,
+            )?),
         },
     })
 }
@@ -1745,6 +1756,7 @@ pub fn query_bsb_leaderboard_with_baseline(
                 trusted_nodes_only: true,
                 stats_root_hash: rollup_summary.stats_root_hash,
                 events_root_xor: None,
+                nodes_root_hash: None,
             },
         });
     }
@@ -1854,6 +1866,7 @@ pub fn query_bsb_leaderboard_with_baseline(
             trusted_nodes_only: true,
             stats_root_hash: rollup_summary.stats_root_hash,
             events_root_xor: None,
+            nodes_root_hash: None,
         },
     })
 }
@@ -2083,6 +2096,7 @@ pub fn query_bsb_community_stats_with_baseline(
             trusted_nodes_only: true,
             stats_root_hash: rollup_summary.stats_root_hash,
             events_root_xor: None,
+            nodes_root_hash: None,
         },
     })
 }

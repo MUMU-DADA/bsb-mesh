@@ -1,11 +1,13 @@
-use crate::db::{repo, stats as db_stats, IngestSource};
+use crate::db::{node_census as db_census, repo, stats as db_stats, IngestSource};
 use crate::protocol::{
-    EventKind, EventOrigin, ReconcileBucket, SignedEvent, SignedStatsRollup,
-    TrustAction, TrustAttestPayload, TrustSubjectType,
+    sign_node_ping_challenge, unix_ms_to_cst_date, verify_node_bridge_bind,
+    verify_node_ping_challenge, EventKind, EventOrigin, NodeCensusEntry, NodeHeartbeatProof,
+    NodeReachability, ReconcileBucket, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup,
+    TrustAction, TrustAttestPayload, TrustSubjectType, NODE_CENSUS_FORMAT_VERSION,
 };
-use crate::state::AppState;
+use crate::state::{is_allowed_peer_url, normalize_peer_url, AppState};
 use anyhow::Result;
-use rand::seq::SliceRandom;
+use rand::{rngs::OsRng, seq::SliceRandom, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
@@ -48,6 +50,52 @@ pub struct FedInfoResponse {
     pub event_count: u64,
     pub latest_seq: u64,
     pub known_peers: Vec<String>,
+}
+
+/// Wire response for `GET /fed/v1/info` (and `?challenge=<hex>`), extending `FedInfoResponse` with
+/// flat presence metadata and optional hybrid-signed liveness + bridge-binding proof.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedInfoWithPresence {
+    #[serde(flatten)]
+    pub info: FedInfoResponse,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub suite: u8,
+    #[serde(default)]
+    pub established: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_pubkey_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_pubkey_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_bind_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_sig: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedNodeChallengeResponse {
+    pub challenge_token: String,
+    pub expires_in_secs: u64,
+    pub network_id: String,
+    pub genesis_hash: String,
+    pub required_pow_bits: u32,
+    pub is_anchor: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedNodeCensusPage {
+    pub nodes_root_hash: String,
+    pub rollups: Vec<SignedNodeCensusRollup>,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub latest_seq: u64,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub anchors_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,6 +353,86 @@ fn decode_wire_rollups_page(raw: WireStatsRollupsPage) -> Result<DecodedRollupsP
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct WireNodeCensusPage {
+    nodes_root_hash: String,
+    rollups: Vec<serde_json::Value>,
+    #[serde(default)]
+    last_seq: u64,
+    #[serde(default)]
+    latest_seq: u64,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    anchors_digest: String,
+}
+
+#[derive(Debug)]
+struct DecodedNodeCensusPage {
+    nodes_root_hash: String,
+    rollups: Vec<SignedNodeCensusRollup>,
+    last_seq: u64,
+    latest_seq: u64,
+    has_more: bool,
+    anchors_digest: String,
+}
+
+fn decode_wire_node_census_page(raw: WireNodeCensusPage) -> Result<DecodedNodeCensusPage> {
+    let mut carried_pubkeys: HashMap<String, String> = HashMap::new();
+    for val in &raw.rollups {
+        if let Some(obj) = val.as_object() {
+            if let (Some(anchor_pk), Some(pk)) = (
+                obj.get("anchor_pubkey").and_then(|v| v.as_str()),
+                obj.get("pubkey").and_then(|v| v.as_str()),
+            ) {
+                if is_lower_hex_64(anchor_pk) && !pk.is_empty() {
+                    carried_pubkeys
+                        .entry(anchor_pk.to_string())
+                        .or_insert_with(|| pk.to_string());
+                }
+            }
+        }
+    }
+
+    let mut rollups = Vec::with_capacity(raw.rollups.len());
+    for val in raw.rollups {
+        let Some(obj) = val.as_object() else {
+            anyhow::bail!("node census entry in page is not a JSON object");
+        };
+        if let Some(v_num) = obj.get("v").and_then(|x| x.as_u64()) {
+            if v_num != NODE_CENSUS_FORMAT_VERSION as u64 {
+                debug!("Skipping unsupported node census rollup version v={v_num} in peer page");
+                continue;
+            }
+        }
+        let r: SignedNodeCensusRollup = serde_json::from_value(val)?;
+        rollups.push(r);
+    }
+
+    let mut authors_with_pk: HashSet<String> = rollups
+        .iter()
+        .filter(|r| r.pubkey.is_some())
+        .map(|r| r.anchor_pubkey.clone())
+        .collect();
+    for r in &mut rollups {
+        if r.pubkey.is_none() && !authors_with_pk.contains(&r.anchor_pubkey) {
+            if let Some(pk) = carried_pubkeys.get(&r.anchor_pubkey) {
+                r.pubkey = Some(pk.clone());
+                authors_with_pk.insert(r.anchor_pubkey.clone());
+            }
+        }
+    }
+
+    Ok(DecodedNodeCensusPage {
+        nodes_root_hash: raw.nodes_root_hash,
+        rollups,
+        last_seq: raw.last_seq,
+        latest_seq: raw.latest_seq,
+        has_more: raw.has_more,
+        anchors_digest: raw.anchors_digest,
+    })
+}
+
 pub fn spawn_background_loops(state: AppState) {
     // 1. Periodic async view counter flush + startup crash recovery for unsigned local rollups
     {
@@ -331,6 +459,24 @@ pub fn spawn_background_loops(state: AppState) {
             loop {
                 ticker.tick().await;
                 st.recover_unsigned_local_rollups().await;
+            }
+        });
+    }
+
+    // 1a2. Anchor self-witnessing & crash recovery for unsigned local node census rollups
+    if state.config.stats.enabled {
+        let st = state.clone();
+        let every = Duration::from_secs(st.config.stats.rollup_sign_interval_secs.clamp(5, 60));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            st.witness_self_if_anchor(true).await;
+            st.recover_unsigned_local_node_census().await;
+            let mut ticker = tokio::time::interval(every);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                st.witness_self_if_anchor(false).await;
+                st.recover_unsigned_local_node_census().await;
             }
         });
     }
@@ -405,7 +551,7 @@ pub fn spawn_background_loops(state: AppState) {
         });
     }
 
-    // 5. Federated CRDT stats rollup sync loop (Byzantine-resistant network-wide skips & savedMs)
+    // 5. Federated CRDT stats & node census rollup sync loop
     if state.config.stats.enabled {
         let st = state.clone();
         let interval = Duration::from_secs(st.config.stats.rollup_sync_interval_secs.max(5));
@@ -413,7 +559,20 @@ pub fn spawn_background_loops(state: AppState) {
             tokio::time::sleep(Duration::from_secs(4)).await;
             loop {
                 sync_all_peers_stats_rollups(&st).await;
+                sync_all_peers_node_census(&st).await;
                 tokio::time::sleep(interval).await;
+            }
+        });
+
+        // 6. Active node presence witnessing (anchors probe peers; community nodes send signed heartbeats)
+        let st2 = state.clone();
+        let witness_interval =
+            Duration::from_secs(st2.config.stats.rollup_sign_interval_secs.clamp(2, 300));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            loop {
+                run_node_presence_round(&st2).await;
+                tokio::time::sleep(witness_interval).await;
             }
         });
     }
@@ -710,8 +869,18 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         // The cursor always moves past what was offered, whatever this node decided to keep, and
         // is saved after every page: if this round is cut short (per-peer time limit, shutdown),
         // the next one continues from here instead of downloading the same pages again.
-        if page.last_seq > cursor {
-            cursor = page.last_seq;
+        // Once the final page is reached (`reached_end`), also step over any trailing SQLite
+        // AUTOINCREMENT / set-aside sequence gap up to `info.latest_seq` (which was committed
+        // before this pull started), so `lag_events` converges to 0 and `council_round` sees
+        // `caught_up == true`.
+        let reached_end = !(page.has_more || fetched_len >= 500);
+        let next_cursor = if reached_end {
+            page.last_seq.max(info.latest_seq)
+        } else {
+            page.last_seq
+        };
+        if next_cursor > cursor {
+            cursor = next_cursor;
             state
                 .db
                 .update_peer_cursor(
@@ -725,7 +894,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         } else {
             break;
         }
-        if !(page.has_more || fetched_len >= 500) {
+        if reached_end {
             break;
         }
     }
@@ -1128,6 +1297,389 @@ pub fn build_fed_info(state: &AppState) -> FedInfoResponse {
         event_count: state.db.reconcile_index.read().unwrap().total_count(),
         latest_seq: state.db.latest_seq.load(Ordering::Relaxed),
         known_peers: state.peers.healthy_urls(16),
+    }
+}
+
+pub fn build_fed_info_presence(state: &AppState) -> FedInfoWithPresence {
+    FedInfoWithPresence {
+        info: build_fed_info(state),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        suite: state.node_kp.suite(),
+        established: state.db.is_established(),
+        node_pubkey_b64: None,
+        bridge_pubkey_b64: None,
+        bridge_bind_sig: None,
+        challenge_sig: None,
+    }
+}
+
+pub async fn build_fed_info_with_challenge(
+    state: &AppState,
+    challenge: String,
+) -> Result<FedInfoWithPresence> {
+    let mut out = build_fed_info_presence(state);
+    let node_kp = state.node_kp.clone();
+    let network_id = state.db.network.network_id.clone();
+    let genesis_hash = state.db.genesis_hash.as_ref().clone();
+    let bridge_pubkey = state.bridge_kp.pubkey_hex();
+    let established = out.established;
+    let sig = tokio::task::spawn_blocking(move || {
+        sign_node_ping_challenge(
+            &node_kp,
+            &network_id,
+            &genesis_hash,
+            &bridge_pubkey,
+            &challenge,
+            established,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("challenge signing task panicked: {e}"))??;
+    out.node_pubkey_b64 = Some(state.node_kp.public_key_b64().to_string());
+    out.bridge_pubkey_b64 = Some(state.bridge_kp.public_key_b64().to_string());
+    if !state.own_bridge_bind_sig.is_empty() {
+        out.bridge_bind_sig = Some(state.own_bridge_bind_sig.clone());
+    }
+    out.challenge_sig = Some(sig);
+    Ok(out)
+}
+
+#[derive(Debug)]
+pub enum ProbeWitnessOutcome {
+    Witnessed(String, NodeCensusEntry),
+    IpCapExceeded,
+    NotVerified(String),
+}
+
+/// Anchor active liveness + bilateral identity probe (`GET {peer_url}/fed/v1/info?challenge=...`).
+pub async fn probe_peer_live_witness(state: &AppState, peer_url: &str) -> ProbeWitnessOutcome {
+    let Some(norm_url) = normalize_peer_url(peer_url) else {
+        return ProbeWitnessOutcome::NotVerified("invalid peer_url".into());
+    };
+    if !is_allowed_peer_url(&norm_url, state.config.federation.reject_private_peers) {
+        return ProbeWitnessOutcome::NotVerified("peer_url blocked by SSRF policy".into());
+    }
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let challenge = hex::encode(nonce);
+    let url = format!("{norm_url}/fed/v1/info?challenge={challenge}");
+    let resp = match state.http.get(&url).send().await {
+        Ok(r) => r,
+        Err(e) => return ProbeWitnessOutcome::NotVerified(format!("http error: {e}")),
+    };
+    let remote_ip_key = resp
+        .remote_addr()
+        .map(|sa| crate::api::bsb::rate_limit_key_for_ip(sa.ip()))
+        .unwrap_or_else(|| {
+            url::Url::parse(&norm_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .unwrap_or_else(|| norm_url.clone())
+        });
+    if !resp.status().is_success() {
+        return ProbeWitnessOutcome::NotVerified(format!("http status {}", resp.status()));
+    }
+    let info: FedInfoWithPresence = match read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await {
+        Ok(v) => v,
+        Err(e) => return ProbeWitnessOutcome::NotVerified(format!("invalid json: {e}")),
+    };
+
+    if info.info.protocol != "bsb-mesh/v1"
+        || info.info.network_id != state.db.network.network_id
+        || info.info.genesis_hash != *state.db.genesis_hash
+    {
+        return ProbeWitnessOutcome::NotVerified("network or genesis mismatch".into());
+    }
+    if !info.established {
+        return ProbeWitnessOutcome::NotVerified("peer is not established yet".into());
+    }
+    if info.info.node_pubkey == state.node_kp.pubkey_hex()
+        || info.info.node_pubkey == info.info.bridge_pubkey
+    {
+        return ProbeWitnessOutcome::NotVerified("self or invalid key pair".into());
+    }
+    let trust = state.db.current_trust();
+    if trust.is_banned(&info.info.node_pubkey) || trust.is_banned(&info.info.bridge_pubkey) {
+        return ProbeWitnessOutcome::NotVerified("node or bridge is banned".into());
+    }
+    let (Some(node_pk_b64), Some(bridge_pk_b64), Some(bridge_bind_sig), Some(challenge_sig)) = (
+        info.node_pubkey_b64,
+        info.bridge_pubkey_b64,
+        info.bridge_bind_sig,
+        info.challenge_sig,
+    ) else {
+        return ProbeWitnessOutcome::NotVerified("peer did not return challenge proof".into());
+    };
+
+    let node_pk = info.info.node_pubkey.clone();
+    let bridge_pk = info.info.bridge_pubkey.clone();
+    let net_id = info.info.network_id.clone();
+    let gen_hash = info.info.genesis_hash.clone();
+    let established = info.established;
+    let verified = tokio::task::spawn_blocking(move || {
+        let suite = verify_node_ping_challenge(
+            &node_pk_b64,
+            &node_pk,
+            &net_id,
+            &gen_hash,
+            &bridge_pk,
+            &challenge,
+            established,
+            &challenge_sig,
+        )?;
+        verify_node_bridge_bind(&bridge_pk_b64, &bridge_pk, &net_id, &node_pk, &bridge_bind_sig)?;
+        Ok::<u8, crate::protocol::ProtocolError>(suite)
+    })
+    .await;
+
+    let suite = match verified {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return ProbeWitnessOutcome::NotVerified(format!("proof invalid: {e}")),
+        Err(e) => return ProbeWitnessOutcome::NotVerified(format!("verify task failed: {e}")),
+    };
+
+    let now_ms = state.now_ms();
+    let today = unix_ms_to_cst_date(now_ms);
+    if !state.admit_census_ip_budget(
+        &today,
+        &remote_ip_key,
+        NodeReachability::Public,
+        &info.info.node_pubkey,
+    ) {
+        return ProbeWitnessOutcome::IpCapExceeded;
+    }
+
+    let version = if !info.version.is_empty()
+        && info.version.len() <= 32
+        && info.version.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        info.version
+    } else {
+        "unknown".to_string()
+    };
+
+    ProbeWitnessOutcome::Witnessed(
+        today,
+        NodeCensusEntry {
+            node_pubkey: info.info.node_pubkey,
+            bridge_pubkey: info.info.bridge_pubkey,
+            suite,
+            version,
+            reachability: NodeReachability::Public,
+            public_url: norm_url,
+            last_seen_ms: now_ms,
+        },
+    )
+}
+
+pub async fn sync_all_peers_node_census(state: &AppState) {
+    let peers = data_peer_urls(state);
+    run_for_peers(state, peers, "node census sync", false, |st, url| async move {
+        sync_one_peer_node_census(&st, &url).await
+    })
+    .await;
+}
+
+/// Pull signed daily node census rollups from a peer, treating HTTP 404 as `Ok(0)` during rolling upgrades.
+pub async fn sync_one_peer_node_census(state: &AppState, peer_url: &str) -> Result<usize> {
+    let (accepted, rewound) = sync_node_census_pass(state, peer_url).await?;
+    if rewound {
+        return Ok(accepted + sync_node_census_pass(state, peer_url).await?.0);
+    }
+    Ok(accepted)
+}
+
+async fn sync_node_census_pass(state: &AppState, peer_url: &str) -> Result<(usize, bool)> {
+    let since_date = db_stats::EARLIEST_STAT_DATE;
+    let mut cursor = state.peers.census_cursor(peer_url);
+    let mut total_accepted = 0usize;
+    let mut caught_up = false;
+    let own_view = state.db.current_trust().members_digest();
+    let mut members = own_view.clone();
+    let mut full_read_pending = cursor == 0;
+
+    for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
+        let url = format!("{peer_url}/fed/v1/stats/nodes?since_date={since_date}&since_seq={cursor}");
+        let resp = state.http.get(&url).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            // Peer runs an older binary before node census existed; skip cleanly without penalty.
+            return Ok((0, false));
+        }
+        let resp = resp.error_for_status()?;
+        let wire: WireNodeCensusPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+        let page = decode_wire_node_census_page(wire)?;
+
+        members = format!("{own_view}|{}", page.anchors_digest);
+        if page.latest_seq < cursor {
+            cursor = 0;
+            state.peers.set_census_cursor(peer_url, 0);
+            full_read_pending = true;
+            continue;
+        }
+        if full_read_pending {
+            state
+                .peers
+                .note_census_full_read(peer_url, ROLLUP_FULL_REREAD_MS, &members);
+            full_read_pending = false;
+        }
+
+        if page_no == 0 && !page.nodes_root_hash.is_empty() {
+            let policy = state.stats_policy();
+            let local_root = state
+                .db
+                .reader
+                .with_conn(move |conn| db_census::query_nodes_root_hash(conn, &policy))
+                .await?;
+            if page.nodes_root_hash == local_root {
+                return Ok((0, false));
+            }
+        }
+
+        if !page.rollups.is_empty() {
+            let res = state
+                .verify_and_merge_node_census_rollups(page.rollups)
+                .await?;
+            total_accepted += res.accepted;
+            if res.invalid > 0 {
+                let bs = state.peers.penalize(peer_url, 2);
+                warn!(
+                    "Peer {} relayed {} node census rollups with a bad hash or signature (bad_score={})",
+                    peer_url, res.invalid, bs
+                );
+            }
+            penalize_if_unknown_key(state, peer_url, res.unknown_key);
+        }
+
+        if page.last_seq > cursor {
+            cursor = page.last_seq;
+            state.peers.set_census_cursor(peer_url, cursor);
+        }
+        if !page.has_more {
+            caught_up = true;
+            break;
+        }
+    }
+
+    let mut rewound = false;
+    if caught_up {
+        rewound = state
+            .peers
+            .rewind_census_cursor(peer_url, ROLLUP_RESCAN_MIN_GAP_MS, &members);
+    }
+    Ok((total_accepted, rewound))
+}
+
+/// Active node presence round:
+/// - Anchor nodes self-witness and actively challenge-probe known peers (`GET /fed/v1/info?challenge=...`).
+/// - Non-anchor community nodes fetch a stateless challenge from up to 3 anchor peers and POST a
+///   bilaterally-signed PoW `NodeHeartbeatProof` to `/fed/v1/node-heartbeat`.
+pub async fn run_node_presence_round(state: &AppState) {
+    if !state.config.stats.enabled || !state.db.is_established() {
+        return;
+    }
+    let trust = state.db.current_trust();
+    let self_pk = state.node_kp.pubkey_hex();
+
+    if trust.is_anchor(&self_pk) {
+        let mut witnessed: Vec<(String, NodeCensusEntry)> = Vec::new();
+        if let Some(self_entry) = state.build_self_census_entry() {
+            witnessed.push(self_entry);
+        }
+        let peers = data_peer_urls(state);
+        let timeout = Duration::from_secs(state.config.federation.peer_round_timeout_secs.max(5));
+        let mut set = tokio::task::JoinSet::new();
+        for url in peers {
+            let st = state.clone();
+            set.spawn(async move {
+                match tokio::time::timeout(timeout, probe_peer_live_witness(&st, &url)).await {
+                    Ok(ProbeWitnessOutcome::Witnessed(date, entry)) => Some((date, entry)),
+                    Ok(ProbeWitnessOutcome::IpCapExceeded) => {
+                        debug!("node census probe skipped {url}: daily per-IP cap reached");
+                        None
+                    }
+                    Ok(ProbeWitnessOutcome::NotVerified(reason)) => {
+                        debug!("node census probe did not verify {url}: {reason}");
+                        None
+                    }
+                    Err(_) => {
+                        debug!("node census probe timed out for {url}");
+                        None
+                    }
+                }
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(item)) = joined {
+                witnessed.push(item);
+            }
+        }
+        if !witnessed.is_empty() {
+            state.record_witnessed_nodes(witnessed, true).await;
+        }
+        return;
+    }
+
+    // Non-anchor community node: submit signed daily heartbeat to up to 3 anchor peers.
+    let now_ms = state.now_ms();
+    let mut candidates: Vec<(bool, String)> = state
+        .peers
+        .list_active_due(now_ms)
+        .into_iter()
+        .filter(|p| !p.network_mismatch && p.node_pubkey.is_some())
+        .map(|p| {
+            let is_a = p
+                .node_pubkey
+                .as_deref()
+                .map(|pk| trust.is_anchor(pk))
+                .unwrap_or(false);
+            (is_a, p.url)
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    let public_url = normalize_peer_url(&state.config.node.public_url).unwrap_or_default();
+    let mut sent = 0usize;
+    for (_, peer_url) in candidates {
+        if sent >= 3 {
+            break;
+        }
+        let chal_url = format!("{peer_url}/fed/v1/node-challenge");
+        let Ok(resp) = state.http.get(&chal_url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(chal) = read_json_bounded::<FedNodeChallengeResponse>(resp, 64 * 1024).await else {
+            continue;
+        };
+        if !chal.is_anchor || chal.network_id != state.db.network.network_id {
+            continue;
+        }
+        let node_kp = state.node_kp.clone();
+        let bridge_kp = state.bridge_kp.clone();
+        let net_id = state.db.network.network_id.clone();
+        let gen_hash = state.db.genesis_hash.as_ref().clone();
+        let ts = state.now_ms();
+        let ver = env!("CARGO_PKG_VERSION").to_string();
+        let pub_u = public_url.clone();
+        let token = chal.challenge_token;
+        let pow_bits = chal.required_pow_bits.max(state.db.network.submit_pow_bits);
+        let built = tokio::task::spawn_blocking(move || {
+            NodeHeartbeatProof::build_and_sign(
+                &node_kp, &bridge_kp, net_id, gen_hash, ts, ver, pub_u, token, pow_bits,
+            )
+        })
+        .await;
+        let Ok(Ok(proof)) = built else {
+            continue;
+        };
+        let hb_url = format!("{peer_url}/fed/v1/node-heartbeat");
+        if let Ok(hb_resp) = state.http.post(&hb_url).json(&proof).send().await {
+            if hb_resp.status().is_success() {
+                sent += 1;
+            }
+        }
     }
 }
 

@@ -1,6 +1,8 @@
 use crate::crypto::{
-    canonical_json, decode_sig_b64, leading_zero_bits, parse_hex_32, sha256_bytes,
-    verify_hybrid_signature, CryptoError, NodeKeyPair, DOMAIN_EVENT_V2, DOMAIN_STATS_ROLLUP_V3,
+    canonical_json, decode_pubkey_b64, decode_sig_b64, leading_zero_bits, parse_hex_32,
+    sha256_bytes, verify_hybrid_signature, CryptoError, NodeKeyPair, DOMAIN_EVENT_V2,
+    DOMAIN_NODE_BRIDGE_BIND_V1, DOMAIN_NODE_CENSUS_V1, DOMAIN_NODE_HEARTBEAT_V1,
+    DOMAIN_NODE_PING_V1, DOMAIN_STATS_ROLLUP_V3,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,6 +17,8 @@ pub const MAX_FUTURE_SKEW_MS: u64 = 300_000;
 /// signatures over `DOMAIN_STATS_ROLLUP_V3` and key ids in `node_pubkey`. A node only signs,
 /// verifies, stores and serves the current version; any other is "unsupported", never "forged".
 pub const ROLLUP_FORMAT_VERSION: u32 = 3;
+/// Format version of `SignedNodeCensusRollup` and `NodeHeartbeatProof` (`v` field).
+pub const NODE_CENSUS_FORMAT_VERSION: u32 = 1;
 pub const MAX_VOTE_REV: u32 = 32;
 pub const MAX_DESCRIPTION_LEN: usize = 256;
 pub const MAX_REASON_LEN: usize = 256;
@@ -1120,6 +1124,728 @@ fn rollup_header_canon(
     Ok(canonical_json(&unsigned)?)
 }
 
+/// Verified reachability tier of a running node witnessed on a given `Asia/Shanghai` date.
+/// Ordering satisfies `Nat < Public` so verified public reachability dominates NAT when merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeReachability {
+    Nat,
+    Public,
+}
+
+impl NodeReachability {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NodeReachability::Nat => "nat",
+            NodeReachability::Public => "public",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        if s == "public" {
+            NodeReachability::Public
+        } else {
+            NodeReachability::Nat
+        }
+    }
+}
+
+fn is_valid_node_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn is_valid_public_url_field(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && (s.starts_with("https://") || s.starts_with("http://"))
+        && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Canonical 32-byte digest for bilateral `node_pubkey <-> bridge_pubkey` ownership proof.
+pub fn node_bridge_bind_hash(
+    network_id: &str,
+    node_pubkey: &str,
+    bridge_pubkey: &str,
+) -> Result<[u8; 32], ProtocolError> {
+    let canon = canonical_json(&json!({
+        "bridge_pubkey": bridge_pubkey,
+        "network_id": network_id,
+        "node_pubkey": node_pubkey,
+    }))?;
+    Ok(sha256_bytes(canon.as_bytes()))
+}
+
+pub fn sign_node_bridge_bind(
+    bridge_kp: &NodeKeyPair,
+    network_id: &str,
+    node_pubkey: &str,
+) -> Result<String, ProtocolError> {
+    let hash32 = node_bridge_bind_hash(network_id, node_pubkey, &bridge_kp.pubkey_hex())?;
+    Ok(bridge_kp.sign_domain(DOMAIN_NODE_BRIDGE_BIND_V1, &hash32)?)
+}
+
+pub fn verify_node_bridge_bind(
+    bridge_pubkey_b64: &str,
+    bridge_pubkey: &str,
+    network_id: &str,
+    node_pubkey: &str,
+    sig_b64: &str,
+) -> Result<(), ProtocolError> {
+    let _ = parse_hex_32(network_id)?;
+    let _ = parse_hex_32(node_pubkey)?;
+    let _ = parse_hex_32(bridge_pubkey)?;
+    if node_pubkey == bridge_pubkey {
+        return Err(ProtocolError::InvalidPayload(
+            "node_bridge_bind".into(),
+            "node_pubkey and bridge_pubkey must be distinct".into(),
+        ));
+    }
+    let hash32 = node_bridge_bind_hash(network_id, node_pubkey, bridge_pubkey)?;
+    verify_hybrid_signature(
+        bridge_pubkey_b64,
+        bridge_pubkey,
+        DOMAIN_NODE_BRIDGE_BIND_V1,
+        &hash32,
+        sig_b64,
+    )?;
+    Ok(())
+}
+
+/// Canonical 32-byte digest signed by `node_kp` when answering `GET /fed/v1/info?challenge=...`.
+pub fn node_ping_challenge_hash(
+    network_id: &str,
+    genesis_hash: &str,
+    node_pubkey: &str,
+    bridge_pubkey: &str,
+    challenge: &str,
+    established: bool,
+) -> Result<[u8; 32], ProtocolError> {
+    let canon = canonical_json(&json!({
+        "bridge_pubkey": bridge_pubkey,
+        "challenge": challenge,
+        "established": established,
+        "genesis_hash": genesis_hash,
+        "network_id": network_id,
+        "node_pubkey": node_pubkey,
+    }))?;
+    Ok(sha256_bytes(canon.as_bytes()))
+}
+
+pub fn sign_node_ping_challenge(
+    node_kp: &NodeKeyPair,
+    network_id: &str,
+    genesis_hash: &str,
+    bridge_pubkey: &str,
+    challenge: &str,
+    established: bool,
+) -> Result<String, ProtocolError> {
+    let hash32 = node_ping_challenge_hash(
+        network_id,
+        genesis_hash,
+        &node_kp.pubkey_hex(),
+        bridge_pubkey,
+        challenge,
+        established,
+    )?;
+    Ok(node_kp.sign_domain(DOMAIN_NODE_PING_V1, &hash32)?)
+}
+
+/// Verify a live `/fed/v1/info?challenge=...` signature and return the verified node suite (`1` or `2`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_node_ping_challenge(
+    node_pubkey_b64: &str,
+    node_pubkey: &str,
+    network_id: &str,
+    genesis_hash: &str,
+    bridge_pubkey: &str,
+    challenge: &str,
+    established: bool,
+    sig_b64: &str,
+) -> Result<u8, ProtocolError> {
+    if challenge.len() < 16 || challenge.len() > 64 || !is_lower_hex(challenge) {
+        return Err(ProtocolError::InvalidPayload(
+            "node_ping".into(),
+            "challenge must be 16..=64 lowercase hex chars".into(),
+        ));
+    }
+    let (suite, _) = decode_pubkey_b64(node_pubkey_b64)?;
+    let hash32 = node_ping_challenge_hash(
+        network_id,
+        genesis_hash,
+        node_pubkey,
+        bridge_pubkey,
+        challenge,
+        established,
+    )?;
+    verify_hybrid_signature(
+        node_pubkey_b64,
+        node_pubkey,
+        DOMAIN_NODE_PING_V1,
+        &hash32,
+        sig_b64,
+    )?;
+    Ok(suite)
+}
+
+/// Bilateral hybrid-signed, PoW-backed daily heartbeat proof submitted by a community node to an anchor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeHeartbeatProof {
+    pub v: u32,
+    pub network_id: String,
+    pub genesis_hash: String,
+    pub stat_date: String,
+    pub timestamp_ms: u64,
+    pub node_pubkey: String,
+    pub node_pubkey_b64: String,
+    pub bridge_pubkey: String,
+    pub bridge_pubkey_b64: String,
+    pub version: String,
+    #[serde(default)]
+    pub public_url: String,
+    #[serde(default)]
+    pub challenge_token: String,
+    pub pow_nonce: u64,
+    pub heartbeat_hash: String,
+    pub node_sig: String,
+    pub bridge_sig: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn heartbeat_canon(
+    v: u32,
+    network_id: &str,
+    genesis_hash: &str,
+    stat_date: &str,
+    timestamp_ms: u64,
+    node_pubkey: &str,
+    bridge_pubkey: &str,
+    version: &str,
+    public_url: &str,
+    challenge_token: &str,
+    pow_nonce: u64,
+) -> Result<String, ProtocolError> {
+    let unsigned = json!({
+        "v": v,
+        "network_id": network_id,
+        "genesis_hash": genesis_hash,
+        "stat_date": stat_date,
+        "timestamp_ms": timestamp_ms,
+        "node_pubkey": node_pubkey,
+        "bridge_pubkey": bridge_pubkey,
+        "version": version,
+        "public_url": public_url,
+        "challenge_token": challenge_token,
+        "pow_nonce": pow_nonce,
+    });
+    Ok(canonical_json(&unsigned)?)
+}
+
+impl NodeHeartbeatProof {
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_sign(
+        node_kp: &NodeKeyPair,
+        bridge_kp: &NodeKeyPair,
+        network_id: String,
+        genesis_hash: String,
+        timestamp_ms: u64,
+        version: String,
+        public_url: String,
+        challenge_token: String,
+        min_pow_bits: u32,
+    ) -> Result<Self, ProtocolError> {
+        let node_pubkey = node_kp.pubkey_hex();
+        let bridge_pubkey = bridge_kp.pubkey_hex();
+        if node_pubkey == bridge_pubkey {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "node_pubkey and bridge_pubkey must differ".into(),
+            ));
+        }
+        if !is_valid_node_version(&version) {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "invalid version string".into(),
+            ));
+        }
+        if !public_url.is_empty() && !is_valid_public_url_field(&public_url) {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "invalid public_url".into(),
+            ));
+        }
+        let stat_date = unix_ms_to_cst_date(timestamp_ms);
+        let mut nonce: u64 = 0;
+        let (hash_bytes, hash_hex) = loop {
+            let canon = heartbeat_canon(
+                NODE_CENSUS_FORMAT_VERSION,
+                &network_id,
+                &genesis_hash,
+                &stat_date,
+                timestamp_ms,
+                &node_pubkey,
+                &bridge_pubkey,
+                &version,
+                &public_url,
+                &challenge_token,
+                nonce,
+            )?;
+            let hash = sha256_bytes(canon.as_bytes());
+            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
+                break (hash, hex::encode(hash));
+            }
+            nonce = nonce.wrapping_add(1);
+        };
+
+        let node_sig = node_kp.sign_domain(DOMAIN_NODE_HEARTBEAT_V1, &hash_bytes)?;
+        let bridge_sig = sign_node_bridge_bind(bridge_kp, &network_id, &node_pubkey)?;
+        Ok(Self {
+            v: NODE_CENSUS_FORMAT_VERSION,
+            network_id,
+            genesis_hash,
+            stat_date,
+            timestamp_ms,
+            node_pubkey,
+            node_pubkey_b64: node_kp.public_key_b64().to_string(),
+            bridge_pubkey,
+            bridge_pubkey_b64: bridge_kp.public_key_b64().to_string(),
+            version,
+            public_url,
+            challenge_token,
+            pow_nonce: nonce,
+            heartbeat_hash: hash_hex,
+            node_sig,
+            bridge_sig,
+        })
+    }
+
+    /// Validate fields, network/genesis match, clock skew, PoW, `node_sig`, and `bridge_sig`.
+    /// Returns the verified node suite (`1` or `2`).
+    pub fn validate_and_verify(
+        &self,
+        expected_network_id: &str,
+        expected_genesis_hash: &str,
+        now_ms: u64,
+        required_pow_bits: u32,
+    ) -> Result<u8, ProtocolError> {
+        if self.v != NODE_CENSUS_FORMAT_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(self.v));
+        }
+        if self.network_id != expected_network_id || self.genesis_hash != expected_genesis_hash {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "network_id or genesis_hash mismatch".into(),
+            ));
+        }
+        let _ = parse_hex_32(&self.node_pubkey)?;
+        let _ = parse_hex_32(&self.bridge_pubkey)?;
+        if self.node_pubkey == self.bridge_pubkey {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "node_pubkey and bridge_pubkey must be distinct".into(),
+            ));
+        }
+        if !is_valid_node_version(&self.version) {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "invalid version string".into(),
+            ));
+        }
+        if !self.public_url.is_empty() && !is_valid_public_url_field(&self.public_url) {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "invalid public_url".into(),
+            ));
+        }
+        if self.challenge_token.len() > 128 {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "challenge_token too long".into(),
+            ));
+        }
+        if self.timestamp_ms > now_ms {
+            let skew_ms = self.timestamp_ms - now_ms;
+            if skew_ms > MAX_FUTURE_SKEW_MS {
+                return Err(ProtocolError::FutureTimestamp {
+                    skew_ms,
+                    max_ms: MAX_FUTURE_SKEW_MS,
+                });
+            }
+        } else if now_ms - self.timestamp_ms > MAX_FUTURE_SKEW_MS {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "heartbeat timestamp is stale".into(),
+            ));
+        }
+        if self.stat_date != unix_ms_to_cst_date(self.timestamp_ms) {
+            return Err(ProtocolError::InvalidPayload(
+                "node_heartbeat".into(),
+                "stat_date does not match timestamp_ms in Asia/Shanghai".into(),
+            ));
+        }
+
+        let canon = heartbeat_canon(
+            self.v,
+            &self.network_id,
+            &self.genesis_hash,
+            &self.stat_date,
+            self.timestamp_ms,
+            &self.node_pubkey,
+            &self.bridge_pubkey,
+            &self.version,
+            &self.public_url,
+            &self.challenge_token,
+            self.pow_nonce,
+        )?;
+        let computed = sha256_bytes(canon.as_bytes());
+        let computed_hex = hex::encode(computed);
+        if computed_hex != self.heartbeat_hash {
+            return Err(ProtocolError::EventIdMismatch {
+                computed: computed_hex,
+                got: self.heartbeat_hash.clone(),
+            });
+        }
+        if required_pow_bits > 0 {
+            let got = leading_zero_bits(&computed);
+            if got < required_pow_bits {
+                return Err(ProtocolError::InsufficientPow {
+                    got,
+                    required: required_pow_bits,
+                });
+            }
+        }
+
+        let (suite, _) = decode_pubkey_b64(&self.node_pubkey_b64)?;
+        verify_hybrid_signature(
+            &self.node_pubkey_b64,
+            &self.node_pubkey,
+            DOMAIN_NODE_HEARTBEAT_V1,
+            &computed,
+            &self.node_sig,
+        )?;
+        verify_node_bridge_bind(
+            &self.bridge_pubkey_b64,
+            &self.bridge_pubkey,
+            &self.network_id,
+            &self.node_pubkey,
+            &self.bridge_sig,
+        )?;
+        Ok(suite)
+    }
+}
+
+/// One anchor-witnessed live node entry inside a daily `SignedNodeCensusRollup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeCensusEntry {
+    pub node_pubkey: String,
+    pub bridge_pubkey: String,
+    pub suite: u8,
+    pub version: String,
+    pub reachability: NodeReachability,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_url: String,
+    pub last_seen_ms: u64,
+}
+
+/// Anchor-signed daily node census LWW-CRDT rollup synced across all nodes via `/fed/v1/stats/nodes`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedNodeCensusRollup {
+    pub v: u32,
+    pub anchor_pubkey: String,
+    pub stat_date: String,
+    pub rev: u64,
+    pub updated_at: u64,
+    pub entries: Vec<NodeCensusEntry>,
+    pub pow_nonce: u64,
+    pub rollup_hash: String,
+    pub sig: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_wire_pubkey"
+    )]
+    pub pubkey: Option<String>,
+}
+
+fn census_entries_hash(entries: &[NodeCensusEntry]) -> Result<String, ProtocolError> {
+    let canon = canonical_json(&json!(entries))?;
+    Ok(hex::encode(sha256_bytes(canon.as_bytes())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn census_header_canon(
+    v: u32,
+    anchor_pubkey: &str,
+    stat_date: &str,
+    rev: u64,
+    updated_at: u64,
+    entries_count: usize,
+    entries_hash: &str,
+    pow_nonce: u64,
+) -> Result<String, ProtocolError> {
+    let unsigned = json!({
+        "v": v,
+        "anchor_pubkey": anchor_pubkey,
+        "stat_date": stat_date,
+        "rev": rev,
+        "updated_at": updated_at,
+        "entries_count": entries_count as u64,
+        "entries_hash": entries_hash,
+        "pow_nonce": pow_nonce,
+    });
+    Ok(canonical_json(&unsigned)?)
+}
+
+impl SignedNodeCensusRollup {
+    pub fn build_and_sign(
+        kp: &NodeKeyPair,
+        stat_date: String,
+        rev: u64,
+        updated_at: u64,
+        mut entries: Vec<NodeCensusEntry>,
+        min_pow_bits: u32,
+    ) -> Result<Self, ProtocolError> {
+        if rev == 0 {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                "rev must be >= 1".into(),
+            ));
+        }
+        if parse_cst_date(&stat_date).is_none() {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                "invalid stat_date (expected YYYY-MM-DD)".into(),
+            ));
+        }
+        for e in &mut entries {
+            if e.reachability == NodeReachability::Nat {
+                e.public_url.clear();
+            }
+        }
+        entries.sort_by(|a, b| a.node_pubkey.cmp(&b.node_pubkey));
+        entries.dedup_by(|a, b| {
+            if a.node_pubkey == b.node_pubkey {
+                if a.reachability > b.reachability
+                    || (a.reachability == b.reachability && a.last_seen_ms > b.last_seen_ms)
+                {
+                    *b = a.clone();
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if entries.is_empty() {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                "entries must not be empty".into(),
+            ));
+        }
+
+        let anchor_pubkey = kp.pubkey_hex();
+        let entries_hash = census_entries_hash(&entries)?;
+        let mut nonce: u64 = 0;
+        let (hash_bytes, hash_hex) = loop {
+            let canon = census_header_canon(
+                NODE_CENSUS_FORMAT_VERSION,
+                &anchor_pubkey,
+                &stat_date,
+                rev,
+                updated_at,
+                entries.len(),
+                &entries_hash,
+                nonce,
+            )?;
+            let hash = sha256_bytes(canon.as_bytes());
+            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
+                break (hash, hex::encode(hash));
+            }
+            nonce = nonce.wrapping_add(1);
+        };
+
+        let sig = kp.sign_domain(DOMAIN_NODE_CENSUS_V1, &hash_bytes)?;
+        let rollup = Self {
+            v: NODE_CENSUS_FORMAT_VERSION,
+            anchor_pubkey,
+            stat_date,
+            rev,
+            updated_at,
+            entries,
+            pow_nonce: nonce,
+            rollup_hash: hash_hex,
+            sig,
+            pubkey: Some(kp.public_key_b64().to_string()),
+        };
+        Ok(rollup)
+    }
+
+    pub fn validate_structure_and_hash(&self, max_entries: usize) -> Result<[u8; 32], ProtocolError> {
+        if self.v != NODE_CENSUS_FORMAT_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(self.v));
+        }
+        let _ = parse_hex_32(&self.anchor_pubkey)?;
+        let _ = parse_hex_32(&self.rollup_hash)?;
+        let _ = decode_sig_b64(&self.sig)?;
+        if self.rev == 0 {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                "rev must be >= 1".into(),
+            ));
+        }
+        if parse_cst_date(&self.stat_date).is_none() {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                format!("invalid stat_date '{}'", self.stat_date),
+            ));
+        }
+        if self.entries.is_empty() || self.entries.len() > max_entries {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                format!("entries count {} out of bounds (1..={max_entries})", self.entries.len()),
+            ));
+        }
+
+        let mut prev_pk: Option<&str> = None;
+        for e in &self.entries {
+            let _ = parse_hex_32(&e.node_pubkey)?;
+            let _ = parse_hex_32(&e.bridge_pubkey)?;
+            if e.node_pubkey == e.bridge_pubkey {
+                return Err(ProtocolError::InvalidPayload(
+                    "node_census".into(),
+                    "entry node_pubkey and bridge_pubkey must differ".into(),
+                ));
+            }
+            if !matches!(e.suite, 1 | 2) {
+                return Err(ProtocolError::InvalidPayload(
+                    "node_census".into(),
+                    format!("unsupported entry suite {}", e.suite),
+                ));
+            }
+            if !is_valid_node_version(&e.version) {
+                return Err(ProtocolError::InvalidPayload(
+                    "node_census".into(),
+                    "invalid entry version".into(),
+                ));
+            }
+            match e.reachability {
+                NodeReachability::Nat => {
+                    if !e.public_url.is_empty() {
+                        return Err(ProtocolError::InvalidPayload(
+                            "node_census".into(),
+                            "nat entry must not carry public_url".into(),
+                        ));
+                    }
+                }
+                NodeReachability::Public => {
+                    if !is_valid_public_url_field(&e.public_url) {
+                        return Err(ProtocolError::InvalidPayload(
+                            "node_census".into(),
+                            "public entry requires valid http(s) public_url".into(),
+                        ));
+                    }
+                }
+            }
+            if let Some(prev) = prev_pk {
+                if e.node_pubkey.as_str() <= prev {
+                    return Err(ProtocolError::InvalidPayload(
+                        "node_census".into(),
+                        "entries must be strictly sorted and unique by node_pubkey".into(),
+                    ));
+                }
+            }
+            prev_pk = Some(&e.node_pubkey);
+        }
+
+        let entries_hash = census_entries_hash(&self.entries)?;
+        let canon = census_header_canon(
+            self.v,
+            &self.anchor_pubkey,
+            &self.stat_date,
+            self.rev,
+            self.updated_at,
+            self.entries.len(),
+            &entries_hash,
+            self.pow_nonce,
+        )?;
+        let computed = sha256_bytes(canon.as_bytes());
+        let computed_hex = hex::encode(computed);
+        if computed_hex != self.rollup_hash {
+            return Err(ProtocolError::EventIdMismatch {
+                computed: computed_hex,
+                got: self.rollup_hash.clone(),
+            });
+        }
+        Ok(computed)
+    }
+
+    pub fn verify_signature_with_pubkey(
+        &self,
+        pk_b64: &str,
+        hash32: &[u8; 32],
+    ) -> Result<(), ProtocolError> {
+        verify_hybrid_signature(
+            pk_b64,
+            &self.anchor_pubkey,
+            DOMAIN_NODE_CENSUS_V1,
+            hash32,
+            &self.sig,
+        )?;
+        Ok(())
+    }
+
+    pub fn check_pow(&self, hash32: &[u8; 32], required_bits: u32) -> Result<(), ProtocolError> {
+        if required_bits == 0 {
+            return Ok(());
+        }
+        let got = leading_zero_bits(hash32);
+        if got < required_bits {
+            return Err(ProtocolError::InsufficientPow {
+                got,
+                required: required_bits,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check_future_skew(&self, now_ms: u64, max_skew_ms: u64) -> Result<(), ProtocolError> {
+        if self.updated_at > now_ms {
+            let skew_ms = self.updated_at - now_ms;
+            if skew_ms > max_skew_ms {
+                return Err(ProtocolError::FutureTimestamp {
+                    skew_ms,
+                    max_ms: max_skew_ms,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_date_window(&self, now_ms: u64, max_age_days: u32) -> Result<(), ProtocolError> {
+        let Some(entry_day) = parse_cst_date(&self.stat_date) else {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                "invalid stat_date".into(),
+            ));
+        };
+        let today_day = unix_ms_to_cst_day_index(now_ms);
+        if entry_day > today_day + 1 {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                format!("stat_date '{}' is in the future", self.stat_date),
+            ));
+        }
+        if max_age_days > 0 && entry_day < today_day - max_age_days as i64 {
+            return Err(ProtocolError::InvalidPayload(
+                "node_census".into(),
+                format!("stat_date '{}' exceeds max age ({max_age_days}d)", self.stat_date),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub const CST_OFFSET_MS: i64 = 8 * 3600 * 1000;
 pub const MS_PER_DAY: i64 = 86_400_000;
 
@@ -1643,5 +2369,227 @@ mod tests {
         val.as_object_mut().unwrap().insert("pubkey".into(), json!(""));
         let parsed_empty: SignedEvent = serde_json::from_value(val).unwrap();
         assert_eq!(parsed_empty.pubkey.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn node_bridge_bind_and_ping_challenge_verify_and_reject_tampering() {
+        let node_kp = NodeKeyPair::generate();
+        let bridge_kp = NodeKeyPair::generate();
+        let net_id = "1".repeat(64);
+        let gen_hash = "2".repeat(64);
+
+        let bind_sig = sign_node_bridge_bind(&bridge_kp, &net_id, &node_kp.pubkey_hex()).unwrap();
+        verify_node_bridge_bind(
+            bridge_kp.public_key_b64(),
+            &bridge_kp.pubkey_hex(),
+            &net_id,
+            &node_kp.pubkey_hex(),
+            &bind_sig,
+        )
+        .unwrap();
+
+        // node_pubkey == bridge_pubkey must be rejected
+        assert!(verify_node_bridge_bind(
+            node_kp.public_key_b64(),
+            &node_kp.pubkey_hex(),
+            &net_id,
+            &node_kp.pubkey_hex(),
+            &bind_sig,
+        )
+        .is_err());
+
+        // Wrong network_id must fail signature verification
+        assert!(verify_node_bridge_bind(
+            bridge_kp.public_key_b64(),
+            &bridge_kp.pubkey_hex(),
+            &"9".repeat(64),
+            &node_kp.pubkey_hex(),
+            &bind_sig,
+        )
+        .is_err());
+
+        let chal = "abcdef0123456789abcdef0123456789";
+        let ping_sig = sign_node_ping_challenge(
+            &node_kp,
+            &net_id,
+            &gen_hash,
+            &bridge_kp.pubkey_hex(),
+            chal,
+            true,
+        )
+        .unwrap();
+        let suite = verify_node_ping_challenge(
+            node_kp.public_key_b64(),
+            &node_kp.pubkey_hex(),
+            &net_id,
+            &gen_hash,
+            &bridge_kp.pubkey_hex(),
+            chal,
+            true,
+            &ping_sig,
+        )
+        .unwrap();
+        assert_eq!(suite, node_kp.suite());
+
+        // Different challenge or established flag fails
+        assert!(verify_node_ping_challenge(
+            node_kp.public_key_b64(),
+            &node_kp.pubkey_hex(),
+            &net_id,
+            &gen_hash,
+            &bridge_kp.pubkey_hex(),
+            "00000000000000000000000000000000",
+            true,
+            &ping_sig,
+        )
+        .is_err());
+        assert!(verify_node_ping_challenge(
+            node_kp.public_key_b64(),
+            &node_kp.pubkey_hex(),
+            &net_id,
+            &gen_hash,
+            &bridge_kp.pubkey_hex(),
+            chal,
+            false,
+            &ping_sig,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn node_heartbeat_proof_enforces_pow_skew_and_bilateral_signatures() {
+        let node_kp = NodeKeyPair::generate();
+        let bridge_kp = NodeKeyPair::generate();
+        let net_id = "a".repeat(64);
+        let gen_hash = "b".repeat(64);
+        let now = 1_796_835_600_000u64;
+
+        let proof = NodeHeartbeatProof::build_and_sign(
+            &node_kp,
+            &bridge_kp,
+            net_id.clone(),
+            gen_hash.clone(),
+            now,
+            "0.1.0".into(),
+            "https://node.example.org".into(),
+            "1796835600000.deadbeef".into(),
+            8,
+        )
+        .unwrap();
+
+        let suite = proof
+            .validate_and_verify(&net_id, &gen_hash, now + 1000, 8)
+            .unwrap();
+        assert_eq!(suite, node_kp.suite());
+
+        // Higher PoW requirement rejected
+        assert!(proof
+            .validate_and_verify(&net_id, &gen_hash, now + 1000, 28)
+            .is_err());
+        // Stale timestamp rejected
+        assert!(proof
+            .validate_and_verify(&net_id, &gen_hash, now + MAX_FUTURE_SKEW_MS + 10_000, 8)
+            .is_err());
+        // Tampered public_url rejected
+        let mut tampered_url = proof.clone();
+        tampered_url.public_url = "https://evil.example.org".into();
+        assert!(tampered_url
+            .validate_and_verify(&net_id, &gen_hash, now, 8)
+            .is_err());
+        // Tampered bridge_sig rejected
+        let mut tampered_bridge = proof.clone();
+        tampered_bridge.bridge_sig = node_kp
+            .sign_domain(DOMAIN_NODE_BRIDGE_BIND_V1, &[0u8; 32])
+            .unwrap();
+        assert!(tampered_bridge
+            .validate_and_verify(&net_id, &gen_hash, now, 8)
+            .is_err());
+    }
+
+    #[test]
+    fn node_census_rollup_sorts_dedups_with_public_dominance_and_verifies() {
+        let anchor_kp = NodeKeyPair::generate();
+        let n1 = NodeKeyPair::generate();
+        let b1 = NodeKeyPair::generate();
+        let n2 = NodeKeyPair::generate();
+        let b2 = NodeKeyPair::generate();
+        let now = 1_796_835_600_000u64;
+
+        let rollup = SignedNodeCensusRollup::build_and_sign(
+            &anchor_kp,
+            "2026-12-10".into(),
+            1,
+            now,
+            vec![
+                NodeCensusEntry {
+                    node_pubkey: n2.pubkey_hex(),
+                    bridge_pubkey: b2.pubkey_hex(),
+                    suite: 1,
+                    version: "0.1.0".into(),
+                    reachability: NodeReachability::Nat,
+                    public_url: "https://should-be-stripped.example".into(),
+                    last_seen_ms: now,
+                },
+                NodeCensusEntry {
+                    node_pubkey: n1.pubkey_hex(),
+                    bridge_pubkey: b1.pubkey_hex(),
+                    suite: 1,
+                    version: "0.1.0".into(),
+                    reachability: NodeReachability::Nat,
+                    public_url: String::new(),
+                    last_seen_ms: now + 500,
+                },
+                NodeCensusEntry {
+                    node_pubkey: n1.pubkey_hex(),
+                    bridge_pubkey: b1.pubkey_hex(),
+                    suite: 1,
+                    version: "0.1.0".into(),
+                    reachability: NodeReachability::Public,
+                    public_url: "https://n1.example.org".into(),
+                    last_seen_ms: now,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(rollup.entries.len(), 2);
+        // Sorted strictly ascending by node_pubkey
+        assert!(rollup.entries[0].node_pubkey < rollup.entries[1].node_pubkey);
+        // n1 kept Public over Nat; n2 stripped public_url for Nat
+        let e1 = rollup
+            .entries
+            .iter()
+            .find(|e| e.node_pubkey == n1.pubkey_hex())
+            .unwrap();
+        assert_eq!(e1.reachability, NodeReachability::Public);
+        assert_eq!(e1.public_url, "https://n1.example.org");
+        let e2 = rollup
+            .entries
+            .iter()
+            .find(|e| e.node_pubkey == n2.pubkey_hex())
+            .unwrap();
+        assert_eq!(e2.reachability, NodeReachability::Nat);
+        assert!(e2.public_url.is_empty());
+
+        let hash32 = rollup.validate_structure_and_hash(100).unwrap();
+        rollup
+            .verify_signature_with_pubkey(anchor_kp.public_key_b64(), &hash32)
+            .unwrap();
+        rollup.check_date_window(now, 30).unwrap();
+
+        // Unsorted entries rejected
+        let mut unsorted = rollup.clone();
+        unsorted.entries.reverse();
+        assert!(unsorted.validate_structure_and_hash(100).is_err());
+
+        // NAT entry with non-empty public_url rejected
+        let mut bad_nat = rollup.clone();
+        for e in &mut bad_nat.entries {
+            if e.reachability == NodeReachability::Nat {
+                e.public_url = "https://forged.example".into();
+            }
+        }
+        assert!(bad_nat.validate_structure_and_hash(100).is_err());
     }
 }

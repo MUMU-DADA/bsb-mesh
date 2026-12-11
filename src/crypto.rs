@@ -20,6 +20,10 @@ pub const DOMAIN_KEY_MLDSA_V2: &[u8] = b"bsb-mesh:key:v2:ml-dsa:";
 pub const DOMAIN_KEY_ID_V2: &[u8] = b"bsb-mesh:key-id:v2:";
 pub const DOMAIN_EVENT_V2: &[u8] = b"bsb-mesh:event:v2:";
 pub const DOMAIN_STATS_ROLLUP_V3: &[u8] = b"bsb-mesh:stats-rollup:v3:";
+pub const DOMAIN_NODE_PING_V1: &[u8] = b"bsb-mesh:node-ping:v1:";
+pub const DOMAIN_NODE_BRIDGE_BIND_V1: &[u8] = b"bsb-mesh:node-bridge-bind:v1:";
+pub const DOMAIN_NODE_HEARTBEAT_V1: &[u8] = b"bsb-mesh:node-heartbeat:v1:";
+pub const DOMAIN_NODE_CENSUS_V1: &[u8] = b"bsb-mesh:node-census:v1:";
 
 /// Hybrid Suite 1: Ed25519 + ML-DSA-44 (default for all node, bridge, and native keys).
 pub const SUITE_HYBRID_44: u8 = 0x01;
@@ -860,6 +864,35 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha256_bytes(data))
+}
+
+/// Standard RFC 2104 HMAC-SHA256 using a 32-byte secret key (zero extra crate dependencies).
+pub fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// Constant-time 32-byte equality check (prevents timing leaks on HMAC tag verification).
+#[inline]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 pub fn video_id_sha256_hex(video_id: &str) -> String {

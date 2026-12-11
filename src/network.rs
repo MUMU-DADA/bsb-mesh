@@ -25,6 +25,11 @@ pub const ROLLUP_MAX_ENTRIES: usize = 2_000;
 pub const ROLLUP_MAX_SKIPS_PER_SEGMENT: u64 = 50_000;
 pub const ROLLUP_MAX_SKIPS_PER_NODE_DAY: u64 = 500_000;
 
+/// Node census & anti-Sybil caps (do not alter `RULES_VERSION` or `network_id`).
+pub const CENSUS_MAX_ENTRIES: usize = 1_000;
+pub const MAX_PUBLIC_NODES_PER_IP_DAY: usize = 2;
+pub const MAX_NAT_NODES_PER_IP_DAY: usize = 1;
+
 /// The `[network]` section of the config file. Every value here must be the same on all nodes of
 /// one network; a node with a different value is, by definition, on a different network.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

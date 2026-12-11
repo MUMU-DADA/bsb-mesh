@@ -1,14 +1,19 @@
 use crate::api::bsb::{check_write_origin, client_ip_key};
-use crate::db::{repo, stats as db_stats, IngestSource};
+use crate::db::{node_census as db_census, repo, stats as db_stats, IngestSource};
 use crate::federation::{
-    build_fed_info, handshake_and_add_peer, pull_specific_events, FedAnnounceRequest,
-    FedEventsPage, FedIngestResponse, FedRollupIngestResponse, FedStatsRollupsPage,
+    build_fed_info_presence, build_fed_info_with_challenge, handshake_and_add_peer,
+    probe_peer_live_witness, pull_specific_events, FedAnnounceRequest, FedEventsPage,
+    FedIngestResponse, FedNodeCensusPage, FedNodeChallengeResponse, FedRollupIngestResponse,
+    FedStatsRollupsPage, ProbeWitnessOutcome,
 };
 use crate::protocol::{
-    day_index_to_cst_date, parse_cst_date, unix_ms_to_cst_day_index, SignedEvent,
-    SignedStatsRollup,
+    day_index_to_cst_date, parse_cst_date, unix_ms_to_cst_date, unix_ms_to_cst_day_index,
+    NodeCensusEntry, NodeHeartbeatProof, NodeReachability, ProtocolError, SignedEvent,
+    SignedNodeCensusRollup, SignedStatsRollup,
 };
-use crate::state::{AppState, MAX_BAD_SIGS_PER_IP_PER_MIN};
+use crate::state::{
+    is_allowed_peer_url, normalize_peer_url, AppState, MAX_BAD_SIGS_PER_IP_PER_MIN,
+};
 use axum::{
     extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
@@ -17,10 +22,50 @@ use axum::{
 };
 use serde::Deserialize;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use tracing::error;
 
-pub async fn get_fed_info(State(state): State<AppState>) -> impl IntoResponse {
-    Json(build_fed_info(&state))
+#[derive(Debug, Deserialize)]
+pub struct FedInfoQuery {
+    pub challenge: Option<String>,
+}
+
+pub async fn get_fed_info(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<FedInfoQuery>,
+) -> Response {
+    let Some(challenge) = q.challenge.filter(|s| !s.is_empty()) else {
+        return Json(build_fed_info_presence(&state)).into_response();
+    };
+    if challenge.len() < 16
+        || challenge.len() > 64
+        || !challenge
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "challenge must be 16..=64 lowercase hex characters",
+        )
+            .into_response();
+    }
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.fed_challenge_limiter.allow(&ip_key, 60) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "challenge signing rate limit exceeded",
+        )
+            .into_response();
+    }
+    match build_fed_info_with_challenge(&state, challenge).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => {
+            error!("get_fed_info challenge signing error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -682,6 +727,391 @@ pub async fn post_fed_stats_rollups(
         }
         Err(e) => {
             error!("post_fed_stats_rollups error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Stateless 60s HMAC challenge for community nodes behind NAT submitting daily heartbeats.
+pub async fn get_fed_node_challenge(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.fed_challenge_limiter.allow(&ip_key, 30) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "node challenge rate limit exceeded",
+        )
+            .into_response();
+    }
+    let is_anchor = state
+        .db
+        .current_trust()
+        .is_anchor(&state.node_kp.pubkey_hex());
+    Json(FedNodeChallengeResponse {
+        challenge_token: state.issue_node_challenge(&ip_key),
+        expires_in_secs: 60,
+        network_id: state.db.network.network_id.clone(),
+        genesis_hash: state.db.genesis_hash.as_ref().clone(),
+        required_pow_bits: state.db.network.submit_pow_bits,
+        is_anchor,
+    })
+    .into_response()
+}
+
+/// Receive a bilaterally-signed PoW `NodeHeartbeatProof` from a community node.
+/// Anchors actively challenge-probe declared `public_url`s (marking `public`) or verify the
+/// stateless 60s HMAC challenge (marking `nat`) under strict per-IP/IPv6-`/64` daily admission caps.
+pub async fn post_fed_node_heartbeat(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(proof): Json<NodeHeartbeatProof>,
+) -> Response {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
+    }
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.fed_heartbeat_limiter.allow(&ip_key, 20) {
+        state
+            .metrics
+            .node_heartbeats_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "node heartbeat rate limit exceeded",
+        )
+            .into_response();
+    }
+    if !state
+        .bad_sig_ip_limiter
+        .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
+    {
+        state
+            .metrics
+            .node_heartbeats_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many invalid signatures from this address",
+        )
+            .into_response();
+    }
+
+    let trust = state.db.current_trust();
+    if !state.config.stats.enabled || !trust.is_anchor(&state.node_kp.pubkey_hex()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "accepted": false,
+                "reason": "this node is not an active anchor"
+            })),
+        )
+            .into_response();
+    }
+    if trust.is_banned(&proof.node_pubkey) || trust.is_banned(&proof.bridge_pubkey) {
+        state
+            .metrics
+            .node_heartbeats_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "accepted": false,
+                "reason": "node_pubkey or bridge_pubkey is banned"
+            })),
+        )
+            .into_response();
+    }
+
+    let net_id = state.db.network.network_id.clone();
+    let gen_hash = state.db.genesis_hash.as_ref().clone();
+    let now_ms = state.now_ms();
+    let required_pow = state.db.network.submit_pow_bits;
+    let proof_clone = proof.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        proof_clone.validate_and_verify(&net_id, &gen_hash, now_ms, required_pow)
+    })
+    .await;
+
+    let suite = match verify_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            if matches!(e, ProtocolError::Crypto(_)) {
+                state
+                    .bad_sig_ip_limiter
+                    .charge_n(&ip_key, 1, MAX_BAD_SIGS_PER_IP_PER_MIN);
+            }
+            state
+                .metrics
+                .node_heartbeats_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "accepted": false,
+                    "reason": e.to_string()
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            error!("post_fed_node_heartbeat verify task failed: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+
+    // If caller declared a `public_url`, actively challenge-probe it to verify `public` reachability.
+    if !proof.public_url.is_empty() {
+        if let Some(norm) = normalize_peer_url(&proof.public_url) {
+            if is_allowed_peer_url(&norm, state.config.federation.reject_private_peers) {
+                match probe_peer_live_witness(&state, &norm).await {
+                    ProbeWitnessOutcome::Witnessed(stat_date, entry)
+                        if entry.node_pubkey == proof.node_pubkey
+                            && entry.bridge_pubkey == proof.bridge_pubkey =>
+                    {
+                        if state.config.federation.enable_peer_discovery {
+                            state.peers.add_discovered(&norm);
+                        }
+                        state
+                            .record_witnessed_nodes(vec![(stat_date.clone(), entry)], true)
+                            .await;
+                        state
+                            .metrics
+                            .node_heartbeats_accepted
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "accepted": true,
+                                "reachability": "public",
+                                "stat_date": stat_date
+                            })),
+                        )
+                            .into_response();
+                    }
+                    ProbeWitnessOutcome::IpCapExceeded => {
+                        state
+                            .metrics
+                            .node_heartbeats_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(serde_json::json!({
+                                "accepted": false,
+                                "reason": "daily public node admission cap reached for this IP"
+                            })),
+                        )
+                            .into_response();
+                    }
+                    ProbeWitnessOutcome::Witnessed(_, _) | ProbeWitnessOutcome::NotVerified(_) => {
+                        // Fall back to NAT verification only if a valid challenge_token is attached.
+                    }
+                }
+            }
+        }
+    }
+
+    // NAT reachability path: requires a fresh stateless HMAC challenge bound to caller's IP.
+    if proof.challenge_token.is_empty()
+        || !state.verify_node_challenge(&ip_key, &proof.challenge_token)
+    {
+        state
+            .metrics
+            .node_heartbeats_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "accepted": false,
+                "reason": "public probe did not verify and challenge_token is missing or expired"
+            })),
+        )
+            .into_response();
+    }
+
+    let today = unix_ms_to_cst_date(now_ms);
+    if !state.admit_census_ip_budget(&today, &ip_key, NodeReachability::Nat, &proof.node_pubkey) {
+        state
+            .metrics
+            .node_heartbeats_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "accepted": false,
+                "reason": "daily NAT node admission cap reached for this IP"
+            })),
+        )
+            .into_response();
+    }
+
+    let entry = NodeCensusEntry {
+        node_pubkey: proof.node_pubkey,
+        bridge_pubkey: proof.bridge_pubkey,
+        suite,
+        version: proof.version,
+        reachability: NodeReachability::Nat,
+        public_url: String::new(),
+        last_seen_ms: now_ms,
+    };
+    state
+        .record_witnessed_nodes(vec![(today.clone(), entry)], true)
+        .await;
+    state
+        .metrics
+        .node_heartbeats_accepted
+        .fetch_add(1, Ordering::Relaxed);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "accepted": true,
+            "reachability": "nat",
+            "stat_date": today
+        })),
+    )
+        .into_response()
+}
+
+/// Export policy-eligible anchor-signed daily node census rollups along the local `recv_seq` cursor.
+pub async fn get_fed_node_census_rollups(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<FedRollupsQuery>,
+) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.fed_egress_limiter.allow(
+        &ip_key,
+        state.config.federation.max_outbound_pulls_per_ip_per_min,
+    ) {
+        state
+            .metrics
+            .egress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Federation egress rate limit exceeded",
+        )
+            .into_response();
+    }
+
+    let since_date = match q.since_date {
+        Some(ref d) if parse_cst_date(d).is_some() => d.clone(),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "invalid since_date (expected YYYY-MM-DD)",
+            )
+                .into_response();
+        }
+        None => {
+            let idx = unix_ms_to_cst_day_index(state.now_ms()) - 14;
+            day_index_to_cst_date(idx)
+        }
+    };
+    let since_seq = q.since_seq.unwrap_or(0);
+    let limit = q.limit.clamp(1, 500);
+    let policy = state.stats_policy();
+    let anchors_digest = policy.trust.members_digest();
+
+    let res = state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            db_census::query_eligible_node_census_page(conn, &since_date, since_seq, &policy, limit)
+        })
+        .await;
+
+    match res {
+        Ok(page) => Json(FedNodeCensusPage {
+            nodes_root_hash: page.nodes_root_hash,
+            rollups: page.rollups,
+            last_seq: page.last_seq,
+            latest_seq: page.latest_seq,
+            has_more: page.has_more,
+            anchors_digest,
+        })
+        .into_response(),
+        Err(e) => {
+            error!("get_fed_node_census_rollups db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum IngestNodeCensusPayload {
+    Single(SignedNodeCensusRollup),
+    Batch { rollups: Vec<SignedNodeCensusRollup> },
+    Array(Vec<SignedNodeCensusRollup>),
+}
+
+/// Zero-trust batch ingestion for anchor-signed `SignedNodeCensusRollup`s (max 25 per request).
+pub async fn post_fed_node_census_rollups(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<IngestNodeCensusPayload>,
+) -> Response {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
+    }
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state
+        .bad_sig_ip_limiter
+        .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many invalid signatures from this address",
+        )
+            .into_response();
+    }
+    let rollups = match payload {
+        IngestNodeCensusPayload::Single(r) => vec![r],
+        IngestNodeCensusPayload::Batch { rollups } => rollups,
+        IngestNodeCensusPayload::Array(rollups) => rollups,
+    };
+    if rollups.is_empty() || rollups.len() > 25 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Batch must contain between 1 and 25 signed node census rollups",
+        )
+            .into_response();
+    }
+
+    match state.verify_and_merge_node_census_rollups(rollups).await {
+        Ok(stats) => {
+            if stats.bad_sigs > 0 {
+                state.bad_sig_ip_limiter.charge_n(
+                    &ip_key,
+                    stats.bad_sigs as u32,
+                    MAX_BAD_SIGS_PER_IP_PER_MIN,
+                );
+            }
+            let status = if stats.accepted > 0 || stats.duplicates > 0 {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(FedRollupIngestResponse {
+                    accepted: stats.accepted,
+                    duplicates: stats.duplicates,
+                    rejected: stats.rejected,
+                    equivocations: stats.equivocations,
+                    errors: stats.errors,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            error!("post_fed_node_census_rollups error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }

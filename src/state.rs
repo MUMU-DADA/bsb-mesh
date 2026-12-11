@@ -1,20 +1,27 @@
 use crate::config::Config;
 use crate::crypto::{
-    bsb_public_user_id, compute_key_id, compute_key_id_hex, decode_pubkey_b64, decode_sig_b64,
-    parse_hex_32, sha256_hex, sig_len_for_suite, verify_ed25519_half,
+    bsb_public_user_id, compute_key_id, compute_key_id_hex, ct_eq_32, decode_pubkey_b64,
+    decode_sig_b64, hmac_sha256, parse_hex_32, sha256_hex, sig_len_for_suite, verify_ed25519_half,
     verify_mldsa_half_catching_panic, CryptoError, MlDsaVerifyOutcome, NodeKeyPair, PqKeyCache,
-    DOMAIN_EVENT_V2, DOMAIN_STATS_ROLLUP_V3, ED25519_PUBKEY_LEN, ED25519_SIG_LEN,
+    DOMAIN_EVENT_V2, DOMAIN_NODE_CENSUS_V1, DOMAIN_STATS_ROLLUP_V3, ED25519_PUBKEY_LEN,
+    ED25519_SIG_LEN,
 };
-use crate::db::{stats::StatsPolicyFilter, DbHandle, IngestSource, LocalRollupDraft};
-use crate::protocol::{
-    now_unix_ms, unix_ms_to_cst_date, EventKind, ProtocolError, SignedEvent,
-    SignedStatsRollup,
+use crate::db::{
+    node_census::LocalNodeCensusDraft, stats::StatsPolicyFilter, DbHandle, IngestSource,
+    LocalRollupDraft,
 };
 use crate::network::{
+    CENSUS_MAX_ENTRIES, MAX_NAT_NODES_PER_IP_DAY, MAX_PUBLIC_NODES_PER_IP_DAY,
     ROLLUP_MAX_ENTRIES, ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT,
+};
+use crate::protocol::{
+    now_unix_ms, sign_node_bridge_bind, unix_ms_to_cst_date, EventKind, NodeCensusEntry,
+    NodeReachability, ProtocolError, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup,
+    NODE_CENSUS_FORMAT_VERSION,
 };
 use anyhow::Result;
 use dashmap::DashMap;
+use rand::{rngs::OsRng, RngCore};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -239,6 +246,205 @@ impl Resolve for SafeDnsResolver {
     }
 }
 
+/// High-level route categories for local-only API traffic observability (never synced across nodes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficRouteCategory {
+    BsbPrefixRead,
+    BsbDirectRead,
+    StatsAndUiRead,
+    BridgeSubmit,
+    BridgeVote,
+    ViewPing,
+    FederationRpc,
+}
+
+#[derive(Default)]
+pub struct TrafficMinuteSlot {
+    pub minute_epoch: AtomicU64,
+    pub total_reqs: AtomicU64,
+    pub read_reqs: AtomicU64,
+    pub write_reqs: AtomicU64,
+    pub fed_reqs: AtomicU64,
+    pub rate_limited_429: AtomicU64,
+    pub bytes_out: AtomicU64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TrafficMinutePoint {
+    pub minute_epoch: u64,
+    pub total_reqs: u64,
+    pub read_reqs: u64,
+    pub write_reqs: u64,
+    pub fed_reqs: u64,
+    pub rate_limited_429: u64,
+    pub bytes_out: u64,
+}
+
+/// Lock-free local-only HTTP traffic counters & 60-minute ring buffer for `/api/localMonitor`.
+pub struct LocalTrafficMetrics {
+    pub bsb_prefix_reads: AtomicU64,
+    pub bsb_direct_reads: AtomicU64,
+    pub stats_and_ui_reads: AtomicU64,
+    pub bridge_submits: AtomicU64,
+    pub bridge_votes: AtomicU64,
+    pub view_pings: AtomicU64,
+    pub federation_rpc: AtomicU64,
+    pub status_2xx: AtomicU64,
+    pub status_4xx: AtomicU64,
+    pub status_429: AtomicU64,
+    pub status_5xx: AtomicU64,
+    pub responses_total: AtomicU64,
+    pub response_bytes_total: AtomicU64,
+    pub stats_cache_hits: AtomicU64,
+    pub stats_cache_misses: AtomicU64,
+    slots: [TrafficMinuteSlot; 60],
+}
+
+impl Default for LocalTrafficMetrics {
+    fn default() -> Self {
+        Self {
+            bsb_prefix_reads: AtomicU64::new(0),
+            bsb_direct_reads: AtomicU64::new(0),
+            stats_and_ui_reads: AtomicU64::new(0),
+            bridge_submits: AtomicU64::new(0),
+            bridge_votes: AtomicU64::new(0),
+            view_pings: AtomicU64::new(0),
+            federation_rpc: AtomicU64::new(0),
+            status_2xx: AtomicU64::new(0),
+            status_4xx: AtomicU64::new(0),
+            status_429: AtomicU64::new(0),
+            status_5xx: AtomicU64::new(0),
+            responses_total: AtomicU64::new(0),
+            response_bytes_total: AtomicU64::new(0),
+            stats_cache_hits: AtomicU64::new(0),
+            stats_cache_misses: AtomicU64::new(0),
+            slots: std::array::from_fn(|_| TrafficMinuteSlot::default()),
+        }
+    }
+}
+
+impl LocalTrafficMetrics {
+    pub fn record_http(
+        &self,
+        category: TrafficRouteCategory,
+        status_code: u16,
+        bytes_out: u64,
+        now_ms: u64,
+    ) {
+        let mut is_read = false;
+        let mut is_write = false;
+        let mut is_fed = false;
+        match category {
+            TrafficRouteCategory::BsbPrefixRead => {
+                self.bsb_prefix_reads.fetch_add(1, Ordering::Relaxed);
+                is_read = true;
+            }
+            TrafficRouteCategory::BsbDirectRead => {
+                self.bsb_direct_reads.fetch_add(1, Ordering::Relaxed);
+                is_read = true;
+            }
+            TrafficRouteCategory::StatsAndUiRead => {
+                self.stats_and_ui_reads.fetch_add(1, Ordering::Relaxed);
+                is_read = true;
+            }
+            TrafficRouteCategory::BridgeSubmit => {
+                self.bridge_submits.fetch_add(1, Ordering::Relaxed);
+                is_write = true;
+            }
+            TrafficRouteCategory::BridgeVote => {
+                self.bridge_votes.fetch_add(1, Ordering::Relaxed);
+                is_write = true;
+            }
+            TrafficRouteCategory::ViewPing => {
+                self.view_pings.fetch_add(1, Ordering::Relaxed);
+                is_write = true;
+            }
+            TrafficRouteCategory::FederationRpc => {
+                self.federation_rpc.fetch_add(1, Ordering::Relaxed);
+                is_fed = true;
+            }
+        }
+
+        self.responses_total.fetch_add(1, Ordering::Relaxed);
+        self.response_bytes_total
+            .fetch_add(bytes_out, Ordering::Relaxed);
+
+        if (200..300).contains(&status_code) {
+            self.status_2xx.fetch_add(1, Ordering::Relaxed);
+        } else if status_code == 429 {
+            self.status_429.fetch_add(1, Ordering::Relaxed);
+            self.status_4xx.fetch_add(1, Ordering::Relaxed);
+        } else if (400..500).contains(&status_code) {
+            self.status_4xx.fetch_add(1, Ordering::Relaxed);
+        } else if status_code >= 500 {
+            self.status_5xx.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let cur_min = now_ms / 60_000;
+        let slot = &self.slots[(cur_min % 60) as usize];
+        let prev_min = slot.minute_epoch.load(Ordering::Acquire);
+        if prev_min != cur_min
+            && slot
+                .minute_epoch
+                .compare_exchange(prev_min, cur_min, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            slot.total_reqs.store(0, Ordering::Relaxed);
+            slot.read_reqs.store(0, Ordering::Relaxed);
+            slot.write_reqs.store(0, Ordering::Relaxed);
+            slot.fed_reqs.store(0, Ordering::Relaxed);
+            slot.rate_limited_429.store(0, Ordering::Relaxed);
+            slot.bytes_out.store(0, Ordering::Relaxed);
+        }
+
+        slot.total_reqs.fetch_add(1, Ordering::Relaxed);
+        if is_read {
+            slot.read_reqs.fetch_add(1, Ordering::Relaxed);
+        }
+        if is_write {
+            slot.write_reqs.fetch_add(1, Ordering::Relaxed);
+        }
+        if is_fed {
+            slot.fed_reqs.fetch_add(1, Ordering::Relaxed);
+        }
+        if status_code == 429 {
+            slot.rate_limited_429.fetch_add(1, Ordering::Relaxed);
+        }
+        slot.bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
+    }
+
+    pub fn snapshot_minute_series(&self, now_ms: u64) -> Vec<TrafficMinutePoint> {
+        let now_min = now_ms / 60_000;
+        let start_min = now_min.saturating_sub(59);
+        let mut out = Vec::with_capacity(60);
+        for m in start_min..=now_min {
+            let slot = &self.slots[(m % 60) as usize];
+            if slot.minute_epoch.load(Ordering::Acquire) == m {
+                out.push(TrafficMinutePoint {
+                    minute_epoch: m,
+                    total_reqs: slot.total_reqs.load(Ordering::Relaxed),
+                    read_reqs: slot.read_reqs.load(Ordering::Relaxed),
+                    write_reqs: slot.write_reqs.load(Ordering::Relaxed),
+                    fed_reqs: slot.fed_reqs.load(Ordering::Relaxed),
+                    rate_limited_429: slot.rate_limited_429.load(Ordering::Relaxed),
+                    bytes_out: slot.bytes_out.load(Ordering::Relaxed),
+                });
+            } else {
+                out.push(TrafficMinutePoint {
+                    minute_epoch: m,
+                    total_reqs: 0,
+                    read_reqs: 0,
+                    write_reqs: 0,
+                    fed_reqs: 0,
+                    rate_limited_429: 0,
+                    bytes_out: 0,
+                });
+            }
+        }
+        out
+    }
+}
+
 /// Lock-free atomic telemetry counters for Ingress/Egress security funnel and API traffic.
 #[derive(Default)]
 pub struct NodeMetrics {
@@ -271,6 +477,13 @@ pub struct NodeMetrics {
     pub rollups_rejected_cap_exceeded: AtomicU64,
     pub rollups_rejected_date_or_skew: AtomicU64,
     pub rollups_equivocations_detected: AtomicU64,
+    // Federated node census & presence witness funnel
+    pub census_rollups_accepted: AtomicU64,
+    pub census_rollups_duplicates: AtomicU64,
+    pub census_rollups_rejected: AtomicU64,
+    pub census_equivocations_detected: AtomicU64,
+    pub node_heartbeats_accepted: AtomicU64,
+    pub node_heartbeats_rejected: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +514,11 @@ pub struct PeerEntry {
     /// unconditional one is due.
     pub rollup_reread_members: Option<String>,
     pub rollup_full_reread_after_ms: u64,
+    /// Cursor (`recv_seq` on the peer) up to which this peer's node census rollups were pulled.
+    pub census_cursor_seq: u64,
+    pub census_rescan_after_ms: u64,
+    pub census_reread_members: Option<String>,
+    pub census_full_reread_after_ms: u64,
 }
 
 const BAD_SCORE_QUARANTINE: u32 = 10;
@@ -329,6 +547,10 @@ impl PeerEntry {
             rollup_rescan_after_ms: 0,
             rollup_reread_members: None,
             rollup_full_reread_after_ms: 0,
+            census_cursor_seq: 0,
+            census_rescan_after_ms: 0,
+            census_reread_members: None,
+            census_full_reread_after_ms: 0,
         }
     }
 
@@ -578,6 +800,45 @@ impl PeerRegistry {
         }
         false
     }
+
+    pub fn census_cursor(&self, url: &str) -> u64 {
+        self.peers
+            .read()
+            .unwrap()
+            .get(url)
+            .map(|p| p.census_cursor_seq)
+            .unwrap_or(0)
+    }
+
+    pub fn set_census_cursor(&self, url: &str, seq: u64) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.census_cursor_seq = seq;
+        }
+    }
+
+    pub fn note_census_full_read(&self, url: &str, full_gap_ms: u64, members_digest: &str) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.census_reread_members = Some(members_digest.to_string());
+            p.census_full_reread_after_ms = self.now_ms().saturating_add(full_gap_ms);
+        }
+    }
+
+    pub fn rewind_census_cursor(&self, url: &str, min_gap_ms: u64, members_digest: &str) -> bool {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            let now = self.now_ms();
+            if now < p.census_rescan_after_ms {
+                return false;
+            }
+            let members_unchanged = p.census_reread_members.as_deref() == Some(members_digest);
+            if members_unchanged && now < p.census_full_reread_after_ms {
+                return false;
+            }
+            p.census_cursor_seq = 0;
+            p.census_rescan_after_ms = now.saturating_add(min_gap_ms);
+            return true;
+        }
+        false
+    }
 }
 
 /// Strictly normalize peer URL to `scheme://host[:port]` (strips path, query, fragment, userinfo)
@@ -748,6 +1009,19 @@ pub struct AppState {
     pub last_rollup_signed: Arc<DashMap<String, Instant>>,
     /// `(client ip, segment)` -> legacy user that voted from there (mainline: one user per IP per segment).
     pub vote_ip_guard: Arc<DashMap<String, (String, Instant)>>,
+    /// Random 32-byte per-boot HMAC secret for stateless 60s NAT heartbeat challenges.
+    pub challenge_secret: [u8; 32],
+    /// Bilateral binding signature signed once at boot by `bridge_kp` proving `bridge_pubkey -> node_pubkey`.
+    pub own_bridge_bind_sig: String,
+    pub fed_challenge_limiter: Arc<RateLimiter>,
+    pub fed_heartbeat_limiter: Arc<RateLimiter>,
+    pub census_lock: Arc<AsyncMutex<()>>,
+    /// When each day's node census rollup was last signed.
+    pub last_census_signed: Arc<DashMap<String, Instant>>,
+    /// Per-day, per-IP/IPv6-/64, per-reachability set of admitted non-anchor `node_pubkey`s.
+    pub census_ip_budget: Arc<DashMap<(String, String, &'static str), HashSet<String>>>,
+    /// Local-only HTTP traffic counters & 60-minute ring buffer (never synced across nodes).
+    pub traffic: Arc<LocalTrafficMetrics>,
 }
 
 impl AppState {
@@ -766,6 +1040,13 @@ impl AppState {
             .build()?;
         let peers = Arc::new(PeerRegistry::new(&cfg));
         let bridge_pow_concurrency = cfg.legacy_bridge.max_pow_concurrency.max(1);
+        let mut challenge_secret = [0u8; 32];
+        OsRng.fill_bytes(&mut challenge_secret);
+        let own_bridge_bind_sig = if node_kp.pubkey_hex() != bridge_kp.pubkey_hex() {
+            sign_node_bridge_bind(&bridge_kp, &db.network.network_id, &node_kp.pubkey_hex())?
+        } else {
+            String::new()
+        };
 
         Ok(Self {
             config: Arc::new(cfg),
@@ -796,6 +1077,14 @@ impl AppState {
             heavy_read_sem: Arc::new(Semaphore::new(2)),
             last_rollup_signed: Arc::new(DashMap::new()),
             vote_ip_guard: Arc::new(DashMap::new()),
+            challenge_secret,
+            own_bridge_bind_sig,
+            fed_challenge_limiter: Arc::new(RateLimiter::new()),
+            fed_heartbeat_limiter: Arc::new(RateLimiter::new()),
+            census_lock: Arc::new(AsyncMutex::new(())),
+            last_census_signed: Arc::new(DashMap::new()),
+            census_ip_budget: Arc::new(DashMap::new()),
+            traffic: Arc::new(LocalTrafficMetrics::default()),
         })
     }
 
@@ -1198,6 +1487,9 @@ impl AppState {
         if let Some(entry) = self.stats_cache.get(cache_key) {
             let (ce, cat, bytes) = entry.value();
             if *ce == epoch && cat.elapsed().as_secs() < ttl_secs {
+                self.traffic
+                    .stats_cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes.clone());
             }
         }
@@ -1215,10 +1507,16 @@ impl AppState {
         if let Some(entry) = self.stats_cache.get(cache_key) {
             let (ce, cat, bytes) = entry.value();
             if *ce == epoch2 && cat.elapsed().as_secs() < ttl_secs {
+                self.traffic
+                    .stats_cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes.clone());
             }
         }
 
+        self.traffic
+            .stats_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
         let bytes = self.run_heavy(compute()).await?;
         let now = Instant::now();
         if self.stats_cache.len() >= MAX_STATS_CACHE_ENTRIES {
@@ -1839,6 +2137,530 @@ impl AppState {
         if outcome.equivocations > 0 {
             self.metrics
                 .rollups_equivocations_detected
+                .fetch_add(outcome.equivocations as u64, Ordering::Relaxed);
+        }
+        Ok(stats)
+    }
+
+    // -----------------------------------------------------------------------
+    // Federated Node Scale & Contribution Census (witnessing, anti-Sybil & CRDT)
+    // -----------------------------------------------------------------------
+
+    /// Issue a stateless 60-second HMAC-SHA256 challenge bound to `(timestamp_ms, ip_key, network_id)`.
+    pub fn issue_node_challenge(&self, ip_key: &str) -> String {
+        let ts_ms = self.now_ms();
+        let msg = format!("{ts_ms}|{ip_key}|{}", self.db.network.network_id);
+        let mac = hmac_sha256(&self.challenge_secret, msg.as_bytes());
+        format!("{ts_ms}.{}", hex::encode(mac))
+    }
+
+    /// Verify a stateless NAT heartbeat challenge token (`<= 60s` old, constant-time HMAC check).
+    pub fn verify_node_challenge(&self, ip_key: &str, token: &str) -> bool {
+        let Some((ts_str, mac_hex)) = token.split_once('.') else {
+            return false;
+        };
+        let Ok(ts_ms) = ts_str.parse::<u64>() else {
+            return false;
+        };
+        let Ok(got_mac) = parse_hex_32(mac_hex) else {
+            return false;
+        };
+        let now_ms = self.now_ms();
+        if ts_ms > now_ms.saturating_add(5_000) || now_ms.saturating_sub(ts_ms) > 60_000 {
+            return false;
+        }
+        let msg = format!("{ts_ms}|{ip_key}|{}", self.db.network.network_id);
+        let expected = hmac_sha256(&self.challenge_secret, msg.as_bytes());
+        ct_eq_32(&expected, &got_mac)
+    }
+
+    /// Per-day, per-IP (or IPv6 `/64`) Sybil admission cap for non-anchor nodes:
+    /// at most `MAX_PUBLIC_NODES_PER_IP_DAY` (2) public and `MAX_NAT_NODES_PER_IP_DAY` (1) NAT
+    /// distinct non-anchor `node_pubkey`s per IP per day. Active council anchors are exempt.
+    pub fn admit_census_ip_budget(
+        &self,
+        stat_date: &str,
+        ip_key: &str,
+        reachability: NodeReachability,
+        node_pubkey: &str,
+    ) -> bool {
+        if self.db.current_trust().is_anchor(node_pubkey) {
+            return true;
+        }
+        if self.census_ip_budget.len() > 4_096 {
+            let today = stat_date.to_string();
+            self.census_ip_budget.retain(|k, _| k.0 == today);
+        }
+        let max_cap = match reachability {
+            NodeReachability::Public => MAX_PUBLIC_NODES_PER_IP_DAY,
+            NodeReachability::Nat => MAX_NAT_NODES_PER_IP_DAY,
+        };
+        let key = (stat_date.to_string(), ip_key.to_string(), reachability.as_str());
+        let mut entry = self.census_ip_budget.entry(key).or_default();
+        if entry.contains(node_pubkey) {
+            return true;
+        }
+        if entry.len() >= max_cap {
+            return false;
+        }
+        entry.insert(node_pubkey.to_string());
+        true
+    }
+
+    async fn sign_and_store_local_census_drafts(&self, drafts: Vec<LocalNodeCensusDraft>) {
+        let pow_bits = 0;
+        for draft in drafts {
+            let kp = self.node_kp.clone();
+            let now = self.now_ms();
+            let stat_date = draft.stat_date;
+            let rev = draft.rev;
+            let entries = draft.entries;
+            let signed = tokio::task::spawn_blocking(move || {
+                SignedNodeCensusRollup::build_and_sign(&kp, stat_date, rev, now, entries, pow_bits)
+            })
+            .await;
+
+            match signed {
+                Ok(Ok(rollup)) => {
+                    let date = rollup.stat_date.clone();
+                    if let Err(e) = self
+                        .db
+                        .store_local_node_census_rollup(
+                            rollup,
+                            self.node_kp.suite(),
+                            self.node_kp.public_key_bytes().to_vec(),
+                        )
+                        .await
+                    {
+                        warn!("failed storing signed local node census rollup: {e}");
+                    } else {
+                        if self.last_census_signed.len() > 400 {
+                            self.last_census_signed.clear();
+                        }
+                        self.last_census_signed.insert(date, Instant::now());
+                    }
+                }
+                Ok(Err(e)) => warn!("failed signing local node census rollup: {e}"),
+                Err(e) => warn!("local node census rollup signing task panicked: {e}"),
+            }
+        }
+    }
+
+    /// Record witnessed live nodes (anchor-only) and sign an updated daily `SignedNodeCensusRollup`
+    /// whenever the day's witnessed set or node metadata changed.
+    pub async fn record_witnessed_nodes(
+        &self,
+        items: Vec<(String, NodeCensusEntry)>,
+        sign_now: bool,
+    ) {
+        if !self.config.stats.enabled || items.is_empty() {
+            return;
+        }
+        if !self.db.current_trust().is_anchor(&self.node_kp.pubkey_hex()) {
+            return;
+        }
+        let _guard = self.census_lock.lock().await;
+        let drafts = match self
+            .db
+            .upsert_local_node_witnesses(items, true, CENSUS_MAX_ENTRIES)
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("failed persisting local node census witnesses: {e}");
+                return;
+            }
+        };
+        if drafts.is_empty() {
+            return;
+        }
+        let min_gap = Duration::from_secs(self.config.stats.rollup_sign_interval_secs.min(15));
+        let due: Vec<LocalNodeCensusDraft> = drafts
+            .into_iter()
+            .filter(|d| {
+                sign_now
+                    || self
+                        .last_census_signed
+                        .get(&d.stat_date)
+                        .map(|t| t.elapsed() >= min_gap)
+                        .unwrap_or(true)
+            })
+            .collect();
+        if !due.is_empty() {
+            self.sign_and_store_local_census_drafts(due).await;
+        }
+    }
+
+    /// Build this node's own `NodeCensusEntry` (used by anchors for self-witnessing).
+    pub fn build_self_census_entry(&self) -> Option<(String, NodeCensusEntry)> {
+        let node_pk = self.node_kp.pubkey_hex();
+        let bridge_pk = self.bridge_kp.pubkey_hex();
+        if node_pk == bridge_pk {
+            return None;
+        }
+        let now_ms = self.now_ms();
+        let today = unix_ms_to_cst_date(now_ms);
+        let public_url = normalize_peer_url(&self.config.node.public_url).unwrap_or_default();
+        let reachability = if public_url.is_empty() {
+            NodeReachability::Nat
+        } else {
+            NodeReachability::Public
+        };
+        Some((
+            today,
+            NodeCensusEntry {
+                node_pubkey: node_pk,
+                bridge_pubkey: bridge_pk,
+                suite: self.node_kp.suite(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                reachability,
+                public_url,
+                last_seen_ms: now_ms,
+            },
+        ))
+    }
+
+    /// Anchor self-witnessing: records this anchor in its own daily census rollup.
+    pub async fn witness_self_if_anchor(&self, sign_now: bool) {
+        if !self.config.stats.enabled
+            || !self.db.current_trust().is_anchor(&self.node_kp.pubkey_hex())
+        {
+            return;
+        }
+        if let Some(item) = self.build_self_census_entry() {
+            self.record_witnessed_nodes(vec![item], sign_now).await;
+        }
+    }
+
+    /// Sign any dirty local node witness dates that were throttled or left unsigned before a restart.
+    pub async fn recover_unsigned_local_node_census(&self) {
+        if !self.config.stats.enabled
+            || !self.db.current_trust().is_anchor(&self.node_kp.pubkey_hex())
+        {
+            return;
+        }
+        let _guard = self.census_lock.lock().await;
+        match self
+            .db
+            .recover_unsigned_local_node_census(CENSUS_MAX_ENTRIES)
+            .await
+        {
+            Ok(drafts) if !drafts.is_empty() => {
+                self.sign_and_store_local_census_drafts(drafts).await;
+            }
+            Ok(_) => {}
+            Err(e) => warn!("failed recovering unsigned local node census rollups: {e}"),
+        }
+    }
+
+    /// Verify and deterministically merge incoming anchor-signed `SignedNodeCensusRollup`s.
+    pub async fn verify_and_merge_node_census_rollups(
+        &self,
+        rollups: Vec<SignedNodeCensusRollup>,
+    ) -> Result<RollupVerifyStats> {
+        let mut stats = RollupVerifyStats::default();
+        if rollups.is_empty() {
+            return Ok(stats);
+        }
+
+        let trust = self.db.current_trust();
+        let now_ms = self.now_ms();
+        let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
+
+        // Whole-batch pre-pass: collect valid attached pubkeys hashing to `anchor_pubkey`.
+        let mut batch_keys: HashMap<String, (u8, Vec<u8>)> = HashMap::new();
+        for r in &rollups {
+            if parse_hex_32(&r.anchor_pubkey).is_ok() {
+                if let Some(ref pk_b64) = r.pubkey {
+                    if !pk_b64.is_empty() {
+                        if let Ok((suite, pk_bytes)) = decode_pubkey_b64(pk_b64) {
+                            if compute_key_id_hex(&pk_bytes) == r.anchor_pubkey {
+                                batch_keys
+                                    .entry(r.anchor_pubkey.clone())
+                                    .or_insert((suite, pk_bytes));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        struct CensusCandidate {
+            rollup: SignedNodeCensusRollup,
+            anchor_id: [u8; 32],
+            hash32: [u8; 32],
+            suite: u8,
+            pk_bytes: Vec<u8>,
+            sig_bytes: Vec<u8>,
+        }
+
+        let mut candidates: Vec<CensusCandidate> = Vec::new();
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+
+        for r in rollups {
+            if !seen_hashes.insert(r.rollup_hash.clone()) {
+                stats.duplicates += 1;
+                self.metrics
+                    .census_rollups_duplicates
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if r.v != NODE_CENSUS_FORMAT_VERSION {
+                stats.rejected += 1;
+                self.metrics
+                    .census_rollups_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!(
+                    "{}: unsupported node census version {}",
+                    r.anchor_pubkey, r.v
+                ));
+                continue;
+            }
+            if trust.is_banned(&r.anchor_pubkey) || !trust.is_anchor(&r.anchor_pubkey) {
+                stats.rejected += 1;
+                self.metrics
+                    .census_rollups_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!(
+                    "{}: node census signer is not an active anchor",
+                    r.anchor_pubkey
+                ));
+                continue;
+            }
+            if let Err(e) = r
+                .check_future_skew(now_ms, max_skew_ms)
+                .and_then(|_| r.check_date_window(now_ms, 0))
+            {
+                stats.rejected += 1;
+                self.metrics
+                    .census_rollups_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!("{}: {e}", r.anchor_pubkey));
+                continue;
+            }
+            let hash32 = match r.validate_structure_and_hash(CENSUS_MAX_ENTRIES) {
+                Ok(h) => h,
+                Err(e) => {
+                    if matches!(
+                        e,
+                        ProtocolError::EventIdMismatch { .. } | ProtocolError::Crypto(_)
+                    ) {
+                        stats.invalid += 1;
+                        if matches!(e, ProtocolError::Crypto(_)) {
+                            stats.bad_sigs += 1;
+                        }
+                    }
+                    stats.rejected += 1;
+                    self.metrics
+                        .census_rollups_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    stats.errors.push(format!("{}: {e}", r.anchor_pubkey));
+                    continue;
+                }
+            };
+            let Ok(anchor_id) = parse_hex_32(&r.anchor_pubkey) else {
+                stats.invalid += 1;
+                stats.rejected += 1;
+                self.metrics
+                    .census_rollups_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let Ok(sig_bytes) = decode_sig_b64(&r.sig) else {
+                stats.invalid += 1;
+                stats.bad_sigs += 1;
+                stats.rejected += 1;
+                self.metrics
+                    .census_rollups_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+
+            let attached_key = if let Some(ref pk_b64) = r.pubkey {
+                if pk_b64.is_empty() {
+                    stats.invalid += 1;
+                    stats.bad_sigs += 1;
+                    stats.rejected += 1;
+                    self.metrics
+                        .census_rollups_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                match decode_pubkey_b64(pk_b64) {
+                    Ok(k) => Some(k),
+                    Err(_) => {
+                        stats.invalid += 1;
+                        stats.bad_sigs += 1;
+                        stats.rejected += 1;
+                        self.metrics
+                            .census_rollups_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let (suite, pk_bytes) = if let Some((s, pk)) = attached_key {
+                if compute_key_id(&pk) != anchor_id {
+                    stats.invalid += 1;
+                    stats.bad_sigs += 1;
+                    stats.rejected += 1;
+                    self.metrics
+                        .census_rollups_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    stats.errors.push(format!(
+                        "{}: attached pubkey does not hash to anchor_pubkey",
+                        r.anchor_pubkey
+                    ));
+                    continue;
+                }
+                (s, pk)
+            } else if let Some((s, pk)) = batch_keys.get(&r.anchor_pubkey) {
+                (*s, pk.clone())
+            } else if let Some((s, pk)) = self.db.get_key(&r.anchor_pubkey) {
+                (s, pk)
+            } else {
+                stats.unknown_key += 1;
+                stats.rejected += 1;
+                self.metrics
+                    .census_rollups_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                stats
+                    .errors
+                    .push(format!("{}: unknown_key", r.anchor_pubkey));
+                continue;
+            };
+
+            if Some(sig_bytes.len()) != sig_len_for_suite(suite) {
+                stats.invalid += 1;
+                stats.bad_sigs += 1;
+                stats.rejected += 1;
+                self.metrics
+                    .census_rollups_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            candidates.push(CensusCandidate {
+                rollup: r,
+                anchor_id,
+                hash32,
+                suite,
+                pk_bytes,
+                sig_bytes,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Ok(stats);
+        }
+
+        let pq_cache = self.pq_key_cache.clone();
+        let (valid_rollups, invalid_msgs, fault_msgs) = tokio::task::spawn_blocking(move || {
+            let mut good: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)> =
+                Vec::with_capacity(candidates.len());
+            let mut invalid_msgs: Vec<String> = Vec::new();
+            let mut fault_msgs: Vec<String> = Vec::new();
+
+            for c in candidates {
+                let ed_pk: &[u8; 32] = match c.pk_bytes[1..1 + ED25519_PUBKEY_LEN].try_into() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        invalid_msgs.push(format!(
+                            "{}: invalid ed25519 key slice",
+                            c.rollup.anchor_pubkey
+                        ));
+                        continue;
+                    }
+                };
+                let ed_sig: &[u8; 64] = match c.sig_bytes[..ED25519_SIG_LEN].try_into() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        invalid_msgs.push(format!(
+                            "{}: invalid ed25519 sig slice",
+                            c.rollup.anchor_pubkey
+                        ));
+                        continue;
+                    }
+                };
+                if verify_ed25519_half(ed_pk, DOMAIN_NODE_CENSUS_V1, &c.hash32, ed_sig).is_err() {
+                    invalid_msgs.push(format!(
+                        "{}: invalid node census ed25519 signature",
+                        c.rollup.anchor_pubkey
+                    ));
+                    continue;
+                }
+                match verify_mldsa_half_catching_panic(
+                    &pq_cache,
+                    &c.anchor_id,
+                    c.suite,
+                    &c.pk_bytes[1 + ED25519_PUBKEY_LEN..],
+                    DOMAIN_NODE_CENSUS_V1,
+                    &c.hash32,
+                    &c.sig_bytes[ED25519_SIG_LEN..],
+                ) {
+                    MlDsaVerifyOutcome::Valid => good.push((c.rollup, c.suite, c.pk_bytes)),
+                    MlDsaVerifyOutcome::Invalid => {
+                        invalid_msgs.push(format!(
+                            "{}: invalid node census ml-dsa signature",
+                            c.rollup.anchor_pubkey
+                        ));
+                    }
+                    MlDsaVerifyOutcome::LibraryFault(msg) => {
+                        error!(
+                            "ALARM: ML-DSA verifier panicked while checking node census rollup {}: {}",
+                            c.rollup.rollup_hash, msg
+                        );
+                        fault_msgs.push(format!(
+                            "{}: ml-dsa verifier fault ({msg})",
+                            c.rollup.anchor_pubkey
+                        ));
+                    }
+                }
+            }
+            (good, invalid_msgs, fault_msgs)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("node census signature verification task failed: {e}"))?;
+
+        if !invalid_msgs.is_empty() {
+            let n = invalid_msgs.len();
+            stats.invalid += n;
+            stats.bad_sigs += n;
+            stats.rejected += n;
+            self.metrics
+                .census_rollups_rejected
+                .fetch_add(n as u64, Ordering::Relaxed);
+            stats.errors.extend(invalid_msgs);
+        }
+        if !fault_msgs.is_empty() {
+            let n = fault_msgs.len();
+            stats.rejected += n;
+            self.metrics
+                .census_rollups_rejected
+                .fetch_add(n as u64, Ordering::Relaxed);
+            stats.errors.extend(fault_msgs);
+        }
+
+        if valid_rollups.is_empty() {
+            return Ok(stats);
+        }
+
+        let outcome = self.db.merge_node_census_rollups(valid_rollups).await?;
+        stats.accepted = outcome.accepted;
+        stats.duplicates += outcome.duplicates;
+        stats.equivocations = outcome.equivocations;
+        self.metrics
+            .census_rollups_accepted
+            .fetch_add(outcome.accepted as u64, Ordering::Relaxed);
+        self.metrics
+            .census_rollups_duplicates
+            .fetch_add(outcome.duplicates as u64, Ordering::Relaxed);
+        if outcome.equivocations > 0 {
+            self.metrics
+                .census_equivocations_detected
                 .fetch_add(outcome.equivocations as u64, Ordering::Relaxed);
         }
         Ok(stats)

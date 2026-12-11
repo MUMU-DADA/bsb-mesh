@@ -1,0 +1,1554 @@
+use crate::db::stats::{
+    apply_daily_budgets, effective_contributor_id, skip_duration_ms, ReadSnapshotGuard,
+    StatsPolicyFilter,
+};
+use crate::db::RollupMergeOutcome;
+use crate::protocol::{
+    last_n_cst_dates, parse_cst_date, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc, NodeCensusEntry,
+    NodeReachability, SignedNodeCensusRollup, NODE_CENSUS_FORMAT_VERSION,
+};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Approximate byte budget for a single `/fed/v1/stats/nodes` response page (under 2 MB sync cap).
+const CENSUS_PAGE_BYTE_BUDGET: usize = 900 * 1024;
+
+const UPSERT_NODE_CENSUS_SQL: &str =
+    "INSERT INTO node_census_rollups (stat_date, anchor_pubkey, rev, updated_at, rollup_hash, raw_json, recv_seq)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(recv_seq), 0) + 1 FROM node_census_rollups))
+     ON CONFLICT(stat_date, anchor_pubkey) DO UPDATE SET
+       rev = excluded.rev,
+       updated_at = excluded.updated_at,
+       rollup_hash = excluded.rollup_hash,
+       raw_json = excluded.raw_json,
+       recv_seq = excluded.recv_seq";
+
+#[derive(Debug, Clone)]
+pub struct LocalNodeCensusDraft {
+    pub stat_date: String,
+    pub rev: u64,
+    pub entries: Vec<NodeCensusEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeCensusSummary {
+    pub nodes_root_hash: String,
+    pub reporting_anchors: usize,
+    pub total_rollups: usize,
+    pub today_active_nodes: usize,
+    pub lifetime_verified_nodes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeCensusRollupPage {
+    pub nodes_root_hash: String,
+    pub rollups: Vec<SignedNodeCensusRollup>,
+    pub last_seq: u64,
+    pub latest_seq: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeLeaderboardSort {
+    Skips,
+    Saved,
+    Submissions,
+    ActiveDays,
+}
+
+impl NodeLeaderboardSort {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.unwrap_or("skips") {
+            "skips" => Ok(Self::Skips),
+            "saved" => Ok(Self::Saved),
+            "submissions" => Ok(Self::Submissions),
+            "active_days" | "activeDays" => Ok(Self::ActiveDays),
+            other => Err(format!(
+                "invalid sort '{other}' (expected skips | saved | submissions | active_days)"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Skips => "skips",
+            Self::Saved => "saved",
+            Self::Submissions => "submissions",
+            Self::ActiveDays => "active_days",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeStatsTotals {
+    #[serde(rename = "todayActiveNodes")]
+    pub today_active_nodes: usize,
+    #[serde(rename = "todayAnchorNodes")]
+    pub today_anchor_nodes: usize,
+    #[serde(rename = "todayPublicCommunityNodes")]
+    pub today_public_community_nodes: usize,
+    #[serde(rename = "todayNatCommunityNodes")]
+    pub today_nat_community_nodes: usize,
+    #[serde(rename = "lifetimeVerifiedNodes")]
+    pub lifetime_verified_nodes: usize,
+    #[serde(rename = "activeAnchors")]
+    pub active_anchors: usize,
+    #[serde(rename = "totalValidSubmissions")]
+    pub total_valid_submissions: u64,
+    #[serde(rename = "totalVotesRelayed")]
+    pub total_votes_relayed: u64,
+    #[serde(rename = "totalSkipsReported")]
+    pub total_skips_reported: u64,
+    #[serde(rename = "totalSavedMsReported")]
+    pub total_saved_ms_reported: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeDailyHistoryRow {
+    pub date: String,
+    #[serde(rename = "totalActiveNodes")]
+    pub total_active_nodes: usize,
+    #[serde(rename = "anchorNodes")]
+    pub anchor_nodes: usize,
+    #[serde(rename = "publicCommunityNodes")]
+    pub public_community_nodes: usize,
+    #[serde(rename = "natCommunityNodes")]
+    pub nat_community_nodes: usize,
+    #[serde(rename = "writingNodes")]
+    pub writing_nodes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeDistributionItem {
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeLeaderboardRow {
+    pub rank: usize,
+    #[serde(rename = "nodePubkey")]
+    pub node_pubkey: String,
+    pub role: String,
+    #[serde(rename = "isAnchor")]
+    pub is_anchor: bool,
+    #[serde(rename = "isSeed")]
+    pub is_seed: bool,
+    pub reachability: String,
+    #[serde(rename = "publicUrl")]
+    pub public_url: String,
+    pub version: String,
+    pub suite: u8,
+    #[serde(rename = "boundBridges")]
+    pub bound_bridges: Vec<String>,
+    #[serde(rename = "witnessAnchorsToday")]
+    pub witness_anchors_today: usize,
+    #[serde(rename = "activeDays")]
+    pub active_days: usize,
+    #[serde(rename = "firstSeenDate")]
+    pub first_seen_date: String,
+    #[serde(rename = "lastSeenDate")]
+    pub last_seen_date: String,
+    #[serde(rename = "validSubmissions")]
+    pub valid_submissions: u64,
+    #[serde(rename = "bridgedSubmissions")]
+    pub bridged_submissions: u64,
+    #[serde(rename = "nativeSubmissions")]
+    pub native_submissions: u64,
+    #[serde(rename = "votesRelayed")]
+    pub votes_relayed: u64,
+    #[serde(rename = "contributorsServed")]
+    pub contributors_served: u64,
+    #[serde(rename = "videosCovered")]
+    pub videos_covered: u64,
+    #[serde(rename = "skipsReported")]
+    pub skips_reported: u64,
+    #[serde(rename = "savedMsReported")]
+    pub saved_ms_reported: u64,
+    #[serde(rename = "todaySkips")]
+    pub today_skips: u64,
+    #[serde(rename = "todaySubmissions")]
+    pub today_submissions: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeTodayHighlight {
+    #[serde(rename = "nodePubkey")]
+    pub node_pubkey: String,
+    pub role: String,
+    #[serde(rename = "isSeed")]
+    pub is_seed: bool,
+    pub reachability: String,
+    #[serde(rename = "publicUrl")]
+    pub public_url: String,
+    pub version: String,
+    #[serde(rename = "witnessAnchors")]
+    pub witness_anchors: usize,
+    #[serde(rename = "todaySkips")]
+    pub today_skips: u64,
+    #[serde(rename = "todaySavedMs")]
+    pub today_saved_ms: u64,
+    #[serde(rename = "todaySubmissions")]
+    pub today_submissions: u64,
+    #[serde(rename = "todayVotes")]
+    pub today_votes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeLeaderboardPagination {
+    pub page: usize,
+    pub limit: usize,
+    pub total: usize,
+    #[serde(rename = "totalPages")]
+    pub total_pages: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeStatsFederationMeta {
+    #[serde(rename = "reportingAnchors")]
+    pub reporting_anchors: usize,
+    #[serde(rename = "totalCensusRollups")]
+    pub total_census_rollups: usize,
+    #[serde(rename = "nodesRootHash")]
+    pub nodes_root_hash: String,
+    #[serde(rename = "statsRootHash")]
+    pub stats_root_hash: String,
+    #[serde(rename = "eventsRootXor")]
+    pub events_root_xor: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeStatsResponse {
+    #[serde(rename = "apiVersion")]
+    pub api_version: u32,
+    pub today: String,
+    pub timezone: String,
+    #[serde(rename = "generatedAt")]
+    pub generated_at: String,
+    pub sort: String,
+    pub totals: NodeStatsTotals,
+    pub history: Vec<NodeDailyHistoryRow>,
+    pub versions: Vec<NodeDistributionItem>,
+    pub suites: Vec<NodeDistributionItem>,
+    #[serde(rename = "todayActiveList")]
+    pub today_active_list: Vec<NodeTodayHighlight>,
+    pub rows: Vec<NodeLeaderboardRow>,
+    pub pagination: NodeLeaderboardPagination,
+    pub federation: NodeStatsFederationMeta,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeDailyContribRow {
+    pub date: String,
+    pub online: bool,
+    pub reachability: String,
+    #[serde(rename = "witnessCount")]
+    pub witness_count: usize,
+    pub submissions: u64,
+    pub votes: u64,
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeRecentSegment {
+    pub uuid: String,
+    #[serde(rename = "videoID")]
+    pub video_id: String,
+    pub cid: String,
+    #[serde(rename = "startTime")]
+    pub start_time: f64,
+    #[serde(rename = "endTime")]
+    pub end_time: f64,
+    pub category: String,
+    #[serde(rename = "actionType")]
+    pub action_type: String,
+    pub origin: String,
+    #[serde(rename = "timeSubmitted")]
+    pub time_submitted: i64,
+    pub skips: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeContributionResponse {
+    #[serde(rename = "apiVersion")]
+    pub api_version: u32,
+    #[serde(rename = "generatedAt")]
+    pub generated_at: String,
+    pub node: NodeLeaderboardRow,
+    #[serde(rename = "totalActiveAnchors")]
+    pub total_active_anchors: usize,
+    pub history: Vec<NodeDailyContribRow>,
+    #[serde(rename = "recentSegments")]
+    pub recent_segments: Vec<NodeRecentSegment>,
+}
+
+// ---------------------------------------------------------------------------
+// Writer-side persistence helpers (called inside single-writer transactions)
+// ---------------------------------------------------------------------------
+
+fn publish_census_entries(tx: &Transaction<'_>, rollup: &SignedNodeCensusRollup) -> Result<()> {
+    tx.execute(
+        "DELETE FROM daily_node_census WHERE stat_date = ?1 AND anchor_pubkey = ?2",
+        rusqlite::params![rollup.stat_date, rollup.anchor_pubkey],
+    )?;
+    let mut ins = tx.prepare(
+        "INSERT INTO daily_node_census (
+            stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
+            suite, version, reachability, public_url, last_seen_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?;
+    for e in &rollup.entries {
+        ins.execute(rusqlite::params![
+            rollup.stat_date,
+            rollup.anchor_pubkey,
+            e.node_pubkey,
+            e.bridge_pubkey,
+            e.suite as i64,
+            e.version,
+            e.reachability.as_str(),
+            e.public_url,
+            e.last_seen_ms as i64,
+        ])?;
+    }
+    Ok(())
+}
+
+fn build_local_census_draft_tx(
+    tx: &Transaction<'_>,
+    stat_date: &str,
+    anchor_pubkey: &str,
+    max_entries: usize,
+) -> Result<Option<LocalNodeCensusDraft>> {
+    let mut stmt = tx.prepare(
+        "SELECT node_pubkey, bridge_pubkey, suite, version, reachability, public_url, last_seen_ms
+         FROM local_node_witnesses
+         WHERE stat_date = ?1
+         ORDER BY CASE WHEN reachability = 'public' THEN 0 ELSE 1 END ASC, node_pubkey ASC
+         LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![stat_date, max_entries as i64])?;
+    let mut entries = Vec::new();
+    while let Some(r) = rows.next()? {
+        let reach = NodeReachability::from_db_str(&r.get::<_, String>(4)?);
+        let pub_url: String = if reach == NodeReachability::Public {
+            r.get(5)?
+        } else {
+            String::new()
+        };
+        entries.push(NodeCensusEntry {
+            node_pubkey: r.get(0)?,
+            bridge_pubkey: r.get(1)?,
+            suite: r.get::<_, i64>(2)?.clamp(1, 2) as u8,
+            version: r.get(3)?,
+            reachability: reach,
+            public_url: pub_url,
+            last_seen_ms: r.get::<_, i64>(6)?.max(0) as u64,
+        });
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    entries.sort_by(|a, b| a.node_pubkey.cmp(&b.node_pubkey));
+    let prev_rev: i64 = tx
+        .query_row(
+            "SELECT COALESCE(rev, 0) FROM node_census_rollups
+             WHERE stat_date = ?1 AND anchor_pubkey = ?2",
+            rusqlite::params![stat_date, anchor_pubkey],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok(Some(LocalNodeCensusDraft {
+        stat_date: stat_date.to_string(),
+        rev: (prev_rev.max(0) as u64) + 1,
+        entries,
+    }))
+}
+
+pub fn upsert_local_node_witnesses_tx(
+    conn: &mut Connection,
+    anchor_pubkey: &str,
+    items: Vec<(String, NodeCensusEntry)>,
+    sign_now: bool,
+    max_entries: usize,
+) -> Result<Vec<LocalNodeCensusDraft>> {
+    let max_entries = max_entries.max(1);
+    let mut touched_dates: BTreeSet<String> = BTreeSet::new();
+    let tx = conn.transaction()?;
+    {
+        let mut get_existing = tx.prepare(
+            "SELECT bridge_pubkey, suite, version, reachability, public_url, last_seen_ms, dirty
+             FROM local_node_witnesses
+             WHERE stat_date = ?1 AND node_pubkey = ?2",
+        )?;
+        let mut upsert = tx.prepare(
+            "INSERT INTO local_node_witnesses (
+                stat_date, node_pubkey, bridge_pubkey, suite, version,
+                reachability, public_url, last_seen_ms, dirty
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
+               bridge_pubkey = excluded.bridge_pubkey,
+               suite = excluded.suite,
+               version = excluded.version,
+               reachability = excluded.reachability,
+               public_url = excluded.public_url,
+               last_seen_ms = excluded.last_seen_ms,
+               dirty = excluded.dirty",
+        )?;
+
+        for (stat_date, mut entry) in items {
+            if parse_cst_date(&stat_date).is_none() {
+                continue;
+            }
+            if entry.reachability == NodeReachability::Nat {
+                entry.public_url.clear();
+            }
+            let existing = get_existing
+                .query_row(rusqlite::params![&stat_date, &entry.node_pubkey], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? as u8,
+                        r.get::<_, String>(2)?,
+                        NodeReachability::from_db_str(&r.get::<_, String>(3)?),
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? as u64,
+                        r.get::<_, i64>(6)? != 0,
+                    ))
+                })
+                .optional()?;
+
+            let (final_reach, final_url, final_last_seen, next_dirty) =
+                if let Some((eb, es, ev, er, eu, el, edirty)) = existing {
+                    // Never downgrade verified Public to Nat on the same calendar day
+                    let (reach, url) = if er == NodeReachability::Public
+                        && entry.reachability == NodeReachability::Nat
+                    {
+                        (NodeReachability::Public, eu.clone())
+                    } else {
+                        (entry.reachability, entry.public_url.clone())
+                    };
+                    let changed = eb != entry.bridge_pubkey
+                        || es != entry.suite
+                        || ev != entry.version
+                        || er != reach
+                        || eu != url;
+                    (reach, url, el.max(entry.last_seen_ms), edirty || changed)
+                } else {
+                    (
+                        entry.reachability,
+                        entry.public_url.clone(),
+                        entry.last_seen_ms,
+                        true,
+                    )
+                };
+
+            upsert.execute(rusqlite::params![
+                &stat_date,
+                &entry.node_pubkey,
+                &entry.bridge_pubkey,
+                entry.suite as i64,
+                &entry.version,
+                final_reach.as_str(),
+                &final_url,
+                final_last_seen as i64,
+                if next_dirty { 1i64 } else { 0i64 },
+            ])?;
+            touched_dates.insert(stat_date);
+        }
+    }
+
+    let mut drafts = Vec::new();
+    for stat_date in touched_dates {
+        let has_dirty: bool = tx
+            .query_row(
+                "SELECT 1 FROM local_node_witnesses WHERE stat_date = ?1 AND dirty != 0 LIMIT 1",
+                [&stat_date],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let has_signed: bool = tx
+            .query_row(
+                "SELECT 1 FROM node_census_rollups WHERE stat_date = ?1 AND anchor_pubkey = ?2 LIMIT 1",
+                rusqlite::params![&stat_date, anchor_pubkey],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if (has_dirty && sign_now) || !has_signed {
+            if let Some(d) = build_local_census_draft_tx(&tx, &stat_date, anchor_pubkey, max_entries)?
+            {
+                drafts.push(d);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(drafts)
+}
+
+pub fn recover_unsigned_local_node_census_tx(
+    conn: &mut Connection,
+    anchor_pubkey: &str,
+    max_entries: usize,
+) -> Result<Vec<LocalNodeCensusDraft>> {
+    let max_entries = max_entries.max(1);
+    let tx = conn.transaction()?;
+    let mut dirty_dates: Vec<String> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT w.stat_date
+             FROM local_node_witnesses w
+             LEFT JOIN node_census_rollups r
+               ON r.stat_date = w.stat_date AND r.anchor_pubkey = ?1
+             WHERE w.dirty != 0 OR r.stat_date IS NULL
+             ORDER BY w.stat_date ASC",
+        )?;
+        let mut rows = stmt.query([anchor_pubkey])?;
+        while let Some(r) = rows.next()? {
+            dirty_dates.push(r.get(0)?);
+        }
+    }
+    let mut drafts = Vec::new();
+    for stat_date in dirty_dates {
+        if let Some(d) = build_local_census_draft_tx(&tx, &stat_date, anchor_pubkey, max_entries)? {
+            drafts.push(d);
+        }
+    }
+    tx.commit()?;
+    Ok(drafts)
+}
+
+pub fn store_local_node_census_rollup_tx(
+    conn: &mut Connection,
+    rollup: &SignedNodeCensusRollup,
+    suite: u8,
+    pubkey: &[u8],
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let existing: Option<(i64, i64, String)> = tx
+        .query_row(
+            "SELECT rev, updated_at, rollup_hash FROM node_census_rollups
+             WHERE stat_date = ?1 AND anchor_pubkey = ?2",
+            rusqlite::params![rollup.stat_date, rollup.anchor_pubkey],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let incoming_key = (rollup.rev, rollup.updated_at, rollup.rollup_hash.as_str());
+    if let Some((er, eu, eh)) = existing {
+        if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
+            tx.execute(
+                "UPDATE local_node_witnesses SET dirty = 0 WHERE stat_date = ?1",
+                [&rollup.stat_date],
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+    }
+    let raw = serde_json::to_string(rollup)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
+        rusqlite::params![rollup.anchor_pubkey, suite as i64, pubkey],
+    )?;
+    tx.execute(
+        UPSERT_NODE_CENSUS_SQL,
+        rusqlite::params![
+            rollup.stat_date,
+            rollup.anchor_pubkey,
+            rollup.rev as i64,
+            rollup.updated_at as i64,
+            rollup.rollup_hash,
+            raw,
+        ],
+    )?;
+    publish_census_entries(&tx, rollup)?;
+    tx.execute(
+        "UPDATE local_node_witnesses SET dirty = 0 WHERE stat_date = ?1",
+        [&rollup.stat_date],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn merge_node_census_rollups_tx(
+    conn: &mut Connection,
+    self_pubkey: &str,
+    rollups: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)>,
+) -> Result<(RollupMergeOutcome, Vec<(String, u8, Vec<u8>)>)> {
+    let mut out = RollupMergeOutcome::default();
+    let mut new_keys: Vec<(String, u8, Vec<u8>)> = Vec::new();
+    let tx = conn.transaction()?;
+
+    for (rollup, suite, pubkey) in rollups {
+        let existing: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT rev, updated_at, rollup_hash FROM node_census_rollups
+                 WHERE stat_date = ?1 AND anchor_pubkey = ?2",
+                rusqlite::params![rollup.stat_date, rollup.anchor_pubkey],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let incoming_key = (rollup.rev, rollup.updated_at, rollup.rollup_hash.as_str());
+        if let Some((er, eu, eh)) = existing {
+            if er as u64 == rollup.rev && eh != rollup.rollup_hash {
+                out.equivocations += 1;
+            }
+            if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
+                out.duplicates += 1;
+                continue;
+            }
+        }
+        let raw = serde_json::to_string(&rollup)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
+            rusqlite::params![rollup.anchor_pubkey, suite as i64, pubkey.as_slice()],
+        )?;
+        new_keys.push((rollup.anchor_pubkey.clone(), suite, pubkey));
+        tx.execute(
+            UPSERT_NODE_CENSUS_SQL,
+            rusqlite::params![
+                rollup.stat_date,
+                rollup.anchor_pubkey,
+                rollup.rev as i64,
+                rollup.updated_at as i64,
+                rollup.rollup_hash,
+                raw,
+            ],
+        )?;
+        publish_census_entries(&tx, &rollup)?;
+        if rollup.anchor_pubkey == self_pubkey {
+            // Re-seed local witness table if we recovered our own newer census rollup from peers
+            let mut ins_w = tx.prepare(
+                "INSERT OR IGNORE INTO local_node_witnesses (
+                    stat_date, node_pubkey, bridge_pubkey, suite, version,
+                    reachability, public_url, last_seen_ms, dirty
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+            )?;
+            for e in &rollup.entries {
+                ins_w.execute(rusqlite::params![
+                    rollup.stat_date,
+                    e.node_pubkey,
+                    e.bridge_pubkey,
+                    e.suite as i64,
+                    e.version,
+                    e.reachability.as_str(),
+                    e.public_url,
+                    e.last_seen_ms as i64,
+                ])?;
+            }
+        }
+        out.accepted += 1;
+    }
+
+    tx.commit()?;
+    Ok((out, new_keys))
+}
+
+// ---------------------------------------------------------------------------
+// Read-side root hash, sync paging & node scale / contribution queries
+// ---------------------------------------------------------------------------
+
+fn scan_node_census_root(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+) -> Result<(String, HashSet<String>, usize)> {
+    let mut hasher = Sha256::new();
+    let mut anchors: HashSet<String> = HashSet::new();
+    let mut total_rollups = 0usize;
+    let mut stmt = conn.prepare(
+        "SELECT stat_date, anchor_pubkey, rev, rollup_hash
+         FROM node_census_rollups
+         WHERE stat_date >= ?1
+         ORDER BY stat_date ASC, anchor_pubkey ASC",
+    )?;
+    let mut rows = stmt.query([&policy.active_since_date])?;
+    while let Some(r) = rows.next()? {
+        let stat_date: String = r.get(0)?;
+        let anchor_pk: String = r.get(1)?;
+        let rev: i64 = r.get(2)?;
+        let rhash: String = r.get(3)?;
+        if !policy.is_node_eligible(&anchor_pk) {
+            continue;
+        }
+        anchors.insert(anchor_pk.clone());
+        total_rollups += 1;
+        hasher.update(stat_date.as_bytes());
+        hasher.update(b"|");
+        hasher.update(anchor_pk.as_bytes());
+        hasher.update(b"|");
+        hasher.update(rev.to_le_bytes());
+        hasher.update(b"|");
+        hasher.update(rhash.as_bytes());
+        hasher.update(b"\n");
+    }
+    Ok((hex::encode(hasher.finalize()), anchors, total_rollups))
+}
+
+pub fn query_nodes_root_hash(conn: &Connection, policy: &StatsPolicyFilter) -> Result<String> {
+    Ok(scan_node_census_root(conn, policy)?.0)
+}
+
+pub fn query_node_census_summary(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    now_ms: u64,
+) -> Result<NodeCensusSummary> {
+    let (nodes_root_hash, anchors, total_rollups) = scan_node_census_root(conn, policy)?;
+    let today = unix_ms_to_cst_date(now_ms);
+    let mut today_nodes: HashSet<String> = HashSet::new();
+    let mut lifetime_nodes: HashSet<String> = HashSet::new();
+
+    for a in &policy.trust.anchors {
+        if !policy.trust.is_banned(a) {
+            lifetime_nodes.insert(a.clone());
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT stat_date, anchor_pubkey, node_pubkey, bridge_pubkey
+         FROM daily_node_census",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let stat_date: String = r.get(0)?;
+        let anchor_pk: String = r.get(1)?;
+        if !policy.is_node_eligible(&anchor_pk) {
+            continue;
+        }
+        let node_pk: String = r.get(2)?;
+        let bridge_pk: String = r.get(3)?;
+        if policy.trust.is_banned(&node_pk) || policy.trust.is_banned(&bridge_pk) {
+            continue;
+        }
+        lifetime_nodes.insert(node_pk.clone());
+        if stat_date == today {
+            today_nodes.insert(node_pk);
+        }
+    }
+
+    Ok(NodeCensusSummary {
+        nodes_root_hash,
+        reporting_anchors: anchors.len(),
+        total_rollups,
+        today_active_nodes: today_nodes.len(),
+        lifetime_verified_nodes: lifetime_nodes.len(),
+    })
+}
+
+pub fn query_eligible_node_census_page(
+    conn: &Connection,
+    since_date: &str,
+    since_seq: u64,
+    policy: &StatsPolicyFilter,
+    limit: usize,
+) -> Result<NodeCensusRollupPage> {
+    let nodes_root_hash = query_nodes_root_hash(conn, policy)?;
+    let latest_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(recv_seq), 0) FROM node_census_rollups",
+        [],
+        |r| r.get(0),
+    )?;
+    let limit = limit.clamp(1, 500);
+    let mut rollups = Vec::new();
+    let mut seen_authors: HashSet<String> = HashSet::new();
+    let mut last_seq = since_seq;
+    let mut bytes = 0usize;
+    let mut has_more = false;
+
+    let mut key_stmt = conn.prepare("SELECT pubkey FROM keys WHERE key_id = ?1")?;
+    let mut stmt = conn.prepare(
+        "SELECT recv_seq, anchor_pubkey, raw_json
+         FROM node_census_rollups
+         WHERE recv_seq > ?1 AND stat_date >= ?2
+         ORDER BY recv_seq ASC",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![since_seq as i64, since_date])?;
+    while let Some(r) = rows.next()? {
+        if rollups.len() >= limit || (!rollups.is_empty() && bytes >= CENSUS_PAGE_BYTE_BUDGET) {
+            has_more = true;
+            break;
+        }
+        last_seq = r.get::<_, i64>(0)?.max(0) as u64;
+        let anchor_pk: String = r.get(1)?;
+        if !policy.is_node_eligible(&anchor_pk) {
+            continue;
+        }
+        let raw: String = r.get(2)?;
+        if let Ok(mut rollup) = serde_json::from_str::<SignedNodeCensusRollup>(&raw) {
+            if rollup.v != NODE_CENSUS_FORMAT_VERSION {
+                continue;
+            }
+            if seen_authors.insert(anchor_pk.clone()) {
+                if rollup.pubkey.as_deref().map(str::is_empty).unwrap_or(true) {
+                    if let Some(pk_blob) = key_stmt
+                        .query_row([&anchor_pk], |kr| kr.get::<_, Vec<u8>>(0))
+                        .optional()?
+                    {
+                        rollup.pubkey = Some(crate::crypto::base64url_encode(&pk_blob));
+                    }
+                }
+            } else {
+                rollup.pubkey = None;
+            }
+            let est_bytes = raw.len() + rollup.pubkey.as_ref().map(|p| p.len() + 14).unwrap_or(0);
+            bytes += est_bytes;
+            rollups.push(rollup);
+        }
+    }
+
+    Ok(NodeCensusRollupPage {
+        nodes_root_hash,
+        rollups,
+        last_seq,
+        latest_seq: latest_seq.max(0) as u64,
+        has_more,
+    })
+}
+
+struct NodeAgg {
+    node_pubkey: String,
+    is_anchor: bool,
+    is_seed: bool,
+    was_anchor: bool,
+    suite: u8,
+    version: String,
+    reachability: NodeReachability,
+    public_url: String,
+    last_seen_ms: u64,
+    first_seen_date: String,
+    last_seen_date: String,
+    /// `stat_date -> (reachability, witness_anchors_set)`
+    days_seen: BTreeMap<String, (NodeReachability, BTreeSet<String>)>,
+    bound_bridges: BTreeSet<String>,
+    valid_submissions: u64,
+    bridged_submissions: u64,
+    native_submissions: u64,
+    votes_relayed: u64,
+    contributors: HashSet<String>,
+    videos: HashSet<String>,
+    skips_reported: u64,
+    saved_ms_reported: u64,
+    daily_submissions: HashMap<String, u64>,
+    daily_votes: HashMap<String, u64>,
+    daily_skips: HashMap<String, (u64, u64)>,
+}
+
+impl NodeAgg {
+    fn new(node_pubkey: String, is_anchor: bool, is_seed: bool, was_anchor: bool) -> Self {
+        Self {
+            node_pubkey,
+            is_anchor,
+            is_seed,
+            was_anchor,
+            suite: 1,
+            version: String::new(),
+            reachability: NodeReachability::Nat,
+            public_url: String::new(),
+            last_seen_ms: 0,
+            first_seen_date: String::new(),
+            last_seen_date: String::new(),
+            days_seen: BTreeMap::new(),
+            bound_bridges: BTreeSet::new(),
+            valid_submissions: 0,
+            bridged_submissions: 0,
+            native_submissions: 0,
+            votes_relayed: 0,
+            contributors: HashSet::new(),
+            videos: HashSet::new(),
+            skips_reported: 0,
+            saved_ms_reported: 0,
+            daily_submissions: HashMap::new(),
+            daily_votes: HashMap::new(),
+            daily_skips: HashMap::new(),
+        }
+    }
+
+    fn role_str(&self) -> &'static str {
+        if self.is_anchor {
+            "anchor"
+        } else if self.was_anchor {
+            "former_anchor"
+        } else {
+            "community"
+        }
+    }
+
+    fn to_row(&self, rank: usize, today: &str) -> NodeLeaderboardRow {
+        let witness_today = self
+            .days_seen
+            .get(today)
+            .map(|(_, set)| set.len())
+            .unwrap_or(0);
+        let today_skips = self.daily_skips.get(today).map(|x| x.0).unwrap_or(0);
+        let today_submissions = self.daily_submissions.get(today).copied().unwrap_or(0);
+        NodeLeaderboardRow {
+            rank,
+            node_pubkey: self.node_pubkey.clone(),
+            role: self.role_str().to_string(),
+            is_anchor: self.is_anchor,
+            is_seed: self.is_seed,
+            reachability: self.reachability.as_str().to_string(),
+            public_url: self.public_url.clone(),
+            version: if self.version.is_empty() {
+                "-".to_string()
+            } else {
+                self.version.clone()
+            },
+            suite: self.suite,
+            bound_bridges: self.bound_bridges.iter().cloned().collect(),
+            witness_anchors_today: witness_today,
+            active_days: self.days_seen.len(),
+            first_seen_date: self.first_seen_date.clone(),
+            last_seen_date: self.last_seen_date.clone(),
+            valid_submissions: self.valid_submissions,
+            bridged_submissions: self.bridged_submissions,
+            native_submissions: self.native_submissions,
+            votes_relayed: self.votes_relayed,
+            contributors_served: self.contributors.len() as u64,
+            videos_covered: self.videos.len() as u64,
+            skips_reported: self.skips_reported,
+            saved_ms_reported: self.saved_ms_reported,
+            today_skips,
+            today_submissions,
+        }
+    }
+}
+
+/// Core deterministic state loader for `/api/nodeStats` & `/api/nodeContribution`.
+/// Never scans untouched genesis rows: reads `daily_node_census`, `segments_view WHERE origin != 'genesis'`,
+/// `events WHERE kind = 'segment.vote'`, and `daily_skip_counters` + PK lookups on `segments_view`.
+fn build_all_node_aggregates(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+) -> Result<(BTreeMap<String, NodeAgg>, HashMap<String, String>)> {
+    let mut nodes: BTreeMap<String, NodeAgg> = BTreeMap::new();
+
+    // Collect keys that ever served as an anchor (starting list, historical rollups, or council actions)
+    // so stepped-down anchors are labeled `former_anchor` accurately without conflating with `is_seed`.
+    let mut ever_anchor_pks: HashSet<String> = policy.trust.seed_pubkeys.iter().cloned().collect();
+    for sql in [
+        "SELECT DISTINCT anchor_pubkey FROM node_census_rollups",
+        "SELECT DISTINCT node_pubkey FROM stats_rollups",
+        "SELECT DISTINCT author FROM events WHERE kind IN ('council.propose', 'council.vote')",
+    ] {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            ever_anchor_pks.insert(r.get::<_, String>(0)?);
+        }
+    }
+
+    // 1. Seed known anchor & seed roster keys (excluding banned keys)
+    for a in &policy.trust.anchors {
+        if !policy.trust.is_banned(a) {
+            let is_seed = policy.trust.seed_pubkeys.contains(a);
+            nodes
+                .entry(a.clone())
+                .or_insert_with(|| NodeAgg::new(a.clone(), true, is_seed, true));
+        }
+    }
+    for s in &policy.trust.seed_pubkeys {
+        if !policy.trust.is_banned(s) {
+            let is_anchor = policy.trust.is_anchor(s);
+            nodes
+                .entry(s.clone())
+                .or_insert_with(|| NodeAgg::new(s.clone(), is_anchor, true, true));
+        }
+    }
+
+    // 2. Fold all policy-eligible witnessed rows from `daily_node_census`
+    // Track canonical 1-to-1 bridge ownership: `bridge_pk -> (stat_date, last_seen_ms, node_pk)`
+    let mut bridge_claims: HashMap<String, (String, u64, String)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
+                    suite, version, reachability, public_url, last_seen_ms
+             FROM daily_node_census
+             ORDER BY stat_date ASC, anchor_pubkey ASC, node_pubkey ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let stat_date: String = r.get(0)?;
+            let anchor_pk: String = r.get(1)?;
+            if !policy.is_node_eligible(&anchor_pk) {
+                continue;
+            }
+            let node_pk: String = r.get(2)?;
+            let bridge_pk: String = r.get(3)?;
+            if policy.trust.is_banned(&node_pk) || policy.trust.is_banned(&bridge_pk) {
+                continue;
+            }
+            let suite = r.get::<_, i64>(4)?.clamp(1, 2) as u8;
+            let version: String = r.get(5)?;
+            let reach = NodeReachability::from_db_str(&r.get::<_, String>(6)?);
+            let pub_url: String = if reach == NodeReachability::Public {
+                r.get(7)?
+            } else {
+                String::new()
+            };
+            let last_seen_ms = r.get::<_, i64>(8)?.max(0) as u64;
+
+            let is_anchor = policy.trust.is_anchor(&node_pk);
+            let is_seed = policy.trust.seed_pubkeys.contains(&node_pk);
+            let was_anchor = is_anchor || ever_anchor_pks.contains(&node_pk);
+            let agg = nodes
+                .entry(node_pk.clone())
+                .or_insert_with(|| NodeAgg::new(node_pk.clone(), is_anchor, is_seed, was_anchor));
+
+            if agg.first_seen_date.is_empty() || stat_date < agg.first_seen_date {
+                agg.first_seen_date = stat_date.clone();
+            }
+            let day_entry = agg
+                .days_seen
+                .entry(stat_date.clone())
+                .or_insert_with(|| (NodeReachability::Nat, BTreeSet::new()));
+            if reach > day_entry.0 {
+                day_entry.0 = reach;
+            }
+            day_entry.1.insert(anchor_pk);
+
+            // Deterministic latest-metadata merge (latest date, then Public > Nat, then last_seen_ms, then lex)
+            let newer = stat_date > agg.last_seen_date
+                || (stat_date == agg.last_seen_date
+                    && (reach, last_seen_ms, &version, &pub_url)
+                        > (
+                            agg.reachability,
+                            agg.last_seen_ms,
+                            &agg.version,
+                            &agg.public_url,
+                        ));
+            if newer || agg.last_seen_date.is_empty() {
+                agg.last_seen_date = stat_date.clone();
+                agg.reachability = reach;
+                agg.last_seen_ms = last_seen_ms;
+                agg.suite = suite;
+                agg.version = version;
+                agg.public_url = pub_url;
+            }
+
+            // Record bilateral bridge claim candidate (excluding active anchors as bridge keys)
+            if !policy.trust.is_anchor(&bridge_pk) {
+                let cand = (stat_date, last_seen_ms, node_pk);
+                let replace = match bridge_claims.get(&bridge_pk) {
+                    None => true,
+                    Some(cur) => cand > *cur,
+                };
+                if replace {
+                    bridge_claims.insert(bridge_pk, cand);
+                }
+            }
+        }
+    }
+
+    // 3. Finalize canonical 1-to-1 `bridge_pubkey -> node_pubkey` map (zero double-counting!)
+    // Active anchor units in `trust.unit_of` always take precedence.
+    let mut bridge_owner: HashMap<String, String> = HashMap::new();
+    for (bridge_pk, (_, _, node_pk)) in bridge_claims {
+        bridge_owner.insert(bridge_pk, node_pk);
+    }
+    for (key, anchor) in &policy.trust.unit_of {
+        if key != anchor && !policy.trust.is_banned(key) && !policy.trust.is_banned(anchor) {
+            bridge_owner.insert(key.clone(), anchor.clone());
+        }
+    }
+    for (bridge_pk, owner_pk) in &bridge_owner {
+        if let Some(agg) = nodes.get_mut(owner_pk) {
+            agg.bound_bridges.insert(bridge_pk.clone());
+        }
+    }
+
+    // 4. Attribute valid federated submissions via partial index `idx_seg_non_genesis` (0 genesis rows scanned)
+    {
+        let mut stmt = conn.prepare(
+            "SELECT video_id, author, contributor_id, origin, time_submitted_ms
+             FROM segments_view
+             WHERE origin != 'genesis' AND hidden = 0 AND votes > -2",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let vid: String = r.get(0)?;
+            let author: String = r.get(1)?;
+            let cid: String = r.get(2)?;
+            let origin: String = r.get(3)?;
+            let sub_ms: i64 = r.get(4)?;
+            let owner = if nodes.contains_key(&author) {
+                author.clone()
+            } else if let Some(o) = bridge_owner.get(&author) {
+                o.clone()
+            } else {
+                continue;
+            };
+            if let Some(agg) = nodes.get_mut(&owner) {
+                agg.valid_submissions += 1;
+                if origin == "bridge" {
+                    agg.bridged_submissions += 1;
+                } else {
+                    agg.native_submissions += 1;
+                }
+                let contrib = effective_contributor_id(cid, author);
+                if !contrib.is_empty() {
+                    agg.contributors.insert(contrib);
+                }
+                agg.videos.insert(vid);
+                if sub_ms > 0 {
+                    let d = unix_ms_to_cst_date(sub_ms as u64);
+                    *agg.daily_submissions.entry(d).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    // 5. Attribute relayed votes from `events WHERE kind = 'segment.vote'`
+    {
+        let mut stmt = conn.prepare(
+            "SELECT author, created_at FROM events WHERE kind = 'segment.vote'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let author: String = r.get(0)?;
+            if policy.trust.is_banned(&author) {
+                continue;
+            }
+            let created_at = r.get::<_, i64>(1)?.max(0) as u64;
+            let owner = if nodes.contains_key(&author) {
+                author.clone()
+            } else if let Some(o) = bridge_owner.get(&author) {
+                o.clone()
+            } else {
+                continue;
+            };
+            if let Some(agg) = nodes.get_mut(&owner) {
+                agg.votes_relayed += 1;
+                if created_at > 0 {
+                    let d = unix_ms_to_cst_date(created_at);
+                    *agg.daily_votes.entry(d).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    // 6. Attribute eligible skips & savedMs from `daily_skip_counters` strictly under `StatsPolicyFilter`
+    {
+        let mut seg_dur_cache: HashMap<String, Option<u64>> = HashMap::new();
+        let mut dur_stmt = conn.prepare(
+            "SELECT action_type, start_ms, end_ms
+             FROM segments_view
+             WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
+        )?;
+        let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT stat_date, node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE skip_count > 0
+             ORDER BY stat_date ASC, node_pubkey ASC, segment_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let stat_date: String = r.get(0)?;
+            let node_pk: String = r.get(1)?;
+            if !policy.is_node_eligible(&node_pk) {
+                continue;
+            }
+            let seg_id: String = r.get(2)?;
+            let raw_skips = r.get::<_, i64>(3)?.max(0) as u64;
+            let cnt = apply_daily_budgets(policy, &stat_date, &node_pk, raw_skips, &mut per_node_day);
+            if cnt == 0 {
+                continue;
+            }
+            let dur_opt = if let Some(&cached) = seg_dur_cache.get(&seg_id) {
+                cached
+            } else {
+                let found = dur_stmt
+                    .query_row([&seg_id], |sr| {
+                        Ok(skip_duration_ms(
+                            &sr.get::<_, String>(0)?,
+                            sr.get::<_, i64>(1)?,
+                            sr.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .optional()?;
+                seg_dur_cache.insert(seg_id, found);
+                found
+            };
+            let Some(dur) = dur_opt else {
+                continue;
+            };
+            let saved = cnt.saturating_mul(dur);
+            if let Some(agg) = nodes.get_mut(&node_pk) {
+                agg.skips_reported = agg.skips_reported.saturating_add(cnt);
+                agg.saved_ms_reported = agg.saved_ms_reported.saturating_add(saved);
+                let de = agg.daily_skips.entry(stat_date).or_insert((0, 0));
+                de.0 = de.0.saturating_add(cnt);
+                de.1 = de.1.saturating_add(saved);
+            }
+        }
+    }
+
+    Ok((nodes, bridge_owner))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_node_stats(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    now_ms: u64,
+    days: usize,
+    sort: NodeLeaderboardSort,
+    page: usize,
+    limit: usize,
+    events_root_xor: String,
+    stats_root_hash: String,
+) -> Result<NodeStatsResponse> {
+    let _snap = ReadSnapshotGuard::enter(conn)?;
+    let days = days.clamp(1, 90);
+    let page = page.max(1);
+    let limit = limit.clamp(1, 50);
+    let today = unix_ms_to_cst_date(now_ms);
+    let dates = last_n_cst_dates(now_ms, days);
+
+    let (nodes_root_hash, reporting_anchors, total_census_rollups) =
+        scan_node_census_root(conn, policy)?;
+    let (nodes, _) = build_all_node_aggregates(conn, policy)?;
+
+    let mut today_active_nodes = 0usize;
+    let mut today_anchor_nodes = 0usize;
+    let mut today_public_community_nodes = 0usize;
+    let mut today_nat_community_nodes = 0usize;
+    let mut total_valid_submissions = 0u64;
+    let mut total_votes_relayed = 0u64;
+    let mut total_skips_reported = 0u64;
+    let mut total_saved_ms_reported = 0u64;
+
+    let mut version_counts: HashMap<String, usize> = HashMap::new();
+    let mut suite_counts: HashMap<u8, usize> = HashMap::new();
+    let mut today_active_list: Vec<NodeTodayHighlight> = Vec::new();
+
+    for agg in nodes.values() {
+        total_valid_submissions = total_valid_submissions.saturating_add(agg.valid_submissions);
+        total_votes_relayed = total_votes_relayed.saturating_add(agg.votes_relayed);
+        total_skips_reported = total_skips_reported.saturating_add(agg.skips_reported);
+        total_saved_ms_reported = total_saved_ms_reported.saturating_add(agg.saved_ms_reported);
+
+        if !agg.version.is_empty() {
+            *version_counts.entry(agg.version.clone()).or_insert(0) += 1;
+        }
+        if !agg.days_seen.is_empty() || agg.is_anchor {
+            *suite_counts.entry(agg.suite).or_insert(0) += 1;
+        }
+
+        if let Some((day_reach, witnesses)) = agg.days_seen.get(&today) {
+            today_active_nodes += 1;
+            if agg.is_anchor {
+                today_anchor_nodes += 1;
+            } else if *day_reach == NodeReachability::Public {
+                today_public_community_nodes += 1;
+            } else {
+                today_nat_community_nodes += 1;
+            }
+            let (t_skips, t_saved) = agg.daily_skips.get(&today).copied().unwrap_or((0, 0));
+            let t_subs = agg.daily_submissions.get(&today).copied().unwrap_or(0);
+            let t_votes = agg.daily_votes.get(&today).copied().unwrap_or(0);
+            today_active_list.push(NodeTodayHighlight {
+                node_pubkey: agg.node_pubkey.clone(),
+                role: agg.role_str().to_string(),
+                is_seed: agg.is_seed,
+                reachability: day_reach.as_str().to_string(),
+                public_url: agg.public_url.clone(),
+                version: if agg.version.is_empty() {
+                    "-".to_string()
+                } else {
+                    agg.version.clone()
+                },
+                witness_anchors: witnesses.len(),
+                today_skips: t_skips,
+                today_saved_ms: t_saved,
+                today_submissions: t_subs,
+                today_votes: t_votes,
+            });
+        }
+    }
+
+    today_active_list.sort_by(|a, b| {
+        b.today_skips
+            .cmp(&a.today_skips)
+            .then(b.today_submissions.cmp(&a.today_submissions))
+            .then(b.today_votes.cmp(&a.today_votes))
+            .then(b.witness_anchors.cmp(&a.witness_anchors))
+            .then(a.node_pubkey.cmp(&b.node_pubkey))
+    });
+    today_active_list.truncate(10);
+
+    let history: Vec<NodeDailyHistoryRow> = dates
+        .into_iter()
+        .map(|d| {
+            let mut total = 0usize;
+            let mut anchors = 0usize;
+            let mut pub_comm = 0usize;
+            let mut nat_comm = 0usize;
+            let mut writing = 0usize;
+            for agg in nodes.values() {
+                if let Some((reach, _)) = agg.days_seen.get(&d) {
+                    total += 1;
+                    if agg.is_anchor {
+                        anchors += 1;
+                    } else if *reach == NodeReachability::Public {
+                        pub_comm += 1;
+                    } else {
+                        nat_comm += 1;
+                    }
+                }
+                let wrote = agg.daily_submissions.get(&d).copied().unwrap_or(0) > 0
+                    || agg.daily_votes.get(&d).copied().unwrap_or(0) > 0;
+                if wrote {
+                    writing += 1;
+                }
+            }
+            NodeDailyHistoryRow {
+                date: d,
+                total_active_nodes: total,
+                anchor_nodes: anchors,
+                public_community_nodes: pub_comm,
+                nat_community_nodes: nat_comm,
+                writing_nodes: writing,
+            }
+        })
+        .collect();
+
+    let mut versions: Vec<NodeDistributionItem> = version_counts
+        .into_iter()
+        .map(|(label, count)| NodeDistributionItem {
+            label: format!("v{label}"),
+            count,
+        })
+        .collect();
+    versions.sort_by(|a, b| b.count.cmp(&a.count).then(a.label.cmp(&b.label)));
+
+    let mut suites: Vec<NodeDistributionItem> = suite_counts
+        .into_iter()
+        .map(|(suite, count)| NodeDistributionItem {
+            label: if suite == 2 {
+                "Suite 2 (Ed25519+ML-DSA-87)".to_string()
+            } else {
+                "Suite 1 (Ed25519+ML-DSA-44)".to_string()
+            },
+            count,
+        })
+        .collect();
+    suites.sort_by(|a, b| b.count.cmp(&a.count).then(a.label.cmp(&b.label)));
+
+    let mut ranked: Vec<&NodeAgg> = nodes.values().collect();
+    ranked.sort_by(|a, b| match sort {
+        NodeLeaderboardSort::Skips => b
+            .skips_reported
+            .cmp(&a.skips_reported)
+            .then(b.saved_ms_reported.cmp(&a.saved_ms_reported))
+            .then(b.valid_submissions.cmp(&a.valid_submissions))
+            .then(b.days_seen.len().cmp(&a.days_seen.len()))
+            .then(b.is_anchor.cmp(&a.is_anchor))
+            .then(a.node_pubkey.cmp(&b.node_pubkey)),
+        NodeLeaderboardSort::Saved => b
+            .saved_ms_reported
+            .cmp(&a.saved_ms_reported)
+            .then(b.skips_reported.cmp(&a.skips_reported))
+            .then(b.valid_submissions.cmp(&a.valid_submissions))
+            .then(b.days_seen.len().cmp(&a.days_seen.len()))
+            .then(b.is_anchor.cmp(&a.is_anchor))
+            .then(a.node_pubkey.cmp(&b.node_pubkey)),
+        NodeLeaderboardSort::Submissions => b
+            .valid_submissions
+            .cmp(&a.valid_submissions)
+            .then(b.votes_relayed.cmp(&a.votes_relayed))
+            .then(b.skips_reported.cmp(&a.skips_reported))
+            .then(b.days_seen.len().cmp(&a.days_seen.len()))
+            .then(b.is_anchor.cmp(&a.is_anchor))
+            .then(a.node_pubkey.cmp(&b.node_pubkey)),
+        NodeLeaderboardSort::ActiveDays => b
+            .days_seen
+            .len()
+            .cmp(&a.days_seen.len())
+            .then(b.skips_reported.cmp(&a.skips_reported))
+            .then(b.valid_submissions.cmp(&a.valid_submissions))
+            .then(b.is_anchor.cmp(&a.is_anchor))
+            .then(a.node_pubkey.cmp(&b.node_pubkey)),
+    });
+
+    let total = ranked.len();
+    let total_pages = if total == 0 {
+        0
+    } else {
+        total.div_ceil(limit)
+    };
+    let offset = (page - 1).saturating_mul(limit);
+    let rows: Vec<NodeLeaderboardRow> = ranked
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .enumerate()
+        .map(|(idx, agg)| agg.to_row(offset + idx + 1, &today))
+        .collect();
+
+    Ok(NodeStatsResponse {
+        api_version: 1,
+        today,
+        timezone: "Asia/Shanghai".to_string(),
+        generated_at: unix_ms_to_rfc3339_utc(now_ms),
+        sort: sort.as_str().to_string(),
+        totals: NodeStatsTotals {
+            today_active_nodes,
+            today_anchor_nodes,
+            today_public_community_nodes,
+            today_nat_community_nodes,
+            lifetime_verified_nodes: total,
+            active_anchors: policy.trust.anchors.len(),
+            total_valid_submissions,
+            total_votes_relayed,
+            total_skips_reported,
+            total_saved_ms_reported,
+        },
+        history,
+        versions,
+        suites,
+        today_active_list,
+        rows,
+        pagination: NodeLeaderboardPagination {
+            page,
+            limit,
+            total,
+            total_pages,
+        },
+        federation: NodeStatsFederationMeta {
+            reporting_anchors: reporting_anchors.len(),
+            total_census_rollups,
+            nodes_root_hash,
+            stats_root_hash,
+            events_root_xor,
+        },
+    })
+}
+
+pub fn query_node_contribution(
+    conn: &Connection,
+    policy: &StatsPolicyFilter,
+    node_pubkey: &str,
+    now_ms: u64,
+    days: usize,
+) -> Result<Option<NodeContributionResponse>> {
+    let _snap = ReadSnapshotGuard::enter(conn)?;
+    let days = days.clamp(1, 90);
+    let today = unix_ms_to_cst_date(now_ms);
+    let dates = last_n_cst_dates(now_ms, days);
+    let (nodes, _) = build_all_node_aggregates(conn, policy)?;
+    let Some(agg) = nodes.get(node_pubkey) else {
+        return Ok(None);
+    };
+
+    let history: Vec<NodeDailyContribRow> = dates
+        .into_iter()
+        .map(|d| {
+            let (online, reach, wcnt) = match agg.days_seen.get(&d) {
+                Some((r, set)) => (true, r.as_str().to_string(), set.len()),
+                None => (false, "-".to_string(), 0),
+            };
+            let (skips, saved_ms) = agg.daily_skips.get(&d).copied().unwrap_or((0, 0));
+            NodeDailyContribRow {
+                date: d.clone(),
+                online,
+                reachability: reach,
+                witness_count: wcnt,
+                submissions: agg.daily_submissions.get(&d).copied().unwrap_or(0),
+                votes: agg.daily_votes.get(&d).copied().unwrap_or(0),
+                skips,
+                saved_ms,
+            }
+        })
+        .collect();
+
+    let mut author_keys: HashSet<String> = HashSet::new();
+    author_keys.insert(agg.node_pubkey.clone());
+    for b in &agg.bound_bridges {
+        author_keys.insert(b.clone());
+    }
+
+    let mut recent_segments: Vec<NodeRecentSegment> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                    origin, votes, hidden, views, time_submitted_ms
+             FROM segments_view
+             WHERE origin != 'genesis' AND author = ?1
+             ORDER BY time_submitted_ms DESC, segment_id ASC
+             LIMIT 25",
+        )?;
+        let mut skip_stmt = conn.prepare(
+            "SELECT node_pubkey, skip_count FROM daily_skip_counters
+             WHERE segment_id = ?1 AND skip_count > 0",
+        )?;
+        for key in &author_keys {
+            let mut rows = stmt.query([key])?;
+            while let Some(r) = rows.next()? {
+                let uuid: String = r.get(0)?;
+                let video_id: String = r.get(1)?;
+                let cid: String = r.get(2)?;
+                let start_ms: i64 = r.get(3)?;
+                let end_ms: i64 = r.get(4)?;
+                let category: String = r.get(5)?;
+                let action_type: String = r.get(6)?;
+                let origin: String = r.get(7)?;
+                let votes: i64 = r.get(8)?;
+                let hidden: i64 = r.get(9)?;
+                let base_views = r.get::<_, i64>(10)?.max(0) as u64;
+                let time_submitted: i64 = r.get(11)?;
+
+                let mut fed_skips = 0u64;
+                let mut srows = skip_stmt.query([&uuid])?;
+                while let Some(sr) = srows.next()? {
+                    let npk: String = sr.get(0)?;
+                    if policy.is_node_eligible(&npk) {
+                        fed_skips = fed_skips
+                            .saturating_add(policy.clamp_skips(&npk, sr.get::<_, i64>(1)?.max(0) as u64));
+                    }
+                }
+                let status = if hidden != 0 {
+                    "hidden"
+                } else if votes <= -2 {
+                    "downvoted"
+                } else {
+                    "visible"
+                };
+                recent_segments.push(NodeRecentSegment {
+                    uuid,
+                    video_id,
+                    cid,
+                    start_time: start_ms as f64 / 1000.0,
+                    end_time: end_ms as f64 / 1000.0,
+                    category,
+                    action_type,
+                    origin,
+                    time_submitted,
+                    skips: base_views.saturating_add(fed_skips),
+                    status: status.to_string(),
+                });
+            }
+        }
+    }
+    recent_segments.sort_by(|a, b| {
+        b.time_submitted
+            .cmp(&a.time_submitted)
+            .then(a.uuid.cmp(&b.uuid))
+    });
+    recent_segments.truncate(20);
+
+    Ok(Some(NodeContributionResponse {
+        api_version: 1,
+        generated_at: unix_ms_to_rfc3339_utc(now_ms),
+        node: agg.to_row(1, &today),
+        total_active_anchors: policy.trust.anchors.len(),
+        history,
+        recent_segments,
+    }))
+}

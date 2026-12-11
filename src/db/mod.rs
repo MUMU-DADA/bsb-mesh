@@ -1,12 +1,13 @@
 pub mod genesis;
+pub mod node_census;
 pub mod repo;
 pub mod stats;
 
 use crate::config::Config;
 use crate::crypto::parse_hex_32;
 use crate::protocol::{
-    now_unix_ms, parse_cst_date, unix_ms_to_cst_date, DailySkipEntry, ReconcileIndex, SignedEvent,
-    SignedStatsRollup,
+    now_unix_ms, parse_cst_date, unix_ms_to_cst_date, DailySkipEntry, NodeCensusEntry,
+    ReconcileIndex, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup,
 };
 use crate::network::NetworkParams;
 use crate::trust::{MembershipRules, TrustSnapshot};
@@ -242,6 +243,50 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_daily_skips_date ON daily_skip_counters(stat_date);
         CREATE INDEX IF NOT EXISTS idx_daily_skips_seg ON daily_skip_counters(segment_id);
+
+        -- Local anchor's raw witnessed live nodes before/after daily census signing
+        CREATE TABLE IF NOT EXISTS local_node_witnesses (
+            stat_date TEXT NOT NULL,
+            node_pubkey TEXT NOT NULL,
+            bridge_pubkey TEXT NOT NULL,
+            suite INTEGER NOT NULL,
+            version TEXT NOT NULL,
+            reachability TEXT NOT NULL,
+            public_url TEXT NOT NULL DEFAULT '',
+            last_seen_ms INTEGER NOT NULL,
+            dirty INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (stat_date, node_pubkey)
+        );
+
+        -- Verified signed daily node census rollups (LWW-CRDT per (stat_date, anchor_pubkey))
+        CREATE TABLE IF NOT EXISTS node_census_rollups (
+            stat_date TEXT NOT NULL,
+            anchor_pubkey TEXT NOT NULL,
+            rev INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            rollup_hash TEXT NOT NULL,
+            raw_json TEXT NOT NULL,
+            recv_seq INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (stat_date, anchor_pubkey)
+        );
+        CREATE INDEX IF NOT EXISTS idx_node_census_rollups_date ON node_census_rollups(stat_date);
+        CREATE INDEX IF NOT EXISTS idx_node_census_rollups_seq ON node_census_rollups(recv_seq);
+
+        -- Materialized per-day, per-anchor witnessed node entries (authoritative federated state)
+        CREATE TABLE IF NOT EXISTS daily_node_census (
+            stat_date TEXT NOT NULL,
+            anchor_pubkey TEXT NOT NULL,
+            node_pubkey TEXT NOT NULL,
+            bridge_pubkey TEXT NOT NULL,
+            suite INTEGER NOT NULL,
+            version TEXT NOT NULL,
+            reachability TEXT NOT NULL,
+            public_url TEXT NOT NULL DEFAULT '',
+            last_seen_ms INTEGER NOT NULL,
+            PRIMARY KEY (stat_date, anchor_pubkey, node_pubkey)
+        );
+        CREATE INDEX IF NOT EXISTS idx_daily_node_census_date ON daily_node_census(stat_date);
+        CREATE INDEX IF NOT EXISTS idx_daily_node_census_node ON daily_node_census(node_pubkey);
 
         -- Federation peer sync cursor & health state
         CREATE TABLE IF NOT EXISTS peer_cursors (
@@ -594,6 +639,26 @@ pub enum WriteCommand {
         rollups: Vec<(SignedStatsRollup, u8, Vec<u8>)>,
         reply: oneshot::Sender<Result<RollupMergeOutcome>>,
     },
+    UpsertLocalNodeWitnesses {
+        items: Vec<(String, NodeCensusEntry)>,
+        sign_now: bool,
+        max_entries: usize,
+        reply: oneshot::Sender<Result<Vec<node_census::LocalNodeCensusDraft>>>,
+    },
+    RecoverUnsignedLocalNodeCensus {
+        max_entries: usize,
+        reply: oneshot::Sender<Result<Vec<node_census::LocalNodeCensusDraft>>>,
+    },
+    StoreLocalNodeCensusRollup {
+        rollup: SignedNodeCensusRollup,
+        suite: u8,
+        pubkey: Vec<u8>,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    MergeNodeCensusRollups {
+        rollups: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)>,
+        reply: oneshot::Sender<Result<RollupMergeOutcome>>,
+    },
     UpdatePeerCursor {
         peer_url: String,
         peer_pubkey: String,
@@ -929,7 +994,7 @@ impl DbHandle {
             }
         }
 
-        let genesis_baseline = stats::GenesisStatsBaseline::build(&conn)?;
+        let genesis_baseline = stats::GenesisStatsBaseline::build(&conn, seg_count.max(0) as u64)?;
 
         let reader = Arc::new(ReadPool::open(db_path, cfg.node.read_pool_size)?);
         let reconcile_index = Arc::new(RwLock::new(reconcile));
@@ -1121,6 +1186,77 @@ impl DbHandle {
         let (tx, rx) = oneshot::channel();
         self.writer_tx()
             .send(WriteCommand::MergeStatsRollups { rollups, reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
+    pub async fn upsert_local_node_witnesses(
+        &self,
+        items: Vec<(String, NodeCensusEntry)>,
+        sign_now: bool,
+        max_entries: usize,
+    ) -> Result<Vec<node_census::LocalNodeCensusDraft>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::UpsertLocalNodeWitnesses {
+                items,
+                sign_now,
+                max_entries,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
+    pub async fn recover_unsigned_local_node_census(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<node_census::LocalNodeCensusDraft>> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::RecoverUnsignedLocalNodeCensus {
+                max_entries,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
+    pub async fn store_local_node_census_rollup(
+        &self,
+        rollup: SignedNodeCensusRollup,
+        suite: u8,
+        pubkey: Vec<u8>,
+    ) -> Result<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::StoreLocalNodeCensusRollup {
+                rollup,
+                suite,
+                pubkey,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
+    pub async fn merge_node_census_rollups(
+        &self,
+        rollups: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)>,
+    ) -> Result<RollupMergeOutcome> {
+        if rollups.is_empty() {
+            return Ok(RollupMergeOutcome::default());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::MergeNodeCensusRollups { rollups, reply: tx })
             .await
             .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
         rx.await?
@@ -1563,6 +1699,74 @@ fn writer_loop(
                         out.accepted += 1;
                     }
                     tx.commit()?;
+                    if !new_keys.is_empty() {
+                        let mut kk = known_keys.write().unwrap();
+                        for (kid, suite, pk) in new_keys {
+                            kk.entry(kid).or_insert((suite, pk));
+                        }
+                    }
+                    if out.accepted > 0 {
+                        stats_epoch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(out)
+                })();
+                let _ = reply.send(res);
+            }
+            WriteCommand::UpsertLocalNodeWitnesses {
+                items,
+                sign_now,
+                max_entries,
+                reply,
+            } => {
+                let res = node_census::upsert_local_node_witnesses_tx(
+                    &mut conn,
+                    &node_pubkey,
+                    items,
+                    sign_now,
+                    max_entries,
+                );
+                let _ = reply.send(res);
+            }
+            WriteCommand::RecoverUnsignedLocalNodeCensus { max_entries, reply } => {
+                let res = node_census::recover_unsigned_local_node_census_tx(
+                    &mut conn,
+                    &node_pubkey,
+                    max_entries,
+                );
+                let _ = reply.send(res);
+            }
+            WriteCommand::StoreLocalNodeCensusRollup {
+                rollup,
+                suite,
+                pubkey,
+                reply,
+            } => {
+                let res = (|| -> Result<bool> {
+                    let stored = node_census::store_local_node_census_rollup_tx(
+                        &mut conn,
+                        &rollup,
+                        suite,
+                        &pubkey,
+                    )?;
+                    if stored {
+                        known_keys
+                            .write()
+                            .unwrap()
+                            .entry(rollup.anchor_pubkey.clone())
+                            .or_insert((suite, pubkey));
+                        stats_epoch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(stored)
+                })();
+                let _ = reply.send(res);
+            }
+            WriteCommand::MergeNodeCensusRollups { rollups, reply } => {
+                let res = (|| -> Result<RollupMergeOutcome> {
+                    let (out, new_keys) = node_census::merge_node_census_rollups_tx(
+                        &mut conn,
+                        &node_pubkey,
+                        rollups,
+                    )?;
                     if !new_keys.is_empty() {
                         let mut kk = known_keys.write().unwrap();
                         for (kid, suite, pk) in new_keys {

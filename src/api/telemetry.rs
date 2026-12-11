@@ -1,14 +1,19 @@
+use crate::db::node_census as db_census;
 use crate::db::repo::{self, DbNetworkBreakdown};
 use crate::db::stats as db_stats;
-use crate::state::AppState;
+use crate::protocol::unix_ms_to_rfc3339_utc;
+use crate::state::{AppState, TrafficMinutePoint, TrafficRouteCategory};
 use axum::{
+    body::HttpBody,
     extract::State,
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::sync::atomic::Ordering;
+use tracing::error;
 
 #[derive(Debug, Serialize)]
 pub struct NetworkStatsResponse {
@@ -46,6 +51,17 @@ pub struct StatsFederationTelemetry {
     pub rollups_rejected_cap_exceeded: u64,
     pub rollups_rejected_date_or_skew: u64,
     pub rollups_equivocations_detected: u64,
+    // Federated node census CRDT telemetry (additive fields)
+    pub nodes_root_hash: String,
+    pub census_reporting_anchors: usize,
+    pub census_total_rollups: usize,
+    pub today_active_nodes: usize,
+    pub lifetime_verified_nodes: usize,
+    pub census_rollups_accepted: u64,
+    pub census_rollups_duplicates: u64,
+    pub census_rollups_rejected: u64,
+    pub node_heartbeats_accepted: u64,
+    pub node_heartbeats_rejected: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -165,6 +181,7 @@ struct CachedNetworkDbSnapshot {
     data: DbNetworkBreakdown,
     rollup_summary: db_stats::StatsRollupSummary,
     total_summary: db_stats::TotalStatsSummary,
+    census_summary: db_census::NodeCensusSummary,
 }
 
 pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
@@ -178,6 +195,8 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
         .get_or_compute_cached_json("internal:network_db_snapshot", 10, true, move || async move {
             let policy = st_clone.stats_policy();
             let policy2 = policy.clone();
+            let policy3 = policy.clone();
+            let now_ms = st_clone.now_ms();
             let baseline = st_clone.db.genesis_baseline.clone();
             let snap = st_clone
                 .db
@@ -187,10 +206,12 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
                     let rollup_summary = db_stats::query_stats_rollup_summary(conn, &policy)?;
                     let total_summary =
                         db_stats::query_total_stats_with_baseline(conn, &policy2, baseline.as_deref())?;
+                    let census_summary = db_census::query_node_census_summary(conn, &policy3, now_ms)?;
                     Ok(CachedNetworkDbSnapshot {
                         data,
                         rollup_summary,
                         total_summary,
+                        census_summary,
                     })
                 })
                 .await?;
@@ -204,6 +225,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let mut data = cached_db.data;
     let rollup_summary = cached_db.rollup_summary;
     let total_summary = cached_db.total_summary;
+    let census_summary = cached_db.census_summary;
     data.total_views = total_summary.skips;
 
     let m = &state.metrics;
@@ -332,6 +354,16 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             rollups_equivocations_detected: m
                 .rollups_equivocations_detected
                 .load(Ordering::Relaxed),
+            nodes_root_hash: census_summary.nodes_root_hash,
+            census_reporting_anchors: census_summary.reporting_anchors,
+            census_total_rollups: census_summary.total_rollups,
+            today_active_nodes: census_summary.today_active_nodes,
+            lifetime_verified_nodes: census_summary.lifetime_verified_nodes,
+            census_rollups_accepted: m.census_rollups_accepted.load(Ordering::Relaxed),
+            census_rollups_duplicates: m.census_rollups_duplicates.load(Ordering::Relaxed),
+            census_rollups_rejected: m.census_rollups_rejected.load(Ordering::Relaxed),
+            node_heartbeats_accepted: m.node_heartbeats_accepted.load(Ordering::Relaxed),
+            node_heartbeats_rejected: m.node_heartbeats_rejected.load(Ordering::Relaxed),
         },
         security: SecurityFunnelStats {
             ingress_accepted: m.ingress_accepted.load(Ordering::Relaxed),
@@ -457,7 +489,19 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
          bsb_mesh_stats_rollups_total{{result=\"equivocation\"}} {}\n\
          # HELP bsb_mesh_views_deduped_or_limited_total Local view pings blocked by IP rate limit or cooldown dedup\n\
          # TYPE bsb_mesh_views_deduped_or_limited_total counter\n\
-         bsb_mesh_views_deduped_or_limited_total {}\n",
+         bsb_mesh_views_deduped_or_limited_total {}\n\
+         # HELP bsb_mesh_nodes_active_today Verified active nodes witnessed today\n\
+         # TYPE bsb_mesh_nodes_active_today gauge\n\
+         bsb_mesh_nodes_active_today {}\n\
+         # HELP bsb_mesh_nodes_verified_lifetime Cumulative verified nodes across history\n\
+         # TYPE bsb_mesh_nodes_verified_lifetime gauge\n\
+         bsb_mesh_nodes_verified_lifetime {}\n\
+         # HELP bsb_mesh_http_responses_total Local HTTP responses served by this node\n\
+         # TYPE bsb_mesh_http_responses_total counter\n\
+         bsb_mesh_http_responses_total {}\n\
+         # HELP bsb_mesh_http_response_bytes_total Local HTTP outbound bytes served by this node\n\
+         # TYPE bsb_mesh_http_response_bytes_total counter\n\
+         bsb_mesh_http_response_bytes_total {}\n",
         s.self_node.uptime_secs,
         s.self_node.total_events,
         s.data.visible_segments,
@@ -492,6 +536,10 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         s.stats_federation.rollups_rejected,
         s.stats_federation.rollups_equivocations_detected,
         s.stats_federation.views_deduped_or_limited,
+        s.stats_federation.today_active_nodes,
+        s.stats_federation.lifetime_verified_nodes,
+        state.traffic.responses_total.load(Ordering::Relaxed),
+        state.traffic.response_bytes_total.load(Ordering::Relaxed),
     );
     (
         StatusCode::OK,
@@ -518,6 +566,256 @@ pub async fn get_dashboard() -> Response {
             ),
         ],
         Html(include_str!("dashboard.html")),
+    )
+        .into_response()
+}
+
+fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
+    if path.starts_with("/fed/") {
+        return TrafficRouteCategory::FederationRpc;
+    }
+    if path == "/api/viewedVideoSponsorTime" {
+        return TrafficRouteCategory::ViewPing;
+    }
+    if path == "/api/voteOnSponsorTime" {
+        return TrafficRouteCategory::BridgeVote;
+    }
+    if path == "/api/skipSegments" && *method == Method::POST {
+        return TrafficRouteCategory::BridgeSubmit;
+    }
+    if path.starts_with("/api/skipSegments/")
+        || path.starts_with("/api/lockCategories/")
+        || path.starts_with("/api/videoLabels/")
+    {
+        return TrafficRouteCategory::BsbPrefixRead;
+    }
+    if matches!(
+        path,
+        "/api/skipSegments"
+            | "/api/lockCategories"
+            | "/api/segmentInfo"
+            | "/api/userInfo"
+            | "/api/userStats"
+            | "/api/getTotalStats"
+            | "/api/getUsername"
+            | "/api/status"
+            | "/api/ready"
+    ) {
+        return TrafficRouteCategory::BsbDirectRead;
+    }
+    TrafficRouteCategory::StatsAndUiRead
+}
+
+/// Lock-free outer HTTP middleware recording local-only traffic counters and 60-minute ring buffer.
+pub async fn track_local_http_traffic(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let category = classify_route(req.method(), req.uri().path());
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let bytes_out = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| resp.body().size_hint().exact())
+        .unwrap_or(0);
+    state
+        .traffic
+        .record_http(category, status, bytes_out, state.now_ms());
+    resp
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_rss_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_process_rss_bytes() -> Option<u64> {
+    None
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalMonitorEventDto {
+    pub ingest_seq: u64,
+    pub event_id: String,
+    pub kind: String,
+    pub origin: String,
+    pub author: String,
+    pub created_at: u64,
+    pub received_at: u64,
+    pub video_id: Option<String>,
+    pub target_uuid: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalMonitorTrafficCategories {
+    pub bsb_prefix_reads: u64,
+    pub bsb_direct_reads: u64,
+    pub stats_and_ui_reads: u64,
+    pub bridge_submits: u64,
+    pub bridge_votes: u64,
+    pub view_pings: u64,
+    pub federation_rpc: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalMonitorTrafficStatuses {
+    pub s2xx: u64,
+    pub s4xx: u64,
+    pub s429: u64,
+    pub s5xx: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalMonitorTraffic {
+    pub total_requests: u64,
+    pub total_bytes_out: u64,
+    pub categories: LocalMonitorTrafficCategories,
+    pub statuses: LocalMonitorTrafficStatuses,
+    pub minute_series: Vec<TrafficMinutePoint>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalMonitorCache {
+    pub hits: u64,
+    pub misses: u64,
+    pub hit_rate_pct: f64,
+    pub entries: usize,
+    pub pending_views_buffer: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalMonitorResources {
+    pub rss_bytes: Option<u64>,
+    pub db_file_bytes: Option<u64>,
+    pub wal_file_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalMonitorResponse {
+    pub scope: &'static str,
+    pub generated_at: String,
+    pub now_ms: u64,
+    pub uptime_secs: u64,
+    pub node_pubkey: String,
+    pub version: String,
+    pub traffic: LocalMonitorTraffic,
+    pub cache: LocalMonitorCache,
+    pub resources: LocalMonitorResources,
+    pub recent_events: Vec<LocalMonitorEventDto>,
+}
+
+/// Local-only real-time monitoring, HTTP traffic breakdown, resource usage & recent signed event stream.
+pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
+    let now_ms = state.now_ms();
+    let t = &state.traffic;
+    let hits = t.stats_cache_hits.load(Ordering::Relaxed);
+    let misses = t.stats_cache_misses.load(Ordering::Relaxed);
+    let hit_rate_pct = if hits + misses > 0 {
+        (hits as f64 * 100.0) / ((hits + misses) as f64)
+    } else {
+        0.0
+    };
+
+    let db_path = state.config.node.db_path.clone();
+    let db_file_bytes = std::fs::metadata(&db_path).ok().map(|m| m.len());
+    let mut wal_os = OsString::from(db_path.as_os_str());
+    wal_os.push("-wal");
+    let wal_file_bytes = std::fs::metadata(&wal_os).ok().map(|m| m.len());
+
+    let recent_events = match state
+        .db
+        .reader
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ingest_seq, event_id, kind, origin, author, created_at, received_at, video_id, target_uuid
+                 FROM events
+                 ORDER BY ingest_seq DESC
+                 LIMIT 40",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::with_capacity(40);
+            while let Some(r) = rows.next()? {
+                out.push(LocalMonitorEventDto {
+                    ingest_seq: r.get::<_, i64>(0)?.max(0) as u64,
+                    event_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    origin: r.get(3)?,
+                    author: r.get(4)?,
+                    created_at: r.get::<_, i64>(5)?.max(0) as u64,
+                    received_at: r.get::<_, i64>(6)?.max(0) as u64,
+                    video_id: r.get(7)?,
+                    target_uuid: r.get(8)?,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            error!("get_local_monitor db error: {e}");
+            Vec::new()
+        }
+    };
+
+    let body = LocalMonitorResponse {
+        scope: "local_only",
+        generated_at: unix_ms_to_rfc3339_utc(now_ms),
+        now_ms,
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        node_pubkey: state.node_kp.pubkey_hex(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        traffic: LocalMonitorTraffic {
+            total_requests: t.responses_total.load(Ordering::Relaxed),
+            total_bytes_out: t.response_bytes_total.load(Ordering::Relaxed),
+            categories: LocalMonitorTrafficCategories {
+                bsb_prefix_reads: t.bsb_prefix_reads.load(Ordering::Relaxed),
+                bsb_direct_reads: t.bsb_direct_reads.load(Ordering::Relaxed),
+                stats_and_ui_reads: t.stats_and_ui_reads.load(Ordering::Relaxed),
+                bridge_submits: t.bridge_submits.load(Ordering::Relaxed),
+                bridge_votes: t.bridge_votes.load(Ordering::Relaxed),
+                view_pings: t.view_pings.load(Ordering::Relaxed),
+                federation_rpc: t.federation_rpc.load(Ordering::Relaxed),
+            },
+            statuses: LocalMonitorTrafficStatuses {
+                s2xx: t.status_2xx.load(Ordering::Relaxed),
+                s4xx: t.status_4xx.load(Ordering::Relaxed),
+                s429: t.status_429.load(Ordering::Relaxed),
+                s5xx: t.status_5xx.load(Ordering::Relaxed),
+            },
+            minute_series: t.snapshot_minute_series(now_ms),
+        },
+        cache: LocalMonitorCache {
+            hits,
+            misses,
+            hit_rate_pct,
+            entries: state.stats_cache.len(),
+            pending_views_buffer: state.view_buffer.len(),
+        },
+        resources: LocalMonitorResources {
+            rss_bytes: read_process_rss_bytes(),
+            db_file_bytes,
+            wal_file_bytes,
+        },
+        recent_events,
+    };
+
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(body),
     )
         .into_response()
 }
