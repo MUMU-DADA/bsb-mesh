@@ -1,16 +1,38 @@
+pub mod backend;
 pub mod genesis;
 pub mod node_census;
 pub mod repo;
 pub mod stats;
+pub mod traits;
 
 use crate::config::Config;
+use crate::council::{ChainState, CouncilEvent, CouncilRules};
 use crate::crypto::parse_hex_32;
-use crate::protocol::{
-    now_unix_ms, parse_cst_date, unix_ms_to_cst_date, DailySkipEntry, NodeCensusEntry,
-    ReconcileIndex, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup,
+use crate::db::backend::{DbConn, DbConnExt, SqlDialect, StorageBackendKind};
+use crate::db::genesis::{GenesisImportReport, GenesisVerifyReport};
+use crate::db::node_census::{
+    LocalNodeCensusDraft, NodeCensusRollupPage, NodeCensusSummary, NodeContributionResponse,
+    NodeLeaderboardSort, NodeStatsResponse,
+};
+use crate::db::repo::{BsbSegmentDto, DbNetworkBreakdown, EventPage, SegmentBrief, VoterState};
+use crate::db::stats::{
+    BsbCommunityStatsResponse, BsbContributionStatsResponse, BsbLeaderboardResponse,
+    BsbLockCategoriesByHashItem, BsbOverviewResponse, BsbSegmentInfoItem, BsbUserInfoSummary,
+    LeaderboardSort, RollupPage, StatsPolicyFilter, StatsRollupSummary, TotalStatsSummary,
+};
+use crate::db::traits::{
+    CouncilStore, EventStore, GenesisStore, NodeCensusStore, RecentEventRow, SegmentViewStore,
+    StatsStore,
 };
 use crate::network::NetworkParams;
+use crate::protocol::{
+    now_unix_ms, parse_cst_date, unix_ms_to_cst_date, DailySkipEntry, NodeCensusEntry,
+    ReconcileIndex, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup, TrustAction,
+};
+use crate::sql_params;
 use crate::trust::{MembershipRules, TrustSnapshot};
+#[cfg(feature = "postgres")]
+use anyhow::bail;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -64,8 +86,12 @@ pub fn apply_pragmas(conn: &Connection, read_only: bool) -> rusqlite::Result<()>
     Ok(())
 }
 
-pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
-    apply_pragmas(conn, false)?;
+/// Create all SQLite base tables with primary keys only (no secondary indexes).
+///
+/// Used both by [`init_schema`] and by the fresh-database `import-genesis` staging path, which
+/// bulk-loads 480k+ rows before creating the secondary indexes sequentially via sorted B-tree
+/// builds.
+pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS meta (
@@ -95,8 +121,6 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             base_shadow_hidden INTEGER NOT NULL DEFAULT 0,
             base_views INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_gen_vid ON genesis_segments(video_id);
-        CREATE INDEX IF NOT EXISTS idx_gen_legacy_user ON genesis_segments(legacy_user_id);
 
         CREATE TABLE IF NOT EXISTS genesis_lock_categories (
             video_id TEXT NOT NULL,
@@ -106,6 +130,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             service TEXT NOT NULL DEFAULT 'Bilibili',
             PRIMARY KEY (video_id, category, action_type, service)
         );
+
         -- Derived lookup index for `/api/lockCategories/{prefix}` (kept outside genesis tables so
         -- `genesis_hash` v2 remains byte-for-byte unchanged).
         CREATE TABLE IF NOT EXISTS lock_category_hashes (
@@ -113,7 +138,6 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             hash_full TEXT NOT NULL,
             hash_prefix4 TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_lock_hash4 ON lock_category_hashes(hash_prefix4);
 
         CREATE TABLE IF NOT EXISTS genesis_vip_users (
             legacy_user_id TEXT PRIMARY KEY
@@ -145,6 +169,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             video_id TEXT,
             legacy_user_hash TEXT
         );
+
         -- Events that do not satisfy the network definition the node works under (see
         -- `repo::align_events_with_network_pow`). Not read by anything else.
         CREATE TABLE IF NOT EXISTS events_set_aside (
@@ -163,10 +188,6 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             video_id TEXT,
             legacy_user_hash TEXT
         );
-        CREATE INDEX IF NOT EXISTS idx_ev_author ON events(author);
-        CREATE INDEX IF NOT EXISTS idx_ev_target ON events(target_uuid);
-        CREATE INDEX IF NOT EXISTS idx_ev_kind_author ON events(kind, author);
-        CREATE INDEX IF NOT EXISTS idx_ev_video ON events(video_id);
 
         -- (Databases written before rule set 3 also hold `trust_source_snapshots`, the cache of
         -- subscribed trust lists. Nothing reads it any more; it is left alone.)
@@ -195,12 +216,6 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             views INTEGER NOT NULL DEFAULT 0,
             time_submitted_ms INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_seg_hash4
-            ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;
-        CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
-            ON segments_view(video_id, cid) WHERE hidden = 0 AND votes > -2;
-        CREATE INDEX IF NOT EXISTS idx_seg_non_genesis
-            ON segments_view(segment_id) WHERE origin != 'genesis';
 
         -- Optional contributor display names (imported from userNames.csv if present)
         CREATE TABLE IF NOT EXISTS user_names (
@@ -230,7 +245,6 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             recv_seq INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (stat_date, node_pubkey)
         );
-        CREATE INDEX IF NOT EXISTS idx_rollups_date ON stats_rollups(stat_date);
 
         -- Per-node, per-day, per-segment skip counters (authoritative federated G-Counter state)
         CREATE TABLE IF NOT EXISTS daily_skip_counters (
@@ -241,8 +255,6 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (stat_date, node_pubkey, segment_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_daily_skips_date ON daily_skip_counters(stat_date);
-        CREATE INDEX IF NOT EXISTS idx_daily_skips_seg ON daily_skip_counters(segment_id);
 
         -- Local anchor's raw witnessed live nodes before/after daily census signing
         CREATE TABLE IF NOT EXISTS local_node_witnesses (
@@ -269,8 +281,6 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             recv_seq INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (stat_date, anchor_pubkey)
         );
-        CREATE INDEX IF NOT EXISTS idx_node_census_rollups_date ON node_census_rollups(stat_date);
-        CREATE INDEX IF NOT EXISTS idx_node_census_rollups_seq ON node_census_rollups(recv_seq);
 
         -- Materialized per-day, per-anchor witnessed node entries (authoritative federated state)
         CREATE TABLE IF NOT EXISTS daily_node_census (
@@ -285,8 +295,6 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             last_seen_ms INTEGER NOT NULL,
             PRIMARY KEY (stat_date, anchor_pubkey, node_pubkey)
         );
-        CREATE INDEX IF NOT EXISTS idx_daily_node_census_date ON daily_node_census(stat_date);
-        CREATE INDEX IF NOT EXISTS idx_daily_node_census_node ON daily_node_census(node_pubkey);
 
         -- Federation peer sync cursor & health state
         CREATE TABLE IF NOT EXISTS peer_cursors (
@@ -298,7 +306,84 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             bad_score INTEGER NOT NULL DEFAULT 0
         );
         "#,
+    )
+}
+
+/// Create all secondary and partial indexes on a SQLite database (idempotent).
+pub(crate) fn init_secondary_indexes_sqlite(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_gen_vid ON genesis_segments(video_id);
+        CREATE INDEX IF NOT EXISTS idx_gen_legacy_user ON genesis_segments(legacy_user_id);
+        CREATE INDEX IF NOT EXISTS idx_lock_hash4 ON lock_category_hashes(hash_prefix4);
+
+        CREATE INDEX IF NOT EXISTS idx_ev_author ON events(author);
+        CREATE INDEX IF NOT EXISTS idx_ev_target ON events(target_uuid);
+        CREATE INDEX IF NOT EXISTS idx_ev_kind_author ON events(kind, author);
+        CREATE INDEX IF NOT EXISTS idx_ev_video ON events(video_id);
+        CREATE INDEX IF NOT EXISTS idx_ev_author_kind_recv
+            ON events(author, kind, received_at);
+        CREATE INDEX IF NOT EXISTS idx_ev_bucket_eid
+            ON events(bucket4, event_id);
+        CREATE INDEX IF NOT EXISTS idx_ev_target_author ON events(target_uuid, author);
+        CREATE INDEX IF NOT EXISTS idx_ev_legacy_user
+            ON events(legacy_user_hash) WHERE legacy_user_hash IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_seg_hash4
+            ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;
+        CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
+            ON segments_view(video_id, cid) WHERE hidden = 0 AND votes > -2;
+        CREATE INDEX IF NOT EXISTS idx_seg_non_genesis
+            ON segments_view(segment_id) WHERE origin != 'genesis';
+        CREATE INDEX IF NOT EXISTS idx_seg_contributor
+            ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
+        CREATE INDEX IF NOT EXISTS idx_seg_category
+            ON segments_view(category) WHERE hidden = 0 AND votes > -2;
+        CREATE INDEX IF NOT EXISTS idx_seg_submitted
+            ON segments_view(time_submitted_ms) WHERE hidden = 0 AND votes > -2;
+        -- Full (non-partial) indexes: lookups that must also see hidden/downvoted rows
+        -- (per-user pages, trust-change rematerialization, CID migration) cannot use the partial ones.
+        CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id);
+        CREATE INDEX IF NOT EXISTS idx_seg_author_all ON segments_view(author);
+        CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid);
+
+        CREATE INDEX IF NOT EXISTS idx_rollups_date ON stats_rollups(stat_date);
+        CREATE INDEX IF NOT EXISTS idx_rollups_recv_seq ON stats_rollups(recv_seq);
+        CREATE INDEX IF NOT EXISTS idx_daily_skips_date ON daily_skip_counters(stat_date);
+        CREATE INDEX IF NOT EXISTS idx_daily_skips_seg ON daily_skip_counters(segment_id);
+
+        CREATE INDEX IF NOT EXISTS idx_node_census_rollups_date ON node_census_rollups(stat_date);
+        CREATE INDEX IF NOT EXISTS idx_node_census_rollups_seq ON node_census_rollups(recv_seq);
+        CREATE INDEX IF NOT EXISTS idx_daily_node_census_date ON daily_node_census(stat_date);
+        CREATE INDEX IF NOT EXISTS idx_daily_node_census_node ON daily_node_census(node_pubkey);
+        "#,
     )?;
+
+    // Upgrade legacy rule-set-5 `idx_ev_council` if it does not cover `council.propose`.
+    let old_council_idx: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_ev_council'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if matches!(old_council_idx, Some(ref s) if !s.contains("council.propose")) {
+        conn.execute("DROP INDEX idx_ev_council", [])?;
+    }
+    // The records about the anchor list (`council.appoint` and `council.propose`), indexed by
+    // (kind, author, network, epoch, created_at); `council.vote` uses `idx_ev_target_author`.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ev_council
+            ON events(kind, author, json_extract(payload_json, '$.network'), json_extract(payload_json, '$.epoch'), created_at)
+            WHERE kind IN ('council.appoint', 'council.propose')",
+        [],
+    )?;
+    Ok(())
+}
+
+pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    apply_pragmas(conn, false)?;
+    init_base_tables_sqlite(conn)?;
 
     // Backward-compatible column migrations for existing v0.1 databases
     let table_has_col = |table: &str, col: &str| -> rusqlite::Result<bool> {
@@ -422,56 +507,23 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
 
-    conn.execute_batch(
-        r#"
-        CREATE INDEX IF NOT EXISTS idx_ev_author_kind_recv
-            ON events(author, kind, received_at);
-        CREATE INDEX IF NOT EXISTS idx_ev_bucket_eid
-            ON events(bucket4, event_id);
-        CREATE INDEX IF NOT EXISTS idx_seg_contributor
-            ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
-        CREATE INDEX IF NOT EXISTS idx_seg_category
-            ON segments_view(category) WHERE hidden = 0 AND votes > -2;
-        CREATE INDEX IF NOT EXISTS idx_seg_submitted
-            ON segments_view(time_submitted_ms) WHERE hidden = 0 AND votes > -2;
-        -- Full (non-partial) indexes: lookups that must also see hidden/downvoted rows
-        -- (per-user pages, trust-change rematerialization, CID migration) cannot use the partial ones.
-        CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id);
-        CREATE INDEX IF NOT EXISTS idx_seg_author_all ON segments_view(author);
-        CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid);
-        CREATE INDEX IF NOT EXISTS idx_ev_target_author ON events(target_uuid, author);
-        CREATE INDEX IF NOT EXISTS idx_ev_legacy_user
-            ON events(legacy_user_hash) WHERE legacy_user_hash IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS idx_rollups_recv_seq ON stats_rollups(recv_seq);
-        "#,
-    )?;
-    // Upgrade legacy rule-set-5 `idx_ev_council` if it does not cover `council.propose`.
-    let old_council_idx: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_ev_council'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if matches!(old_council_idx, Some(ref s) if !s.contains("council.propose")) {
-        conn.execute("DROP INDEX idx_ev_council", [])?;
-    }
-    // The records about the anchor list (`council.appoint` and `council.propose`), indexed by
-    // (kind, author, network, epoch, created_at); `council.vote` uses `idx_ev_target_author`.
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ev_council
-            ON events(kind, author, json_extract(payload_json, '$.network'), json_extract(payload_json, '$.epoch'), created_at)
-            WHERE kind IN ('council.appoint', 'council.propose')",
-        [],
-    )?;
+    init_secondary_indexes_sqlite(conn)?;
     Ok(())
 }
 
-/// Lightweight zero-dependency pool of read-only SQLite connections.
+enum ReadPoolInner {
+    Sqlite {
+        path: PathBuf,
+        conns: Arc<Mutex<Vec<Connection>>>,
+        sem: Arc<Semaphore>,
+    },
+    #[cfg(feature = "postgres")]
+    Postgres(backend::pg::PostgresPool),
+}
+
+/// Backend-agnostic pool of read connections (SQLite read-only pool or PostgreSQL connection pool).
 pub struct ReadPool {
-    path: PathBuf,
-    conns: Arc<Mutex<Vec<Connection>>>,
-    sem: Arc<Semaphore>,
+    inner: ReadPoolInner,
 }
 
 fn open_read_conn(path: &Path) -> Result<Connection> {
@@ -509,55 +561,134 @@ impl ReadPool {
             conns.push(open_read_conn(path)?);
         }
         Ok(Self {
-            path: path.to_path_buf(),
-            conns: Arc::new(Mutex::new(conns)),
-            sem: Arc::new(Semaphore::new(size)),
+            inner: ReadPoolInner::Sqlite {
+                path: path.to_path_buf(),
+                conns: Arc::new(Mutex::new(conns)),
+                sem: Arc::new(Semaphore::new(size)),
+            },
         })
     }
 
-    /// Run `f` on a pooled read-only connection inside a blocking task.
+    pub fn open_for_config(cfg: &Config) -> Result<Self> {
+        let size = cfg.effective_max_connections();
+        match cfg.storage_backend_kind()? {
+            StorageBackendKind::Sqlite => Self::open(&cfg.node.db_path, size),
+            #[cfg(feature = "postgres")]
+            StorageBackendKind::Postgres => {
+                let pg = backend::pg::PostgresPool::open(&cfg.storage.url, size)?;
+                Ok(Self {
+                    inner: ReadPoolInner::Postgres(pg),
+                })
+            }
+            #[cfg(not(feature = "postgres"))]
+            StorageBackendKind::Postgres => unreachable!(),
+        }
+    }
+
+    pub fn backend_kind(&self) -> StorageBackendKind {
+        match &self.inner {
+            ReadPoolInner::Sqlite { .. } => StorageBackendKind::Sqlite,
+            #[cfg(feature = "postgres")]
+            ReadPoolInner::Postgres(_) => StorageBackendKind::Postgres,
+        }
+    }
+
+    /// Run `f` on a pooled backend-agnostic [`DbConn`] inside a blocking task.
     ///
     /// The semaphore permit and the connection are both owned by the blocking task itself, so a
     /// caller that goes away mid-query (client disconnect, timeout, cancelled future) can no longer
     /// strand a connection outside the pool.
+    pub async fn with_db<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn DbConn) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        match &self.inner {
+            ReadPoolInner::Sqlite { path, conns, sem } => {
+                let permit = sem.clone().acquire_owned().await?;
+                let pool = conns.clone();
+                let path = path.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let existing = pool
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pop();
+                    let conn = match existing {
+                        Some(c) => c,
+                        None => open_read_conn(&path)?,
+                    };
+                    let guard = PooledConn {
+                        conn: Some(conn),
+                        pool,
+                    };
+                    match guard.conn.as_ref() {
+                        Some(c) => f(c),
+                        None => Err(anyhow::anyhow!("read connection unavailable")),
+                    }
+                })
+                .await;
+                match res {
+                    Ok(out) => out,
+                    Err(join_err) => Err(anyhow::anyhow!("blocking sqlite task panicked: {join_err}")),
+                }
+            }
+            #[cfg(feature = "postgres")]
+            ReadPoolInner::Postgres(pg) => pg.with_db(f).await,
+        }
+    }
+
+    /// Run `f` directly on a pooled SQLite [`Connection`] (for SQLite-specific white-box tests).
     pub async fn with_conn<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&Connection) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
-        let permit = self.sem.clone().acquire_owned().await?;
-        let pool = self.conns.clone();
-        let path = self.path.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let existing = pool
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pop();
-            let conn = match existing {
-                Some(c) => c,
-                // Only reachable if a connection was lost to a hard failure; reopen instead of failing.
-                None => open_read_conn(&path)?,
-            };
-            let guard = PooledConn {
-                conn: Some(conn),
-                pool,
-            };
-            match guard.conn.as_ref() {
-                Some(c) => f(c),
-                None => Err(anyhow::anyhow!("read connection unavailable")),
+        match &self.inner {
+            ReadPoolInner::Sqlite { path, conns, sem } => {
+                let permit = sem.clone().acquire_owned().await?;
+                let pool = conns.clone();
+                let path = path.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let existing = pool
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pop();
+                    let conn = match existing {
+                        Some(c) => c,
+                        None => open_read_conn(&path)?,
+                    };
+                    let guard = PooledConn {
+                        conn: Some(conn),
+                        pool,
+                    };
+                    match guard.conn.as_ref() {
+                        Some(c) => f(c),
+                        None => Err(anyhow::anyhow!("read connection unavailable")),
+                    }
+                })
+                .await;
+                match res {
+                    Ok(out) => out,
+                    Err(join_err) => Err(anyhow::anyhow!("blocking sqlite task panicked: {join_err}")),
+                }
             }
-        })
-        .await;
-
-        match res {
-            Ok(out) => out,
-            Err(join_err) => Err(anyhow::anyhow!("blocking sqlite task panicked: {join_err}")),
+            #[cfg(feature = "postgres")]
+            ReadPoolInner::Postgres(_) => {
+                bail!("ReadPool::with_conn is SQLite-only; use ReadPool::with_db for backend-agnostic access")
+            }
         }
     }
 
     pub fn idle_count(&self) -> usize {
-        self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+        match &self.inner {
+            ReadPoolInner::Sqlite { conns, .. } => {
+                conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+            }
+            #[cfg(feature = "postgres")]
+            ReadPoolInner::Postgres(pg) => pg.idle_count(),
+        }
     }
 }
 
@@ -725,8 +856,9 @@ impl SegmentIdSet {
     }
 }
 
-/// Dedicated single-writer SQLite Actor: eliminates SQLITE_BUSY completely while keeping
-/// in-memory 65,536-bucket XOR reconcile index and TrustSnapshot strictly consistent.
+/// Dedicated single-writer database Actor: serializes writes deterministically while keeping
+/// in-memory 65,536-bucket XOR reconcile index and TrustSnapshot strictly consistent across
+/// both SQLite and PostgreSQL backends.
 #[derive(Clone)]
 pub struct DbHandle {
     pub reader: Arc<ReadPool>,
@@ -756,6 +888,18 @@ impl DbHandle {
         node_kp: &crate::crypto::NodeKeyPair,
         bridge_kp: &crate::crypto::NodeKeyPair,
     ) -> Result<Self> {
+        if cfg.storage_backend_kind()? == StorageBackendKind::Postgres {
+            backend::run_outside_tokio(|| Self::open_inner(cfg, node_kp, bridge_kp))
+        } else {
+            Self::open_inner(cfg, node_kp, bridge_kp)
+        }
+    }
+
+    fn open_inner(
+        cfg: &Config,
+        node_kp: &crate::crypto::NodeKeyPair,
+        bridge_kp: &crate::crypto::NodeKeyPair,
+    ) -> Result<Self> {
         let node_pubkey = node_kp.pubkey_hex();
         let db_path: &Path = &cfg.node.db_path;
         if let Some(parent) = db_path.parent() {
@@ -763,15 +907,31 @@ impl DbHandle {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let mut conn = Connection::open(db_path)
-            .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
-        init_schema(&conn)?;
+
+        let backend_kind = cfg.storage_backend_kind()?;
+        let conn: Box<dyn DbConn + Send> = match backend_kind {
+            StorageBackendKind::Sqlite => {
+                let c = Connection::open(db_path)
+                    .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
+                init_schema(&c)?;
+                Box::new(c)
+            }
+            #[cfg(feature = "postgres")]
+            StorageBackendKind::Postgres => {
+                let c = backend::pg::PgConn::connect(&cfg.storage.url)?;
+                backend::pg::init_postgres_schema(&c)?;
+                Box::new(c)
+            }
+            #[cfg(not(feature = "postgres"))]
+            StorageBackendKind::Postgres => unreachable!(),
+        };
 
         // Persist this node's own node and bridge public keys so they are always known locally.
         for own_kp in [node_kp, bridge_kp] {
             conn.execute(
-                "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
-                rusqlite::params![
+                "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key_id) DO NOTHING",
+                sql_params![
                     own_kp.pubkey_hex(),
                     own_kp.suite() as i64,
                     own_kp.public_key_bytes(),
@@ -781,13 +941,15 @@ impl DbHandle {
 
         // Load the stored v2 genesis fingerprint (recomputing only when missing/older format or
         // when empty/"none" disagrees with table presence); full verification is `verify-genesis`.
-        let genesis_hash: String = genesis::load_or_refresh_genesis_fingerprint(&conn)?;
+        let genesis_hash: String = genesis::load_or_refresh_genesis_fingerprint(conn.as_ref())?;
         let network = NetworkParams::resolve(&cfg.network, &genesis_hash)?;
         let mat = repo::MaterializeParams::from_network(&network);
         // This node's memory of how the anchor list came about: a file of its own next to the
         // database, so that it survives the database being rebuilt (council.rs).
         let mut rules = MembershipRules::from_network(&network);
-        rules.chain = Arc::new(crate::council::ChainStore::open(&crate::council::ChainStore::path_for(db_path))?);
+        rules.chain = Arc::new(crate::council::ChainStore::open(
+            &crate::council::ChainStore::path_for(db_path),
+        )?);
         // The peers whose word it takes about the list (before the chain is first brought up to
         // date below: a restarted node must not decide by its own clock what it would otherwise
         // have asked them about).
@@ -813,18 +975,17 @@ impl DbHandle {
         // written (another network definition, a newer rule set)?
         let mat_fingerprint =
             format!("rules={}|net={}", crate::network::RULES_VERSION, network.network_id);
-        let stored_fingerprint: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'materialize_fingerprint'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let stored_fingerprint: Option<String> = conn.query_opt(
+            "SELECT value FROM meta WHERE key = 'materialize_fingerprint'",
+            sql_params![],
+            |r| r.get(0),
+        )?;
         let mut rules_changed = stored_fingerprint.as_deref() != Some(mat_fingerprint.as_str());
         if !rules_changed {
             // Events that sit aside although this definition allows them (left behind by a start
             // under another definition that never completed) are put back, and the view redone.
-            let (_, put_back) = repo::align_events_with_network_pow(&mut conn, &network, false)?;
+            let (_, put_back) =
+                repo::align_events_with_network_pow(conn.as_ref(), &network, false)?;
             if put_back > 0 {
                 info!("Put back {put_back} event(s) that satisfy the network's proof-of-work");
                 rules_changed = true;
@@ -838,11 +999,11 @@ impl DbHandle {
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('materialize_fingerprint', 'changing')
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
+                sql_params![],
             )?;
             // Stored events must satisfy the network definition this node now works under.
             let (set_aside, put_back) =
-                repo::align_events_with_network_pow(&mut conn, &network, true)?;
+                repo::align_events_with_network_pow(conn.as_ref(), &network, true)?;
             if set_aside > 0 {
                 warn!(
                     "Set aside {set_aside} stored event(s) that lack the proof-of-work this network \
@@ -858,16 +1019,16 @@ impl DbHandle {
                 info!("Put back {put_back} event(s) that satisfy the network's proof-of-work again");
             }
         }
-        migrate_local_skip_counters(&mut conn, &node_pubkey)?;
+        migrate_local_skip_counters(conn.as_ref(), &node_pubkey)?;
 
         // Hydrate in-memory reconcile index, known event IDs, known segment IDs & latest_seq
         let mut reconcile = ReconcileIndex::new();
         let mut known_ids = HashSet::new();
         let mut max_seq: u64 = 0;
-        {
-            let mut stmt = conn.prepare("SELECT ingest_seq, event_id FROM events")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
+        conn.query_stream(
+            "SELECT ingest_seq, event_id FROM events",
+            sql_params![],
+            |row| {
                 let seq: i64 = row.get(0)?;
                 let eid: String = row.get(1)?;
                 if seq as u64 > max_seq {
@@ -877,15 +1038,29 @@ impl DbHandle {
                     reconcile.insert(&arr);
                 }
                 known_ids.insert(eid);
+                Ok(())
+            },
+        )?;
+        // (`ingest_seq` is AUTOINCREMENT / BIGSERIAL, so a purge of the newest rows never lets a number be reused.)
+        match conn.dialect() {
+            SqlDialect::Sqlite => {
+                if let Ok(Some(seq)) = conn.query_opt(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
+                    sql_params![],
+                    |r| r.get::<i64>(0),
+                ) {
+                    max_seq = max_seq.max(seq.max(0) as u64);
+                }
             }
-        }
-        // (`ingest_seq` is AUTOINCREMENT, so a purge of the newest rows never lets a number be reused.)
-        if let Ok(seq) = conn.query_row(
-            "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
-            [],
-            |r| r.get::<_, i64>(0),
-        ) {
-            max_seq = max_seq.max(seq.max(0) as u64);
+            SqlDialect::Postgres => {
+                if let Ok(Some(seq)) = conn.query_opt(
+                    "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM events_ingest_seq_seq",
+                    sql_params![],
+                    |r| r.get::<i64>(0),
+                ) {
+                    max_seq = max_seq.max(seq.max(0) as u64);
+                }
+            }
         }
 
         let clock_offset_ms = cfg.clock_offset_ms.clone();
@@ -897,19 +1072,20 @@ impl DbHandle {
         {
             cfg.stats.collection_started_date.clone()
         } else {
-            conn.query_row(
+            conn.query_opt(
                 "SELECT value FROM meta WHERE key = 'stats_collection_started_date'",
-                [],
-                |r| r.get(0),
+                sql_params![],
+                |r| r.get::<String>(0),
             )
             .ok()
+            .flatten()
             .filter(|d: &String| parse_cst_date(d).is_some())
             .unwrap_or_else(|| default_today.clone())
         };
-        if let Ok(Some(min_date)) = conn.query_row::<Option<String>, _, _>(
+        if let Ok(Some(Some(min_date))) = conn.query_opt(
             "SELECT MIN(stat_date) FROM stats_rollups WHERE node_pubkey = ?1",
-            [&node_pubkey],
-            |r| r.get(0),
+            sql_params![&node_pubkey],
+            |r| r.get::<Option<String>>(0),
         ) {
             if parse_cst_date(&min_date).is_some() && min_date < started_date {
                 started_date = min_date;
@@ -918,55 +1094,57 @@ impl DbHandle {
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('stats_collection_started_date', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [&started_date],
+            sql_params![&started_date],
         )?;
 
         // Is `segments_view` in line with the records and the rules? It is if nothing says
         // otherwise: the rules are the ones it was computed under, no genesis re-import is waiting
-        // to be folded in, and the trust snapshot is the one it was last brought in line with. That
-        // last check catches a process that died between committing an attestation and
-        // recomputing what it affects, a rule that expired while the node was down, and anything
-        // else that changed the snapshot behind the view's back.
-        let trust_snap = repo::compile_trust(&conn, &rules, open_now_ms())?;
+        // to be folded in, and the trust snapshot is the one it was last brought in line with.
+        let trust_snap = repo::compile_trust(conn.as_ref(), &rules, open_now_ms())?;
         let trust_digest = trust_snap.digest();
         let import_pending: bool = conn
-            .query_row(
+            .query_opt(
                 "SELECT 1 FROM meta WHERE key = 'rematerialize_all_on_start'",
-                [],
+                sql_params![],
                 |_| Ok(true),
-            )
-            .optional()?
+            )?
             .unwrap_or(false);
-        let view_digest = repo::get_view_trust_digest(&conn)?;
+        let view_digest = repo::get_view_trust_digest(conn.as_ref())?;
         if rules_changed || import_pending || view_digest.as_deref() != Some(trust_digest.as_str()) {
-            repo::set_view_trust_digest(&conn, repo::VIEW_DIGEST_PENDING)?;
-            let remat = repo::repair_view_fully(&mut conn, &trust_snap, &mat)?;
+            repo::set_view_trust_digest(conn.as_ref(), repo::VIEW_DIGEST_PENDING)?;
+            let remat = repo::repair_view_fully(conn.as_ref(), &trust_snap, &mat)?;
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('materialize_fingerprint', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [&mat_fingerprint],
+                sql_params![&mat_fingerprint],
             )?;
-            conn.execute("DELETE FROM meta WHERE key = 'rematerialize_all_on_start'", [])?;
-            repo::set_view_trust_digest(&conn, &trust_digest)?;
+            conn.execute(
+                "DELETE FROM meta WHERE key = 'rematerialize_all_on_start'",
+                sql_params![],
+            )?;
+            repo::set_view_trust_digest(conn.as_ref(), &trust_digest)?;
             if remat > 0 {
                 info!("Brought the served view in line with the records and rules: recomputed {remat} segments");
             }
         }
-        warn_if_own_statements_do_not_count(&conn, &node_pubkey, &trust_snap, &rules, open_now_ms())?;
+        warn_if_own_statements_do_not_count(
+            conn.as_ref(),
+            &node_pubkey,
+            &trust_snap,
+            &rules,
+            open_now_ms(),
+        )?;
 
         // Hydrate known public keys and report any configured genesis/seed key ids not yet seen
         // with a public key (`docs/SIGNATURES.md` §2).
         let mut keys_map: HashMap<String, (u8, Vec<u8>)> = HashMap::new();
-        {
-            let mut stmt = conn.prepare("SELECT key_id, suite, pubkey FROM keys")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let kid: String = row.get(0)?;
-                let suite = row.get::<_, i64>(1)? as u8;
-                let pk: Vec<u8> = row.get(2)?;
-                keys_map.insert(kid, (suite, pk));
-            }
-        }
+        conn.query_stream("SELECT key_id, suite, pubkey FROM keys", sql_params![], |row| {
+            let kid: String = row.get(0)?;
+            let suite = row.get::<i64>(1)? as u8;
+            let pk: Vec<u8> = row.get(2)?;
+            keys_map.insert(kid, (suite, pk));
+            Ok(())
+        })?;
         for (role, list) in [
             ("genesis_keys", &network.genesis_keys),
             ("seed_keys", &network.seed_keys),
@@ -983,20 +1161,17 @@ impl DbHandle {
 
         // (Read after the repair above, which may have removed rows.)
         let seg_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM segments_view", [], |r| r.get(0))?;
+            conn.query_row("SELECT COUNT(*) FROM segments_view", sql_params![], |r| r.get(0))?;
         let mut known_segs = SegmentIdSet::with_capacity(seg_count.max(0) as usize);
-        {
-            let mut stmt = conn.prepare("SELECT segment_id FROM segments_view")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let sid = row.get_ref(0)?.as_str()?;
-                known_segs.insert(sid);
-            }
-        }
+        conn.query_stream("SELECT segment_id FROM segments_view", sql_params![], |row| {
+            known_segs.insert(row.get_str(0)?);
+            Ok(())
+        })?;
 
-        let genesis_baseline = stats::GenesisStatsBaseline::build(&conn, seg_count.max(0) as u64)?;
+        let genesis_baseline =
+            stats::GenesisStatsBaseline::build(conn.as_ref(), seg_count.max(0) as u64)?;
 
-        let reader = Arc::new(ReadPool::open(db_path, cfg.node.read_pool_size)?);
+        let reader = Arc::new(ReadPool::open_for_config(cfg)?);
         let reconcile_index = Arc::new(RwLock::new(reconcile));
         let trust_snapshot = Arc::new(RwLock::new(trust_snap));
         let known_event_ids = Arc::new(RwLock::new(known_ids));
@@ -1308,7 +1483,7 @@ impl DbHandle {
 
 #[allow(clippy::too_many_arguments)]
 fn writer_loop(
-    mut conn: Connection,
+    conn: Box<dyn DbConn + Send>,
     _db_path: PathBuf,
     mut rx: mpsc::Receiver<WriteCommand>,
     reconcile_index: Arc<RwLock<ReconcileIndex>>,
@@ -1338,7 +1513,7 @@ fn writer_loop(
                 // after all, the chain goes back with it.
                 rules.chain.mark();
                 let res = repo::ingest_batch_tx(
-                    &mut conn,
+                    conn.as_ref(),
                     &events,
                     source,
                     &reconcile_index,
@@ -1367,21 +1542,20 @@ fn writer_loop(
             WriteCommand::RefreshTrustExpiry { reply } => {
                 let res = (|| -> Result<usize> {
                     let old_snap = trust_snapshot.read().unwrap().clone();
-                    let new_snap = repo::compile_trust(&conn, &rules, clock_now())?;
+                    let new_snap = repo::compile_trust(conn.as_ref(), &rules, clock_now())?;
                     let diff = old_snap.diff_affected(&new_snap);
                     // A change that was committed but whose segments were never recomputed (the
                     // recomputation failed, or this is the first sweep after such a failure), or
                     // a genesis re-import that reset view rows under the running node.
                     let reimported: bool = conn
-                        .query_row(
+                        .query_opt(
                             "SELECT 1 FROM meta WHERE key = 'rematerialize_all_on_start'",
-                            [],
+                            sql_params![],
                             |_| Ok(true),
-                        )
-                        .optional()?
+                        )?
                         .unwrap_or(false);
                     let pending = reimported
-                        || repo::get_view_trust_digest(&conn)?.as_deref()
+                        || repo::get_view_trust_digest(conn.as_ref())?.as_deref()
                             != Some(old_snap.digest().as_str());
                     if diff.is_empty() && !pending {
                         // Nothing that results depend on changed, but the snapshot also carries
@@ -1389,18 +1563,26 @@ fn writer_loop(
                         *trust_snapshot.write().unwrap() = new_snap;
                         return Ok(0);
                     }
-                    repo::set_view_trust_digest(&conn, repo::VIEW_DIGEST_PENDING)?;
+                    repo::set_view_trust_digest(conn.as_ref(), repo::VIEW_DIGEST_PENDING)?;
                     *trust_snapshot.write().unwrap() = new_snap.clone();
                     stats_epoch.fetch_add(1, Ordering::Relaxed);
                     let count = if pending {
-                        repo::repair_view_fully(&mut conn, &new_snap, &mat)?
+                        repo::repair_view_fully(conn.as_ref(), &new_snap, &mat)?
                     } else {
-                        repo::rematerialize_dirty_from_trust_diff(&mut conn, &diff, &new_snap, &mat)?
+                        repo::rematerialize_dirty_from_trust_diff(
+                            conn.as_ref(),
+                            &diff,
+                            &new_snap,
+                            &mat,
+                        )?
                     };
                     if reimported {
-                        conn.execute("DELETE FROM meta WHERE key = 'rematerialize_all_on_start'", [])?;
+                        conn.execute(
+                            "DELETE FROM meta WHERE key = 'rematerialize_all_on_start'",
+                            sql_params![],
+                        )?;
                     }
-                    repo::set_view_trust_digest(&conn, &new_snap.digest())?;
+                    repo::set_view_trust_digest(conn.as_ref(), &new_snap.digest())?;
                     Ok(count)
                 })();
                 let _ = reply.send(res);
@@ -1413,48 +1595,51 @@ fn writer_loop(
                 let res = (|| -> Result<Vec<LocalRollupDraft>> {
                     let now = clock_now() as i64;
                     let max_entries = max_entries.max(1);
-                    let mut touched_dates: HashSet<String> = HashSet::new();
-                    let tx = conn.transaction()?;
-                    {
-                        let mut upsert = tx.prepare(
-                            "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
-                             VALUES (?1, ?2, ?3, ?4)
-                             ON CONFLICT(stat_date, segment_id) DO UPDATE SET
-                               skip_count = local_skip_counters.skip_count + excluded.skip_count,
-                               updated_at = MAX(local_skip_counters.updated_at, excluded.updated_at)",
-                        )?;
-                        for (stat_date, uuid, delta) in items {
-                            if delta > 0
+                    let drafts = conn.with_tx(|tx| {
+                        let mut touched_dates: HashSet<String> = HashSet::new();
+                        for (stat_date, uuid, delta) in &items {
+                            if *delta > 0
                                 && !uuid.is_empty()
                                 && uuid.len() <= 128
-                                && parse_cst_date(&stat_date).is_some()
+                                && parse_cst_date(stat_date).is_some()
                             {
-                                upsert.execute(rusqlite::params![stat_date, uuid, delta as i64, now])?;
-                                touched_dates.insert(stat_date);
+                                tx.execute(
+                                    "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
+                                     VALUES (?1, ?2, ?3, ?4)
+                                     ON CONFLICT(stat_date, segment_id) DO UPDATE SET
+                                       skip_count = local_skip_counters.skip_count + excluded.skip_count,
+                                       updated_at = CASE
+                                         WHEN local_skip_counters.updated_at >= excluded.updated_at
+                                         THEN local_skip_counters.updated_at
+                                         ELSE excluded.updated_at
+                                       END",
+                                    sql_params![stat_date, uuid, *delta as i64, now],
+                                )?;
+                                touched_dates.insert(stat_date.clone());
                             }
                         }
-                    }
-                    if touched_dates.is_empty() {
-                        tx.commit()?;
-                        return Ok(Vec::new());
-                    }
+                        if touched_dates.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let mut sorted_dates: Vec<String> = touched_dates.into_iter().collect();
+                        sorted_dates.sort();
 
-                    let mut sorted_dates: Vec<String> = touched_dates.into_iter().collect();
-                    sorted_dates.sort();
-
-                    let mut drafts = Vec::with_capacity(sorted_dates.len());
-                    for stat_date in sorted_dates {
-                        let draft = build_local_rollup_draft_tx(
-                            &tx,
-                            &stat_date,
-                            &node_pubkey,
-                            max_entries,
-                            &stats_collection_started_date,
-                        )?;
-                        drafts.push(draft);
+                        let mut out = Vec::with_capacity(sorted_dates.len());
+                        for stat_date in sorted_dates {
+                            let draft = build_local_rollup_draft_tx(
+                                tx,
+                                &stat_date,
+                                &node_pubkey,
+                                max_entries,
+                                &stats_collection_started_date,
+                            )?;
+                            out.push(draft);
+                        }
+                        Ok(out)
+                    })?;
+                    if !drafts.is_empty() {
+                        stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }
-                    tx.commit()?;
-                    stats_epoch.fetch_add(1, Ordering::Relaxed);
                     Ok(drafts)
                 })();
                 let _ = reply.send(res);
@@ -1462,36 +1647,31 @@ fn writer_loop(
             WriteCommand::RecoverUnsignedLocalDrafts { max_entries, reply } => {
                 let res = (|| -> Result<Vec<LocalRollupDraft>> {
                     let max_entries = max_entries.max(1);
-                    let tx = conn.transaction()?;
-                    let mut dirty_dates = Vec::new();
-                    {
-                        let mut stmt = tx.prepare(
+                    conn.with_tx(|tx| {
+                        let dirty_dates: Vec<String> = tx.query_collect(
                             "SELECT d.stat_date, MAX(d.updated_at), COALESCE(r.updated_at, 0)
                              FROM local_skip_counters d
                              LEFT JOIN stats_rollups r
                                ON r.stat_date = d.stat_date AND r.node_pubkey = ?1
                              WHERE d.skip_count > 0
-                             GROUP BY d.stat_date
+                             GROUP BY d.stat_date, r.updated_at
                              HAVING r.updated_at IS NULL OR MAX(d.updated_at) > r.updated_at",
+                            sql_params![&node_pubkey],
+                            |r| r.get::<String>(0),
                         )?;
-                        let mut rows = stmt.query([&node_pubkey])?;
-                        while let Some(r) = rows.next()? {
-                            dirty_dates.push(r.get::<_, String>(0)?);
+                        let mut drafts = Vec::with_capacity(dirty_dates.len());
+                        for stat_date in dirty_dates {
+                            let draft = build_local_rollup_draft_tx(
+                                tx,
+                                &stat_date,
+                                &node_pubkey,
+                                max_entries,
+                                &stats_collection_started_date,
+                            )?;
+                            drafts.push(draft);
                         }
-                    }
-                    let mut drafts = Vec::new();
-                    for stat_date in dirty_dates {
-                        let draft = build_local_rollup_draft_tx(
-                            &tx,
-                            &stat_date,
-                            &node_pubkey,
-                            max_entries,
-                            &stats_collection_started_date,
-                        )?;
-                        drafts.push(draft);
-                    }
-                    tx.commit()?;
-                    Ok(drafts)
+                        Ok(drafts)
+                    })
                 })();
                 let _ = reply.send(res);
             }
@@ -1502,203 +1682,205 @@ fn writer_loop(
                 reply,
             } => {
                 let res = (|| -> Result<bool> {
-                    let tx = conn.transaction()?;
-                    let existing: Option<(i64, i64, String)> = tx
-                        .query_row(
+                    let stored = conn.with_tx(|tx| {
+                        let existing: Option<(i64, i64, String)> = tx.query_opt(
                             "SELECT rev, updated_at, rollup_hash FROM stats_rollups
                              WHERE stat_date = ?1 AND node_pubkey = ?2",
-                            rusqlite::params![rollup.stat_date, rollup.node_pubkey],
+                            sql_params![&rollup.stat_date, &rollup.node_pubkey],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .optional()?;
-                    let incoming_key = (rollup.rev, rollup.updated_at, rollup.rollup_hash.as_str());
-                    if let Some((er, eu, eh)) = existing {
-                        if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
-                            return Ok(false);
+                        )?;
+                        let incoming_key =
+                            (rollup.rev, rollup.updated_at, rollup.rollup_hash.as_str());
+                        if let Some((er, eu, eh)) = existing {
+                            if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
+                                return Ok(false);
+                            }
                         }
+                        let raw = serde_json::to_string(&rollup)?;
+                        tx.execute(
+                            "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key_id) DO NOTHING",
+                            sql_params![&rollup.node_pubkey, suite as i64, pubkey.as_slice()],
+                        )?;
+                        tx.execute(
+                            UPSERT_ROLLUP_SQL,
+                            sql_params![
+                                &rollup.stat_date,
+                                &rollup.node_pubkey,
+                                rollup.rev as i64,
+                                rollup.updated_at as i64,
+                                &rollup.rollup_hash,
+                                &raw,
+                            ],
+                        )?;
+                        // What this node counts of itself is what it just signed, nothing more: the
+                        // same entries its peers will hold once they have this rollup.
+                        publish_rollup_entries(tx, &rollup)?;
+                        Ok(true)
+                    })?;
+                    if stored {
+                        known_keys
+                            .write()
+                            .unwrap()
+                            .entry(rollup.node_pubkey.clone())
+                            .or_insert((suite, pubkey));
+                        stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }
-                    let raw = serde_json::to_string(&rollup)?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
-                        rusqlite::params![rollup.node_pubkey, suite as i64, pubkey.as_slice()],
-                    )?;
-                    tx.execute(
-                        UPSERT_ROLLUP_SQL,
-                        rusqlite::params![
-                            rollup.stat_date,
-                            rollup.node_pubkey,
-                            rollup.rev as i64,
-                            rollup.updated_at as i64,
-                            rollup.rollup_hash,
-                            raw,
-                        ],
-                    )?;
-                    // What this node counts of itself is what it just signed, nothing more: the
-                    // same entries its peers will hold once they have this rollup.
-                    publish_rollup_entries(&tx, &rollup)?;
-                    tx.commit()?;
-                    known_keys
-                        .write()
-                        .unwrap()
-                        .entry(rollup.node_pubkey.clone())
-                        .or_insert((suite, pubkey));
-                    stats_epoch.fetch_add(1, Ordering::Relaxed);
-                    Ok(true)
+                    Ok(stored)
                 })();
                 let _ = reply.send(res);
             }
             WriteCommand::MergeStatsRollups { rollups, reply } => {
                 let res = (|| -> Result<RollupMergeOutcome> {
-                    let mut out = RollupMergeOutcome::default();
-                    let mut new_keys: Vec<(String, u8, Vec<u8>)> = Vec::new();
-                    let tx = conn.transaction()?;
-                    for (rollup, suite, pubkey) in rollups {
-                        // A rollup signed by this node's own key, handed back by a peer. If this
-                        // node already has it (or a newer one), nothing happens. If it is newer
-                        // than what this node has, the node lost state (rebuilt database, restored
-                        // backup): it takes its own word back, so that it counts of itself what
-                        // its peers count of it, and carries on from that revision.
-                        if rollup.node_pubkey == node_pubkey {
-                            let existing: Option<(i64, i64, String)> = tx
-                                .query_row(
+                    let (out, new_keys) = conn.with_tx(|tx| {
+                        let mut out = RollupMergeOutcome::default();
+                        let mut new_keys: Vec<(String, u8, Vec<u8>)> = Vec::new();
+                        for (rollup, suite, pubkey) in &rollups {
+                            // A rollup signed by this node's own key, handed back by a peer.
+                            if rollup.node_pubkey == node_pubkey {
+                                let existing: Option<(i64, i64, String)> = tx.query_opt(
                                     "SELECT rev, updated_at, rollup_hash FROM stats_rollups
                                      WHERE stat_date = ?1 AND node_pubkey = ?2",
-                                    rusqlite::params![rollup.stat_date, rollup.node_pubkey],
+                                    sql_params![&rollup.stat_date, &rollup.node_pubkey],
                                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                                )
-                                .optional()?;
-                            let newer = match &existing {
-                                Some((er, eu, eh)) => {
-                                    (*er as u64, *eu as u64, eh.as_str())
-                                        < (rollup.rev, rollup.updated_at, rollup.rollup_hash.as_str())
+                                )?;
+                                let newer = match &existing {
+                                    Some((er, eu, eh)) => {
+                                        (*er as u64, *eu as u64, eh.as_str())
+                                            < (
+                                                rollup.rev,
+                                                rollup.updated_at,
+                                                rollup.rollup_hash.as_str(),
+                                            )
+                                    }
+                                    None => true,
+                                };
+                                if !newer {
+                                    out.duplicates += 1;
+                                    continue;
                                 }
-                                None => true,
-                            };
-                            if !newer {
-                                out.duplicates += 1;
+                                let raw = serde_json::to_string(rollup)?;
+                                tx.execute(
+                                    "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)
+                                     ON CONFLICT(key_id) DO NOTHING",
+                                    sql_params![
+                                        &rollup.node_pubkey,
+                                        *suite as i64,
+                                        pubkey.as_slice()
+                                    ],
+                                )?;
+                                new_keys.push((rollup.node_pubkey.clone(), *suite, pubkey.clone()));
+                                tx.execute(
+                                    UPSERT_ROLLUP_SQL,
+                                    sql_params![
+                                        &rollup.stat_date,
+                                        &rollup.node_pubkey,
+                                        rollup.rev as i64,
+                                        rollup.updated_at as i64,
+                                        &rollup.rollup_hash,
+                                        &raw,
+                                    ],
+                                )?;
+                                publish_rollup_entries(tx, rollup)?;
+                                // Raw counters never fall below what was published.
+                                for e in &rollup.entries {
+                                    tx.execute(
+                                        "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
+                                         VALUES (?1, ?2, ?3, ?4)
+                                         ON CONFLICT(stat_date, segment_id) DO UPDATE SET
+                                           skip_count = CASE
+                                             WHEN local_skip_counters.skip_count >= excluded.skip_count
+                                             THEN local_skip_counters.skip_count
+                                             ELSE excluded.skip_count
+                                           END",
+                                        sql_params![
+                                            &rollup.stat_date,
+                                            &e.segment_id,
+                                            e.skips as i64,
+                                            rollup.updated_at as i64,
+                                        ],
+                                    )?;
+                                }
+                                maybe_lower_collection_started_date(
+                                    tx,
+                                    &rollup.stat_date,
+                                    &stats_collection_started_date,
+                                )?;
+                                out.accepted += 1;
                                 continue;
                             }
-                            let raw = serde_json::to_string(&rollup)?;
-                            tx.execute(
-                                "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
-                                rusqlite::params![rollup.node_pubkey, suite as i64, pubkey.as_slice()],
-                            )?;
-                            new_keys.push((rollup.node_pubkey.clone(), suite, pubkey));
-                            tx.execute(
-                                UPSERT_ROLLUP_SQL,
-                                rusqlite::params![
-                                    rollup.stat_date,
-                                    rollup.node_pubkey,
-                                    rollup.rev as i64,
-                                    rollup.updated_at as i64,
-                                    rollup.rollup_hash,
-                                    raw,
-                                ],
-                            )?;
-                            publish_rollup_entries(&tx, &rollup)?;
-                            {
-                                // Raw counters never fall below what was published.
-                                let mut raise = tx.prepare(
-                                    "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
-                                     VALUES (?1, ?2, ?3, ?4)
-                                     ON CONFLICT(stat_date, segment_id) DO UPDATE SET
-                                       skip_count = MAX(local_skip_counters.skip_count, excluded.skip_count)",
-                                )?;
-                                for e in &rollup.entries {
-                                    raise.execute(rusqlite::params![
-                                        rollup.stat_date,
-                                        e.segment_id,
-                                        e.skips as i64,
-                                        rollup.updated_at as i64,
-                                    ])?;
-                                }
-                            }
-                            maybe_lower_collection_started_date(
-                                &tx,
-                                &rollup.stat_date,
-                                &stats_collection_started_date,
-                            )?;
-                            out.accepted += 1;
-                            continue;
-                        }
-                        let existing: Option<(i64, i64, String)> = tx
-                            .query_row(
+                            let existing: Option<(i64, i64, String)> = tx.query_opt(
                                 "SELECT rev, updated_at, rollup_hash FROM stats_rollups
                                  WHERE stat_date = ?1 AND node_pubkey = ?2",
-                                rusqlite::params![rollup.stat_date, rollup.node_pubkey],
+                                sql_params![&rollup.stat_date, &rollup.node_pubkey],
                                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                            )
-                            .optional()?;
-                        let incoming_key = (
-                            rollup.rev,
-                            rollup.updated_at,
-                            rollup.rollup_hash.as_str(),
-                        );
-                        if let Some((er, eu, eh)) = existing {
-                            // Detect same-revision equivocation (two different rollup hashes for identical rev)
-                            if er as u64 == rollup.rev && eh != rollup.rollup_hash {
-                                out.equivocations += 1;
-                            }
-                            if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
-                                out.duplicates += 1;
-                                continue;
-                            }
-                            // A newer revision that LOWERS the counter of a segment it still lists
-                            // is not something an honest node produces. (A segment that merely
-                            // drops out of the list is normal: only the most-skipped entries are
-                            // published.) Counted as author-side misbehaviour; relays are not blamed.
-                            if er as u64 != rollup.rev {
-                                let mut prev_map: HashMap<String, u64> = HashMap::new();
-                                {
-                                    let mut stmt = tx.prepare(
-                                        "SELECT segment_id, skip_count FROM daily_skip_counters
-                                         WHERE stat_date = ?1 AND node_pubkey = ?2",
-                                    )?;
-                                    let mut rows = stmt.query(rusqlite::params![
-                                        rollup.stat_date,
-                                        rollup.node_pubkey
-                                    ])?;
-                                    while let Some(r) = rows.next()? {
-                                        prev_map.insert(r.get(0)?, r.get::<_, i64>(1)? as u64);
-                                    }
-                                }
-                                let lowered = rollup.entries.iter().any(|e| {
-                                    prev_map
-                                        .get(&e.segment_id)
-                                        .map(|&old_cnt| e.skips < old_cnt)
-                                        .unwrap_or(false)
-                                });
-                                if lowered {
+                            )?;
+                            let incoming_key = (
+                                rollup.rev,
+                                rollup.updated_at,
+                                rollup.rollup_hash.as_str(),
+                            );
+                            if let Some((er, eu, eh)) = existing {
+                                // Detect same-revision equivocation
+                                if er as u64 == rollup.rev && eh != rollup.rollup_hash {
                                     out.equivocations += 1;
                                 }
+                                if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
+                                    out.duplicates += 1;
+                                    continue;
+                                }
+                                // Monotonicity check across revisions
+                                if er as u64 != rollup.rev {
+                                    let mut prev_map: HashMap<String, u64> = HashMap::new();
+                                    tx.query_each(
+                                        "SELECT segment_id, skip_count FROM daily_skip_counters
+                                         WHERE stat_date = ?1 AND node_pubkey = ?2",
+                                        sql_params![&rollup.stat_date, &rollup.node_pubkey],
+                                        |r| {
+                                            prev_map.insert(r.get(0)?, r.get::<i64>(1)? as u64);
+                                            Ok(())
+                                        },
+                                    )?;
+                                    let lowered = rollup.entries.iter().any(|e| {
+                                        prev_map
+                                            .get(&e.segment_id)
+                                            .map(|&old_cnt| e.skips < old_cnt)
+                                            .unwrap_or(false)
+                                    });
+                                    if lowered {
+                                        out.equivocations += 1;
+                                    }
+                                }
                             }
-                        }
 
-                        // Deterministic LWW-CRDT replacement for (stat_date, node_pubkey)
-                        let raw = serde_json::to_string(&rollup)?;
-                        tx.execute(
-                            "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
-                            rusqlite::params![rollup.node_pubkey, suite as i64, pubkey.as_slice()],
-                        )?;
-                        new_keys.push((rollup.node_pubkey.clone(), suite, pubkey));
-                        tx.execute(
-                            UPSERT_ROLLUP_SQL,
-                            rusqlite::params![
-                                rollup.stat_date,
-                                rollup.node_pubkey,
-                                rollup.rev as i64,
-                                rollup.updated_at as i64,
-                                rollup.rollup_hash,
-                                raw,
-                            ],
-                        )?;
-                        publish_rollup_entries(&tx, &rollup)?;
-                        // (The first day shown on the statistics pages is worked out from the
-                        // counted reports when asked, `stats::collection_started_date`; a peer's
-                        // report leaves no mark of its own.)
-                        out.accepted += 1;
-                    }
-                    tx.commit()?;
+                            // Deterministic LWW-CRDT replacement for (stat_date, node_pubkey)
+                            let raw = serde_json::to_string(rollup)?;
+                            tx.execute(
+                                "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(key_id) DO NOTHING",
+                                sql_params![
+                                    &rollup.node_pubkey,
+                                    *suite as i64,
+                                    pubkey.as_slice()
+                                ],
+                            )?;
+                            new_keys.push((rollup.node_pubkey.clone(), *suite, pubkey.clone()));
+                            tx.execute(
+                                UPSERT_ROLLUP_SQL,
+                                sql_params![
+                                    &rollup.stat_date,
+                                    &rollup.node_pubkey,
+                                    rollup.rev as i64,
+                                    rollup.updated_at as i64,
+                                    &rollup.rollup_hash,
+                                    &raw,
+                                ],
+                            )?;
+                            publish_rollup_entries(tx, rollup)?;
+                            out.accepted += 1;
+                        }
+                        Ok((out, new_keys))
+                    })?;
                     if !new_keys.is_empty() {
                         let mut kk = known_keys.write().unwrap();
                         for (kid, suite, pk) in new_keys {
@@ -1719,7 +1901,7 @@ fn writer_loop(
                 reply,
             } => {
                 let res = node_census::upsert_local_node_witnesses_tx(
-                    &mut conn,
+                    conn.as_ref(),
                     &node_pubkey,
                     items,
                     sign_now,
@@ -1729,7 +1911,7 @@ fn writer_loop(
             }
             WriteCommand::RecoverUnsignedLocalNodeCensus { max_entries, reply } => {
                 let res = node_census::recover_unsigned_local_node_census_tx(
-                    &mut conn,
+                    conn.as_ref(),
                     &node_pubkey,
                     max_entries,
                 );
@@ -1743,7 +1925,7 @@ fn writer_loop(
             } => {
                 let res = (|| -> Result<bool> {
                     let stored = node_census::store_local_node_census_rollup_tx(
-                        &mut conn,
+                        conn.as_ref(),
                         &rollup,
                         suite,
                         &pubkey,
@@ -1763,7 +1945,7 @@ fn writer_loop(
             WriteCommand::MergeNodeCensusRollups { rollups, reply } => {
                 let res = (|| -> Result<RollupMergeOutcome> {
                     let (out, new_keys) = node_census::merge_node_census_rollups_tx(
-                        &mut conn,
+                        conn.as_ref(),
                         &node_pubkey,
                         rollups,
                     )?;
@@ -1798,9 +1980,9 @@ fn writer_loop(
                            last_sync_ms = excluded.last_sync_ms,
                            fail_count = excluded.fail_count,
                            bad_score = excluded.bad_score",
-                        rusqlite::params![
-                            peer_url,
-                            peer_pubkey,
+                        sql_params![
+                            &peer_url,
+                            &peer_pubkey,
                             last_seq as i64,
                             clock_now() as i64,
                             fail_count as i64,
@@ -1819,23 +2001,26 @@ fn writer_loop(
 }
 
 /// Make `daily_skip_counters` for `(stat_date, node)` hold exactly the entries of a signed rollup.
-fn publish_rollup_entries(tx: &rusqlite::Transaction<'_>, rollup: &SignedStatsRollup) -> Result<()> {
+fn publish_rollup_entries<C: DbConn + ?Sized>(
+    tx: &C,
+    rollup: &SignedStatsRollup,
+) -> Result<()> {
     tx.execute(
         "DELETE FROM daily_skip_counters WHERE stat_date = ?1 AND node_pubkey = ?2",
-        rusqlite::params![rollup.stat_date, rollup.node_pubkey],
-    )?;
-    let mut ins = tx.prepare(
-        "INSERT INTO daily_skip_counters (stat_date, node_pubkey, segment_id, skip_count, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        sql_params![&rollup.stat_date, &rollup.node_pubkey],
     )?;
     for e in &rollup.entries {
-        ins.execute(rusqlite::params![
-            rollup.stat_date,
-            rollup.node_pubkey,
-            e.segment_id,
-            e.skips as i64,
-            rollup.updated_at as i64,
-        ])?;
+        tx.execute(
+            "INSERT INTO daily_skip_counters (stat_date, node_pubkey, segment_id, skip_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            sql_params![
+                &rollup.stat_date,
+                &rollup.node_pubkey,
+                &e.segment_id,
+                e.skips as i64,
+                rollup.updated_at as i64,
+            ],
+        )?;
     }
     Ok(())
 }
@@ -1843,76 +2028,83 @@ fn publish_rollup_entries(tx: &rusqlite::Transaction<'_>, rollup: &SignedStatsRo
 /// One-time step for a database written before raw and published counters were kept apart: this
 /// node's rows in `daily_skip_counters` were its raw counters. They move to `local_skip_counters`,
 /// and its published rows are rebuilt from the rollups it actually signed.
-fn migrate_local_skip_counters(conn: &mut Connection, node_pubkey: &str) -> Result<()> {
+fn migrate_local_skip_counters<C: DbConn + ?Sized>(conn: &C, node_pubkey: &str) -> Result<()> {
     let done: bool = conn
-        .query_row("SELECT 1 FROM meta WHERE key = 'local_skip_counters_v'", [], |_| Ok(true))
-        .optional()?
+        .query_opt(
+            "SELECT 1 FROM meta WHERE key = 'local_skip_counters_v'",
+            sql_params![],
+            |_| Ok(true),
+        )?
         .unwrap_or(false);
     if done {
         return Ok(());
     }
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT OR IGNORE INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
-         SELECT stat_date, segment_id, skip_count, updated_at
-         FROM daily_skip_counters WHERE node_pubkey = ?1",
-        [node_pubkey],
-    )?;
-    tx.execute("DELETE FROM daily_skip_counters WHERE node_pubkey = ?1", [node_pubkey])?;
-    let mut own: Vec<SignedStatsRollup> = Vec::new();
-    {
-        let mut stmt = tx.prepare("SELECT raw_json FROM stats_rollups WHERE node_pubkey = ?1")?;
-        let mut rows = stmt.query([node_pubkey])?;
-        while let Some(r) = rows.next()? {
-            let raw: String = r.get(0)?;
-            if let Ok(rollup) = serde_json::from_str::<SignedStatsRollup>(&raw) {
-                if rollup.v == crate::protocol::ROLLUP_FORMAT_VERSION {
-                    own.push(rollup);
+    conn.with_tx(|tx| {
+        tx.execute(
+            "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
+             SELECT stat_date, segment_id, skip_count, updated_at
+             FROM daily_skip_counters WHERE node_pubkey = ?1
+             ON CONFLICT(stat_date, segment_id) DO NOTHING",
+            sql_params![node_pubkey],
+        )?;
+        tx.execute(
+            "DELETE FROM daily_skip_counters WHERE node_pubkey = ?1",
+            sql_params![node_pubkey],
+        )?;
+        let mut own: Vec<SignedStatsRollup> = Vec::new();
+        tx.query_each(
+            "SELECT raw_json FROM stats_rollups WHERE node_pubkey = ?1",
+            sql_params![node_pubkey],
+            |r| {
+                let raw: String = r.get(0)?;
+                if let Ok(rollup) = serde_json::from_str::<SignedStatsRollup>(&raw) {
+                    if rollup.v == crate::protocol::ROLLUP_FORMAT_VERSION {
+                        own.push(rollup);
+                    }
                 }
+                Ok(())
+            },
+        )?;
+        for rollup in &own {
+            if rollup.max_entry_skips() > crate::network::ROLLUP_MAX_SKIPS_PER_SEGMENT
+                || rollup.total_skips() > crate::network::ROLLUP_MAX_SKIPS_PER_NODE_DAY
+                || rollup.entries.len() > crate::network::ROLLUP_MAX_ENTRIES
+            {
+                tx.execute(
+                    "UPDATE stats_rollups SET updated_at = 0 WHERE stat_date = ?1 AND node_pubkey = ?2",
+                    sql_params![&rollup.stat_date, &rollup.node_pubkey],
+                )?;
+                continue;
             }
+            publish_rollup_entries(tx, rollup)?;
         }
-    }
-    for rollup in &own {
-        // Earlier versions signed whatever they had counted. A rollup above the network's caps
-        // is one no peer accepts, so it is not published here either; marking it stale makes the
-        // node sign that day again, within the caps.
-        if rollup.max_entry_skips() > crate::network::ROLLUP_MAX_SKIPS_PER_SEGMENT
-            || rollup.total_skips() > crate::network::ROLLUP_MAX_SKIPS_PER_NODE_DAY
-            || rollup.entries.len() > crate::network::ROLLUP_MAX_ENTRIES
-        {
-            tx.execute(
-                "UPDATE stats_rollups SET updated_at = 0 WHERE stat_date = ?1 AND node_pubkey = ?2",
-                rusqlite::params![rollup.stat_date, rollup.node_pubkey],
-            )?;
-            continue;
-        }
-        publish_rollup_entries(&tx, rollup)?;
-    }
-    tx.execute(
-        "INSERT INTO meta (key, value) VALUES ('local_skip_counters_v', '1')
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [],
-    )?;
-    tx.commit()?;
-    Ok(())
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('local_skip_counters_v', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            sql_params![],
+        )?;
+        Ok(())
+    })
 }
 
 /// Say so at start when this node's own key signed attestations that do not count, or when the
-/// database still holds trust lists an earlier version subscribed to: after an upgrade that is the
-/// one thing an operator would otherwise only notice by spam reappearing.
-fn warn_if_own_statements_do_not_count(
-    conn: &Connection,
+/// database still holds trust lists an earlier version subscribed to.
+fn warn_if_own_statements_do_not_count<C: DbConn + ?Sized>(
+    conn: &C,
     node_pubkey: &str,
     trust: &TrustSnapshot,
     rules: &MembershipRules,
     now_ms: u64,
 ) -> Result<()> {
-    // Appointments name the network id they were made for. After the network definition changed
-    // (also by a new rule set), the earlier ones are void and the definition's own list applies.
-    let appointments = crate::council::Wanted { genesis_keys: rules.council.genesis_keys.clone(), ..Default::default() };
+    let appointments = crate::council::Wanted {
+        genesis_keys: rules.council.genesis_keys.clone(),
+        ..Default::default()
+    };
     let other_network = repo::load_council_wanted(conn, &appointments)?
         .into_iter()
-        .filter(|a| matches!(a, crate::council::CouncilEvent::Appoint { network, .. } if network != &rules.council.network_id))
+        .filter(|a| {
+            matches!(a, crate::council::CouncilEvent::Appoint { network, .. } if network != &rules.council.network_id)
+        })
         .count();
     if other_network > 0 && trust.council.epoch == 0 {
         warn!(
@@ -1949,7 +2141,7 @@ fn warn_if_own_statements_do_not_count(
     if !trust.is_anchor(node_pubkey) {
         let own: i64 = conn.query_row(
             "SELECT COUNT(*) FROM events WHERE kind = 'trust.attest' AND author = ?1",
-            [node_pubkey],
+            sql_params![node_pubkey],
             |r| r.get(0),
         )?;
         if own > 0 {
@@ -1960,88 +2152,83 @@ fn warn_if_own_statements_do_not_count(
             );
         }
     }
-    let has_old_lists: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trust_source_snapshots'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if has_old_lists {
-        let lists: i64 =
-            conn.query_row("SELECT COUNT(*) FROM trust_source_snapshots", [], |r| r.get(0))?;
-        if lists > 0 {
-            warn!(
-                "The database holds {lists} trust list(s) an earlier version subscribed to. They are \
-                 no longer applied: what they hid or banned is served again unless the anchor \
-                 nodes publish it as attestations (`bsb-mesh sign-attest`)."
-            );
+    if conn.dialect() == SqlDialect::Sqlite {
+        let has_old_lists: bool = conn
+            .query_opt(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trust_source_snapshots'",
+                sql_params![],
+                |_| Ok(true),
+            )?
+            .unwrap_or(false);
+        if has_old_lists {
+            let lists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM trust_source_snapshots",
+                sql_params![],
+                |r| r.get(0),
+            )?;
+            if lists > 0 {
+                warn!(
+                    "The database holds {lists} trust list(s) an earlier version subscribed to. They are \
+                     no longer applied: what they hid or banned is served again unless the anchor \
+                     nodes publish it as attestations (`bsb-mesh sign-attest`)."
+                );
+            }
         }
     }
     Ok(())
 }
 
-/// Read this node's raw counters for `stat_date` and return the next monotonic draft: the
-/// `max_entries` most-skipped segments, each within the per-segment cap and all of them together
-/// within the per-node daily cap, so that what is signed is always something peers accept.
-fn build_local_rollup_draft_tx(
-    tx: &rusqlite::Transaction<'_>,
+/// Read this node's raw counters for `stat_date` and return the next monotonic draft.
+fn build_local_rollup_draft_tx<C: DbConn + ?Sized>(
+    tx: &C,
     stat_date: &str,
     node_pubkey: &str,
     max_entries: usize,
     stats_collection_started_date: &Arc<RwLock<String>>,
 ) -> Result<LocalRollupDraft> {
     let prev_rev: i64 = tx
-        .query_row(
+        .query_opt(
             "SELECT rev FROM stats_rollups WHERE stat_date = ?1 AND node_pubkey = ?2",
-            rusqlite::params![stat_date, node_pubkey],
+            sql_params![stat_date, node_pubkey],
             |r| r.get(0),
-        )
-        .optional()?
+        )?
         .unwrap_or(0);
 
     let mut entries = Vec::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT segment_id, skip_count
-             FROM local_skip_counters
-             WHERE stat_date = ?1 AND skip_count > 0
-             ORDER BY segment_id ASC",
-        )?;
-        let mut rows = stmt.query([stat_date])?;
-        while let Some(r) = rows.next()? {
+    tx.query_each(
+        "SELECT segment_id, skip_count
+         FROM local_skip_counters
+         WHERE stat_date = ?1 AND skip_count > 0
+         ORDER BY segment_id ASC",
+        sql_params![stat_date],
+        |r| {
             entries.push(DailySkipEntry {
                 segment_id: r.get(0)?,
-                skips: (r.get::<_, i64>(1)?.max(0) as u64)
+                skips: (r.get::<i64>(1)?.max(0) as u64)
                     .min(crate::network::ROLLUP_MAX_SKIPS_PER_SEGMENT),
             });
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // Most-skipped first; keep what fits the entry count and the daily total. A segment that
-    // stays listed is never published lower than before (peers take a lowered counter for
-    // misbehaviour): what was already published for it is granted first, and only the rest of
-    // the daily total is handed out in most-skipped order.
     entries.sort_by(|a, b| b.skips.cmp(&a.skips).then(a.segment_id.cmp(&b.segment_id)));
     entries.truncate(max_entries);
     let mut published: HashMap<String, u64> = HashMap::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT segment_id, skip_count FROM daily_skip_counters
-             WHERE stat_date = ?1 AND node_pubkey = ?2",
-        )?;
-        let mut rows = stmt.query(rusqlite::params![stat_date, node_pubkey])?;
-        while let Some(r) = rows.next()? {
-            published.insert(r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64);
-        }
-    }
+    tx.query_each(
+        "SELECT segment_id, skip_count FROM daily_skip_counters
+         WHERE stat_date = ?1 AND node_pubkey = ?2",
+        sql_params![stat_date, node_pubkey],
+        |r| {
+            published.insert(r.get(0)?, r.get::<i64>(1)?.max(0) as u64);
+            Ok(())
+        },
+    )?;
     let floors: Vec<u64> = entries
         .iter()
         .map(|e| published.get(&e.segment_id).copied().unwrap_or(0).min(e.skips))
         .collect();
-    let mut budget = crate::network::ROLLUP_MAX_SKIPS_PER_NODE_DAY
-        .saturating_sub(floors.iter().sum::<u64>());
+    let mut budget =
+        crate::network::ROLLUP_MAX_SKIPS_PER_NODE_DAY.saturating_sub(floors.iter().sum::<u64>());
     for (e, floor) in entries.iter_mut().zip(floors) {
         let extra = (e.skips - floor).min(budget);
         e.skips = floor + extra;
@@ -2058,8 +2245,8 @@ fn build_local_rollup_draft_tx(
     })
 }
 
-fn maybe_lower_collection_started_date(
-    tx: &rusqlite::Transaction<'_>,
+fn maybe_lower_collection_started_date<C: DbConn + ?Sized>(
+    tx: &C,
     candidate: &str,
     shared: &Arc<RwLock<String>>,
 ) -> Result<()> {
@@ -2068,9 +2255,558 @@ fn maybe_lower_collection_started_date(
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('stats_collection_started_date', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [candidate],
+            sql_params![candidate],
         )?;
         *shared.write().unwrap() = candidate.to_string();
     }
     Ok(())
+}
+
+// ===========================================================================
+// Domain Repository Trait Implementations on `DbHandle`
+// ===========================================================================
+
+impl GenesisStore for DbHandle {
+    fn import_genesis(
+        cfg: &Config,
+        zip_path: &Path,
+        expected: Option<&str>,
+    ) -> Result<GenesisImportReport> {
+        genesis::import_genesis_for_config(cfg, zip_path, expected)
+    }
+
+    fn verify_genesis(cfg: &Config) -> Result<GenesisVerifyReport> {
+        genesis::verify_genesis_for_config(cfg)
+    }
+
+    fn read_genesis_fingerprint(cfg: &Config) -> Result<Option<String>> {
+        genesis::read_genesis_fingerprint_for_config(cfg)
+    }
+}
+
+impl EventStore for DbHandle {
+    async fn store_ingest_events(
+        &self,
+        events: Vec<(SignedEvent, u8, Vec<u8>)>,
+        source: IngestSource,
+    ) -> Result<IngestOutcome> {
+        self.ingest_events(events, source).await
+    }
+
+    async fn store_query_events_since_seq(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<EventPage> {
+        self.reader
+            .with_db(move |db| repo::query_events_since_seq(db, since_seq, limit))
+            .await
+    }
+
+    async fn store_query_events_by_ids(&self, ids: Vec<String>) -> Result<Vec<SignedEvent>> {
+        self.reader
+            .with_db(move |db| repo::query_events_by_ids(db, &ids))
+            .await
+    }
+
+    async fn store_query_events_by_bucket(
+        &self,
+        bucket_prefix: String,
+        after_id: Option<String>,
+        limit: usize,
+    ) -> Result<EventPage> {
+        self.reader
+            .with_db(move |db| {
+                repo::query_events_by_bucket(db, &bucket_prefix, after_id.as_deref(), limit)
+            })
+            .await
+    }
+
+    async fn store_query_recent_events_monitor(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RecentEventRow>> {
+        self.reader
+            .with_db(move |db| repo::query_recent_events(db, limit))
+            .await
+    }
+
+    async fn store_query_network_breakdown(&self) -> Result<DbNetworkBreakdown> {
+        let base = self.genesis_baseline.clone();
+        self.reader
+            .with_db(move |db| repo::query_network_breakdown_with_baseline(db, base.as_deref()))
+            .await
+    }
+
+    async fn store_load_peer_cursor(&self, peer_url: String) -> Result<(String, u64, u32, u32)> {
+        self.reader
+            .with_db(move |db| repo::load_peer_cursor(db, &peer_url))
+            .await
+    }
+
+    async fn store_update_peer_cursor(
+        &self,
+        peer_url: String,
+        peer_pubkey: String,
+        last_seq: u64,
+        fail_count: u32,
+        bad_score: u32,
+    ) -> Result<()> {
+        self.update_peer_cursor(peer_url, peer_pubkey, last_seq, fail_count, bad_score)
+            .await
+    }
+}
+
+impl SegmentViewStore for DbHandle {
+    async fn store_query_by_hash_prefix(
+        &self,
+        prefix: String,
+        categories: Vec<String>,
+        action_types: Vec<String>,
+        service: String,
+    ) -> Result<Vec<(String, String, Vec<BsbSegmentDto>)>> {
+        self.reader
+            .with_db(move |db| {
+                repo::query_by_hash_prefix(db, &prefix, &categories, &action_types, &service)
+            })
+            .await
+    }
+
+    async fn store_query_by_video_id(
+        &self,
+        video_id: String,
+        cid: Option<String>,
+        categories: Vec<String>,
+        action_types: Vec<String>,
+        service: String,
+    ) -> Result<Vec<BsbSegmentDto>> {
+        self.reader
+            .with_db(move |db| {
+                repo::query_by_video_id(
+                    db,
+                    &video_id,
+                    cid.as_deref(),
+                    &categories,
+                    &action_types,
+                    &service,
+                )
+            })
+            .await
+    }
+
+    async fn store_query_segment_info(
+        &self,
+        policy: StatsPolicyFilter,
+        uuids: Vec<String>,
+        own_bridge_pubkey: String,
+    ) -> Result<Vec<BsbSegmentInfoItem>> {
+        self.reader
+            .with_db(move |db| {
+                stats::query_bsb_segment_info(db, &policy, &uuids, &own_bridge_pubkey)
+            })
+            .await
+    }
+
+    async fn store_query_lock_categories(
+        &self,
+        trust: TrustSnapshot,
+        video_id: String,
+        action_types: Vec<String>,
+    ) -> Result<(String, Vec<String>)> {
+        self.reader
+            .with_db(move |db| stats::query_lock_categories(db, &trust, &video_id, &action_types))
+            .await
+    }
+
+    async fn store_query_lock_categories_by_hash(
+        &self,
+        trust: TrustSnapshot,
+        prefix: String,
+        action_types: Vec<String>,
+    ) -> Result<Vec<BsbLockCategoriesByHashItem>> {
+        self.reader
+            .with_db(move |db| {
+                stats::query_lock_categories_by_hash(db, &trust, &prefix, &action_types)
+            })
+            .await
+    }
+
+    async fn store_segment_brief(&self, segment_id: String) -> Result<Option<SegmentBrief>> {
+        self.reader
+            .with_db(move |db| repo::segment_brief(db, &segment_id))
+            .await
+    }
+
+    async fn store_voter_state(
+        &self,
+        author: String,
+        target_uuid: String,
+        legacy_user_hash: Option<String>,
+    ) -> Result<VoterState> {
+        self.reader
+            .with_db(move |db| {
+                repo::voter_state(db, &author, &target_uuid, legacy_user_hash.as_deref())
+            })
+            .await
+    }
+}
+
+impl StatsStore for DbHandle {
+    async fn store_flush_views(
+        &self,
+        items: Vec<(String, String, u64)>,
+        max_entries: usize,
+    ) -> Result<Vec<LocalRollupDraft>> {
+        self.flush_views(items, max_entries).await
+    }
+
+    async fn store_recover_unsigned_local_drafts(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<LocalRollupDraft>> {
+        self.recover_unsigned_local_drafts(max_entries).await
+    }
+
+    async fn store_local_stats_rollup(
+        &self,
+        rollup: SignedStatsRollup,
+        suite: u8,
+        pubkey: Vec<u8>,
+    ) -> Result<bool> {
+        self.store_local_rollup(rollup, suite, pubkey).await
+    }
+
+    async fn store_merge_stats_rollups(
+        &self,
+        rollups: Vec<(SignedStatsRollup, u8, Vec<u8>)>,
+    ) -> Result<RollupMergeOutcome> {
+        self.merge_stats_rollups(rollups).await
+    }
+
+    async fn store_query_stats_root_hash(&self, policy: StatsPolicyFilter) -> Result<String> {
+        self.reader
+            .with_db(move |db| stats::query_stats_root_hash(db, &policy))
+            .await
+    }
+
+    async fn store_query_stats_rollup_summary(
+        &self,
+        policy: StatsPolicyFilter,
+    ) -> Result<StatsRollupSummary> {
+        self.reader
+            .with_db(move |db| stats::query_stats_rollup_summary(db, &policy))
+            .await
+    }
+
+    async fn store_query_eligible_rollups_page(
+        &self,
+        since_date: String,
+        since_seq: u64,
+        policy: StatsPolicyFilter,
+        limit: usize,
+    ) -> Result<RollupPage> {
+        self.reader
+            .with_db(move |db| {
+                stats::query_eligible_rollups_page(db, &since_date, since_seq, &policy, limit)
+            })
+            .await
+    }
+
+    async fn store_query_total_stats(
+        &self,
+        policy: StatsPolicyFilter,
+    ) -> Result<TotalStatsSummary> {
+        let base = self.genesis_baseline.clone();
+        self.reader
+            .with_db(move |db| stats::query_total_stats_with_baseline(db, &policy, base.as_deref()))
+            .await
+    }
+
+    async fn store_query_bsb_overview(
+        &self,
+        policy: StatsPolicyFilter,
+        collection_enabled: bool,
+        collection_started_date: String,
+        now_ms: u64,
+        days: usize,
+        events_root_xor: String,
+    ) -> Result<BsbOverviewResponse> {
+        let base = self.genesis_baseline.clone();
+        self.reader
+            .with_db(move |db| {
+                stats::query_bsb_overview_with_baseline(
+                    db,
+                    &policy,
+                    collection_enabled,
+                    &collection_started_date,
+                    now_ms,
+                    days,
+                    events_root_xor,
+                    base.as_deref(),
+                )
+            })
+            .await
+    }
+
+    async fn store_query_bsb_leaderboard(
+        &self,
+        policy: StatsPolicyFilter,
+        sort: LeaderboardSort,
+        page: usize,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<BsbLeaderboardResponse> {
+        let base = self.genesis_baseline.clone();
+        self.reader
+            .with_db(move |db| {
+                stats::query_bsb_leaderboard_with_baseline(
+                    db,
+                    &policy,
+                    sort,
+                    page,
+                    limit,
+                    now_ms,
+                    base.as_deref(),
+                )
+            })
+            .await
+    }
+
+    async fn store_query_bsb_community_stats(
+        &self,
+        policy: StatsPolicyFilter,
+        collection_enabled: bool,
+        collection_started_date: String,
+        now_ms: u64,
+    ) -> Result<BsbCommunityStatsResponse> {
+        let base = self.genesis_baseline.clone();
+        self.reader
+            .with_db(move |db| {
+                stats::query_bsb_community_stats_with_baseline(
+                    db,
+                    &policy,
+                    collection_enabled,
+                    &collection_started_date,
+                    now_ms,
+                    base.as_deref(),
+                )
+            })
+            .await
+    }
+
+    async fn store_query_bsb_contribution_stats(
+        &self,
+        policy: StatsPolicyFilter,
+        public_user_id: String,
+        door_alias: String,
+        now_ms: u64,
+    ) -> Result<BsbContributionStatsResponse> {
+        self.reader
+            .with_db(move |db| {
+                stats::query_bsb_contribution_stats(
+                    db,
+                    &policy,
+                    &public_user_id,
+                    &door_alias,
+                    now_ms,
+                )
+            })
+            .await
+    }
+
+    async fn store_query_bsb_username(&self, public_user_id: String) -> Result<String> {
+        self.reader
+            .with_db(move |db| stats::query_bsb_username(db, &public_user_id))
+            .await
+    }
+
+    async fn store_query_bsb_user_info(
+        &self,
+        policy: StatsPolicyFilter,
+        public_user_id: String,
+        door_alias: String,
+    ) -> Result<BsbUserInfoSummary> {
+        self.reader
+            .with_db(move |db| {
+                stats::query_bsb_user_info(db, &policy, &public_user_id, &door_alias)
+            })
+            .await
+    }
+
+    async fn store_query_bsb_user_stats(
+        &self,
+        policy: StatsPolicyFilter,
+        public_user_id: String,
+        door_alias: String,
+        include_categories: bool,
+        include_actions: bool,
+    ) -> Result<serde_json::Value> {
+        self.reader
+            .with_db(move |db| {
+                stats::query_bsb_user_stats(
+                    db,
+                    &policy,
+                    &public_user_id,
+                    &door_alias,
+                    include_categories,
+                    include_actions,
+                )
+            })
+            .await
+    }
+}
+
+impl NodeCensusStore for DbHandle {
+    async fn store_upsert_local_node_witnesses(
+        &self,
+        items: Vec<(String, NodeCensusEntry)>,
+        sign_now: bool,
+        max_entries: usize,
+    ) -> Result<Vec<LocalNodeCensusDraft>> {
+        self.upsert_local_node_witnesses(items, sign_now, max_entries)
+            .await
+    }
+
+    async fn store_recover_unsigned_local_node_census(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<LocalNodeCensusDraft>> {
+        self.recover_unsigned_local_node_census(max_entries).await
+    }
+
+    async fn store_local_node_census_rollup(
+        &self,
+        rollup: SignedNodeCensusRollup,
+        suite: u8,
+        pubkey: Vec<u8>,
+    ) -> Result<bool> {
+        self.store_local_node_census_rollup(rollup, suite, pubkey)
+            .await
+    }
+
+    async fn store_merge_node_census_rollups(
+        &self,
+        rollups: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)>,
+    ) -> Result<RollupMergeOutcome> {
+        self.merge_node_census_rollups(rollups).await
+    }
+
+    async fn store_query_nodes_root_hash(&self, policy: StatsPolicyFilter) -> Result<String> {
+        self.reader
+            .with_db(move |db| node_census::query_nodes_root_hash(db, &policy))
+            .await
+    }
+
+    async fn store_query_node_census_summary(
+        &self,
+        policy: StatsPolicyFilter,
+        now_ms: u64,
+    ) -> Result<NodeCensusSummary> {
+        self.reader
+            .with_db(move |db| node_census::query_node_census_summary(db, &policy, now_ms))
+            .await
+    }
+
+    async fn store_query_eligible_node_census_page(
+        &self,
+        since_date: String,
+        since_seq: u64,
+        policy: StatsPolicyFilter,
+        limit: usize,
+    ) -> Result<NodeCensusRollupPage> {
+        self.reader
+            .with_db(move |db| {
+                node_census::query_eligible_node_census_page(
+                    db,
+                    &since_date,
+                    since_seq,
+                    &policy,
+                    limit,
+                )
+            })
+            .await
+    }
+
+    async fn store_query_node_stats(
+        &self,
+        policy: StatsPolicyFilter,
+        now_ms: u64,
+        days: usize,
+        sort: NodeLeaderboardSort,
+        page: usize,
+        limit: usize,
+        events_root_xor: String,
+        stats_root_hash: String,
+    ) -> Result<NodeStatsResponse> {
+        self.reader
+            .with_db(move |db| {
+                node_census::query_node_stats(
+                    db,
+                    &policy,
+                    now_ms,
+                    days,
+                    sort,
+                    page,
+                    limit,
+                    events_root_xor,
+                    stats_root_hash,
+                )
+            })
+            .await
+    }
+
+    async fn store_query_node_contribution(
+        &self,
+        policy: StatsPolicyFilter,
+        node_pubkey: String,
+        now_ms: u64,
+        days: usize,
+    ) -> Result<Option<NodeContributionResponse>> {
+        self.reader
+            .with_db(move |db| {
+                node_census::query_node_contribution(db, &policy, &node_pubkey, now_ms, days)
+            })
+            .await
+    }
+}
+
+impl CouncilStore for DbHandle {
+    async fn store_refresh_trust_expiry(&self) -> Result<usize> {
+        self.refresh_trust_expiry().await
+    }
+
+    async fn store_latest_pubkey_attestation(
+        &self,
+        author: String,
+        subject: String,
+    ) -> Result<Option<(u64, TrustAction)>> {
+        self.reader
+            .with_db(move |db| repo::latest_pubkey_attestation(db, &author, &subject))
+            .await
+    }
+
+    async fn store_load_council_wanted(
+        &self,
+        wanted: crate::council::Wanted,
+    ) -> Result<Vec<CouncilEvent>> {
+        self.reader
+            .with_db(move |db| repo::load_council_wanted(db, &wanted))
+            .await
+    }
+
+    async fn store_load_council_history(
+        &self,
+        rules: CouncilRules,
+        chain: ChainState,
+    ) -> Result<Vec<CouncilEvent>> {
+        self.reader
+            .with_db(move |db| repo::load_council_history(db, &rules, &chain))
+            .await
+    }
+
+    async fn store_load_all_council_records(&self) -> Result<Vec<CouncilEvent>> {
+        self.reader
+            .with_db(|db| repo::load_all_council_records(db))
+            .await
+    }
 }

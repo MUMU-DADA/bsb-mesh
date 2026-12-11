@@ -67,7 +67,7 @@ pub async fn get_overview(
             let overview = st
                 .db
                 .reader
-                .with_conn(move |conn| {
+                .with_db(move |conn| {
                     let started_date = db_stats::collection_started_date(conn, &policy, now_ms)?;
                     db_stats::query_bsb_overview_with_baseline(
                         conn,
@@ -135,7 +135,7 @@ pub async fn get_leaderboard(
             let lb = st
                 .db
                 .reader
-                .with_conn(move |conn| {
+                .with_db(move |conn| {
                     db_stats::query_bsb_leaderboard_with_baseline(
                         conn,
                         &policy,
@@ -172,7 +172,7 @@ pub async fn get_community_stats(State(state): State<AppState>) -> Response {
             let cs = st
                 .db
                 .reader
-                .with_conn(move |conn| {
+                .with_db(move |conn| {
                     let started_date = db_stats::collection_started_date(conn, &policy, now_ms)?;
                     db_stats::query_bsb_community_stats_with_baseline(
                         conn,
@@ -227,7 +227,7 @@ pub async fn get_contribution_stats(
             let cs = st
                 .db
                 .reader
-                .with_conn(move |conn| {
+                .with_db(move |conn| {
                     db_stats::query_bsb_contribution_stats(conn, &policy, &uid, &door_alias, now_ms)
                 })
                 .await?;
@@ -280,7 +280,7 @@ pub async fn get_node_stats(
             let resp = st
                 .db
                 .reader
-                .with_conn(move |conn| {
+                .with_db(move |conn| {
                     let stats_root_hash = db_stats::query_stats_root_hash(conn, &policy)?;
                     db_census::query_node_stats(
                         conn,
@@ -351,7 +351,7 @@ pub async fn get_node_contribution(
             let found = st
                 .db
                 .reader
-                .with_conn(move |conn| {
+                .with_db(move |conn| {
                     db_census::query_node_contribution(conn, &policy, &pk, now_ms, days)
                 })
                 .await?;

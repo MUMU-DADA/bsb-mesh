@@ -43,6 +43,8 @@ mod review_round4_orders;
 mod review_round5;
 #[path = "suite/review_round5_orders.rs"]
 mod review_round5_orders;
+#[path = "suite/storage_backends.rs"]
+mod storage_backends;
 #[path = "suite/view_equals_recompute.rs"]
 mod view_equals_recompute;
 #[path = "suite/votes_equal_recompute.rs"]

@@ -16,18 +16,18 @@
 <text x="896" y="104" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">重新指定锚点名单，立即生效，压过一切；别的什么都不能做</text>
 <rect x="40" y="164" width="880" height="84" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
 <text x="64" y="198" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">超过三分之二的锚点节点</text>
-<text x="64" y="226" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">日常的“人事”由锚点节点自己定。签够以后公示 3 天，期间没有第二份签够的提议才生效。</text>
-<text x="896" y="198" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">改锚点名单：接纳新的锚点节点，换掉失联或作恶的</text>
+<text x="64" y="226" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">任一锚点可发起独立决议（默认 7 天、可设 3–30 天投票窗，多条并行互不阻塞）；赞成超 2/3 进 3 天公示期。</text>
+<text x="896" y="198" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">通过独立决议改锚点名单：接纳新锚点，换掉失联或作恶者</text>
 <rect x="40" y="258" width="880" height="84" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
 <text x="64" y="292" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">超过一半的锚点节点</text>
 <text x="64" y="320" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">任何一个锚点节点单独说了不算（只有一个锚点节点的小网络除外）。</text>
 <text x="896" y="292" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">隐藏片段、封禁用户、锁定分类</text>
 <rect x="40" y="352" width="880" height="84" rx="12" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
-<text x="64" y="386" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">锚点节点和它桥上的用户</text>
-<text x="64" y="414" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">每个锚点节点一方合计有上限：要几方都反对，片段才会下线。</text>
-<text x="896" y="386" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">投的票按全额计；跳过次数的统计只认锚点节点的上报</text>
+<text x="64" y="386" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">锚点节点与绑定桥单位</text>
+<text x="64" y="414" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">每个锚点节点与其绑定桥合计有上限：要几方都反对，片段才会下线。</text>
+<text x="896" y="386" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">投的票按全额计；跳过与节点普查统计只认锚点节点上报</text>
 <rect x="40" y="446" width="880" height="84" rx="12" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1.5"/>
-<text x="64" y="480" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">所有人（匿名）</text>
-<text x="64" y="508" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">密钥可以随手生成，所以匿名票合计最多算一票，而且不能让片段下线或恢复。</text>
-<text x="896" y="480" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">提交片段、投票</text>
+<text x="64" y="480" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">社区节点与匿名用户</text>
+<text x="64" y="508" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">密钥与桥均可随手生成，所以匿名票合计最多算一票，且不能单独让片段下线或恢复。</text>
+<text x="896" y="480" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">接收查询、提交片段、投票、参与同步</text>
 </svg>

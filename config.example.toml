@@ -76,6 +76,16 @@ trusted_proxies = [
 # "cf-connecting-ip" or "x-real-ip". Empty: use X-Forwarded-For, read from the right.
 client_ip_header = ""
 
+[storage]
+# Storage backend engine: "sqlite" (default, single-file WAL) or "postgres" (MVCC connection pool
+# for high-traffic public nodes; uses COLLATE "C" so all fingerprints match SQLite byte-for-byte).
+backend = "sqlite"
+# PostgreSQL connection URL when backend = "postgres" (ignored on SQLite, which uses [node] db_path).
+# Example: "postgres://bsb:secret@127.0.0.1:5432/bsb_mesh"
+url = ""
+# Maximum pooled read connections (0 = auto: [node] read_pool_size on SQLite, 16 on PostgreSQL)
+max_connections = 0
+
 [bsb_api]
 # Empty query HTTP status: 200 (default, matches BilibiliSponsorBlock) or 404 (YouTube SB style)
 empty_status = 200

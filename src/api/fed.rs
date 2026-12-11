@@ -144,7 +144,7 @@ pub async fn get_fed_events(
         let res = state
             .db
             .reader
-            .with_conn(move |conn| repo::query_events_by_ids(conn, &ids))
+            .with_db(move |conn| repo::query_events_by_ids(conn, &ids))
             .await;
         return match res {
             Ok(events) => Json(FedEventsPage {
@@ -174,7 +174,7 @@ pub async fn get_fed_events(
         let res = state
             .db
             .reader
-            .with_conn(move |conn| {
+            .with_db(move |conn| {
                 repo::query_events_by_bucket(conn, &prefix, after_id.as_deref(), limit)
             })
             .await;
@@ -197,7 +197,7 @@ pub async fn get_fed_events(
     let res = state
         .db
         .reader
-        .with_conn(move |conn| repo::query_events_since_seq(conn, since, limit))
+        .with_db(move |conn| repo::query_events_since_seq(conn, since, limit))
         .await;
     match res {
         Ok(page) => Json(FedEventsPage {
@@ -514,7 +514,7 @@ pub async fn get_fed_council(
         let found = state
             .db
             .reader
-            .with_conn(move |conn| {
+            .with_db(move |conn| {
                 let events = repo::load_council_history(conn, &rules, &chain_for_db)?;
                 Ok(crate::council::inspect_governance(
                     &rules,
@@ -635,7 +635,7 @@ pub async fn get_fed_stats_rollups(
     let res = state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             db_stats::query_eligible_rollups_page(conn, &since_date, since_seq, &policy, limit)
         })
         .await;
@@ -1020,7 +1020,7 @@ pub async fn get_fed_node_census_rollups(
     let res = state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             db_census::query_eligible_node_census_page(conn, &since_date, since_seq, &policy, limit)
         })
         .await;

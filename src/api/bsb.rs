@@ -27,7 +27,7 @@ async fn cached_total_stats_summary(state: &AppState) -> db_stats::TotalStatsSum
             let s = st
                 .db
                 .reader
-                .with_conn(move |conn| {
+                .with_db(move |conn| {
                     db_stats::query_total_stats_with_baseline(conn, &policy, baseline.as_deref())
                 })
                 .await?;
@@ -211,7 +211,7 @@ pub async fn get_skip_segments_by_hash(
     let res = state
         .db
         .reader
-        .with_conn(move |conn| repo::query_by_hash_prefix(conn, &p_clone, &cats, &acts, &svc))
+        .with_db(move |conn| repo::query_by_hash_prefix(conn, &p_clone, &cats, &acts, &svc))
         .await;
 
     match res {
@@ -259,7 +259,7 @@ pub async fn get_skip_segments(
     let res = state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             repo::query_by_video_id(conn, &video_id, cid.as_deref(), &cats, &acts, &svc)
         })
         .await;
@@ -606,7 +606,7 @@ pub async fn post_skip_segments(
     let checks = match state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             let mut out = Vec::with_capacity(probe.len());
             for (start_ms, end_ms, category, action_type) in &probe {
                 if let Some(reason) =
@@ -849,7 +849,7 @@ pub async fn post_vote_on_sponsor_time(
     let ctx = match state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             let Some(brief) = repo::segment_brief(conn, &t_clone)? else {
                 return Ok(None);
             };
@@ -1053,7 +1053,7 @@ pub async fn get_user_info(
     let res = state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             db_stats::query_bsb_user_info(conn, &policy, &uid_clone, &door_alias)
         })
         .await;
@@ -1140,7 +1140,7 @@ pub async fn get_username(
     match state
         .db
         .reader
-        .with_conn(move |conn| db_stats::query_bsb_username(conn, &resolved))
+        .with_db(move |conn| db_stats::query_bsb_username(conn, &resolved))
         .await
     {
         Ok(user_name) => Json(json!({ "userName": user_name })).into_response(),
@@ -1173,19 +1173,21 @@ pub async fn get_lock_categories(
     match state
         .db
         .reader
-        .with_conn(move |conn| db_stats::query_lock_categories(conn, &trust, &video_id, &acts_clone))
+        .with_db(move |conn| db_stats::query_lock_categories(conn, &trust, &video_id, &acts_clone))
         .await
     {
         Ok((reason, categories)) => {
             if categories.is_empty() {
                 return (StatusCode::NOT_FOUND, "Not Found").into_response();
             }
-            Json(json!({
-                "reason": reason,
-                "categories": categories,
-                "actionTypes": action_types
-            }))
-            .into_response()
+            json_with_short_cache(
+                &state,
+                &json!({
+                    "reason": reason,
+                    "categories": categories,
+                    "actionTypes": action_types
+                }),
+            )
         }
         Err(e) => {
             error!("get_lock_categories db error: {e}");
@@ -1224,7 +1226,7 @@ pub async fn get_lock_categories_by_hash(
     match state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             db_stats::query_lock_categories_by_hash(conn, &trust, &prefix, &action_types)
         })
         .await
@@ -1293,7 +1295,7 @@ pub async fn get_segment_info(
     match state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             db_stats::query_bsb_segment_info(conn, &policy, &uuids, &own_bridge_pk)
         })
         .await
@@ -1341,7 +1343,7 @@ pub async fn get_user_stats(
     match state
         .db
         .reader
-        .with_conn(move |conn| {
+        .with_db(move |conn| {
             db_stats::query_bsb_user_stats(
                 conn,
                 &policy,

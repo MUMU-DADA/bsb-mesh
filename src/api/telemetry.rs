@@ -201,7 +201,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             let snap = st_clone
                 .db
                 .reader
-                .with_conn(move |conn| {
+                .with_db(move |conn| {
                     let data = repo::query_network_breakdown_with_baseline(conn, baseline.as_deref())?;
                     let rollup_summary = db_stats::query_stats_rollup_summary(conn, &policy)?;
                     let total_summary =
@@ -728,42 +728,54 @@ pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
         0.0
     };
 
-    let db_path = state.config.node.db_path.clone();
-    let db_file_bytes = std::fs::metadata(&db_path).ok().map(|m| m.len());
-    let mut wal_os = OsString::from(db_path.as_os_str());
-    wal_os.push("-wal");
-    let wal_file_bytes = std::fs::metadata(&wal_os).ok().map(|m| m.len());
+    let (db_file_bytes, wal_file_bytes) = match state.db.reader.backend_kind() {
+        crate::db::backend::StorageBackendKind::Sqlite => {
+            let db_path = state.config.node.db_path.clone();
+            let db_bytes = std::fs::metadata(&db_path).ok().map(|m| m.len());
+            let mut wal_os = OsString::from(db_path.as_os_str());
+            wal_os.push("-wal");
+            let wal_bytes = std::fs::metadata(&wal_os).ok().map(|m| m.len());
+            (db_bytes, wal_bytes)
+        }
+        crate::db::backend::StorageBackendKind::Postgres => {
+            use crate::db::backend::DbConnExt;
+            let db_bytes = state
+                .db
+                .reader
+                .with_db(|conn| {
+                    let sz: i64 = conn.query_row(
+                        "SELECT pg_database_size(current_database())",
+                        crate::sql_params![],
+                        |r| r.get(0),
+                    )?;
+                    Ok(sz.max(0) as u64)
+                })
+                .await
+                .ok();
+            (db_bytes, None)
+        }
+    };
 
     let recent_events = match state
         .db
         .reader
-        .with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT ingest_seq, event_id, kind, origin, author, created_at, received_at, video_id, target_uuid
-                 FROM events
-                 ORDER BY ingest_seq DESC
-                 LIMIT 40",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::with_capacity(40);
-            while let Some(r) = rows.next()? {
-                out.push(LocalMonitorEventDto {
-                    ingest_seq: r.get::<_, i64>(0)?.max(0) as u64,
-                    event_id: r.get(1)?,
-                    kind: r.get(2)?,
-                    origin: r.get(3)?,
-                    author: r.get(4)?,
-                    created_at: r.get::<_, i64>(5)?.max(0) as u64,
-                    received_at: r.get::<_, i64>(6)?.max(0) as u64,
-                    video_id: r.get(7)?,
-                    target_uuid: r.get(8)?,
-                });
-            }
-            Ok(out)
-        })
+        .with_db(|conn| repo::query_recent_events(conn, 40))
         .await
     {
-        Ok(list) => list,
+        Ok(list) => list
+            .into_iter()
+            .map(|r| LocalMonitorEventDto {
+                ingest_seq: r.ingest_seq,
+                event_id: r.event_id,
+                kind: r.kind,
+                origin: r.origin,
+                author: r.author,
+                created_at: r.created_at,
+                received_at: r.received_at,
+                video_id: r.video_id,
+                target_uuid: r.target_uuid,
+            })
+            .collect(),
         Err(e) => {
             error!("get_local_monitor db error: {e}");
             Vec::new()

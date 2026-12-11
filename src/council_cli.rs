@@ -241,32 +241,27 @@ fn http() -> Result<reqwest::Client> {
         .build()?)
 }
 
-fn local(config: &Path) -> Result<(CouncilRules, rusqlite::Connection, PathBuf)> {
-    let cfg = Config::load(config)?;
-    if !cfg.node.db_path.exists() {
-        bail!("database {} does not exist yet: start the node once first", cfg.node.db_path.display());
-    }
-    let conn = rusqlite::Connection::open_with_flags(
-        &cfg.node.db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .with_context(|| format!("cannot open {}", cfg.node.db_path.display()))?;
-    let genesis = db::genesis::read_or_compute_genesis_fingerprint_readonly(&conn)?;
-    let net = NetworkParams::resolve(&cfg.network, &genesis)?;
-    let rules = MembershipRules::from_network(&net).council;
-    let path = ChainStore::path_for(&cfg.node.db_path);
-    Ok((rules, conn, path))
+fn local(config: &Path) -> Result<(CouncilRules, Box<dyn db::backend::DbConn + Send>, PathBuf)> {
+    db::backend::run_outside_tokio(|| {
+        let cfg = Config::load(config)?;
+        let Some(conn) = db::backend::open_cli_conn(&cfg)? else {
+            bail!(
+                "database {} does not exist yet: start the node once first",
+                cfg.node.db_path.display()
+            );
+        };
+        let genesis = db::genesis::read_or_compute_genesis_fingerprint_readonly(conn.as_ref())?;
+        let net = NetworkParams::resolve(&cfg.network, &genesis)?;
+        let rules = MembershipRules::from_network(&net).council;
+        let path = ChainStore::path_for(&cfg.node.db_path);
+        Ok((rules, conn, path))
+    })
 }
 
 fn local_rules(config: &Path) -> Result<CouncilRules> {
     let cfg = Config::load(config)?;
-    let genesis = if cfg.node.db_path.exists() {
-        let conn = rusqlite::Connection::open_with_flags(
-            &cfg.node.db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .with_context(|| format!("cannot open {}", cfg.node.db_path.display()))?;
-        db::genesis::read_or_compute_genesis_fingerprint_readonly(&conn)?
+    let genesis = if let Some(found) = db::genesis::read_genesis_fingerprint_for_config(&cfg)? {
+        found
     } else if !cfg.network.genesis_hash.trim().is_empty() {
         cfg.network.genesis_hash.trim().to_ascii_lowercase()
     } else {
@@ -894,7 +889,7 @@ async fn adopt(config: &Path, from: &str, yes: bool) -> Result<()> {
         bail!("{from} returned {}", resp.status());
     }
     let report: PeerReport = resp.json().await?;
-    let events = db::repo::load_all_council_records(&conn)?;
+    let events = db::backend::run_outside_tokio(move || db::repo::load_all_council_records(conn.as_ref()))?;
     let now = now_unix_ms();
 
     let mut preview = ChainStore::read_file(&path)?.unwrap_or_else(|| ChainState::new(&rules, false, now));
@@ -926,7 +921,7 @@ async fn adopt(config: &Path, from: &str, yes: bool) -> Result<()> {
 
 fn establish(config: &Path, yes: bool) -> Result<()> {
     let (rules, conn, path) = local(config)?;
-    let events = db::repo::load_all_council_records(&conn)?;
+    let events = db::backend::run_outside_tokio(move || db::repo::load_all_council_records(conn.as_ref()))?;
     if !council::nothing_signed_in_epoch(&rules, &events) {
         bail!(
             "this database already holds resolutions proposed by anchor nodes in the current epoch. \

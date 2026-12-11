@@ -28,8 +28,9 @@
    - `/stats/nodes`（或 `/nodes`：全网节点规模历史曲线、版本/签名套件分布、节点贡献总榜与单节点明细）
    - `/council`（议会与治理：当前任命纪元、锚点节点与绑定桥单元、独立决议与逐票明细）
    - `/monitor`（实时监控与本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与最新事件流，不同步全网）
-7. **极简单二进制部署**
-   - Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index）+ `reqwest (rustls-tls)`，无 OpenSSL / PostgreSQL / Redis 依赖。
+7. **灵活存储与极简部署（[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）**
+   - 默认零外置依赖单二进制：Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index + 原子暂存极速 `import-genesis`），1C1G 低内存主机稳态仅约 70 MB RSS。
+   - 原生支持 `[storage]` 多数据库切换：通过抽象仓储层支持 `sqlite`（默认）与 `postgres`（纯 Rust `postgres` 驱动、零 OpenSSL 依赖、全列 `TEXT COLLATE "C"` 保证跨引擎四项根指纹逐字节一致），高流量节点可直接接入 PostgreSQL 并配合 Cloudflare 边缘缓存横向扩展。
 
 ---
 
@@ -173,7 +174,7 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 
 尚未实现（插件调用时会得到 404 或空结果）：`/api/capabilities`、`/api/cidReplacement`、`/api/portVideo`、`/api/votePort`、`/api/updatePortedSegments`、`/api/setUsername`、`/api/chapterNames`、`/api/ota`；`/api/videoLabels/<前缀>` 目前恒返回空数组。
 
-部署提示：节点只监听明文 HTTP，生产环境请放在 HTTPS 反向代理之后，开启抗量子混合 TLS 密钥交换（`X25519MLKEM768`），并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；代理同时负责连接数与慢连接超时。
+部署提示：节点只监听明文 HTTP，生产环境请放在 HTTPS 反向代理或 Cloudflare 橙色云之后，开启抗量子混合 TLS 密钥交换（`X25519MLKEM768`），并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；PostgreSQL 切换、1C1G 调优、systemd 模板与 Cloudflare 边缘缓存规则详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 详细协议与签名规范见 [docs/PROTOCOL.md](docs/PROTOCOL.md) 与 [docs/SIGNATURES.md](docs/SIGNATURES.md)。
 

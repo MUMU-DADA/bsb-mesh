@@ -5,6 +5,10 @@ edition = "2021"
 description = "Decentralized federated SponsorBlock-compatible node for Bilibili (hybrid Ed25519 + ML-DSA signed events, prefix-split reconciliation, Web of Trust)"
 license = "BSD-3-Clause"
 
+[features]
+default = ["postgres"]
+postgres = ["dep:postgres"]
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["macros"] }
@@ -14,6 +18,7 @@ dashmap = "6"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+postgres = { version = "0.19", optional = true }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

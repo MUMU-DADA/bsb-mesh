@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif" role="img" aria-label="一条提交怎样变成全网相同的结果">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" width="960" height="450" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif" role="img" aria-label="一条提交怎样变成全网相同的结果">
 <title>一条提交怎样变成全网相同的结果</title>
 <defs>
 <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
@@ -8,7 +8,7 @@
 <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
 <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker>
 </defs>
-<rect x="0" y="0" width="960" height="440" rx="14" fill="#ffffff" stroke="#d1d5db"/>
+<rect x="0" y="0" width="960" height="450" rx="14" fill="#ffffff" stroke="#d1d5db"/>
 <text x="480" y="40" font-size="22" fill="#1f2937" font-weight="bold" text-anchor="middle">一条提交怎样变成全网相同的结果</text>
 <rect x="30" y="80" width="195" height="150" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
 <text x="127.5" y="140.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">1  用户提交或投票</text>
@@ -17,7 +17,7 @@
 <rect x="265" y="80" width="195" height="150" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
 <text x="362.5" y="130.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">2  变成一条签名记录</text>
 <text x="362.5" y="150.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="362.5" y="170.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">带签名和少量工作量证明</text>
+<text x="362.5" y="170.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">带混合签名和工作量证明</text>
 <text x="362.5" y="190.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">谁也改不了、冒充不了</text>
 <rect x="500" y="80" width="195" height="150" rx="10" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1.5"/>
 <text x="597.5" y="130.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">3  节点之间同步</text>
@@ -32,9 +32,10 @@
 <line x1="227" y1="155" x2="263" y2="155" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
 <line x1="462" y1="155" x2="498" y2="155" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
 <line x1="697" y1="155" x2="733" y2="155" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
-<rect x="30" y="270" width="900" height="140" rx="12" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5"/>
-<text x="60" y="302" font-size="16" fill="#1f2937" font-weight="bold" text-anchor="start">为什么可以相信结果</text>
-<text x="60" y="332" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="start">· 规则是公开的：票怎么算、谁的话算数，都写在 docs/ANCHORS.md，任何人可以自己重算一遍。</text>
-<text x="60" y="359" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="start">· 每个节点都公开自己算出的指纹（记录集合、统计、锚点名单），两个节点一对比就知道是否一致。</text>
-<text x="60" y="386" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="start">· 节点没有“自己说了算”的地方：节点的本地设置只决定它收不收、跑多快，不改变计算结果。</text>
+<rect x="30" y="268" width="900" height="152" rx="12" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5"/>
+<text x="60" y="300" font-size="16" fill="#1f2937" font-weight="bold" text-anchor="start">为什么可以相信结果</text>
+<text x="60" y="330" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">· 规则是公开的：票怎么算、谁的话算数，都写在 docs/ANCHORS.md，任何人都可以重算核验。</text>
+<text x="60" y="355" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">· 每个节点公开四项一致性指纹：创世 genesis_hash、事件 events_root_xor、跳过 stats_root_hash、</text>
+<text x="60" y="380" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">  节点普查 nodes_root_hash（以及锚点链 chain_digest），不同数据库引擎（SQLite / PostgreSQL）也逐字节一致。</text>
+<text x="60" y="405" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">· 节点没有“自己说了算”的地方：本地配置只决定门口收不收、跑多快，不改变共识计算结果。</text>
 </svg>

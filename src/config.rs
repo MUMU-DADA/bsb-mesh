@@ -11,6 +11,8 @@ pub struct Config {
     #[serde(default)]
     pub node: NodeConfig,
     #[serde(default)]
+    pub storage: StorageConfig,
+    #[serde(default)]
     pub bsb_api: BsbApiConfig,
     #[serde(default)]
     pub legacy_bridge: LegacyBridgeConfig,
@@ -30,6 +32,7 @@ impl Default for Config {
         Self {
             network: NetworkConfig::default(),
             node: NodeConfig::default(),
+            storage: StorageConfig::default(),
             bsb_api: BsbApiConfig::default(),
             legacy_bridge: LegacyBridgeConfig::default(),
             pow: PowConfig::default(),
@@ -81,6 +84,47 @@ impl Default for NodeConfig {
             trusted_proxies: Vec::new(),
             allowed_origins: Vec::new(),
             client_ip_header: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageConfig {
+    /// Storage backend engine: "sqlite" (default, single-file WAL) or "postgres" (MVCC pool).
+    #[serde(default = "default_storage_backend")]
+    pub backend: String,
+    /// Database connection URL when `backend = "postgres"`, e.g.
+    /// `"postgres://bsb:secret@127.0.0.1:5432/bsb_mesh"`. Ignored for `"sqlite"` (uses `[node] db_path`).
+    #[serde(default)]
+    pub url: String,
+    /// Maximum pooled read connections. `0` (default) chooses automatically:
+    /// `[node] read_pool_size` on SQLite, or `16` on PostgreSQL.
+    #[serde(default)]
+    pub max_connections: usize,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_storage_backend(),
+            url: String::new(),
+            max_connections: 0,
+        }
+    }
+}
+
+impl Config {
+    pub fn storage_backend_kind(&self) -> Result<crate::db::backend::StorageBackendKind> {
+        crate::db::backend::StorageBackendKind::parse(&self.storage.backend)
+    }
+
+    pub fn effective_max_connections(&self) -> usize {
+        if self.storage.max_connections > 0 {
+            return self.storage.max_connections.max(2);
+        }
+        match self.storage_backend_kind() {
+            Ok(crate::db::backend::StorageBackendKind::Postgres) => 16,
+            _ => self.node.read_pool_size.max(2),
         }
     }
 }
@@ -379,6 +423,9 @@ fn default_listen() -> String {
 }
 fn default_db_path() -> PathBuf {
     PathBuf::from("./data/bsb-mesh.db")
+}
+fn default_storage_backend() -> String {
+    "sqlite".to_string()
 }
 fn default_node_key_path() -> PathBuf {
     PathBuf::from("./data/node.key")

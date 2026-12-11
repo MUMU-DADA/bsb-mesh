@@ -1,3 +1,4 @@
+use crate::db::backend::{DbConn, DbConnExt};
 use crate::db::stats::{
     apply_daily_budgets, effective_contributor_id, skip_duration_ms, ReadSnapshotGuard,
     StatsPolicyFilter,
@@ -7,8 +8,8 @@ use crate::protocol::{
     last_n_cst_dates, parse_cst_date, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc, NodeCensusEntry,
     NodeReachability, SignedNodeCensusRollup, NODE_CENSUS_FORMAT_VERSION,
 };
+use crate::sql_params;
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -292,77 +293,77 @@ pub struct NodeContributionResponse {
 // Writer-side persistence helpers (called inside single-writer transactions)
 // ---------------------------------------------------------------------------
 
-fn publish_census_entries(tx: &Transaction<'_>, rollup: &SignedNodeCensusRollup) -> Result<()> {
+fn publish_census_entries<C: DbConn + ?Sized>(tx: &C, rollup: &SignedNodeCensusRollup) -> Result<()> {
     tx.execute(
         "DELETE FROM daily_node_census WHERE stat_date = ?1 AND anchor_pubkey = ?2",
-        rusqlite::params![rollup.stat_date, rollup.anchor_pubkey],
-    )?;
-    let mut ins = tx.prepare(
-        "INSERT INTO daily_node_census (
-            stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
-            suite, version, reachability, public_url, last_seen_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        sql_params![rollup.stat_date, rollup.anchor_pubkey],
     )?;
     for e in &rollup.entries {
-        ins.execute(rusqlite::params![
-            rollup.stat_date,
-            rollup.anchor_pubkey,
-            e.node_pubkey,
-            e.bridge_pubkey,
-            e.suite as i64,
-            e.version,
-            e.reachability.as_str(),
-            e.public_url,
-            e.last_seen_ms as i64,
-        ])?;
+        tx.execute(
+            "INSERT INTO daily_node_census (
+                stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
+                suite, version, reachability, public_url, last_seen_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            sql_params![
+                rollup.stat_date,
+                rollup.anchor_pubkey,
+                e.node_pubkey,
+                e.bridge_pubkey,
+                e.suite as i64,
+                e.version,
+                e.reachability.as_str(),
+                e.public_url,
+                e.last_seen_ms as i64,
+            ],
+        )?;
     }
     Ok(())
 }
 
-fn build_local_census_draft_tx(
-    tx: &Transaction<'_>,
+fn build_local_census_draft_tx<C: DbConn + ?Sized>(
+    tx: &C,
     stat_date: &str,
     anchor_pubkey: &str,
     max_entries: usize,
 ) -> Result<Option<LocalNodeCensusDraft>> {
-    let mut stmt = tx.prepare(
+    let mut entries = Vec::new();
+    tx.query_each(
         "SELECT node_pubkey, bridge_pubkey, suite, version, reachability, public_url, last_seen_ms
          FROM local_node_witnesses
          WHERE stat_date = ?1
          ORDER BY CASE WHEN reachability = 'public' THEN 0 ELSE 1 END ASC, node_pubkey ASC
          LIMIT ?2",
+        sql_params![stat_date, max_entries as i64],
+        |r| {
+            let reach = NodeReachability::from_db_str(&r.get::<String>(4)?);
+            let pub_url: String = if reach == NodeReachability::Public {
+                r.get(5)?
+            } else {
+                String::new()
+            };
+            entries.push(NodeCensusEntry {
+                node_pubkey: r.get(0)?,
+                bridge_pubkey: r.get(1)?,
+                suite: r.get::<i64>(2)?.clamp(1, 2) as u8,
+                version: r.get(3)?,
+                reachability: reach,
+                public_url: pub_url,
+                last_seen_ms: r.get::<i64>(6)?.max(0) as u64,
+            });
+            Ok(())
+        },
     )?;
-    let mut rows = stmt.query(rusqlite::params![stat_date, max_entries as i64])?;
-    let mut entries = Vec::new();
-    while let Some(r) = rows.next()? {
-        let reach = NodeReachability::from_db_str(&r.get::<_, String>(4)?);
-        let pub_url: String = if reach == NodeReachability::Public {
-            r.get(5)?
-        } else {
-            String::new()
-        };
-        entries.push(NodeCensusEntry {
-            node_pubkey: r.get(0)?,
-            bridge_pubkey: r.get(1)?,
-            suite: r.get::<_, i64>(2)?.clamp(1, 2) as u8,
-            version: r.get(3)?,
-            reachability: reach,
-            public_url: pub_url,
-            last_seen_ms: r.get::<_, i64>(6)?.max(0) as u64,
-        });
-    }
     if entries.is_empty() {
         return Ok(None);
     }
     entries.sort_by(|a, b| a.node_pubkey.cmp(&b.node_pubkey));
     let prev_rev: i64 = tx
-        .query_row(
+        .query_opt(
             "SELECT COALESCE(rev, 0) FROM node_census_rollups
              WHERE stat_date = ?1 AND anchor_pubkey = ?2",
-            rusqlite::params![stat_date, anchor_pubkey],
+            sql_params![stat_date, anchor_pubkey],
             |r| r.get(0),
-        )
-        .optional()?
+        )?
         .unwrap_or(0);
     Ok(Some(LocalNodeCensusDraft {
         stat_date: stat_date.to_string(),
@@ -371,37 +372,16 @@ fn build_local_census_draft_tx(
     }))
 }
 
-pub fn upsert_local_node_witnesses_tx(
-    conn: &mut Connection,
+pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
+    conn: &C,
     anchor_pubkey: &str,
     items: Vec<(String, NodeCensusEntry)>,
     sign_now: bool,
     max_entries: usize,
 ) -> Result<Vec<LocalNodeCensusDraft>> {
     let max_entries = max_entries.max(1);
-    let mut touched_dates: BTreeSet<String> = BTreeSet::new();
-    let tx = conn.transaction()?;
-    {
-        let mut get_existing = tx.prepare(
-            "SELECT bridge_pubkey, suite, version, reachability, public_url, last_seen_ms, dirty
-             FROM local_node_witnesses
-             WHERE stat_date = ?1 AND node_pubkey = ?2",
-        )?;
-        let mut upsert = tx.prepare(
-            "INSERT INTO local_node_witnesses (
-                stat_date, node_pubkey, bridge_pubkey, suite, version,
-                reachability, public_url, last_seen_ms, dirty
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
-               bridge_pubkey = excluded.bridge_pubkey,
-               suite = excluded.suite,
-               version = excluded.version,
-               reachability = excluded.reachability,
-               public_url = excluded.public_url,
-               last_seen_ms = excluded.last_seen_ms,
-               dirty = excluded.dirty",
-        )?;
-
+    conn.with_tx(|tx| {
+        let mut touched_dates: BTreeSet<String> = BTreeSet::new();
         for (stat_date, mut entry) in items {
             if parse_cst_date(&stat_date).is_none() {
                 continue;
@@ -409,23 +389,26 @@ pub fn upsert_local_node_witnesses_tx(
             if entry.reachability == NodeReachability::Nat {
                 entry.public_url.clear();
             }
-            let existing = get_existing
-                .query_row(rusqlite::params![&stat_date, &entry.node_pubkey], |r| {
+            let existing = tx.query_opt(
+                "SELECT bridge_pubkey, suite, version, reachability, public_url, last_seen_ms, dirty
+                 FROM local_node_witnesses
+                 WHERE stat_date = ?1 AND node_pubkey = ?2",
+                sql_params![&stat_date, &entry.node_pubkey],
+                |r| {
                     Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)? as u8,
-                        r.get::<_, String>(2)?,
-                        NodeReachability::from_db_str(&r.get::<_, String>(3)?),
-                        r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)? as u64,
-                        r.get::<_, i64>(6)? != 0,
+                        r.get::<String>(0)?,
+                        r.get::<i64>(1)? as u8,
+                        r.get::<String>(2)?,
+                        NodeReachability::from_db_str(&r.get::<String>(3)?),
+                        r.get::<String>(4)?,
+                        r.get::<i64>(5)? as u64,
+                        r.get::<i64>(6)? != 0,
                     ))
-                })
-                .optional()?;
+                },
+            )?;
 
             let (final_reach, final_url, final_last_seen, next_dirty) =
                 if let Some((eb, es, ev, er, eu, el, edirty)) = existing {
-                    // Never downgrade verified Public to Nat on the same calendar day
                     let (reach, url) = if er == NodeReachability::Public
                         && entry.reachability == NodeReachability::Nat
                     {
@@ -448,170 +431,122 @@ pub fn upsert_local_node_witnesses_tx(
                     )
                 };
 
-            upsert.execute(rusqlite::params![
-                &stat_date,
-                &entry.node_pubkey,
-                &entry.bridge_pubkey,
-                entry.suite as i64,
-                &entry.version,
-                final_reach.as_str(),
-                &final_url,
-                final_last_seen as i64,
-                if next_dirty { 1i64 } else { 0i64 },
-            ])?;
+            tx.execute(
+                "INSERT INTO local_node_witnesses (
+                    stat_date, node_pubkey, bridge_pubkey, suite, version,
+                    reachability, public_url, last_seen_ms, dirty
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
+                   bridge_pubkey = excluded.bridge_pubkey,
+                   suite = excluded.suite,
+                   version = excluded.version,
+                   reachability = excluded.reachability,
+                   public_url = excluded.public_url,
+                   last_seen_ms = excluded.last_seen_ms,
+                   dirty = excluded.dirty",
+                sql_params![
+                    &stat_date,
+                    &entry.node_pubkey,
+                    &entry.bridge_pubkey,
+                    entry.suite as i64,
+                    &entry.version,
+                    final_reach.as_str(),
+                    &final_url,
+                    final_last_seen as i64,
+                    if next_dirty { 1i64 } else { 0i64 },
+                ],
+            )?;
             touched_dates.insert(stat_date);
         }
-    }
 
-    let mut drafts = Vec::new();
-    for stat_date in touched_dates {
-        let has_dirty: bool = tx
-            .query_row(
-                "SELECT 1 FROM local_node_witnesses WHERE stat_date = ?1 AND dirty != 0 LIMIT 1",
-                [&stat_date],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        let has_signed: bool = tx
-            .query_row(
-                "SELECT 1 FROM node_census_rollups WHERE stat_date = ?1 AND anchor_pubkey = ?2 LIMIT 1",
-                rusqlite::params![&stat_date, anchor_pubkey],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if (has_dirty && sign_now) || !has_signed {
-            if let Some(d) = build_local_census_draft_tx(&tx, &stat_date, anchor_pubkey, max_entries)?
-            {
-                drafts.push(d);
+        let mut drafts = Vec::new();
+        for stat_date in touched_dates {
+            let has_dirty = tx
+                .query_opt(
+                    "SELECT 1 FROM local_node_witnesses WHERE stat_date = ?1 AND dirty != 0 LIMIT 1",
+                    sql_params![&stat_date],
+                    |_| Ok(true),
+                )?
+                .unwrap_or(false);
+            let has_signed = tx
+                .query_opt(
+                    "SELECT 1 FROM node_census_rollups WHERE stat_date = ?1 AND anchor_pubkey = ?2 LIMIT 1",
+                    sql_params![&stat_date, anchor_pubkey],
+                    |_| Ok(true),
+                )?
+                .unwrap_or(false);
+            if (has_dirty && sign_now) || !has_signed {
+                if let Some(d) =
+                    build_local_census_draft_tx(tx, &stat_date, anchor_pubkey, max_entries)?
+                {
+                    drafts.push(d);
+                }
             }
         }
-    }
-    tx.commit()?;
-    Ok(drafts)
+        Ok(drafts)
+    })
 }
 
-pub fn recover_unsigned_local_node_census_tx(
-    conn: &mut Connection,
+pub fn recover_unsigned_local_node_census_tx<C: DbConn + ?Sized>(
+    conn: &C,
     anchor_pubkey: &str,
     max_entries: usize,
 ) -> Result<Vec<LocalNodeCensusDraft>> {
     let max_entries = max_entries.max(1);
-    let tx = conn.transaction()?;
-    let mut dirty_dates: Vec<String> = Vec::new();
-    {
-        let mut stmt = tx.prepare(
+    conn.with_tx(|tx| {
+        let dirty_dates: Vec<String> = tx.query_collect(
             "SELECT DISTINCT w.stat_date
              FROM local_node_witnesses w
              LEFT JOIN node_census_rollups r
                ON r.stat_date = w.stat_date AND r.anchor_pubkey = ?1
              WHERE w.dirty != 0 OR r.stat_date IS NULL
              ORDER BY w.stat_date ASC",
+            sql_params![anchor_pubkey],
+            |r| r.get(0),
         )?;
-        let mut rows = stmt.query([anchor_pubkey])?;
-        while let Some(r) = rows.next()? {
-            dirty_dates.push(r.get(0)?);
+        let mut drafts = Vec::new();
+        for stat_date in dirty_dates {
+            if let Some(d) =
+                build_local_census_draft_tx(tx, &stat_date, anchor_pubkey, max_entries)?
+            {
+                drafts.push(d);
+            }
         }
-    }
-    let mut drafts = Vec::new();
-    for stat_date in dirty_dates {
-        if let Some(d) = build_local_census_draft_tx(&tx, &stat_date, anchor_pubkey, max_entries)? {
-            drafts.push(d);
-        }
-    }
-    tx.commit()?;
-    Ok(drafts)
+        Ok(drafts)
+    })
 }
 
-pub fn store_local_node_census_rollup_tx(
-    conn: &mut Connection,
+pub fn store_local_node_census_rollup_tx<C: DbConn + ?Sized>(
+    conn: &C,
     rollup: &SignedNodeCensusRollup,
     suite: u8,
     pubkey: &[u8],
 ) -> Result<bool> {
-    let tx = conn.transaction()?;
-    let existing: Option<(i64, i64, String)> = tx
-        .query_row(
+    conn.with_tx(|tx| {
+        let existing: Option<(i64, i64, String)> = tx.query_opt(
             "SELECT rev, updated_at, rollup_hash FROM node_census_rollups
              WHERE stat_date = ?1 AND anchor_pubkey = ?2",
-            rusqlite::params![rollup.stat_date, rollup.anchor_pubkey],
+            sql_params![rollup.stat_date, rollup.anchor_pubkey],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let incoming_key = (rollup.rev, rollup.updated_at, rollup.rollup_hash.as_str());
-    if let Some((er, eu, eh)) = existing {
-        if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
-            tx.execute(
-                "UPDATE local_node_witnesses SET dirty = 0 WHERE stat_date = ?1",
-                [&rollup.stat_date],
-            )?;
-            tx.commit()?;
-            return Ok(false);
-        }
-    }
-    let raw = serde_json::to_string(rollup)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
-        rusqlite::params![rollup.anchor_pubkey, suite as i64, pubkey],
-    )?;
-    tx.execute(
-        UPSERT_NODE_CENSUS_SQL,
-        rusqlite::params![
-            rollup.stat_date,
-            rollup.anchor_pubkey,
-            rollup.rev as i64,
-            rollup.updated_at as i64,
-            rollup.rollup_hash,
-            raw,
-        ],
-    )?;
-    publish_census_entries(&tx, rollup)?;
-    tx.execute(
-        "UPDATE local_node_witnesses SET dirty = 0 WHERE stat_date = ?1",
-        [&rollup.stat_date],
-    )?;
-    tx.commit()?;
-    Ok(true)
-}
-
-pub fn merge_node_census_rollups_tx(
-    conn: &mut Connection,
-    self_pubkey: &str,
-    rollups: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)>,
-) -> Result<(RollupMergeOutcome, Vec<(String, u8, Vec<u8>)>)> {
-    let mut out = RollupMergeOutcome::default();
-    let mut new_keys: Vec<(String, u8, Vec<u8>)> = Vec::new();
-    let tx = conn.transaction()?;
-
-    for (rollup, suite, pubkey) in rollups {
-        let existing: Option<(i64, i64, String)> = tx
-            .query_row(
-                "SELECT rev, updated_at, rollup_hash FROM node_census_rollups
-                 WHERE stat_date = ?1 AND anchor_pubkey = ?2",
-                rusqlite::params![rollup.stat_date, rollup.anchor_pubkey],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        )?;
         let incoming_key = (rollup.rev, rollup.updated_at, rollup.rollup_hash.as_str());
         if let Some((er, eu, eh)) = existing {
-            if er as u64 == rollup.rev && eh != rollup.rollup_hash {
-                out.equivocations += 1;
-            }
             if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
-                out.duplicates += 1;
-                continue;
+                tx.execute(
+                    "UPDATE local_node_witnesses SET dirty = 0 WHERE stat_date = ?1",
+                    sql_params![&rollup.stat_date],
+                )?;
+                return Ok(false);
             }
         }
-        let raw = serde_json::to_string(&rollup)?;
+        let raw = serde_json::to_string(rollup)?;
         tx.execute(
-            "INSERT OR IGNORE INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)",
-            rusqlite::params![rollup.anchor_pubkey, suite as i64, pubkey.as_slice()],
+            "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            sql_params![rollup.anchor_pubkey, suite as i64, pubkey],
         )?;
-        new_keys.push((rollup.anchor_pubkey.clone(), suite, pubkey));
         tx.execute(
             UPSERT_NODE_CENSUS_SQL,
-            rusqlite::params![
+            sql_params![
                 rollup.stat_date,
                 rollup.anchor_pubkey,
                 rollup.rev as i64,
@@ -620,81 +555,135 @@ pub fn merge_node_census_rollups_tx(
                 raw,
             ],
         )?;
-        publish_census_entries(&tx, &rollup)?;
-        if rollup.anchor_pubkey == self_pubkey {
-            // Re-seed local witness table if we recovered our own newer census rollup from peers
-            let mut ins_w = tx.prepare(
-                "INSERT OR IGNORE INTO local_node_witnesses (
-                    stat_date, node_pubkey, bridge_pubkey, suite, version,
-                    reachability, public_url, last_seen_ms, dirty
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
-            )?;
-            for e in &rollup.entries {
-                ins_w.execute(rusqlite::params![
-                    rollup.stat_date,
-                    e.node_pubkey,
-                    e.bridge_pubkey,
-                    e.suite as i64,
-                    e.version,
-                    e.reachability.as_str(),
-                    e.public_url,
-                    e.last_seen_ms as i64,
-                ])?;
-            }
-        }
-        out.accepted += 1;
-    }
+        publish_census_entries(tx, rollup)?;
+        tx.execute(
+            "UPDATE local_node_witnesses SET dirty = 0 WHERE stat_date = ?1",
+            sql_params![&rollup.stat_date],
+        )?;
+        Ok(true)
+    })
+}
 
-    tx.commit()?;
-    Ok((out, new_keys))
+pub fn merge_node_census_rollups_tx<C: DbConn + ?Sized>(
+    conn: &C,
+    self_pubkey: &str,
+    rollups: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)>,
+) -> Result<(RollupMergeOutcome, Vec<(String, u8, Vec<u8>)>)> {
+    conn.with_tx(|tx| {
+        let mut out = RollupMergeOutcome::default();
+        let mut new_keys: Vec<(String, u8, Vec<u8>)> = Vec::new();
+        for (rollup, suite, pubkey) in rollups {
+            let existing: Option<(i64, i64, String)> = tx.query_opt(
+                "SELECT rev, updated_at, rollup_hash FROM node_census_rollups
+                 WHERE stat_date = ?1 AND anchor_pubkey = ?2",
+                sql_params![rollup.stat_date, rollup.anchor_pubkey],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let incoming_key = (rollup.rev, rollup.updated_at, rollup.rollup_hash.as_str());
+            if let Some((er, eu, eh)) = existing {
+                if er as u64 == rollup.rev && eh != rollup.rollup_hash {
+                    out.equivocations += 1;
+                }
+                if (er as u64, eu as u64, eh.as_str()) >= incoming_key {
+                    out.duplicates += 1;
+                    continue;
+                }
+            }
+            let raw = serde_json::to_string(&rollup)?;
+            tx.execute(
+                "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                sql_params![rollup.anchor_pubkey, suite as i64, pubkey.as_slice()],
+            )?;
+            new_keys.push((rollup.anchor_pubkey.clone(), suite, pubkey));
+            tx.execute(
+                UPSERT_NODE_CENSUS_SQL,
+                sql_params![
+                    rollup.stat_date,
+                    rollup.anchor_pubkey,
+                    rollup.rev as i64,
+                    rollup.updated_at as i64,
+                    rollup.rollup_hash,
+                    raw,
+                ],
+            )?;
+            publish_census_entries(tx, &rollup)?;
+            if rollup.anchor_pubkey == self_pubkey {
+                for e in &rollup.entries {
+                    tx.execute(
+                        "INSERT INTO local_node_witnesses (
+                            stat_date, node_pubkey, bridge_pubkey, suite, version,
+                            reachability, public_url, last_seen_ms, dirty
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
+                         ON CONFLICT DO NOTHING",
+                        sql_params![
+                            rollup.stat_date,
+                            e.node_pubkey,
+                            e.bridge_pubkey,
+                            e.suite as i64,
+                            e.version,
+                            e.reachability.as_str(),
+                            e.public_url,
+                            e.last_seen_ms as i64,
+                        ],
+                    )?;
+                }
+            }
+            out.accepted += 1;
+        }
+        Ok((out, new_keys))
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Read-side root hash, sync paging & node scale / contribution queries
 // ---------------------------------------------------------------------------
 
-fn scan_node_census_root(
-    conn: &Connection,
+fn scan_node_census_root<C: DbConn + ?Sized>(
+    conn: &C,
     policy: &StatsPolicyFilter,
 ) -> Result<(String, HashSet<String>, usize)> {
     let mut hasher = Sha256::new();
     let mut anchors: HashSet<String> = HashSet::new();
     let mut total_rollups = 0usize;
-    let mut stmt = conn.prepare(
+    conn.query_each(
         "SELECT stat_date, anchor_pubkey, rev, rollup_hash
          FROM node_census_rollups
          WHERE stat_date >= ?1
          ORDER BY stat_date ASC, anchor_pubkey ASC",
+        sql_params![&policy.active_since_date],
+        |r| {
+            let stat_date: String = r.get(0)?;
+            let anchor_pk: String = r.get(1)?;
+            let rev: i64 = r.get(2)?;
+            let rhash: String = r.get(3)?;
+            if !policy.is_node_eligible(&anchor_pk) {
+                return Ok(());
+            }
+            anchors.insert(anchor_pk.clone());
+            total_rollups += 1;
+            hasher.update(stat_date.as_bytes());
+            hasher.update(b"|");
+            hasher.update(anchor_pk.as_bytes());
+            hasher.update(b"|");
+            hasher.update(rev.to_le_bytes());
+            hasher.update(b"|");
+            hasher.update(rhash.as_bytes());
+            hasher.update(b"\n");
+            Ok(())
+        },
     )?;
-    let mut rows = stmt.query([&policy.active_since_date])?;
-    while let Some(r) = rows.next()? {
-        let stat_date: String = r.get(0)?;
-        let anchor_pk: String = r.get(1)?;
-        let rev: i64 = r.get(2)?;
-        let rhash: String = r.get(3)?;
-        if !policy.is_node_eligible(&anchor_pk) {
-            continue;
-        }
-        anchors.insert(anchor_pk.clone());
-        total_rollups += 1;
-        hasher.update(stat_date.as_bytes());
-        hasher.update(b"|");
-        hasher.update(anchor_pk.as_bytes());
-        hasher.update(b"|");
-        hasher.update(rev.to_le_bytes());
-        hasher.update(b"|");
-        hasher.update(rhash.as_bytes());
-        hasher.update(b"\n");
-    }
     Ok((hex::encode(hasher.finalize()), anchors, total_rollups))
 }
 
-pub fn query_nodes_root_hash(conn: &Connection, policy: &StatsPolicyFilter) -> Result<String> {
+pub fn query_nodes_root_hash<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+) -> Result<String> {
     Ok(scan_node_census_root(conn, policy)?.0)
 }
 
-pub fn query_node_census_summary(
-    conn: &Connection,
+pub fn query_node_census_summary<C: DbConn + ?Sized>(
+    conn: &C,
     policy: &StatsPolicyFilter,
     now_ms: u64,
 ) -> Result<NodeCensusSummary> {
@@ -709,27 +698,28 @@ pub fn query_node_census_summary(
         }
     }
 
-    let mut stmt = conn.prepare(
+    conn.query_each(
         "SELECT stat_date, anchor_pubkey, node_pubkey, bridge_pubkey
          FROM daily_node_census",
+        sql_params![],
+        |r| {
+            let stat_date: String = r.get(0)?;
+            let anchor_pk: String = r.get(1)?;
+            if !policy.is_node_eligible(&anchor_pk) {
+                return Ok(());
+            }
+            let node_pk: String = r.get(2)?;
+            let bridge_pk: String = r.get(3)?;
+            if policy.trust.is_banned(&node_pk) || policy.trust.is_banned(&bridge_pk) {
+                return Ok(());
+            }
+            lifetime_nodes.insert(node_pk.clone());
+            if stat_date == today {
+                today_nodes.insert(node_pk);
+            }
+            Ok(())
+        },
     )?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let stat_date: String = r.get(0)?;
-        let anchor_pk: String = r.get(1)?;
-        if !policy.is_node_eligible(&anchor_pk) {
-            continue;
-        }
-        let node_pk: String = r.get(2)?;
-        let bridge_pk: String = r.get(3)?;
-        if policy.trust.is_banned(&node_pk) || policy.trust.is_banned(&bridge_pk) {
-            continue;
-        }
-        lifetime_nodes.insert(node_pk.clone());
-        if stat_date == today {
-            today_nodes.insert(node_pk);
-        }
-    }
 
     Ok(NodeCensusSummary {
         nodes_root_hash,
@@ -740,8 +730,8 @@ pub fn query_node_census_summary(
     })
 }
 
-pub fn query_eligible_node_census_page(
-    conn: &Connection,
+pub fn query_eligible_node_census_page<C: DbConn + ?Sized>(
+    conn: &C,
     since_date: &str,
     since_seq: u64,
     policy: &StatsPolicyFilter,
@@ -750,7 +740,7 @@ pub fn query_eligible_node_census_page(
     let nodes_root_hash = query_nodes_root_hash(conn, policy)?;
     let latest_seq: i64 = conn.query_row(
         "SELECT COALESCE(MAX(recv_seq), 0) FROM node_census_rollups",
-        [],
+        sql_params![],
         |r| r.get(0),
     )?;
     let limit = limit.clamp(1, 500);
@@ -760,46 +750,52 @@ pub fn query_eligible_node_census_page(
     let mut bytes = 0usize;
     let mut has_more = false;
 
-    let mut key_stmt = conn.prepare("SELECT pubkey FROM keys WHERE key_id = ?1")?;
-    let mut stmt = conn.prepare(
+    conn.query_each(
         "SELECT recv_seq, anchor_pubkey, raw_json
          FROM node_census_rollups
          WHERE recv_seq > ?1 AND stat_date >= ?2
          ORDER BY recv_seq ASC",
-    )?;
-    let mut rows = stmt.query(rusqlite::params![since_seq as i64, since_date])?;
-    while let Some(r) = rows.next()? {
-        if rollups.len() >= limit || (!rollups.is_empty() && bytes >= CENSUS_PAGE_BYTE_BUDGET) {
-            has_more = true;
-            break;
-        }
-        last_seq = r.get::<_, i64>(0)?.max(0) as u64;
-        let anchor_pk: String = r.get(1)?;
-        if !policy.is_node_eligible(&anchor_pk) {
-            continue;
-        }
-        let raw: String = r.get(2)?;
-        if let Ok(mut rollup) = serde_json::from_str::<SignedNodeCensusRollup>(&raw) {
-            if rollup.v != NODE_CENSUS_FORMAT_VERSION {
-                continue;
+        sql_params![since_seq as i64, since_date],
+        |r| {
+            if has_more {
+                return Ok(());
             }
-            if seen_authors.insert(anchor_pk.clone()) {
-                if rollup.pubkey.as_deref().map(str::is_empty).unwrap_or(true) {
-                    if let Some(pk_blob) = key_stmt
-                        .query_row([&anchor_pk], |kr| kr.get::<_, Vec<u8>>(0))
-                        .optional()?
-                    {
-                        rollup.pubkey = Some(crate::crypto::base64url_encode(&pk_blob));
-                    }
+            if rollups.len() >= limit || (!rollups.is_empty() && bytes >= CENSUS_PAGE_BYTE_BUDGET)
+            {
+                has_more = true;
+                return Ok(());
+            }
+            last_seq = r.get::<i64>(0)?.max(0) as u64;
+            let anchor_pk: String = r.get(1)?;
+            if !policy.is_node_eligible(&anchor_pk) {
+                return Ok(());
+            }
+            let raw: String = r.get(2)?;
+            if let Ok(mut rollup) = serde_json::from_str::<SignedNodeCensusRollup>(&raw) {
+                if rollup.v != NODE_CENSUS_FORMAT_VERSION {
+                    return Ok(());
                 }
-            } else {
-                rollup.pubkey = None;
+                if seen_authors.insert(anchor_pk.clone()) {
+                    if rollup.pubkey.as_deref().map(str::is_empty).unwrap_or(true) {
+                        if let Some(pk_blob) = conn.query_opt(
+                            "SELECT pubkey FROM keys WHERE key_id = ?1",
+                            sql_params![&anchor_pk],
+                            |kr| kr.get::<Vec<u8>>(0),
+                        )? {
+                            rollup.pubkey = Some(crate::crypto::base64url_encode(&pk_blob));
+                        }
+                    }
+                } else {
+                    rollup.pubkey = None;
+                }
+                let est_bytes =
+                    raw.len() + rollup.pubkey.as_ref().map(|p| p.len() + 14).unwrap_or(0);
+                bytes += est_bytes;
+                rollups.push(rollup);
             }
-            let est_bytes = raw.len() + rollup.pubkey.as_ref().map(|p| p.len() + 14).unwrap_or(0);
-            bytes += est_bytes;
-            rollups.push(rollup);
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     Ok(NodeCensusRollupPage {
         nodes_root_hash,
@@ -922,8 +918,8 @@ impl NodeAgg {
 /// Core deterministic state loader for `/api/nodeStats` & `/api/nodeContribution`.
 /// Never scans untouched genesis rows: reads `daily_node_census`, `segments_view WHERE origin != 'genesis'`,
 /// `events WHERE kind = 'segment.vote'`, and `daily_skip_counters` + PK lookups on `segments_view`.
-fn build_all_node_aggregates(
-    conn: &Connection,
+fn build_all_node_aggregates<C: DbConn + ?Sized>(
+    conn: &C,
     policy: &StatsPolicyFilter,
 ) -> Result<(BTreeMap<String, NodeAgg>, HashMap<String, String>)> {
     let mut nodes: BTreeMap<String, NodeAgg> = BTreeMap::new();
@@ -936,11 +932,10 @@ fn build_all_node_aggregates(
         "SELECT DISTINCT node_pubkey FROM stats_rollups",
         "SELECT DISTINCT author FROM events WHERE kind IN ('council.propose', 'council.vote')",
     ] {
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            ever_anchor_pks.insert(r.get::<_, String>(0)?);
-        }
+        conn.query_each(sql, sql_params![], |r| {
+            ever_anchor_pks.insert(r.get::<String>(0)?);
+            Ok(())
+        })?;
     }
 
     // 1. Seed known anchor & seed roster keys (excluding banned keys)
@@ -964,34 +959,32 @@ fn build_all_node_aggregates(
     // 2. Fold all policy-eligible witnessed rows from `daily_node_census`
     // Track canonical 1-to-1 bridge ownership: `bridge_pk -> (stat_date, last_seen_ms, node_pk)`
     let mut bridge_claims: HashMap<String, (String, u64, String)> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
-                    suite, version, reachability, public_url, last_seen_ms
-             FROM daily_node_census
-             ORDER BY stat_date ASC, anchor_pubkey ASC, node_pubkey ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+    conn.query_each(
+        "SELECT stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
+                suite, version, reachability, public_url, last_seen_ms
+         FROM daily_node_census
+         ORDER BY stat_date ASC, anchor_pubkey ASC, node_pubkey ASC",
+        sql_params![],
+        |r| {
             let stat_date: String = r.get(0)?;
             let anchor_pk: String = r.get(1)?;
             if !policy.is_node_eligible(&anchor_pk) {
-                continue;
+                return Ok(());
             }
             let node_pk: String = r.get(2)?;
             let bridge_pk: String = r.get(3)?;
             if policy.trust.is_banned(&node_pk) || policy.trust.is_banned(&bridge_pk) {
-                continue;
+                return Ok(());
             }
-            let suite = r.get::<_, i64>(4)?.clamp(1, 2) as u8;
+            let suite = r.get::<i64>(4)?.clamp(1, 2) as u8;
             let version: String = r.get(5)?;
-            let reach = NodeReachability::from_db_str(&r.get::<_, String>(6)?);
+            let reach = NodeReachability::from_db_str(&r.get::<String>(6)?);
             let pub_url: String = if reach == NodeReachability::Public {
                 r.get(7)?
             } else {
                 String::new()
             };
-            let last_seen_ms = r.get::<_, i64>(8)?.max(0) as u64;
+            let last_seen_ms = r.get::<i64>(8)?.max(0) as u64;
 
             let is_anchor = policy.trust.is_anchor(&node_pk);
             let is_seed = policy.trust.seed_pubkeys.contains(&node_pk);
@@ -1012,7 +1005,6 @@ fn build_all_node_aggregates(
             }
             day_entry.1.insert(anchor_pk);
 
-            // Deterministic latest-metadata merge (latest date, then Public > Nat, then last_seen_ms, then lex)
             let newer = stat_date > agg.last_seen_date
                 || (stat_date == agg.last_seen_date
                     && (reach, last_seen_ms, &version, &pub_url)
@@ -1031,7 +1023,6 @@ fn build_all_node_aggregates(
                 agg.public_url = pub_url;
             }
 
-            // Record bilateral bridge claim candidate (excluding active anchors as bridge keys)
             if !policy.trust.is_anchor(&bridge_pk) {
                 let cand = (stat_date, last_seen_ms, node_pk);
                 let replace = match bridge_claims.get(&bridge_pk) {
@@ -1042,11 +1033,11 @@ fn build_all_node_aggregates(
                     bridge_claims.insert(bridge_pk, cand);
                 }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     // 3. Finalize canonical 1-to-1 `bridge_pubkey -> node_pubkey` map (zero double-counting!)
-    // Active anchor units in `trust.unit_of` always take precedence.
     let mut bridge_owner: HashMap<String, String> = HashMap::new();
     for (bridge_pk, (_, _, node_pk)) in bridge_claims {
         bridge_owner.insert(bridge_pk, node_pk);
@@ -1063,14 +1054,12 @@ fn build_all_node_aggregates(
     }
 
     // 4. Attribute valid federated submissions via partial index `idx_seg_non_genesis` (0 genesis rows scanned)
-    {
-        let mut stmt = conn.prepare(
-            "SELECT video_id, author, contributor_id, origin, time_submitted_ms
-             FROM segments_view
-             WHERE origin != 'genesis' AND hidden = 0 AND votes > -2",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+    conn.query_each(
+        "SELECT video_id, author, contributor_id, origin, time_submitted_ms
+         FROM segments_view
+         WHERE origin != 'genesis' AND hidden = 0 AND votes > -2",
+        sql_params![],
+        |r| {
             let vid: String = r.get(0)?;
             let author: String = r.get(1)?;
             let cid: String = r.get(2)?;
@@ -1081,7 +1070,7 @@ fn build_all_node_aggregates(
             } else if let Some(o) = bridge_owner.get(&author) {
                 o.clone()
             } else {
-                continue;
+                return Ok(());
             };
             if let Some(agg) = nodes.get_mut(&owner) {
                 agg.valid_submissions += 1;
@@ -1100,27 +1089,26 @@ fn build_all_node_aggregates(
                     *agg.daily_submissions.entry(d).or_insert(0) += 1;
                 }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     // 5. Attribute relayed votes from `events WHERE kind = 'segment.vote'`
-    {
-        let mut stmt = conn.prepare(
-            "SELECT author, created_at FROM events WHERE kind = 'segment.vote'",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+    conn.query_each(
+        "SELECT author, created_at FROM events WHERE kind = 'segment.vote'",
+        sql_params![],
+        |r| {
             let author: String = r.get(0)?;
             if policy.trust.is_banned(&author) {
-                continue;
+                return Ok(());
             }
-            let created_at = r.get::<_, i64>(1)?.max(0) as u64;
+            let created_at = r.get::<i64>(1)?.max(0) as u64;
             let owner = if nodes.contains_key(&author) {
                 author.clone()
             } else if let Some(o) = bridge_owner.get(&author) {
                 o.clone()
             } else {
-                continue;
+                return Ok(());
             };
             if let Some(agg) = nodes.get_mut(&owner) {
                 agg.votes_relayed += 1;
@@ -1129,72 +1117,73 @@ fn build_all_node_aggregates(
                     *agg.daily_votes.entry(d).or_insert(0) += 1;
                 }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     // 6. Attribute eligible skips & savedMs from `daily_skip_counters` strictly under `StatsPolicyFilter`
     {
         let mut seg_dur_cache: HashMap<String, Option<u64>> = HashMap::new();
-        let mut dur_stmt = conn.prepare(
-            "SELECT action_type, start_ms, end_ms
-             FROM segments_view
-             WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
-        )?;
         let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
-        let mut stmt = conn.prepare(
+        conn.query_each(
             "SELECT stat_date, node_pubkey, segment_id, skip_count
              FROM daily_skip_counters
              WHERE skip_count > 0
              ORDER BY stat_date ASC, node_pubkey ASC, segment_id ASC",
+            sql_params![],
+            |r| {
+                let stat_date: String = r.get(0)?;
+                let node_pk: String = r.get(1)?;
+                if !policy.is_node_eligible(&node_pk) {
+                    return Ok(());
+                }
+                let seg_id: String = r.get(2)?;
+                let raw_skips = r.get::<i64>(3)?.max(0) as u64;
+                let cnt = apply_daily_budgets(policy, &stat_date, &node_pk, raw_skips, &mut per_node_day);
+                if cnt == 0 {
+                    return Ok(());
+                }
+                let dur_opt = if let Some(&cached) = seg_dur_cache.get(&seg_id) {
+                    cached
+                } else {
+                    let found = conn.query_opt(
+                        "SELECT action_type, start_ms, end_ms
+                         FROM segments_view
+                         WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
+                        sql_params![&seg_id],
+                        |sr| {
+                            Ok(skip_duration_ms(
+                                &sr.get::<String>(0)?,
+                                sr.get::<i64>(1)?,
+                                sr.get::<i64>(2)?,
+                            ))
+                        },
+                    )?;
+                    seg_dur_cache.insert(seg_id, found);
+                    found
+                };
+                let Some(dur) = dur_opt else {
+                    return Ok(());
+                };
+                let saved = cnt.saturating_mul(dur);
+                if let Some(agg) = nodes.get_mut(&node_pk) {
+                    agg.skips_reported = agg.skips_reported.saturating_add(cnt);
+                    agg.saved_ms_reported = agg.saved_ms_reported.saturating_add(saved);
+                    let de = agg.daily_skips.entry(stat_date).or_insert((0, 0));
+                    de.0 = de.0.saturating_add(cnt);
+                    de.1 = de.1.saturating_add(saved);
+                }
+                Ok(())
+            },
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let stat_date: String = r.get(0)?;
-            let node_pk: String = r.get(1)?;
-            if !policy.is_node_eligible(&node_pk) {
-                continue;
-            }
-            let seg_id: String = r.get(2)?;
-            let raw_skips = r.get::<_, i64>(3)?.max(0) as u64;
-            let cnt = apply_daily_budgets(policy, &stat_date, &node_pk, raw_skips, &mut per_node_day);
-            if cnt == 0 {
-                continue;
-            }
-            let dur_opt = if let Some(&cached) = seg_dur_cache.get(&seg_id) {
-                cached
-            } else {
-                let found = dur_stmt
-                    .query_row([&seg_id], |sr| {
-                        Ok(skip_duration_ms(
-                            &sr.get::<_, String>(0)?,
-                            sr.get::<_, i64>(1)?,
-                            sr.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .optional()?;
-                seg_dur_cache.insert(seg_id, found);
-                found
-            };
-            let Some(dur) = dur_opt else {
-                continue;
-            };
-            let saved = cnt.saturating_mul(dur);
-            if let Some(agg) = nodes.get_mut(&node_pk) {
-                agg.skips_reported = agg.skips_reported.saturating_add(cnt);
-                agg.saved_ms_reported = agg.saved_ms_reported.saturating_add(saved);
-                let de = agg.daily_skips.entry(stat_date).or_insert((0, 0));
-                de.0 = de.0.saturating_add(cnt);
-                de.1 = de.1.saturating_add(saved);
-            }
-        }
     }
 
     Ok((nodes, bridge_owner))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn query_node_stats(
-    conn: &Connection,
+pub fn query_node_stats<C: DbConn + ?Sized>(
+    conn: &C,
     policy: &StatsPolicyFilter,
     now_ms: u64,
     days: usize,
@@ -1431,8 +1420,8 @@ pub fn query_node_stats(
     })
 }
 
-pub fn query_node_contribution(
-    conn: &Connection,
+pub fn query_node_contribution<C: DbConn + ?Sized>(
+    conn: &C,
     policy: &StatsPolicyFilter,
     node_pubkey: &str,
     now_ms: u64,
@@ -1475,22 +1464,16 @@ pub fn query_node_contribution(
     }
 
     let mut recent_segments: Vec<NodeRecentSegment> = Vec::new();
-    {
-        let mut stmt = conn.prepare(
+    for key in &author_keys {
+        conn.query_each(
             "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
                     origin, votes, hidden, views, time_submitted_ms
              FROM segments_view
              WHERE origin != 'genesis' AND author = ?1
              ORDER BY time_submitted_ms DESC, segment_id ASC
              LIMIT 25",
-        )?;
-        let mut skip_stmt = conn.prepare(
-            "SELECT node_pubkey, skip_count FROM daily_skip_counters
-             WHERE segment_id = ?1 AND skip_count > 0",
-        )?;
-        for key in &author_keys {
-            let mut rows = stmt.query([key])?;
-            while let Some(r) = rows.next()? {
+            sql_params![key],
+            |r| {
                 let uuid: String = r.get(0)?;
                 let video_id: String = r.get(1)?;
                 let cid: String = r.get(2)?;
@@ -1501,18 +1484,24 @@ pub fn query_node_contribution(
                 let origin: String = r.get(7)?;
                 let votes: i64 = r.get(8)?;
                 let hidden: i64 = r.get(9)?;
-                let base_views = r.get::<_, i64>(10)?.max(0) as u64;
+                let base_views = r.get::<i64>(10)?.max(0) as u64;
                 let time_submitted: i64 = r.get(11)?;
 
                 let mut fed_skips = 0u64;
-                let mut srows = skip_stmt.query([&uuid])?;
-                while let Some(sr) = srows.next()? {
-                    let npk: String = sr.get(0)?;
-                    if policy.is_node_eligible(&npk) {
-                        fed_skips = fed_skips
-                            .saturating_add(policy.clamp_skips(&npk, sr.get::<_, i64>(1)?.max(0) as u64));
-                    }
-                }
+                conn.query_each(
+                    "SELECT node_pubkey, skip_count FROM daily_skip_counters
+                     WHERE segment_id = ?1 AND skip_count > 0",
+                    sql_params![&uuid],
+                    |sr| {
+                        let npk: String = sr.get(0)?;
+                        if policy.is_node_eligible(&npk) {
+                            fed_skips = fed_skips.saturating_add(
+                                policy.clamp_skips(&npk, sr.get::<i64>(1)?.max(0) as u64),
+                            );
+                        }
+                        Ok(())
+                    },
+                )?;
                 let status = if hidden != 0 {
                     "hidden"
                 } else if votes <= -2 {
@@ -1533,8 +1522,9 @@ pub fn query_node_contribution(
                     skips: base_views.saturating_add(fed_skips),
                     status: status.to_string(),
                 });
-            }
-        }
+                Ok(())
+            },
+        )?;
     }
     recent_segments.sort_by(|a, b| {
         b.time_submitted

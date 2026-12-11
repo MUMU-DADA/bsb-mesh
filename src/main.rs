@@ -376,8 +376,7 @@ async fn main() -> Result<()> {
             let cfg = Config::load(&config)?;
             let pinned = expect.unwrap_or_else(|| cfg.network.genesis_hash.clone());
             let expected = Some(pinned.as_str()).filter(|p| !p.trim().is_empty());
-            let report =
-                db::genesis::import_database_zip(&cfg.node.db_path, &zip_path, expected)?;
+            let report = db::genesis::import_genesis_for_config(&cfg, &zip_path, expected)?;
             println!(
                 "Imported genesis data:\n  segments    = {}\n  locks       = {}\n  vips        = {}\n  fingerprint = {}",
                 report.segments_imported,
@@ -395,18 +394,10 @@ async fn main() -> Result<()> {
         }
         Commands::VerifyGenesis { config } => {
             let cfg = Config::load(&config)?;
-            let conn = rusqlite::Connection::open_with_flags(
-                &cfg.node.db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
-            let actual = db::genesis::compute_genesis_fingerprint(&conn)?
-                .unwrap_or_else(|| "none".to_string());
-            let meta = |key: &str| -> Option<String> {
-                conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).ok()
-            };
-            let stored = meta("genesis_hash").unwrap_or_else(|| "none".to_string());
-            let stored_is_current_format =
-                meta("genesis_hash_v").as_deref() == Some(db::genesis::GENESIS_FINGERPRINT_VERSION);
+            let report = db::genesis::verify_genesis_for_config(&cfg)?;
+            let actual = report.actual;
+            let stored = report.stored;
+            let stored_is_current_format = report.stored_is_current_format;
             let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
             println!("recomputed from the tables : {actual}");
             println!(
@@ -431,13 +422,9 @@ async fn main() -> Result<()> {
         Commands::Network { config, export } => {
             use bsb_mesh::network::{main_network, NetworkFile};
             let cfg = Config::load(&config)?;
-            let genesis = match rusqlite::Connection::open_with_flags(
-                &cfg.node.db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            ) {
-                Ok(conn) => db::genesis::read_or_compute_genesis_fingerprint_readonly(&conn)
-                    .unwrap_or_else(|_| "none".to_string()),
-                Err(_) => {
+            let genesis = match db::genesis::read_genesis_fingerprint_for_config(&cfg) {
+                Ok(Some(g)) => g,
+                Ok(None) | Err(_) => {
                     let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
                     if pinned.is_empty() {
                         "none".to_string()
@@ -708,15 +695,26 @@ async fn main() -> Result<()> {
                 // The genesis fingerprint is part of the network id: read it from the database,
                 // or, where there is no database (a machine that only holds the key), from the
                 // config that pins it.
-                let from_db = rusqlite::Connection::open_with_flags(
-                    &cfg.node.db_path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .ok();
-                let used = match &from_db {
-                    Some(conn) => db::repo::load_council_records(conn, &cfg.network.genesis_keys.iter().map(|k| k.trim().to_ascii_lowercase()).collect::<Vec<_>>())?,
-                    None => Vec::new(),
-                };
+                let (used, from_db) = db::backend::run_outside_tokio(|| {
+                    let conn_opt = db::backend::open_cli_conn(&cfg).ok().flatten();
+                    let used = match &conn_opt {
+                        Some(conn) => db::repo::load_council_records(
+                            conn.as_ref(),
+                            &cfg.network
+                                .genesis_keys
+                                .iter()
+                                .map(|k| k.trim().to_ascii_lowercase())
+                                .collect::<Vec<_>>(),
+                        )?,
+                        None => Vec::new(),
+                    };
+                    let fp = conn_opt.map(|conn| {
+                        db::genesis::read_or_compute_genesis_fingerprint_readonly(conn.as_ref())
+                            .ok()
+                            .filter(|s| s != "none")
+                    });
+                    Ok::<_, anyhow::Error>((used, fp))
+                })?;
                 if from_db.is_none() {
                     eprintln!(
                         "NOTE: no database at {}, so this command cannot check that appointment no. {seq} is \
@@ -725,11 +723,6 @@ async fn main() -> Result<()> {
                         cfg.node.db_path.display()
                     );
                 }
-                let from_db = from_db.map(|conn| {
-                    db::genesis::read_or_compute_genesis_fingerprint_readonly(&conn)
-                        .ok()
-                        .filter(|s| s != "none")
-                });
                 let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
                 let genesis = match from_db {
                     Some(found) => found.unwrap_or_else(|| "none".to_string()),

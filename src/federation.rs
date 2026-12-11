@@ -597,7 +597,7 @@ pub async fn vouch_for_own_bridge(state: &AppState) -> anyhow::Result<bool> {
         let latest: Option<(u64, TrustAction)> = state
             .db
             .reader
-            .with_conn(move |conn| repo::latest_pubkey_attestation(conn, &author, &about))
+            .with_db(move |conn| repo::latest_pubkey_attestation(conn, &author, &about))
             .await?;
         if latest.is_some() {
             continue;
@@ -798,7 +798,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
     let (stored_pk, mut cursor, _fails, _stored_bad) = state
         .db
         .reader
-        .with_conn(move |conn| repo::load_peer_cursor(conn, &purl))
+        .with_db(move |conn| repo::load_peer_cursor(conn, &purl))
         .await?;
 
     // Nodes of different networks (other genesis data, other genesis keys or starting anchor nodes, other
@@ -1230,7 +1230,7 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
             let local_root = state
                 .db
                 .reader
-                .with_conn(move |conn| db_stats::query_stats_root_hash(conn, &policy))
+                .with_db(move |conn| db_stats::query_stats_root_hash(conn, &policy))
                 .await?;
             if page.stats_root_hash == local_root {
                 return Ok((0, false));
@@ -1528,7 +1528,7 @@ async fn sync_node_census_pass(state: &AppState, peer_url: &str) -> Result<(usiz
             let local_root = state
                 .db
                 .reader
-                .with_conn(move |conn| db_census::query_nodes_root_hash(conn, &policy))
+                .with_db(move |conn| db_census::query_nodes_root_hash(conn, &policy))
                 .await?;
             if page.nodes_root_hash == local_root {
                 return Ok((0, false));
