@@ -1,8 +1,10 @@
 use crate::crypto::{ip_matches_trusted_proxies, sha256_hex};
-use crate::db::{repo, stats as db_stats, IngestSource};
+use crate::db::backend::DbConnExt;
+use crate::db::{profiles as db_profiles, repo, stats as db_stats, IngestSource};
 use crate::protocol::{
-    EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
-    VoteType, VALID_ACTION_TYPES, VALID_CATEGORIES,
+    normalize_display_name, EventKind, EventOrigin, ProfileSubjectKind, SegmentSubmitPayload,
+    SegmentVotePayload, SignedDisplayProfile, SignedEvent, VoteType, MAX_LEGACY_NAME_REV,
+    VALID_ACTION_TYPES, VALID_CATEGORIES,
 };
 use crate::state::{AppState, MAX_BAD_SIGS_PER_IP_PER_MIN};
 use axum::{
@@ -1137,10 +1139,11 @@ pub async fn get_username(
         return (StatusCode::BAD_REQUEST, "userID required").into_response();
     };
 
+    let trust = state.db.current_trust();
     match state
         .db
         .reader
-        .with_db(move |conn| db_stats::query_bsb_username(conn, &resolved))
+        .with_db(move |conn| db_stats::query_bsb_username(conn, &trust, &resolved))
         .await
     {
         Ok(user_name) => Json(json!({ "userName": user_name })).into_response(),
@@ -1148,6 +1151,735 @@ pub async fn get_username(
             error!("get_username db error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SetUsernameBody {
+    #[serde(rename = "userID")]
+    user_id: Option<String>,
+    username: Option<String>,
+    #[serde(rename = "userName")]
+    user_name: Option<String>,
+}
+
+/// Mainline BSB compatible `POST /api/setUsername?userID=...&username=...` (also accepts JSON or form body).
+///
+/// Authenticates ownership across the decentralized mesh via a zero-trust Lamport hash-chain proof
+/// (`lamport_proof = SHA256^(5000 - rev)(privateUserID)`, up to 256 renames per legacy userID),
+/// without ever modifying the immutable genesis `user_names` table or exposing `privateUserID`.
+pub async fn post_set_username(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body_bytes: axum::body::Bytes,
+) -> Response {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
+    }
+
+    let mut form_map: HashMap<String, String> = HashMap::new();
+    let json_body: SetUsernameBody = if body_bytes.is_empty() {
+        SetUsernameBody::default()
+    } else if let Ok(b) = serde_json::from_slice::<SetUsernameBody>(&body_bytes) {
+        b
+    } else {
+        for (k, v) in url::form_urlencoded::parse(&body_bytes) {
+            form_map.insert(k.into_owned(), v.into_owned());
+        }
+        SetUsernameBody::default()
+    };
+
+    let user_id = json_body
+        .user_id
+        .or_else(|| q.get("userID").cloned())
+        .or_else(|| form_map.get("userID").cloned())
+        .unwrap_or_default();
+    if user_id.len() < 8 || user_id.len() > 256 {
+        return (StatusCode::BAD_REQUEST, "userID must be 8..=256 characters").into_response();
+    }
+
+    let raw_username = json_body
+        .username
+        .or(json_body.user_name)
+        .or_else(|| q.get("username").cloned())
+        .or_else(|| q.get("userName").cloned())
+        .or_else(|| form_map.get("username").cloned())
+        .or_else(|| form_map.get("userName").cloned());
+    let Some(raw_username) = raw_username else {
+        return (StatusCode::BAD_REQUEST, "username is required").into_response();
+    };
+    let norm_name = match normalize_display_name(&raw_username) {
+        Ok(n) => n,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.bridge_vote_limiter.allow(
+        &ip_key,
+        state.config.legacy_bridge.max_votes_per_ip_per_min,
+    ) {
+        state
+            .metrics
+            .bridge_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+        return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+    }
+
+    let public_user_id = state.cached_public_user_id(&user_id);
+    let trust = state.db.current_trust();
+    if trust.is_legacy_user_banned(&public_user_id) {
+        return (StatusCode::FORBIDDEN, "user is banned").into_response();
+    }
+
+    let puid_q = public_user_id.clone();
+    let trust_q = trust.clone();
+    let (existing_state, genesis_name) = match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            let st = db_profiles::query_subject_profile_state(
+                conn,
+                &trust_q,
+                ProfileSubjectKind::LegacyUser,
+                &puid_q,
+            )?;
+            let gen: Option<String> = conn.query_opt(
+                "SELECT user_name FROM user_names WHERE public_user_id = ?1",
+                crate::sql_params![&puid_q],
+                |r| r.get(0),
+            )?;
+            Ok((st, gen))
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            error!("post_set_username db error: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+
+    let cur_rev: u32 = match existing_state {
+        Some((_, ref cur_name)) if cur_name == &norm_name => {
+            return (StatusCode::OK, "OK").into_response();
+        }
+        None if norm_name.is_empty()
+            && genesis_name
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true) =>
+        {
+            return (StatusCode::OK, "OK").into_response();
+        }
+        Some((r, _)) => r,
+        None => 0,
+    };
+
+    let next_rev = cur_rev.saturating_add(1);
+    if next_rev > MAX_LEGACY_NAME_REV {
+        return (
+            StatusCode::BAD_REQUEST,
+            "username change revision limit (256) reached for this legacy userID",
+        )
+            .into_response();
+    }
+
+    let signer_kp = if trust.is_trusted(&state.bridge_kp.pubkey_hex()) {
+        state.bridge_kp.clone()
+    } else if trust.is_anchor(&state.node_kp.pubkey_hex()) {
+        state.node_kp.clone()
+    } else {
+        state.bridge_kp.clone()
+    };
+    let pow_bits = state.profile_pow_bits();
+    let now_ms = state.now_ms();
+    let Some(pow_permit) = acquire_pow_slot(&state).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node busy, try again shortly",
+        )
+            .into_response();
+    };
+
+    let prof = match tokio::task::spawn_blocking(move || {
+        let _permit = pow_permit;
+        SignedDisplayProfile::build_and_sign_legacy_user(
+            &signer_kp,
+            &user_id,
+            &norm_name,
+            next_rev,
+            now_ms,
+            pow_bits,
+        )
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => {
+            error!("post_set_username PoW panic: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+
+    match state
+        .verify_and_merge_display_profiles(vec![prof.clone()])
+        .await
+    {
+        Ok(stats) if stats.accepted > 0 || stats.duplicates > 0 => {
+            if stats.accepted > 0 {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    crate::federation::broadcast_display_profile(&st, prof).await;
+                });
+            }
+            (StatusCode::OK, "OK").into_response()
+        }
+        Ok(stats) => (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
+        Err(e) => {
+            error!("post_set_username merge error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff = ab.len() ^ bb.len();
+    let len = ab.len().min(bb.len());
+    for i in 0..len {
+        diff |= (ab[i] ^ bb[i]) as usize;
+    }
+    diff == 0
+}
+
+/// Guard local/automated node write endpoints (`/api/node/*`):
+/// - When `[node] local_api_token` is configured: require constant-time `Authorization: Bearer <token>`.
+/// - When `[node] local_api_token` is empty (default): require a direct unproxied loopback TCP
+///   connection (`127.0.0.1` / `::1`) carrying NO reverse-proxy forwarding headers so public
+///   internet requests behind Nginx/Caddy/cloudflared can never bypass loopback protection.
+fn check_local_node_api_auth(
+    state: &AppState,
+    addr: SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, &'static str)> {
+    let configured = state.config.node.local_api_token.trim();
+    if !configured.is_empty() {
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| {
+                s.strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+            })
+            .map(str::trim)
+            .unwrap_or("");
+        if ct_eq_str(provided, configured) {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "valid Authorization: Bearer token required",
+        ));
+    }
+
+    const PROXY_HEADERS: &[&str] = &[
+        "x-forwarded-for",
+        "cf-connecting-ip",
+        "x-real-ip",
+        "forwarded",
+        "cf-ray",
+        "true-client-ip",
+    ];
+    let has_proxy_header = PROXY_HEADERS.iter().any(|h| headers.contains_key(*h));
+    let direct_loopback = match addr.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+        }
+    };
+    let resolved_loopback = resolve_client_ip(state, headers, addr).is_loopback();
+    if direct_loopback && resolved_loopback && !has_proxy_header {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "node automation API is restricted to direct loopback connections unless [node] local_api_token is configured",
+        ))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct NodeSubmitBody {
+    #[serde(rename = "videoID")]
+    video_id: Option<String>,
+    cid: Option<String>,
+    #[serde(rename = "videoDuration")]
+    video_duration: Option<f64>,
+    service: Option<String>,
+    segments: Option<Vec<IncomingSegmentItem>>,
+    #[serde(rename = "startTime")]
+    start_time: Option<f64>,
+    #[serde(rename = "endTime")]
+    end_time: Option<f64>,
+    category: Option<String>,
+    #[serde(rename = "actionType")]
+    action_type: Option<String>,
+    description: Option<String>,
+}
+
+/// Local/automated node-identity submission (`POST /api/node/submitSegments`).
+///
+/// Signs directly with `state.node_kp` (`EventOrigin::Native`, `legacy_user_hash: None`),
+/// bypasses public per-IP bridge rate limits, and performs idempotent deduplication on
+/// `(videoID, cid, start_ms, end_ms, category, actionType)` so automated pipelines can safely retry.
+pub async fn post_node_submit_segments(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<NodeSubmitBody>,
+) -> Response {
+    if let Err(err) = check_local_node_api_auth(&state, addr, &headers) {
+        return err.into_response();
+    }
+
+    let video_id = body.video_id.unwrap_or_default();
+    if video_id.is_empty() || !is_plain_id(&video_id, 64) {
+        return (StatusCode::BAD_REQUEST, "valid videoID is required").into_response();
+    }
+    let cid = body.cid.unwrap_or_default();
+    if !is_plain_id(&cid, 64) {
+        return (StatusCode::BAD_REQUEST, "invalid cid").into_response();
+    }
+    let Some(service) = normalize_bridge_service(body.service.as_deref()) else {
+        return (StatusCode::BAD_REQUEST, "unsupported service").into_response();
+    };
+    let video_duration_s = body.video_duration.unwrap_or(0.0);
+    let video_duration_ms = if video_duration_s.is_finite() && video_duration_s >= 0.0 {
+        (video_duration_s * 1000.0).round() as u64
+    } else {
+        0
+    };
+
+    let items: Vec<IncomingSegmentItem> = if let Some(segs) = body.segments {
+        segs
+    } else {
+        match (body.start_time, body.end_time, body.category) {
+            (Some(s), Some(e), Some(c)) => vec![IncomingSegmentItem {
+                segment: [s, e],
+                category: c,
+                action_type: body.action_type.unwrap_or_else(|| "skip".to_string()),
+                description: body.description.unwrap_or_default(),
+            }],
+            _ => return (StatusCode::BAD_REQUEST, "No valid segments provided").into_response(),
+        }
+    };
+
+    if items.is_empty() || items.len() > 25 {
+        return (StatusCode::BAD_REQUEST, "segments count must be 1..=25").into_response();
+    }
+
+    struct Checked {
+        start_ms: u64,
+        end_ms: u64,
+        category: String,
+        action_type: String,
+        description: String,
+    }
+    let mut checked: Vec<Checked> = Vec::with_capacity(items.len());
+    for item in items {
+        let [s, e] = item.segment;
+        if !s.is_finite() || !e.is_finite() || s < 0.0 || e < s || e > 86_400.0 * 7.0 {
+            return (StatusCode::BAD_REQUEST, "invalid segment start/end times").into_response();
+        }
+        if !VALID_CATEGORIES.contains(&item.category.as_str())
+            || !VALID_ACTION_TYPES.contains(&item.action_type.as_str())
+            || !action_allowed_for_category(&item.category, &item.action_type)
+        {
+            return (StatusCode::BAD_REQUEST, "invalid category or actionType").into_response();
+        }
+        if item.description.len() > crate::protocol::MAX_DESCRIPTION_LEN {
+            return (StatusCode::BAD_REQUEST, "description too long").into_response();
+        }
+        let start_ms = (s * 1000.0).round() as u64;
+        let end_ms = (e * 1000.0).round() as u64;
+        let shape_ok = match item.action_type.as_str() {
+            "full" => start_ms == 0 && end_ms == 0,
+            "poi" => start_ms == end_ms,
+            _ => end_ms > start_ms,
+        };
+        if !shape_ok {
+            return (StatusCode::BAD_REQUEST, "segment times do not fit the actionType")
+                .into_response();
+        }
+        if video_duration_ms > 0 && end_ms > video_duration_ms.saturating_add(1000) {
+            return (StatusCode::BAD_REQUEST, "segment ends after the end of the video")
+                .into_response();
+        }
+        checked.push(Checked {
+            start_ms,
+            end_ms,
+            category: item.category,
+            action_type: item.action_type,
+            description: item.description,
+        });
+    }
+
+    let trust = state.db.current_trust();
+    let self_pk = state.node_kp.pubkey_hex();
+    let single_anchor_exempt = trust.anchors.len() == 1 && trust.is_anchor(&self_pk);
+    let probe: Vec<(u64, u64, String, String)> = checked
+        .iter()
+        .map(|c| (c.start_ms, c.end_ms, c.category.clone(), c.action_type.clone()))
+        .collect();
+    let (vid_q, cid_q) = (video_id.clone(), cid.clone());
+    let checks = match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            let mut out = Vec::with_capacity(probe.len());
+            for (start_ms, end_ms, category, action_type) in &probe {
+                if !single_anchor_exempt {
+                    if let Some(reason) =
+                        repo::category_lock_reason(conn, &trust, &vid_q, category, action_type)?
+                    {
+                        out.push(SubmitCheck::Locked(reason));
+                        continue;
+                    }
+                }
+                if let Some(uuid) = repo::find_duplicate_segment(
+                    conn, &vid_q, &cid_q, *start_ms, *end_ms, category, action_type,
+                )? {
+                    out.push(SubmitCheck::Duplicate(uuid));
+                } else {
+                    out.push(SubmitCheck::New);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            error!("post_node_submit_segments check error: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+
+    for chk in &checks {
+        if let SubmitCheck::Locked(reason) = chk {
+            return (
+                StatusCode::FORBIDDEN,
+                if reason.is_empty() {
+                    "Category is locked for this video".to_string()
+                } else {
+                    format!("Category is locked: {reason}")
+                },
+            )
+                .into_response();
+        }
+    }
+
+    // Separate already-existing DB duplicates and intra-batch duplicates from genuinely new work.
+    enum SlotPlan {
+        Existing(String),
+        IntraDup(usize), // index into `to_mine`
+        New(usize),      // index into `to_mine`
+    }
+    let mut seen_in_batch: HashMap<(u64, u64, String, String), usize> = HashMap::new();
+    let mut to_mine: Vec<SegmentSubmitPayload> = Vec::new();
+    let mut slot_plans: Vec<SlotPlan> = Vec::with_capacity(checked.len());
+
+    for (item, chk) in checked.iter().zip(checks.into_iter()) {
+        match chk {
+            SubmitCheck::Duplicate(uuid) => {
+                slot_plans.push(SlotPlan::Existing(uuid));
+            }
+            SubmitCheck::New => {
+                let key = (
+                    item.start_ms,
+                    item.end_ms,
+                    item.category.clone(),
+                    item.action_type.clone(),
+                );
+                if let Some(&mine_idx) = seen_in_batch.get(&key) {
+                    slot_plans.push(SlotPlan::IntraDup(mine_idx));
+                } else {
+                    let mine_idx = to_mine.len();
+                    seen_in_batch.insert(key, mine_idx);
+                    to_mine.push(SegmentSubmitPayload {
+                        video_id: video_id.clone(),
+                        cid: cid.clone(),
+                        start_ms: item.start_ms,
+                        end_ms: item.end_ms,
+                        video_duration_ms,
+                        category: item.category.clone(),
+                        action_type: item.action_type.clone(),
+                        description: item.description.clone(),
+                        service: service.to_string(),
+                        legacy_user_hash: None,
+                    });
+                    slot_plans.push(SlotPlan::New(mine_idx));
+                }
+            }
+            SubmitCheck::Locked(_) => unreachable!(),
+        }
+    }
+
+    let mut mined_events: Vec<SignedEvent> = Vec::new();
+    if !to_mine.is_empty() {
+        let kp = state.node_kp.clone();
+        let pow_bits = state.bridge_pow_bits(EventKind::SegmentSubmit);
+        let now_base = state.now_ms();
+        let Some(pow_permit) = acquire_pow_slot(&state).await else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "node busy, try again shortly",
+            )
+                .into_response();
+        };
+
+        mined_events = match tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<SignedEvent>> {
+            let _permit = pow_permit;
+            let mut out = Vec::with_capacity(to_mine.len());
+            for (i, payload) in to_mine.into_iter().enumerate() {
+                let payload_val = serde_json::to_value(&payload)?;
+                let ev = SignedEvent::build_and_sign(
+                    &kp,
+                    EventOrigin::Native,
+                    EventKind::SegmentSubmit,
+                    payload_val,
+                    now_base.saturating_add(i as u64),
+                    pow_bits,
+                )?;
+                out.push(ev);
+            }
+            Ok(out)
+        })
+        .await
+        {
+            Ok(Ok(evs)) => evs,
+            Ok(Err(e)) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            Err(e) => {
+                error!("post_node_submit_segments PoW panic: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                    .into_response();
+            }
+        };
+
+        match state
+            .verify_and_ingest_batch(mined_events.clone(), IngestSource::Local)
+            .await
+        {
+            Ok(stats) if stats.rejected == 0 => {}
+            Ok(stats) => return (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
+            Err(e) => {
+                error!("post_node_submit_segments ingest error: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                    .into_response();
+            }
+        }
+    }
+
+    let mut resp_items: Vec<Value> = Vec::with_capacity(checked.len());
+    for (item, plan) in checked.iter().zip(slot_plans.into_iter()) {
+        let (uuid, duplicate) = match plan {
+            SlotPlan::Existing(u) => (u, true),
+            SlotPlan::IntraDup(idx) => (mined_events[idx].event_id.clone(), true),
+            SlotPlan::New(idx) => (mined_events[idx].event_id.clone(), false),
+        };
+        resp_items.push(json!({
+            "UUID": uuid,
+            "duplicate": duplicate,
+            "videoID": video_id,
+            "cid": cid,
+            "category": item.category,
+            "actionType": item.action_type,
+            "segment": [item.start_ms as f64 / 1000.0, item.end_ms as f64 / 1000.0],
+            "author": self_pk,
+            "origin": "native"
+        }));
+    }
+    (StatusCode::OK, Json(resp_items)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NodeVoteBody {
+    #[serde(rename = "UUID", alias = "uuid")]
+    uuid: String,
+    #[serde(rename = "type", alias = "voteType")]
+    vote_type: Value,
+    category: Option<String>,
+}
+
+/// Local/automated node-identity voting (`POST /api/node/vote`).
+/// Signs with `state.node_kp` (`EventOrigin::Native`, `legacy_user_hash: None`) and tracks revisions idempotently.
+pub async fn post_node_vote(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<NodeVoteBody>,
+) -> Response {
+    if let Err(err) = check_local_node_api_auth(&state, addr, &headers) {
+        return err.into_response();
+    }
+
+    let target_uuid = body.uuid.trim().to_string();
+    if target_uuid.is_empty() || target_uuid.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "valid UUID is required").into_response();
+    }
+    let (vote_type, category) = match &body.vote_type {
+        Value::Number(n) => match n.as_i64() {
+            Some(1) => (VoteType::Up, None),
+            Some(0) => (VoteType::Down, None),
+            Some(20) => (VoteType::Undo, None),
+            _ => return (StatusCode::BAD_REQUEST, "invalid numeric vote type (1=up, 0=down, 20=undo)").into_response(),
+        },
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "up" | "1" => (VoteType::Up, None),
+            "down" | "0" => (VoteType::Down, None),
+            "undo" | "20" => (VoteType::Undo, None),
+            "category" => {
+                let Some(cat) = body.category.clone().filter(|c| VALID_CATEGORIES.contains(&c.as_str())) else {
+                    return (StatusCode::BAD_REQUEST, "valid category is required for category vote").into_response();
+                };
+                (VoteType::Category, Some(cat))
+            }
+            _ => return (StatusCode::BAD_REQUEST, "invalid vote type (up | down | undo | category)").into_response(),
+        },
+        _ => return (StatusCode::BAD_REQUEST, "invalid vote type").into_response(),
+    };
+
+    let author = state.node_kp.pubkey_hex();
+    let (au_q, uuid_q) = (author.clone(), target_uuid.clone());
+    let (brief, voter) = match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            let brief = repo::segment_brief(conn, &uuid_q)?;
+            let voter = repo::voter_state(conn, &au_q, &uuid_q, None)?;
+            Ok((brief, voter))
+        })
+        .await
+    {
+        Ok((Some(b), v)) => (b, v),
+        Ok((None, _)) => return (StatusCode::NOT_FOUND, "segment not found").into_response(),
+        Err(e) => {
+            error!("post_node_vote db error: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+    let _ = brief;
+
+    if voter.current.as_ref() == Some(&(vote_type, category.clone())) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "duplicate": true,
+                "rev": voter.next_rev.saturating_sub(1),
+                "author": author
+            })),
+        )
+            .into_response();
+    }
+
+    let payload = SegmentVotePayload {
+        target_uuid,
+        rev: voter.next_rev,
+        vote_type,
+        category,
+        legacy_user_hash: None,
+    };
+    let Ok(payload_val) = serde_json::to_value(&payload) else {
+        return (StatusCode::BAD_REQUEST, "invalid vote payload").into_response();
+    };
+    let kp = state.node_kp.clone();
+    let pow_bits = state.bridge_pow_bits(EventKind::SegmentVote);
+    let now_ms = state.now_ms();
+    let Some(pow_permit) = acquire_pow_slot(&state).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node busy, try again shortly",
+        )
+            .into_response();
+    };
+
+    let ev = match tokio::task::spawn_blocking(move || {
+        let _permit = pow_permit;
+        SignedEvent::build_and_sign(
+            &kp,
+            EventOrigin::Native,
+            EventKind::SegmentVote,
+            payload_val,
+            now_ms,
+            pow_bits,
+        )
+    })
+    .await
+    {
+        Ok(Ok(e)) => e,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => {
+            error!("post_node_vote PoW panic: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+
+    let eid = ev.event_id.clone();
+    match state
+        .verify_and_ingest_batch(vec![ev], IngestSource::Local)
+        .await
+    {
+        Ok(stats) if stats.rejected == 0 => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "duplicate": false,
+                "rev": voter.next_rev,
+                "eventID": eid,
+                "author": author
+            })),
+        )
+            .into_response(),
+        Ok(stats) => (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response(),
+        Err(e) => {
+            error!("post_node_vote ingest error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NodeProfileBody {
+    name: String,
+}
+
+/// Update or clear (`""`) this node's mutable display name at runtime (`POST /api/node/profile`).
+pub async fn post_node_profile(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<NodeProfileBody>,
+) -> Response {
+    if let Err(err) = check_local_node_api_auth(&state, addr, &headers) {
+        return err.into_response();
+    }
+    match state.publish_own_node_name(&body.name).await {
+        Ok((node_pubkey, node_name, rev, unchanged)) => (
+            StatusCode::OK,
+            Json(json!({
+                "nodePubkey": node_pubkey,
+                "nodeName": node_name,
+                "rev": rev,
+                "unchanged": unchanged
+            })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 
@@ -1393,7 +2125,7 @@ pub(crate) fn rate_limit_key_for_ip(ip: IpAddr) -> String {
 /// header is used. Otherwise `X-Forwarded-For` is read from the RIGHT, skipping our own proxies:
 /// every proxy appends the address it saw, so only the right-most entries are trustworthy, while
 /// the left-most entry is whatever the client chose to send.
-pub fn client_ip_key(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
+pub fn resolve_client_ip(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> IpAddr {
     let proxies = &state.config.node.trusted_proxies;
     let mut ip = addr.ip();
     if ip_matches_trusted_proxies(ip, proxies) {
@@ -1429,7 +2161,11 @@ pub fn client_ip_key(state: &AppState, headers: &HeaderMap, addr: SocketAddr) ->
             }
         }
     }
-    rate_limit_key_for_ip(ip)
+    ip
+}
+
+pub fn client_ip_key(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
+    rate_limit_key_for_ip(resolve_client_ip(state, headers, addr))
 }
 
 /// Mitigate Drive-by Localhost CSRF: requests without an `Origin` header (curl, CLI, peers) are allowed;

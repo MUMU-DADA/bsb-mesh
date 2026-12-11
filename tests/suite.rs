@@ -13,6 +13,8 @@ mod client_compat;
 mod council_rules;
 #[path = "suite/e2e_federation.rs"]
 mod e2e_federation;
+#[path = "suite/identities_and_node_submit.rs"]
+mod identities_and_node_submit;
 #[path = "suite/ipv6_and_db_hardening.rs"]
 mod ipv6_and_db_hardening;
 #[path = "suite/network_rules.rs"]

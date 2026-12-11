@@ -8,15 +8,18 @@ use crate::db::node_census::{
     LocalNodeCensusDraft, NodeCensusRollupPage, NodeCensusSummary, NodeContributionResponse,
     NodeLeaderboardSort, NodeStatsResponse,
 };
+use crate::db::profiles::{DisplayProfileMap, DisplayProfilePage};
 use crate::db::repo::{BsbSegmentDto, DbNetworkBreakdown, EventPage, SegmentBrief, VoterState};
 use crate::db::stats::{
     BsbCommunityStatsResponse, BsbContributionStatsResponse, BsbLeaderboardResponse,
     BsbLockCategoriesByHashItem, BsbOverviewResponse, BsbSegmentInfoItem, BsbUserInfoSummary,
-    LeaderboardSort, RollupPage, StatsPolicyFilter, StatsRollupSummary, TotalStatsSummary,
+    LeaderboardFilter, LeaderboardSort, RollupPage, StatsPolicyFilter, StatsRollupSummary,
+    TotalStatsSummary,
 };
 use crate::db::{IngestOutcome, IngestSource, LocalRollupDraft, RollupMergeOutcome};
 use crate::protocol::{
-    NodeCensusEntry, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup, TrustAction,
+    NodeCensusEntry, ProfileSubjectKind, SignedDisplayProfile, SignedEvent, SignedNodeCensusRollup,
+    SignedStatsRollup, TrustAction,
 };
 use crate::trust::TrustSnapshot;
 use anyhow::Result;
@@ -216,6 +219,7 @@ pub trait StatsStore {
         &self,
         policy: StatsPolicyFilter,
         sort: LeaderboardSort,
+        filter: LeaderboardFilter,
         page: usize,
         limit: usize,
         now_ms: u64,
@@ -239,6 +243,7 @@ pub trait StatsStore {
 
     fn store_query_bsb_username(
         &self,
+        trust: TrustSnapshot,
         public_user_id: String,
     ) -> impl Future<Output = Result<String>> + Send;
 
@@ -347,4 +352,36 @@ pub trait CouncilStore {
     ) -> impl Future<Output = Result<Vec<CouncilEvent>>> + Send;
 
     fn store_load_all_council_records(&self) -> impl Future<Output = Result<Vec<CouncilEvent>>> + Send;
+}
+
+/// 7. Mutable display-name overlay (`display_profiles`) CRDT store.
+pub trait ProfileStore {
+    fn store_merge_display_profiles(
+        &self,
+        profiles: Vec<(SignedDisplayProfile, u8, Vec<u8>)>,
+    ) -> impl Future<Output = Result<RollupMergeOutcome>> + Send;
+
+    fn store_query_subject_profile_state(
+        &self,
+        trust: TrustSnapshot,
+        kind: ProfileSubjectKind,
+        subject_id: String,
+    ) -> impl Future<Output = Result<Option<(u32, String)>>> + Send;
+
+    fn store_query_profiles_since_seq(
+        &self,
+        trust: TrustSnapshot,
+        since_seq: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<DisplayProfilePage>> + Send;
+
+    fn store_query_profiles_summary(
+        &self,
+        trust: TrustSnapshot,
+    ) -> impl Future<Output = Result<(usize, String)>> + Send;
+
+    fn store_load_display_profiles_map(
+        &self,
+        trust: TrustSnapshot,
+    ) -> impl Future<Output = Result<DisplayProfileMap>> + Send;
 }

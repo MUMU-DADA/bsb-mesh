@@ -1,15 +1,17 @@
 use crate::api::bsb::{check_write_origin, client_ip_key};
-use crate::db::{node_census as db_census, repo, stats as db_stats, IngestSource};
+use crate::db::{
+    node_census as db_census, profiles as db_profiles, repo, stats as db_stats, IngestSource,
+};
 use crate::federation::{
     build_fed_info_presence, build_fed_info_with_challenge, handshake_and_add_peer,
     probe_peer_live_witness, pull_specific_events, FedAnnounceRequest, FedEventsPage,
-    FedIngestResponse, FedNodeCensusPage, FedNodeChallengeResponse, FedRollupIngestResponse,
-    FedStatsRollupsPage, ProbeWitnessOutcome,
+    FedIngestResponse, FedNodeCensusPage, FedNodeChallengeResponse, FedProfilesPage,
+    FedRollupIngestResponse, FedStatsRollupsPage, ProbeWitnessOutcome,
 };
 use crate::protocol::{
     day_index_to_cst_date, parse_cst_date, unix_ms_to_cst_date, unix_ms_to_cst_day_index,
-    NodeCensusEntry, NodeHeartbeatProof, NodeReachability, ProtocolError, SignedEvent,
-    SignedNodeCensusRollup, SignedStatsRollup,
+    NodeCensusEntry, NodeHeartbeatProof, NodeReachability, ProtocolError, SignedDisplayProfile,
+    SignedEvent, SignedNodeCensusRollup, SignedStatsRollup,
 };
 use crate::state::{
     is_allowed_peer_url, normalize_peer_url, AppState, MAX_BAD_SIGS_PER_IP_PER_MIN,
@@ -570,6 +572,57 @@ pub async fn get_fed_council(
             }
         }
     }
+    let trust_for_names = state.db.current_trust();
+    if let Ok(profile_map) = state
+        .db
+        .reader
+        .with_db(move |conn| db_profiles::load_display_profiles_map(conn, &trust_for_names))
+        .await
+    {
+        let mut member_names = std::collections::BTreeMap::<String, String>::new();
+        for pk in &list {
+            let n = profile_map.resolve_node_name(pk);
+            if !n.is_empty() {
+                member_names.insert(pk.clone(), n);
+            }
+        }
+        if let Some(arr) = extra.get("resolutions").and_then(|v| v.as_array()) {
+            for r in arr {
+                for key in [r.get("proposer").and_then(|v| v.as_str())]
+                    .into_iter()
+                    .flatten()
+                {
+                    let n = profile_map.resolve_node_name(key);
+                    if !n.is_empty() {
+                        member_names.insert(key.to_string(), n);
+                    }
+                }
+                for field in ["add", "remove"] {
+                    if let Some(ks) = r.get(field).and_then(|v| v.as_array()) {
+                        for k in ks.iter().filter_map(|v| v.as_str()) {
+                            let n = profile_map.resolve_node_name(k);
+                            if !n.is_empty() {
+                                member_names.insert(k.to_string(), n);
+                            }
+                        }
+                    }
+                }
+                if let Some(bs) = r.get("ballots").and_then(|v| v.as_array()) {
+                    for b in bs {
+                        if let Some(k) = b.get("member").and_then(|v| v.as_str()) {
+                            let n = profile_map.resolve_node_name(k);
+                            if !n.is_empty() {
+                                member_names.insert(k.to_string(), n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = extra.as_object_mut() {
+            e.insert("member_names".into(), serde_json::json!(member_names));
+        }
+    }
     if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
         b.extend(e.clone());
     }
@@ -1112,6 +1165,139 @@ pub async fn post_fed_node_census_rollups(
         }
         Err(e) => {
             error!("post_fed_node_census_rollups error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FedProfilesQuery {
+    pub since_seq: Option<u64>,
+    #[serde(default = "default_rollup_limit")]
+    pub limit: usize,
+}
+
+/// Export signed mutable display-name profiles along the local `recv_seq` cursor.
+pub async fn get_fed_profiles(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<FedProfilesQuery>,
+) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.fed_egress_limiter.allow(
+        &ip_key,
+        state.config.federation.max_outbound_pulls_per_ip_per_min,
+    ) {
+        state
+            .metrics
+            .egress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Federation egress rate limit exceeded",
+        )
+            .into_response();
+    }
+
+    let since_seq = q.since_seq.unwrap_or(0);
+    let limit = q.limit.clamp(1, 500);
+    let trust = state.db.current_trust();
+    let res = state
+        .db
+        .reader
+        .with_db(move |conn| {
+            let (_, root_hash) = db_profiles::query_profiles_summary(conn, &trust)?;
+            let page = db_profiles::query_profiles_since_seq(conn, &trust, since_seq, limit)?;
+            Ok((root_hash, page))
+        })
+        .await;
+
+    match res {
+        Ok((profiles_root_hash, page)) => Json(FedProfilesPage {
+            profiles_root_hash,
+            profiles: page.profiles,
+            last_seq: page.last_seq,
+            latest_seq: page.latest_seq,
+            has_more: page.has_more,
+        })
+        .into_response(),
+        Err(e) => {
+            error!("get_fed_profiles db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum IngestProfilesPayload {
+    Single(SignedDisplayProfile),
+    Batch { profiles: Vec<SignedDisplayProfile> },
+    Array(Vec<SignedDisplayProfile>),
+}
+
+/// Zero-trust batch ingestion for `SignedDisplayProfile` records (max 50 per request).
+pub async fn post_fed_profiles(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<IngestProfilesPayload>,
+) -> Response {
+    if !check_write_origin(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
+    }
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state
+        .bad_sig_ip_limiter
+        .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many invalid signatures from this address",
+        )
+            .into_response();
+    }
+    let profiles = match payload {
+        IngestProfilesPayload::Single(p) => vec![p],
+        IngestProfilesPayload::Batch { profiles } => profiles,
+        IngestProfilesPayload::Array(profiles) => profiles,
+    };
+    if profiles.is_empty() || profiles.len() > 50 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Batch must contain between 1 and 50 signed display profiles",
+        )
+            .into_response();
+    }
+
+    match state.verify_and_merge_display_profiles(profiles).await {
+        Ok(stats) => {
+            if stats.bad_sigs > 0 {
+                state.bad_sig_ip_limiter.charge_n(
+                    &ip_key,
+                    stats.bad_sigs as u32,
+                    MAX_BAD_SIGS_PER_IP_PER_MIN,
+                );
+            }
+            let status = if stats.accepted > 0 || stats.duplicates > 0 {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(FedIngestResponse {
+                    accepted: stats.accepted,
+                    duplicates: stats.duplicates,
+                    rejected: stats.rejected,
+                    errors: stats.errors,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            error!("post_fed_profiles error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }

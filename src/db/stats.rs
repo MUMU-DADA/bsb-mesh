@@ -1,4 +1,8 @@
 use crate::db::backend::{DbConn, DbConnExt, SqlDialect};
+use crate::db::profiles::{
+    load_display_profiles_map, load_known_node_identities, query_one_dynamic_display_name,
+    NodeIdentityMeta,
+};
 use crate::network::{ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT};
 use crate::protocol::{
     cst_date_bounds_ms, last_n_cst_dates, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc,
@@ -194,6 +198,43 @@ impl LeaderboardSort {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderboardFilter {
+    All,
+    Users,
+    Nodes,
+}
+
+impl LeaderboardFilter {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.unwrap_or("all") {
+            "all" | "" => Ok(Self::All),
+            "users" | "user" => Ok(Self::Users),
+            "nodes" | "node" => Ok(Self::Nodes),
+            other => Err(format!(
+                "invalid filter '{other}' (expected all | users | nodes)"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Users => "users",
+            Self::Nodes => "nodes",
+        }
+    }
+
+    #[inline]
+    pub fn matches(&self, is_node: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Users => !is_node,
+            Self::Nodes => is_node,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BsbLeaderboardRow {
     pub rank: usize,
@@ -201,6 +242,14 @@ pub struct BsbLeaderboardRow {
     pub public_user_id: String,
     #[serde(rename = "userName")]
     pub user_name: String,
+    #[serde(rename = "hasCustomName")]
+    pub has_custom_name: bool,
+    #[serde(rename = "isNode")]
+    pub is_node: bool,
+    #[serde(rename = "nodeRole", skip_serializing_if = "Option::is_none")]
+    pub node_role: Option<String>,
+    #[serde(rename = "isSeed", default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_seed: bool,
     pub submissions: u64,
     pub skips: u64,
     #[serde(rename = "savedMs")]
@@ -223,6 +272,7 @@ pub struct BsbLeaderboardResponse {
     #[serde(rename = "generatedAt")]
     pub generated_at: String,
     pub sort: String,
+    pub filter: String,
     pub rows: Vec<BsbLeaderboardRow>,
     pub pagination: BsbLeaderboardPagination,
     pub federation: BsbStatsFederationMeta,
@@ -260,6 +310,14 @@ pub struct BsbCommunityTopSaved {
     pub public_user_id: String,
     #[serde(rename = "userName")]
     pub user_name: String,
+    #[serde(rename = "hasCustomName")]
+    pub has_custom_name: bool,
+    #[serde(rename = "isNode")]
+    pub is_node: bool,
+    #[serde(rename = "nodeRole", skip_serializing_if = "Option::is_none")]
+    pub node_role: Option<String>,
+    #[serde(rename = "isSeed", default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_seed: bool,
     pub skips: u64,
     #[serde(rename = "savedMs")]
     pub saved_ms: u64,
@@ -271,6 +329,14 @@ pub struct BsbCommunityTopSubmission {
     pub public_user_id: String,
     #[serde(rename = "userName")]
     pub user_name: String,
+    #[serde(rename = "hasCustomName")]
+    pub has_custom_name: bool,
+    #[serde(rename = "isNode")]
+    pub is_node: bool,
+    #[serde(rename = "nodeRole", skip_serializing_if = "Option::is_none")]
+    pub node_role: Option<String>,
+    #[serde(rename = "isSeed", default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_seed: bool,
     pub submissions: u64,
     pub videos: u64,
 }
@@ -335,6 +401,16 @@ pub struct BsbRecentSubmission {
 pub struct BsbContributionStatsResponse {
     #[serde(rename = "apiVersion")]
     pub api_version: u32,
+    #[serde(rename = "userName")]
+    pub user_name: String,
+    #[serde(rename = "hasCustomName")]
+    pub has_custom_name: bool,
+    #[serde(rename = "isNode")]
+    pub is_node: bool,
+    #[serde(rename = "nodeRole", skip_serializing_if = "Option::is_none")]
+    pub node_role: Option<String>,
+    #[serde(rename = "isSeed", default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_seed: bool,
     #[serde(rename = "todaySubmissions")]
     pub today_submissions: u64,
     pub lifetime: BsbContributionLifetime,
@@ -374,20 +450,6 @@ fn load_user_names_map<C: DbConn + ?Sized>(conn: &C) -> Result<HashMap<String, S
         },
     )?;
     Ok(map)
-}
-
-fn display_name(user_names: &HashMap<String, String>, public_user_id: &str) -> String {
-    user_names
-        .get(public_user_id)
-        .cloned()
-        .unwrap_or_else(|| public_user_id.to_string())
-}
-
-fn display_name_boxed(user_names: &HashMap<Box<str>, Box<str>>, public_user_id: &str) -> String {
-    user_names
-        .get(public_user_id)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| public_user_id.to_string())
 }
 
 /// RAII read snapshot guard (`SAVEPOINT` on SQLite WAL, `REPEATABLE READ READ ONLY` transaction on
@@ -1608,7 +1670,7 @@ pub fn query_bsb_overview_with_baseline<C: DbConn + ?Sized>(
     })
 }
 
-/// Mainline-compatible `GET /api/leaderboard?sort={submissions|saved|skips}&page=&limit=` (backs `/stats/`).
+/// Mainline-compatible `GET /api/leaderboard?sort={submissions|saved|skips}&filter={all|users|nodes}&page=&limit=` (backs `/stats/`).
 pub fn query_bsb_leaderboard<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
@@ -1617,19 +1679,37 @@ pub fn query_bsb_leaderboard<C: DbConn + ?Sized>(
     limit: usize,
     now_ms: u64,
 ) -> Result<BsbLeaderboardResponse> {
-    query_bsb_leaderboard_with_baseline(conn, policy, sort, page, limit, now_ms, None)
+    query_bsb_leaderboard_with_baseline(
+        conn,
+        policy,
+        sort,
+        LeaderboardFilter::All,
+        page,
+        limit,
+        now_ms,
+        None,
+    )
 }
 
 /// Fast `GET /api/leaderboard` backed by precomputed `GenesisStatsBaseline` when present.
+#[allow(clippy::too_many_arguments)]
 pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
     sort: LeaderboardSort,
+    filter: LeaderboardFilter,
     page: usize,
     limit: usize,
     now_ms: u64,
     baseline: Option<&GenesisStatsBaseline>,
 ) -> Result<BsbLeaderboardResponse> {
+    let node_meta_of = |nodes: &HashMap<String, NodeIdentityMeta>, uid: &str| {
+        match nodes.get(uid) {
+            Some(m) => (true, Some(m.role.clone()), m.is_seed),
+            None => (false, None, false),
+        }
+    };
+
     if let Some(base) = baseline {
         let _snap = ReadSnapshotGuard::enter(conn)?;
         let page = page.max(1);
@@ -1637,6 +1717,8 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
 
         let rollup_summary = query_stats_rollup_summary(conn, policy)?;
         let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+        let profiles = load_display_profiles_map(conn, &policy.trust)?;
+        let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
         let mut delta = collect_view_delta(conn)?;
 
         for (seg_id, sk) in &daily_by_seg {
@@ -1683,12 +1765,15 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
             } else {
                 (b_sub, b_sk, b_sv)
             };
-            if subs > 0 {
+            if subs > 0 && filter.matches(node_ids.contains_key(uid.as_ref())) {
                 list.push((uid.as_ref(), subs, skips, saved_ms));
             }
         }
         for (uid, &(d_sub, d_sk, d_sv)) in &delta.contrib_deltas {
-            if !base.contributors.contains_key(uid.as_str()) && d_sub > 0 {
+            if !base.contributors.contains_key(uid.as_str())
+                && d_sub > 0
+                && filter.matches(node_ids.contains_key(uid.as_str()))
+            {
                 list.push((
                     uid.as_str(),
                     d_sub as u64,
@@ -1731,13 +1816,22 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
             .skip(offset)
             .take(limit)
             .enumerate()
-            .map(|(idx, (uid, submissions, skips, saved_ms))| BsbLeaderboardRow {
-                rank: offset + idx + 1,
-                user_name: display_name_boxed(&base.user_names, uid),
-                public_user_id: uid.to_string(),
-                submissions,
-                skips,
-                saved_ms,
+            .map(|(idx, (uid, submissions, skips, saved_ms))| {
+                let gen_name = base.user_names.get(uid).map(|b| b.as_ref());
+                let (user_name, has_custom_name) = profiles.resolve_user_display(uid, gen_name);
+                let (is_node, node_role, is_seed) = node_meta_of(&node_ids, uid);
+                BsbLeaderboardRow {
+                    rank: offset + idx + 1,
+                    user_name,
+                    has_custom_name,
+                    is_node,
+                    node_role,
+                    is_seed,
+                    public_user_id: uid.to_string(),
+                    submissions,
+                    skips,
+                    saved_ms,
+                }
             })
             .collect();
 
@@ -1745,6 +1839,7 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
             api_version: 1,
             generated_at: unix_ms_to_rfc3339_utc(now_ms),
             sort: sort.as_str().to_string(),
+            filter: filter.as_str().to_string(),
             rows,
             pagination: BsbLeaderboardPagination {
                 page,
@@ -1768,6 +1863,8 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
     let rollup_summary = query_stats_rollup_summary(conn, policy)?;
     let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
     let user_names = load_user_names_map(conn)?;
+    let profiles = load_display_profiles_map(conn, &policy.trust)?;
+    let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
 
     // contributor_id -> (submissions, skips, saved_ms)
     let mut agg: HashMap<String, (u64, u64, u64)> = HashMap::new();
@@ -1804,6 +1901,7 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
 
     let mut list: Vec<(String, u64, u64, u64)> = agg
         .into_iter()
+        .filter(|(uid, _)| filter.matches(node_ids.contains_key(uid.as_str())))
         .map(|(uid, (subs, sk, sv))| (uid, subs, sk, sv))
         .collect();
 
@@ -1841,13 +1939,22 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
         .skip(offset)
         .take(limit)
         .enumerate()
-        .map(|(idx, (uid, submissions, skips, saved_ms))| BsbLeaderboardRow {
-            rank: offset + idx + 1,
-            user_name: display_name(&user_names, &uid),
-            public_user_id: uid,
-            submissions,
-            skips,
-            saved_ms,
+        .map(|(idx, (uid, submissions, skips, saved_ms))| {
+            let gen_name = user_names.get(&uid).map(|s| s.as_str());
+            let (user_name, has_custom_name) = profiles.resolve_user_display(&uid, gen_name);
+            let (is_node, node_role, is_seed) = node_meta_of(&node_ids, &uid);
+            BsbLeaderboardRow {
+                rank: offset + idx + 1,
+                user_name,
+                has_custom_name,
+                is_node,
+                node_role,
+                is_seed,
+                public_user_id: uid,
+                submissions,
+                skips,
+                saved_ms,
+            }
         })
         .collect();
 
@@ -1855,6 +1962,7 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
         api_version: 1,
         generated_at: unix_ms_to_rfc3339_utc(now_ms),
         sort: sort.as_str().to_string(),
+        filter: filter.as_str().to_string(),
         rows,
         pagination: BsbLeaderboardPagination {
             page,
@@ -1902,19 +2010,26 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
     let rollup_summary = query_stats_rollup_summary(conn, policy)?;
+    let profiles = load_display_profiles_map(conn, &policy.trust)?;
+    let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
     let loaded_names = if baseline.is_some() {
         None
     } else {
         Some(load_user_names_map(conn)?)
     };
-    let resolve_name = |uid: &str| -> String {
-        if let Some(base) = baseline {
-            display_name_boxed(&base.user_names, uid)
+    let resolve_name = |uid: &str| -> (String, bool) {
+        let gen_fallback = if let Some(base) = baseline {
+            base.user_names.get(uid).map(|b| b.as_ref())
         } else if let Some(ref map) = loaded_names {
-            display_name(map, uid)
+            map.get(uid).map(|s| s.as_str())
         } else {
-            uid.to_string()
-        }
+            None
+        };
+        profiles.resolve_user_display(uid, gen_fallback)
+    };
+    let node_meta_of = |uid: &str| match node_ids.get(uid) {
+        Some(m) => (true, Some(m.role.clone()), m.is_seed),
+        None => (false, None, false),
     };
 
     // 1. Aggregate today's eligible skips per segment_id
@@ -2008,11 +2123,19 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
 
     let mut top_saved: Vec<BsbCommunityTopSaved> = today_saved_by_user
         .into_iter()
-        .map(|(uid, (skips, saved_ms))| BsbCommunityTopSaved {
-            user_name: resolve_name(&uid),
-            public_user_id: uid,
-            skips,
-            saved_ms,
+        .map(|(uid, (skips, saved_ms))| {
+            let (user_name, has_custom_name) = resolve_name(&uid);
+            let (is_node, node_role, is_seed) = node_meta_of(&uid);
+            BsbCommunityTopSaved {
+                user_name,
+                has_custom_name,
+                is_node,
+                node_role,
+                is_seed,
+                public_user_id: uid,
+                skips,
+                saved_ms,
+            }
         })
         .collect();
     top_saved.sort_by(|a, b| {
@@ -2051,11 +2174,19 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
 
     let mut top_submissions: Vec<BsbCommunityTopSubmission> = subs_by_user
         .into_iter()
-        .map(|(uid, (submissions, vids))| BsbCommunityTopSubmission {
-            user_name: resolve_name(&uid),
-            public_user_id: uid,
-            submissions,
-            videos: vids.len() as u64,
+        .map(|(uid, (submissions, vids))| {
+            let (user_name, has_custom_name) = resolve_name(&uid);
+            let (is_node, node_role, is_seed) = node_meta_of(&uid);
+            BsbCommunityTopSubmission {
+                user_name,
+                has_custom_name,
+                is_node,
+                node_role,
+                is_seed,
+                public_user_id: uid,
+                submissions,
+                videos: vids.len() as u64,
+            }
         })
         .collect();
     top_submissions.sort_by(|a, b| {
@@ -2230,8 +2361,21 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
         },
     )?;
 
+    let user_name = query_bsb_username(conn, &policy.trust, public_user_id)?;
+    let has_custom_name = user_name != public_user_id;
+    let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
+    let (is_node, node_role, is_seed) = match node_ids.get(public_user_id) {
+        Some(m) => (true, Some(m.role.clone()), m.is_seed),
+        None => (false, None, false),
+    };
+
     Ok(BsbContributionStatsResponse {
         api_version: 1,
+        user_name,
+        has_custom_name,
+        is_node,
+        node_role,
+        is_seed,
         today_submissions,
         lifetime,
         recent_submissions,
@@ -2266,13 +2410,26 @@ pub fn is_genesis_vip<C: DbConn + ?Sized>(conn: &C, public_user_id: &str) -> Res
 }
 
 /// Mainline-compatible user profile query backing `GET /api/userInfo` & `GET /api/getUsername`.
-pub fn query_bsb_username<C: DbConn + ?Sized>(conn: &C, public_user_id: &str) -> Result<String> {
+/// Precedence: signed dynamic `display_profiles` (explicit `""` clears) > immutable genesis `user_names` > raw `public_user_id`.
+pub fn query_bsb_username<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    public_user_id: &str,
+) -> Result<String> {
+    if let Some(dyn_name) = query_one_dynamic_display_name(conn, trust, public_user_id)? {
+        if dyn_name.is_empty() {
+            return Ok(public_user_id.to_string());
+        }
+        return Ok(dyn_name);
+    }
     let uname: Option<String> = conn.query_opt(
         "SELECT user_name FROM user_names WHERE public_user_id = ?1",
         sql_params![public_user_id],
         |r| r.get(0),
     )?;
-    Ok(uname.unwrap_or_else(|| public_user_id.to_string()))
+    Ok(uname
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| public_user_id.to_string()))
 }
 
 /// Mainline-compatible `GET /api/userInfo`. For `door_alias` see `query_bsb_contribution_stats`.
@@ -2282,7 +2439,7 @@ pub fn query_bsb_user_info<C: DbConn + ?Sized>(
     public_user_id: &str,
     door_alias: &str,
 ) -> Result<BsbUserInfoSummary> {
-    let user_name = query_bsb_username(conn, public_user_id)?;
+    let user_name = query_bsb_username(conn, &policy.trust, public_user_id)?;
     let is_genesis_vip: bool = conn
         .query_opt(
             "SELECT 1 FROM genesis_vip_users WHERE legacy_user_id = ?1 LIMIT 1",
@@ -2652,7 +2809,7 @@ pub fn query_bsb_user_stats<C: DbConn + ?Sized>(
     include_categories: bool,
     include_actions: bool,
 ) -> Result<serde_json::Value> {
-    let user_name = query_bsb_username(conn, public_user_id)?;
+    let user_name = query_bsb_username(conn, &policy.trust, public_user_id)?;
     let legacy_prefixed = format!("genesis:{public_user_id}");
 
     let mut category_counts: BTreeMap<String, u64> = crate::protocol::VALID_CATEGORIES
@@ -3215,6 +3372,7 @@ mod tests {
                             conn,
                             &policy,
                             sort,
+                            LeaderboardFilter::All,
                             page,
                             2,
                             now_ms,
@@ -3224,6 +3382,7 @@ mod tests {
                             conn,
                             &policy,
                             sort,
+                            LeaderboardFilter::All,
                             page,
                             2,
                             now_ms,

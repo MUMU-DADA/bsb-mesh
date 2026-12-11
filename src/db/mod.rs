@@ -1,33 +1,37 @@
 pub mod backend;
 pub mod genesis;
 pub mod node_census;
+pub mod profiles;
 pub mod repo;
 pub mod stats;
 pub mod traits;
 
 use crate::config::Config;
 use crate::council::{ChainState, CouncilEvent, CouncilRules};
-use crate::crypto::parse_hex_32;
+use crate::crypto::{parse_hex_32, NodeKeyPair};
 use crate::db::backend::{DbConn, DbConnExt, SqlDialect, SqlParam, StorageBackendKind};
 use crate::db::genesis::{GenesisImportReport, GenesisVerifyReport};
 use crate::db::node_census::{
     LocalNodeCensusDraft, NodeCensusRollupPage, NodeCensusSummary, NodeContributionResponse,
     NodeLeaderboardSort, NodeStatsResponse,
 };
+use crate::db::profiles::{DisplayProfileMap, DisplayProfilePage};
 use crate::db::repo::{BsbSegmentDto, DbNetworkBreakdown, EventPage, SegmentBrief, VoterState};
 use crate::db::stats::{
     BsbCommunityStatsResponse, BsbContributionStatsResponse, BsbLeaderboardResponse,
     BsbLockCategoriesByHashItem, BsbOverviewResponse, BsbSegmentInfoItem, BsbUserInfoSummary,
-    LeaderboardSort, RollupPage, StatsPolicyFilter, StatsRollupSummary, TotalStatsSummary,
+    LeaderboardFilter, LeaderboardSort, RollupPage, StatsPolicyFilter, StatsRollupSummary,
+    TotalStatsSummary,
 };
 use crate::db::traits::{
-    CouncilStore, EventStore, GenesisStore, NodeCensusStore, RecentEventRow, SegmentViewStore,
-    StatsStore,
+    CouncilStore, EventStore, GenesisStore, NodeCensusStore, ProfileStore, RecentEventRow,
+    SegmentViewStore, StatsStore,
 };
 use crate::network::NetworkParams;
 use crate::protocol::{
     now_unix_ms, parse_cst_date, unix_ms_to_cst_date, DailySkipEntry, NodeCensusEntry,
-    ReconcileIndex, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup, TrustAction,
+    ProfileSubjectKind, ReconcileIndex, SignedDisplayProfile, SignedEvent, SignedNodeCensusRollup,
+    SignedStatsRollup, TrustAction,
 };
 use crate::sql_params;
 use crate::trust::{MembershipRules, TrustSnapshot};
@@ -296,6 +300,20 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             PRIMARY KEY (stat_date, anchor_pubkey, node_pubkey)
         );
 
+        -- Mutable signed display-name overlay (presentation-only; never mutates genesis user_names)
+        CREATE TABLE IF NOT EXISTS display_profiles (
+            subject_kind TEXT NOT NULL,
+            subject_id TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            rev INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            signer_pubkey TEXT NOT NULL,
+            profile_hash TEXT NOT NULL,
+            raw_json TEXT NOT NULL,
+            recv_seq INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (subject_kind, subject_id)
+        );
+
         -- Federation peer sync cursor & health state
         CREATE TABLE IF NOT EXISTS peer_cursors (
             peer_url TEXT PRIMARY KEY,
@@ -356,6 +374,8 @@ pub(crate) fn init_secondary_indexes_sqlite(conn: &Connection) -> rusqlite::Resu
         CREATE INDEX IF NOT EXISTS idx_node_census_rollups_seq ON node_census_rollups(recv_seq);
         CREATE INDEX IF NOT EXISTS idx_daily_node_census_date ON daily_node_census(stat_date);
         CREATE INDEX IF NOT EXISTS idx_daily_node_census_node ON daily_node_census(node_pubkey);
+
+        CREATE INDEX IF NOT EXISTS idx_display_profiles_seq ON display_profiles(recv_seq);
         "#,
     )?;
 
@@ -837,6 +857,16 @@ pub enum WriteCommand {
     MergeNodeCensusRollups {
         rollups: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)>,
         reply: oneshot::Sender<Result<RollupMergeOutcome>>,
+    },
+    MergeDisplayProfiles {
+        profiles: Vec<(SignedDisplayProfile, u8, Vec<u8>)>,
+        reply: oneshot::Sender<Result<RollupMergeOutcome>>,
+    },
+    SyncConfiguredNodeName {
+        kp: Arc<NodeKeyPair>,
+        raw_name: String,
+        pow_bits: u32,
+        reply: oneshot::Sender<Result<Option<SignedDisplayProfile>>>,
     },
     UpdatePeerCursor {
         peer_url: String,
@@ -1557,6 +1587,48 @@ impl DbHandle {
         rx.await?
     }
 
+    pub async fn merge_display_profiles(
+        &self,
+        profiles: Vec<(SignedDisplayProfile, u8, Vec<u8>)>,
+    ) -> Result<RollupMergeOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::MergeDisplayProfiles {
+                profiles,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
+    /// Synchronously sign & store `[node] name` during `AppState::build` if non-empty and changed.
+    /// Runs the blocking channel handshake on a scoped OS thread so it is safe from both sync
+    /// callers and async Tokio runtimes.
+    pub fn sync_configured_node_name_blocking(
+        &self,
+        kp: Arc<NodeKeyPair>,
+        raw_name: String,
+        pow_bits: u32,
+    ) -> Result<Option<SignedDisplayProfile>> {
+        let wtx = self.writer_tx();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let (tx, rx) = oneshot::channel();
+                wtx.blocking_send(WriteCommand::SyncConfiguredNodeName {
+                    kp,
+                    raw_name,
+                    pow_bits,
+                    reply: tx,
+                })
+                .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+                rx.blocking_recv()?
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("sync_configured_node_name thread panicked"))?
+        })
+    }
+
     pub fn has_event(&self, event_id: &str) -> bool {
         self.known_event_ids.read().unwrap().contains(event_id)
     }
@@ -2198,6 +2270,65 @@ fn writer_loop(
                 })();
                 let _ = reply.send(res);
             }
+            WriteCommand::MergeDisplayProfiles { profiles, reply } => {
+                let trust = trust_snapshot.read().unwrap().clone();
+                let res = profiles::merge_display_profiles_tx(
+                    conn.as_ref(),
+                    &profiles,
+                    &trust,
+                    &known_keys,
+                );
+                if let Ok(ref out) = res {
+                    if out.accepted > 0 {
+                        stats_epoch.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let _ = reply.send(res);
+            }
+            WriteCommand::SyncConfiguredNodeName {
+                kp,
+                raw_name,
+                pow_bits,
+                reply,
+            } => {
+                let res = (|| -> Result<Option<SignedDisplayProfile>> {
+                    let norm = crate::protocol::normalize_display_name(&raw_name)?;
+                    if norm.is_empty() {
+                        return Ok(None);
+                    }
+                    let trust = trust_snapshot.read().unwrap().clone();
+                    let pk_hex = kp.pubkey_hex();
+                    let existing = profiles::query_subject_profile_state(
+                        conn.as_ref(),
+                        &trust,
+                        ProfileSubjectKind::Pubkey,
+                        &pk_hex,
+                    )?;
+                    let cur_rev = match existing {
+                        Some((_, ref cur_name)) if cur_name == &norm => return Ok(None),
+                        Some((r, _)) => r,
+                        None => 0,
+                    };
+                    let prof = SignedDisplayProfile::build_and_sign_pubkey(
+                        &kp,
+                        &norm,
+                        cur_rev.saturating_add(1),
+                        clock_now(),
+                        pow_bits,
+                    )?;
+                    let out = profiles::merge_display_profiles_tx(
+                        conn.as_ref(),
+                        &[(prof.clone(), kp.suite(), kp.public_key_bytes().to_vec())],
+                        &trust,
+                        &known_keys,
+                    )?;
+                    if out.accepted > 0 {
+                        stats_epoch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Some(prof))
+                })();
+                let _ = reply.send(res);
+            }
         }
     }
 }
@@ -2774,6 +2905,7 @@ impl StatsStore for DbHandle {
         &self,
         policy: StatsPolicyFilter,
         sort: LeaderboardSort,
+        filter: LeaderboardFilter,
         page: usize,
         limit: usize,
         now_ms: u64,
@@ -2785,6 +2917,7 @@ impl StatsStore for DbHandle {
                     db,
                     &policy,
                     sort,
+                    filter,
                     page,
                     limit,
                     now_ms,
@@ -2836,9 +2969,13 @@ impl StatsStore for DbHandle {
             .await
     }
 
-    async fn store_query_bsb_username(&self, public_user_id: String) -> Result<String> {
+    async fn store_query_bsb_username(
+        &self,
+        trust: TrustSnapshot,
+        public_user_id: String,
+    ) -> Result<String> {
         self.reader
-            .with_db(move |db| stats::query_bsb_username(db, &public_user_id))
+            .with_db(move |db| stats::query_bsb_username(db, &trust, &public_user_id))
             .await
     }
 
@@ -3029,6 +3166,55 @@ impl CouncilStore for DbHandle {
     async fn store_load_all_council_records(&self) -> Result<Vec<CouncilEvent>> {
         self.reader
             .with_db(|db| repo::load_all_council_records(db))
+            .await
+    }
+}
+
+impl ProfileStore for DbHandle {
+    async fn store_merge_display_profiles(
+        &self,
+        profiles: Vec<(SignedDisplayProfile, u8, Vec<u8>)>,
+    ) -> Result<RollupMergeOutcome> {
+        self.merge_display_profiles(profiles).await
+    }
+
+    async fn store_query_subject_profile_state(
+        &self,
+        trust: TrustSnapshot,
+        kind: ProfileSubjectKind,
+        subject_id: String,
+    ) -> Result<Option<(u32, String)>> {
+        self.reader
+            .with_db(move |db| profiles::query_subject_profile_state(db, &trust, kind, &subject_id))
+            .await
+    }
+
+    async fn store_query_profiles_since_seq(
+        &self,
+        trust: TrustSnapshot,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<DisplayProfilePage> {
+        self.reader
+            .with_db(move |db| profiles::query_profiles_since_seq(db, &trust, since_seq, limit))
+            .await
+    }
+
+    async fn store_query_profiles_summary(
+        &self,
+        trust: TrustSnapshot,
+    ) -> Result<(usize, String)> {
+        self.reader
+            .with_db(move |db| profiles::query_profiles_summary(db, &trust))
+            .await
+    }
+
+    async fn store_load_display_profiles_map(
+        &self,
+        trust: TrustSnapshot,
+    ) -> Result<DisplayProfileMap> {
+        self.reader
+            .with_db(move |db| profiles::load_display_profiles_map(db, &trust))
             .await
     }
 }

@@ -133,6 +133,8 @@ pub struct NodeLeaderboardRow {
     pub rank: usize,
     #[serde(rename = "nodePubkey")]
     pub node_pubkey: String,
+    #[serde(rename = "nodeName")]
+    pub node_name: String,
     pub role: String,
     #[serde(rename = "isAnchor")]
     pub is_anchor: bool,
@@ -179,6 +181,8 @@ pub struct NodeLeaderboardRow {
 pub struct NodeTodayHighlight {
     #[serde(rename = "nodePubkey")]
     pub node_pubkey: String,
+    #[serde(rename = "nodeName")]
+    pub node_name: String,
     pub role: String,
     #[serde(rename = "isSeed")]
     pub is_seed: bool,
@@ -976,7 +980,7 @@ impl NodeAgg {
         }
     }
 
-    fn to_row(&self, rank: usize, today: &str) -> NodeLeaderboardRow {
+    fn to_row(&self, rank: usize, today: &str, node_name: String) -> NodeLeaderboardRow {
         let witness_today = self
             .days_seen
             .get(today)
@@ -987,6 +991,7 @@ impl NodeAgg {
         NodeLeaderboardRow {
             rank,
             node_pubkey: self.node_pubkey.clone(),
+            node_name,
             role: self.role_str().to_string(),
             is_anchor: self.is_anchor,
             is_seed: self.is_seed,
@@ -1304,6 +1309,7 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
 
     let (nodes_root_hash, reporting_anchors, total_census_rollups) =
         scan_node_census_root(conn, policy)?;
+    let profiles = crate::db::profiles::load_display_profiles_map(conn, &policy.trust)?;
     let (nodes, _) = build_all_node_aggregates(conn, policy)?;
 
     let mut today_active_nodes = 0usize;
@@ -1346,6 +1352,7 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
             let t_votes = agg.daily_votes.get(&today).copied().unwrap_or(0);
             today_active_list.push(NodeTodayHighlight {
                 node_pubkey: agg.node_pubkey.clone(),
+                node_name: profiles.resolve_node_name(&agg.node_pubkey),
                 role: agg.role_str().to_string(),
                 is_seed: agg.is_seed,
                 reachability: day_reach.as_str().to_string(),
@@ -1480,7 +1487,13 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
         .skip(offset)
         .take(limit)
         .enumerate()
-        .map(|(idx, agg)| agg.to_row(offset + idx + 1, &today))
+        .map(|(idx, agg)| {
+            agg.to_row(
+                offset + idx + 1,
+                &today,
+                profiles.resolve_node_name(&agg.node_pubkey),
+            )
+        })
         .collect();
 
     Ok(NodeStatsResponse {
@@ -1533,6 +1546,7 @@ pub fn query_node_contribution<C: DbConn + ?Sized>(
     let days = days.clamp(1, 90);
     let today = unix_ms_to_cst_date(now_ms);
     let dates = last_n_cst_dates(now_ms, days);
+    let profiles = crate::db::profiles::load_display_profiles_map(conn, &policy.trust)?;
     let (nodes, _) = build_all_node_aggregates(conn, policy)?;
     let Some(agg) = nodes.get(node_pubkey) else {
         return Ok(None);
@@ -1635,10 +1649,11 @@ pub fn query_node_contribution<C: DbConn + ?Sized>(
     });
     recent_segments.truncate(20);
 
+    let node_name = profiles.resolve_node_name(&agg.node_pubkey);
     Ok(Some(NodeContributionResponse {
         api_version: 1,
         generated_at: unix_ms_to_rfc3339_utc(now_ms),
-        node: agg.to_row(1, &today),
+        node: agg.to_row(1, &today, node_name),
         total_active_anchors: policy.trust.anchors.len(),
         history,
         recent_segments,

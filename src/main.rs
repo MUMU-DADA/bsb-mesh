@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use config::Config;
 use crypto::NodeKeyPair;
 use protocol::{
-    now_unix_ms, EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
-    TrustAction, TrustAttestPayload, TrustSubjectType, VoteType,
+    now_unix_ms, EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload,
+    SignedDisplayProfile, SignedEvent, TrustAction, TrustAttestPayload, TrustSubjectType, VoteType,
 };
 use state::AppState;
 use std::net::SocketAddr;
@@ -203,6 +203,87 @@ enum Commands {
     Council {
         #[command(subcommand)]
         command: council_cli::CouncilCommand,
+    },
+    /// Submit segments, cast votes, or update this node's display name via its local automation API
+    /// (signs natively with `node.key`, using the node itself as the contributor identity)
+    Node {
+        #[command(subcommand)]
+        command: NodeCliCommand,
+    },
+    /// Construct and sign a standalone mutable display-name profile JSON (`POST /fed/v1/profiles`)
+    SignProfile {
+        #[arg(long)]
+        key: PathBuf,
+        /// Display name (1..=64 chars; pass empty string "" to clear)
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = 1)]
+        rev: u32,
+        #[arg(long, default_value_t = 14)]
+        pow_bits: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodeCliCommand {
+    /// Submit one or more segments directly as this node (`POST /api/node/submitSegments`)
+    Submit {
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        /// Optional node base URL override (default: local loopback derived from `[node] listen`)
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional Bearer token override (default: `[node] local_api_token`)
+        #[arg(long)]
+        token: Option<String>,
+        /// Optional JSON file matching `/api/node/submitSegments` body for batch submission
+        #[arg(long)]
+        batch_json: Option<PathBuf>,
+        #[arg(long)]
+        video_id: Option<String>,
+        #[arg(long, default_value = "")]
+        cid: String,
+        #[arg(long)]
+        start_sec: Option<f64>,
+        #[arg(long)]
+        end_sec: Option<f64>,
+        #[arg(long, default_value_t = 0.0)]
+        video_duration_sec: f64,
+        #[arg(long, default_value = "sponsor")]
+        category: String,
+        #[arg(long, default_value = "skip")]
+        action_type: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Vote on a segment directly as this node (`POST /api/node/vote`)
+    Vote {
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        uuid: String,
+        /// up | down | undo | category
+        #[arg(long)]
+        vote_type: String,
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// Set or clear (`--clear`) this node's mutable display name at runtime (`POST /api/node/profile`)
+    SetName {
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, conflicts_with = "clear")]
+        name: Option<String>,
+        #[arg(long, default_value_t = false)]
+        clear: bool,
     },
 }
 
@@ -817,8 +898,150 @@ async fn main() -> Result<()> {
                 }
             );
         }
+        Commands::SignProfile {
+            key,
+            name,
+            rev,
+            pow_bits,
+        } => {
+            let kp = NodeKeyPair::load_or_create(&key)?;
+            let prof = SignedDisplayProfile::build_and_sign_pubkey(
+                &kp,
+                &name,
+                rev,
+                now_unix_ms(),
+                pow_bits,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&prof)?);
+        }
+        Commands::Node { command } => {
+            run_node_cli(command).await?;
+        }
     }
 
+    Ok(())
+}
+
+async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+    let resolve_endpoint = |cfg_path: &PathBuf,
+                            url_override: Option<String>,
+                            token_override: Option<String>|
+     -> Result<(String, String)> {
+        let cfg = Config::load(cfg_path)?;
+        let base = url_override
+            .unwrap_or_else(|| state::local_connect_url_for_listen(&cfg.node.listen))
+            .trim_end_matches('/')
+            .to_string();
+        let tok = token_override.unwrap_or_else(|| cfg.node.local_api_token.trim().to_string());
+        Ok((base, tok))
+    };
+
+    match cmd {
+        NodeCliCommand::Submit {
+            config,
+            url,
+            token,
+            batch_json,
+            video_id,
+            cid,
+            start_sec,
+            end_sec,
+            video_duration_sec,
+            category,
+            action_type,
+            description,
+        } => {
+            let (base, tok) = resolve_endpoint(&config, url, token)?;
+            let body: serde_json::Value = if let Some(path) = batch_json {
+                let raw = std::fs::read_to_string(&path)?;
+                serde_json::from_str(&raw)?
+            } else {
+                let Some(vid) = video_id.filter(|s| !s.is_empty()) else {
+                    anyhow::bail!("--video-id is required unless --batch-json is provided");
+                };
+                let (Some(s), Some(e)) = (start_sec, end_sec) else {
+                    anyhow::bail!("--start-sec and --end-sec are required unless --batch-json is provided");
+                };
+                serde_json::json!({
+                    "videoID": vid,
+                    "cid": cid,
+                    "videoDuration": video_duration_sec,
+                    "segments": [{
+                        "segment": [s, e],
+                        "category": category,
+                        "actionType": action_type,
+                        "description": description,
+                    }]
+                })
+            };
+            let mut req = client.post(format!("{base}/api/node/submitSegments")).json(&body);
+            if !tok.is_empty() {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                anyhow::bail!("POST /api/node/submitSegments failed ({status}): {text}");
+            }
+            println!("{text}");
+        }
+        NodeCliCommand::Vote {
+            config,
+            url,
+            token,
+            uuid,
+            vote_type,
+            category,
+        } => {
+            let (base, tok) = resolve_endpoint(&config, url, token)?;
+            let body = serde_json::json!({
+                "UUID": uuid,
+                "type": vote_type,
+                "category": category,
+            });
+            let mut req = client.post(format!("{base}/api/node/vote")).json(&body);
+            if !tok.is_empty() {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                anyhow::bail!("POST /api/node/vote failed ({status}): {text}");
+            }
+            println!("{text}");
+        }
+        NodeCliCommand::SetName {
+            config,
+            url,
+            token,
+            name,
+            clear,
+        } => {
+            let (base, tok) = resolve_endpoint(&config, url, token)?;
+            let desired = if clear {
+                String::new()
+            } else {
+                name.ok_or_else(|| anyhow::anyhow!("specify --name \"...\" or --clear"))?
+            };
+            let body = serde_json::json!({ "name": desired });
+            let mut req = client.post(format!("{base}/api/node/profile")).json(&body);
+            if !tok.is_empty() {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                anyhow::bail!("POST /api/node/profile failed ({status}): {text}");
+            }
+            println!("{text}");
+        }
+    }
     Ok(())
 }
 

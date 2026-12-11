@@ -1,9 +1,12 @@
-use crate::db::{node_census as db_census, repo, stats as db_stats, IngestSource};
+use crate::db::{
+    node_census as db_census, profiles as db_profiles, repo, stats as db_stats, IngestSource,
+};
 use crate::protocol::{
     sign_node_ping_challenge, unix_ms_to_cst_date, verify_node_bridge_bind,
     verify_node_ping_challenge, EventKind, EventOrigin, NodeCensusEntry, NodeHeartbeatProof,
-    NodeReachability, ReconcileBucket, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup,
-    TrustAction, TrustAttestPayload, TrustSubjectType, NODE_CENSUS_FORMAT_VERSION,
+    NodeReachability, ReconcileBucket, SignedDisplayProfile, SignedEvent, SignedNodeCensusRollup,
+    SignedStatsRollup, TrustAction, TrustAttestPayload, TrustSubjectType,
+    NODE_CENSUS_FORMAT_VERSION,
 };
 use crate::state::{is_allowed_peer_url, normalize_peer_url, AppState};
 use anyhow::Result;
@@ -96,6 +99,18 @@ pub struct FedNodeCensusPage {
     pub has_more: bool,
     #[serde(default)]
     pub anchors_digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedProfilesPage {
+    pub profiles_root_hash: String,
+    pub profiles: Vec<SignedDisplayProfile>,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub latest_seq: u64,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,7 +591,7 @@ pub fn spawn_background_loops(state: AppState) {
         });
     }
 
-    // 5. Federated CRDT stats & node census rollup sync loop
+    // 5. Federated CRDT stats, node census & display profile sync loop
     if state.config.stats.enabled {
         let st = state.clone();
         let interval = Duration::from_secs(st.config.stats.rollup_sync_interval_secs.max(5));
@@ -585,6 +600,7 @@ pub fn spawn_background_loops(state: AppState) {
             loop {
                 sync_all_peers_stats_rollups(&st).await;
                 sync_all_peers_node_census(&st).await;
+                sync_all_peers_profiles(&st).await;
                 tokio::time::sleep(interval).await;
             }
         });
@@ -1590,6 +1606,122 @@ async fn sync_node_census_pass(state: &AppState, peer_url: &str) -> Result<(usiz
         rewound = state
             .peers
             .rewind_census_cursor(peer_url, ROLLUP_RESCAN_MIN_GAP_MS, &members);
+    }
+    Ok((total_accepted, rewound))
+}
+
+/// Best-effort fan-out of a newly signed local display profile to healthy peers (`POST /fed/v1/profiles`).
+pub async fn broadcast_display_profile(state: &AppState, profile: SignedDisplayProfile) {
+    if !state.config.federation.enabled {
+        return;
+    }
+    let peers = data_peer_urls(state);
+    if peers.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({ "profiles": [profile] });
+    for peer in peers.into_iter().take(12) {
+        let http = state.http.clone();
+        let body = payload.clone();
+        tokio::spawn(async move {
+            let url = format!("{peer}/fed/v1/profiles");
+            let _ = http
+                .post(&url)
+                .timeout(Duration::from_secs(4))
+                .json(&body)
+                .send()
+                .await;
+        });
+    }
+}
+
+pub async fn sync_all_peers_profiles(state: &AppState) {
+    let peers = data_peer_urls(state);
+    run_for_peers(state, peers, "display profile sync", false, |st, url| async move {
+        sync_one_peer_profiles(&st, &url).await
+    })
+    .await;
+}
+
+/// Pull signed mutable display-name profiles from a peer, treating HTTP 404 as `Ok(0)` during rolling upgrades.
+pub async fn sync_one_peer_profiles(state: &AppState, peer_url: &str) -> Result<usize> {
+    let (accepted, rewound) = sync_profiles_pass(state, peer_url).await?;
+    if rewound {
+        return Ok(accepted + sync_profiles_pass(state, peer_url).await?.0);
+    }
+    Ok(accepted)
+}
+
+async fn sync_profiles_pass(state: &AppState, peer_url: &str) -> Result<(usize, bool)> {
+    let mut cursor = state.peers.profiles_cursor(peer_url);
+    let mut total_accepted = 0usize;
+    let mut caught_up = false;
+    let mut full_read_pending = cursor == 0;
+
+    for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
+        let url = format!("{peer_url}/fed/v1/profiles?since_seq={cursor}&limit=200");
+        let resp = state.http.get(&url).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok((0, false));
+        }
+        let resp = resp.error_for_status()?;
+        let page: FedProfilesPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+
+        if page.latest_seq < cursor {
+            cursor = 0;
+            state.peers.set_profiles_cursor(peer_url, 0);
+            full_read_pending = true;
+            continue;
+        }
+        if full_read_pending {
+            state
+                .peers
+                .note_profiles_full_read(peer_url, ROLLUP_FULL_REREAD_MS);
+            full_read_pending = false;
+        }
+
+        if page_no == 0 && !page.profiles_root_hash.is_empty() {
+            let trust = state.db.current_trust();
+            let (_, local_root) = state
+                .db
+                .reader
+                .with_db(move |conn| db_profiles::query_profiles_summary(conn, &trust))
+                .await?;
+            if page.profiles_root_hash == local_root {
+                return Ok((0, false));
+            }
+        }
+
+        if !page.profiles.is_empty() {
+            let res = state
+                .verify_and_merge_display_profiles(page.profiles)
+                .await?;
+            total_accepted += res.accepted;
+            if res.invalid > 0 {
+                let bs = state.peers.penalize(peer_url, 2);
+                warn!(
+                    "Peer {} relayed {} display profiles with a bad hash or signature (bad_score={})",
+                    peer_url, res.invalid, bs
+                );
+            }
+            penalize_if_unknown_key(state, peer_url, res.unknown_key);
+        }
+
+        if page.last_seq > cursor {
+            cursor = page.last_seq;
+            state.peers.set_profiles_cursor(peer_url, cursor);
+        }
+        if !page.has_more {
+            caught_up = true;
+            break;
+        }
+    }
+
+    let mut rewound = false;
+    if caught_up {
+        rewound = state
+            .peers
+            .rewind_profiles_cursor(peer_url, ROLLUP_RESCAN_MIN_GAP_MS);
     }
     Ok((total_accepted, rewound))
 }

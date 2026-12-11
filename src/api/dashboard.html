@@ -112,14 +112,16 @@
     </div>
 
     <div class="card section">
-      <h2>本机身份与三集合一致性根指纹（对比三根指纹即可数学验证全网 100% 收敛）</h2>
+      <h2>本机身份与一致性根指纹（对比根指纹即可数学验证全网 100% 收敛）</h2>
       <div class="kv">
+        <div class="k">本机显示名称 (Display Name)</div><div id="s-name">-</div>
         <div class="k">节点公钥 (Node Pubkey)</div><div class="mono" id="s-pk">-</div>
         <div class="k">桥接公钥 (Bridge Pubkey)</div><div class="mono" id="s-bpk">-</div>
         <div class="k">创世数据指纹 (Genesis Hash)</div><div class="mono" id="s-gen">-</div>
         <div class="k">事件集合根指纹 (Events Root XOR)</div><div class="mono" id="s-xor" style="color:var(--purple)">-</div>
         <div class="k">跳过统计根指纹 (Stats Root Hash)</div><div class="mono" id="s-sroot" style="color:var(--cyan)">-</div>
         <div class="k">节点普查根指纹 (Nodes Root Hash)</div><div class="mono" id="s-nroot" style="color:var(--green)">-</div>
+        <div class="k">显示名称档案根 (Profiles Root)</div><div class="mono" id="s-proot">-</div>
         <div class="k">65,536 桶占用 / 同步</div><div id="s-buckets">-</div>
       </div>
     </div>
@@ -215,8 +217,12 @@
 
     <div class="card section scroll-x">
       <h2>
-        <span>总贡献排行榜 (点击用户查看个人详情)</span>
+        <span>总贡献排行榜 (点击查看贡献详情 · 节点身份可跳转节点榜)</span>
         <span class="btn-group">
+          <button class="btn active" id="lbf-all" onclick="setLbFilter('all')">全部</button>
+          <button class="btn" id="lbf-users" onclick="setLbFilter('users')">仅用户</button>
+          <button class="btn" id="lbf-nodes" onclick="setLbFilter('nodes')">仅节点</button>
+          <span style="color:var(--border);margin:0 2px">|</span>
           <button class="btn active" id="lb-submissions" onclick="setLbSort('submissions')">按提交数</button>
           <button class="btn" id="lb-saved" onclick="setLbSort('saved')">按节省时长</button>
           <button class="btn" id="lb-skips" onclick="setLbSort('skips')">按跳过次数</button>
@@ -237,8 +243,11 @@
 
     <div class="card section scroll-x" id="user-panel" style="display:none;">
       <h2>
-        <span>贡献者详情: <span class="mono" id="u-id">-</span></span>
-        <button class="btn" onclick="$('user-panel').style.display='none'">关闭</button>
+        <span>贡献者详情: <span id="u-id">-</span> <span id="u-badge"></span></span>
+        <span class="btn-group">
+          <span id="u-node-jump"></span>
+          <button class="btn" onclick="$('user-panel').style.display='none'">关闭</button>
+        </span>
       </h2>
       <div class="kpi-sub" id="u-life" style="margin-bottom:10px">-</div>
       <table>
@@ -407,6 +416,7 @@ let currentTab = 'network';
 let chartMetric = 'submissions';
 let lastOverview = null;
 let lbSort = 'submissions';
+let lbFilter = 'all';
 let lbPage = 1;
 let lbTotalPages = 1;
 
@@ -425,6 +435,25 @@ function esc(s) {
 function shortId(s) {
   const str = String(s || '');
   return str.length > 18 ? str.slice(0, 10) + '…' + str.slice(-6) : str;
+}
+function fmtNodeIdentity(pubkey, name) {
+  const pk = String(pubkey || '');
+  const nm = String(name || '').trim();
+  if (nm) {
+    return `<strong>${esc(nm)}</strong> <span class="kpi-sub mono">#${esc(shortId(pk))}</span>`;
+  }
+  return `<span class="mono">${esc(shortId(pk))}</span>`;
+}
+function fmtContributorCell(u) {
+  const uid = String(u.publicUserID || '');
+  const hasName = Boolean(u.hasCustomName) && Boolean(u.userName) && u.userName !== uid;
+  const label = hasName
+    ? `<span class="uid-link" data-uid="${esc(uid)}" title="${esc(uid)}"><strong>${esc(u.userName)}</strong></span> <span class="kpi-sub mono">#${esc(shortId(uid))}</span>`
+    : `<span class="uid-link mono" data-uid="${esc(uid)}" title="${esc(uid)}">${esc(shortId(uid))}</span>`;
+  const badge = u.isNode
+    ? ` <span class="node-link" data-node="${esc(uid)}" title="点击查看该节点 30 日历史详情">${roleBadge(u.nodeRole || 'community', u.isSeed, false)}</span>`
+    : '';
+  return label + badge;
 }
 function fmtUptime(s) {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
@@ -557,12 +586,16 @@ async function refreshNetwork() {
   $('k-rej').textContent = (d.security.ingress_rejected + (sf.rollups_rejected || 0) + (sf.census_rollups_rejected || 0)).toLocaleString();
   $('k-rej-sub').textContent = `事件拦截 ${d.security.ingress_rejected} · 跳过汇总拦截 ${sf.rollups_rejected || 0} · 普查/心跳拦截 ${(sf.census_rollups_rejected || 0) + (sf.node_heartbeats_rejected || 0)}`;
 
+  $('s-name').innerHTML = d.self_node.node_name
+    ? `<strong>${esc(d.self_node.node_name)}</strong> <span class="kpi-sub">（纯展示别名，底层身份仍为节点公钥）</span>`
+    : '<span style="color:var(--muted)">未设置（可在 config.toml 配置 [node] name 或执行 bsb-mesh node set-name）</span>';
   $('s-pk').textContent = d.self_node.node_pubkey;
   $('s-bpk').textContent = d.self_node.bridge_pubkey;
   $('s-gen').textContent = d.self_node.genesis_hash;
   $('s-xor').textContent = d.reconcile.root_xor_hash;
   $('s-sroot').textContent = sf.stats_root_hash || '-';
   $('s-nroot').textContent = `${sf.nodes_root_hash || '-'} (今日活跃 ${sf.today_active_nodes || 0} · 累计验证 ${sf.lifetime_verified_nodes || 0} · 节点普查汇总 ${sf.census_total_rollups || 0} 份 / ${sf.census_reporting_anchors || 0} 个锚点节点)`;
+  $('s-proot').textContent = `${sf.profiles_root_hash || '-'} (${sf.total_profiles || 0} 条签名显示名称档案)`;
   $('s-buckets').textContent = `${d.reconcile.non_empty_buckets} / ${d.reconcile.total_buckets} 非空桶 · 对账 ${d.reconcile.queries_served} 次 · 跳过统计汇总 ${sf.total_rollups || 0} 份 (${sf.reporting_nodes || 0} 个锚点节点)`;
 
   const tb = $('tb-peers');
@@ -570,7 +603,7 @@ async function refreshNetwork() {
     tb.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">单机独立运行（尚未配置或发现对等节点）</td></tr>';
   } else {
     tb.innerHTML = d.peers.list.map(p => `<tr>
-      <td class="mono">${esc(p.url)}</td>
+      <td><div class="mono">${esc(p.url)}</div>${p.node_name ? `<div class="kpi-sub"><strong>${esc(p.node_name)}</strong>${p.node_pubkey ? ` <span class="mono">#${esc(shortId(p.node_pubkey))}</span>` : ''}</div>` : (p.node_pubkey ? `<div class="kpi-sub mono">${esc(shortId(p.node_pubkey))}</div>` : '')}</td>
       <td>${p.pinned ? '<span class="pill info">置顶节点</span>' : '<span class="pill">自动发现</span>'}</td>
       <td>${stateBadge(p.state)}</td>
       <td>${p.genesis_match === null ? '-' : (p.genesis_match ? '<span class="pill ok">匹配</span>' : '<span class="pill warn">不同</span>')}</td>
@@ -660,13 +693,13 @@ async function refreshCommunity() {
   </tr>`).join('') : '<tr><td colspan="4" style="color:var(--muted)">今日暂无跳过记录</td></tr>';
 
   $('tb-top-saved').innerHTML = (d.topSaved || []).length ? d.topSaved.map(u => `<tr>
-    <td><span class="uid-link mono" data-uid="${esc(u.publicUserID)}">${esc(shortId(u.userName))}</span></td>
+    <td>${fmtContributorCell(u)}</td>
     <td>${u.skips.toLocaleString()}</td>
     <td>${fmtDurationMs(u.savedMs)}</td>
   </tr>`).join('') : '<tr><td colspan="3" style="color:var(--muted)">暂无数据</td></tr>';
 
   $('tb-top-subs').innerHTML = (d.topSubmissions || []).length ? d.topSubmissions.map(u => `<tr>
-    <td><span class="uid-link mono" data-uid="${esc(u.publicUserID)}">${esc(shortId(u.userName))}</span></td>
+    <td>${fmtContributorCell(u)}</td>
     <td>${u.submissions.toLocaleString()}</td>
     <td>${u.videos.toLocaleString()}</td>
   </tr>`).join('') : '<tr><td colspan="3" style="color:var(--muted)">暂无数据</td></tr>';
@@ -674,6 +707,15 @@ async function refreshCommunity() {
   await refreshLeaderboard();
 }
 
+function setLbFilter(f) {
+  lbFilter = f;
+  lbPage = 1;
+  ['all', 'users', 'nodes'].forEach(k => {
+    const el = $('lbf-' + k);
+    if (el) el.classList.toggle('active', k === f);
+  });
+  refreshLeaderboard();
+}
 function setLbSort(s) {
   lbSort = s;
   lbPage = 1;
@@ -688,16 +730,17 @@ function changeLbPage(delta) {
   }
 }
 async function refreshLeaderboard() {
-  const r = await fetch(`/api/leaderboard?sort=${encodeURIComponent(lbSort)}&page=${lbPage}&limit=20`);
+  const r = await fetch(`/api/leaderboard?sort=${encodeURIComponent(lbSort)}&filter=${encodeURIComponent(lbFilter)}&page=${lbPage}&limit=20`);
   if (!r.ok) return;
   const d = await r.json();
   lbTotalPages = d.pagination.totalPages || 1;
-  $('lb-info').textContent = `第 ${d.pagination.page} / ${Math.max(1, d.pagination.totalPages)} 页 · 共 ${d.pagination.total.toLocaleString()} 位贡献者`;
+  const filterText = lbFilter === 'users' ? '位社区用户' : (lbFilter === 'nodes' ? '个节点直投身份' : '位贡献者');
+  $('lb-info').textContent = `第 ${d.pagination.page} / ${Math.max(1, d.pagination.totalPages)} 页 · 共 ${d.pagination.total.toLocaleString()} ${filterText}`;
   $('lb-prev').disabled = lbPage <= 1;
   $('lb-next').disabled = lbPage >= lbTotalPages;
   $('tb-lb').innerHTML = (d.rows || []).length ? d.rows.map(row => `<tr>
     <td>${row.rank}</td>
-    <td><span class="uid-link mono" data-uid="${esc(row.publicUserID)}">${esc(shortId(row.userName))}</span></td>
+    <td>${fmtContributorCell(row)}</td>
     <td>${row.submissions.toLocaleString()}</td>
     <td>${row.skips.toLocaleString()}</td>
     <td>${fmtDurationMs(row.savedMs)}</td>
@@ -709,7 +752,13 @@ async function inspectUser(uid) {
   if (!r.ok) return;
   const d = await r.json();
   $('user-panel').style.display = 'block';
-  $('u-id').textContent = uid;
+  $('u-id').innerHTML = d.hasCustomName && d.userName
+    ? `<strong>${esc(d.userName)}</strong> <span class="mono" style="color:var(--muted)">(${esc(uid)})</span>`
+    : `<span class="mono">${esc(uid)}</span>`;
+  $('u-badge').innerHTML = d.isNode ? roleBadge(d.nodeRole || 'community', d.isSeed, true) : '';
+  $('u-node-jump').innerHTML = d.isNode
+    ? `<button class="btn node-link" data-node="${esc(uid)}">查看节点 30 日详情 →</button>`
+    : '';
   $('u-life').textContent = `今日提交 ${d.todaySubmissions} · 总提交 ${d.lifetime.submissions} (可跳过 ${d.lifetime.skipSegments}, 生效 ${d.lifetime.usedSegments}) · 累计跳过 ${d.lifetime.skips} · 累计省时 ${fmtDurationMs(d.lifetime.savedMs)}`;
   $('tb-user-recent').innerHTML = (d.recentSubmissions || []).map(s => `<tr>
     <td><span class="mono">${esc(s.videoID)}</span> <span class="pill purp">${esc(s.category)}</span></td>
@@ -817,7 +866,7 @@ async function refreshNodeStats() {
   const tList = d.todayActiveList || [];
   $('tb-nd-today').innerHTML = tList.length ? tList.map(n => `<tr>
     <td>
-      <span class="node-link mono" data-node="${esc(n.nodePubkey)}">${esc(shortId(n.nodePubkey))}</span>
+      <span class="node-link" data-node="${esc(n.nodePubkey)}" title="${esc(n.nodePubkey)}">${fmtNodeIdentity(n.nodePubkey, n.nodeName)}</span>
       ${roleBadge(n.role, n.isSeed, false)} ${reachBadge(n.reachability)}
       <div class="kpi-sub mono">${esc(n.publicUrl || 'NAT 出站（未公开端点）')} · v${esc(n.version)}</div>
     </td>
@@ -834,7 +883,7 @@ async function refreshNodeStats() {
   $('tb-nodes-lb').innerHTML = (d.rows || []).length ? d.rows.map(row => `<tr>
     <td>${row.rank}</td>
     <td>
-      <span class="node-link mono" data-node="${esc(row.nodePubkey)}">${esc(shortId(row.nodePubkey))}</span>
+      <span class="node-link" data-node="${esc(row.nodePubkey)}" title="${esc(row.nodePubkey)}">${fmtNodeIdentity(row.nodePubkey, row.nodeName)}</span>
       <div class="kpi-sub mono">${esc(row.publicUrl || 'NAT 出站（未公开端点）')}</div>
     </td>
     <td>
@@ -860,7 +909,9 @@ async function inspectNode(pubkey) {
   const d = await r.json();
   const n = d.node;
   $('node-panel').style.display = 'block';
-  $('np-id').textContent = n.nodePubkey;
+  $('np-id').innerHTML = n.nodeName
+    ? `<strong>${esc(n.nodeName)}</strong> <span class="mono" style="color:var(--muted)">(${esc(n.nodePubkey)})</span>`
+    : esc(n.nodePubkey);
   $('np-meta').innerHTML = [
     ['身份 / 可达性 / 版本', `${roleLabel(n.role)}${n.isSeed ? '（起始名单）' : ''} · ${reachLabel(n.reachability)} · v${n.version} · Suite ${n.suite}`],
     ['公网端点', n.publicUrl || 'NAT 出站（不暴露公网端点）'],
@@ -899,7 +950,7 @@ async function refreshCouncil() {
       tbt.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">本网络当前无锚点节点（起始名单为空且无创世任命）：所有投票按匿名人群计</td></tr>';
     } else {
       tbt.innerHTML = anchorNodes.map(m => `<tr>
-        <td class="mono"><span class="node-link" data-node="${esc(m.pubkey)}">${esc(m.pubkey)}</span></td>
+        <td><span class="node-link" data-node="${esc(m.pubkey)}" title="${esc(m.pubkey)}">${m.node_name ? `<strong>${esc(m.node_name)}</strong> <span class="kpi-sub mono">${esc(m.pubkey)}</span>` : `<span class="mono">${esc(m.pubkey)}</span>`}</span></td>
         <td>${roleBadge('anchor', m.seed, true)}</td>
         <td>${m.pubkey === d.self_node.node_pubkey ? '<span class="pill ok">本节点</span>' : '-'}</td>
         <td><span class="pill ok">生效中</span></td>
@@ -959,11 +1010,14 @@ async function refreshCouncil() {
     missed: '缺席',
   };
 
+  const memberNames = cd.member_names || {};
+  const labelMember = (pk, len) => memberNames[pk] ? `${memberNames[pk]} (${pk.slice(0, len || 8)}…)` : `${(pk || '').slice(0, len || 10)}…`;
+
   const resList = cd.resolutions || [];
   $('tb-resolutions').innerHTML = resList.length ? resList.slice(0, 50).map(x => {
     const delta = [
-      ...(x.add || []).map(k => '<span class="pill ok">+' + esc(k.slice(0, 10)) + '…</span>'),
-      ...(x.remove || []).map(k => '<span class="pill bad">-' + esc(k.slice(0, 10)) + '…</span>'),
+      ...(x.add || []).map(k => `<span class="pill ok" title="${esc(k)}">+${esc(labelMember(k, 8))}</span>`),
+      ...(x.remove || []).map(k => `<span class="pill bad" title="${esc(k)}">-${esc(labelMember(k, 8))}</span>`),
     ].join(' ');
     const nowMs = cd.now_ms || Date.now();
     let timing = `窗口 ${fmtSpanSecs(x.voting_secs)}`;
@@ -974,9 +1028,10 @@ async function refreshCouncil() {
     const ballotsHtml = (x.ballots || []).length ? '<div class="ballot-list">' + x.ballots.map(b => {
       const col = bColor[b.status] || 'var(--muted)';
       const lbl = bText[b.status] || b.status;
-      const tip = `${b.member} · ${lbl}${b.is_proposer ? ' (发起人)' : ''}${b.rev > 1 ? ' rev#' + b.rev : ''}${b.reason ? ' · 理由: ' + b.reason : ''}`;
+      const mName = memberNames[b.member] || '';
+      const tip = `${mName ? mName + ' · ' : ''}${b.member} · ${lbl}${b.is_proposer ? ' (发起人)' : ''}${b.rev > 1 ? ' rev#' + b.rev : ''}${b.reason ? ' · 理由: ' + b.reason : ''}`;
       return `<span class="ballot-chip" title="${esc(tip)}" style="border-color:${col}">
-        <span class="mono">${esc((b.member || '').slice(0, 8))}</span>
+        <span class="${mName ? '' : 'mono'}">${esc(mName || (b.member || '').slice(0, 8))}</span>
         <strong style="color:${col}">${esc(lbl)}</strong>
         ${b.is_proposer ? '<span style="color:var(--purple)">提</span>' : ''}
         ${b.rev > 1 ? `<span style="color:var(--muted)">r${b.rev}</span>` : ''}
@@ -987,7 +1042,7 @@ async function refreshCouncil() {
     return `<tr>
       <td>
         <div class="mono">${esc((x.resolution_id || '').slice(0, 12))}…</div>
-        <div class="kpi-sub mono">发起 ${esc((x.proposer || '').slice(0, 10))}…</div>
+        <div class="kpi-sub" title="${esc(x.proposer || '')}">发起 ${esc(labelMember(x.proposer || '', 10))}</div>
       </td>
       <td class="mono">${delta || '-'}</td>
       <td><div>${esc(x.reason || '-')}</div>${ballotsHtml}</td>
@@ -1022,7 +1077,7 @@ async function refreshMonitor() {
   }
   prevMonitorSnap = { now_ms: d.now_ms, total_requests: tr.total_requests || 0, total_bytes_out: tr.total_bytes_out || 0 };
 
-  $('mon-meta').textContent = `节点 ${shortId(d.node_pubkey)} · v${d.version} · 运行 ${fmtUptime(d.uptime_secs)}`;
+  $('mon-meta').textContent = `节点 ${d.node_name ? d.node_name + ' · ' : ''}${shortId(d.node_pubkey)} · v${d.version} · 运行 ${fmtUptime(d.uptime_secs)}`;
   $('mon-qps').textContent = `${qpsTxt} · ${bwTxt}`;
   $('mon-tot').textContent = `累计响应 ${(tr.total_requests || 0).toLocaleString()} 次 · 出站流量 ${fmtBytes(tr.total_bytes_out || 0)}`;
   $('mon-2xx').textContent = `${(st.s2xx || 0).toLocaleString()} (2xx)`;
@@ -1075,7 +1130,7 @@ async function refreshMonitor() {
     <td class="mono">${esc(fmtTimeMs(e.received_at || e.created_at))}</td>
     <td><span class="pill info">${esc(e.kind)}</span></td>
     <td>${originBadge(e.origin)}</td>
-    <td class="mono">${esc(shortId(e.author))}</td>
+    <td title="${esc(e.author)}">${e.author_name ? `<strong>${esc(e.author_name)}</strong> <span class="kpi-sub mono">#${esc(shortId(e.author))}</span>` : `<span class="mono">${esc(shortId(e.author))}</span>`}</td>
     <td class="mono">${esc(e.video_id || (e.target_uuid ? shortId(e.target_uuid) : '-'))}</td>
     <td class="mono">${esc(shortId(e.event_id))}</td>
   </tr>`).join('') : '<tr><td colspan="7" style="color:var(--muted)">暂无签名事件</td></tr>';

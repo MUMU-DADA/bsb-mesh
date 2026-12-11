@@ -1,4 +1,5 @@
 use crate::db::node_census as db_census;
+use crate::db::profiles as db_profiles;
 use crate::db::repo::{self, DbNetworkBreakdown};
 use crate::db::stats as db_stats;
 use crate::protocol::unix_ms_to_rfc3339_utc;
@@ -62,6 +63,8 @@ pub struct StatsFederationTelemetry {
     pub census_rollups_rejected: u64,
     pub node_heartbeats_accepted: u64,
     pub node_heartbeats_rejected: u64,
+    pub profiles_root_hash: String,
+    pub total_profiles: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +72,7 @@ pub struct SelfNodeStats {
     pub protocol: String,
     pub version: String,
     pub node_pubkey: String,
+    pub node_name: String,
     pub bridge_pubkey: String,
     pub public_url: String,
     pub genesis_hash: String,
@@ -128,6 +132,7 @@ pub struct PeerStatusDto {
     pub pinned: bool,
     pub state: String,
     pub node_pubkey: Option<String>,
+    pub node_name: String,
     pub genesis_match: Option<bool>,
     pub remote_event_count: u64,
     pub remote_latest_seq: u64,
@@ -171,6 +176,7 @@ pub struct TrustSummaryStats {
 #[derive(Debug, Serialize)]
 pub struct AnchorNodeDto {
     pub pubkey: String,
+    pub node_name: String,
     /// On the starting list of the network definition.
     pub seed: bool,
     pub bridges: Vec<String>,
@@ -182,6 +188,9 @@ struct CachedNetworkDbSnapshot {
     rollup_summary: db_stats::StatsRollupSummary,
     total_summary: db_stats::TotalStatsSummary,
     census_summary: db_census::NodeCensusSummary,
+    profiles_root_hash: String,
+    total_profiles: usize,
+    pubkey_names: std::collections::HashMap<String, String>,
 }
 
 pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
@@ -207,11 +216,17 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
                     let total_summary =
                         db_stats::query_total_stats_with_baseline(conn, &policy2, baseline.as_deref())?;
                     let census_summary = db_census::query_node_census_summary(conn, &policy3, now_ms)?;
+                    let (total_profiles, profiles_root_hash) =
+                        db_profiles::query_profiles_summary(conn, &policy3.trust)?;
+                    let profile_map = db_profiles::load_display_profiles_map(conn, &policy3.trust)?;
                     Ok(CachedNetworkDbSnapshot {
                         data,
                         rollup_summary,
                         total_summary,
                         census_summary,
+                        profiles_root_hash,
+                        total_profiles,
+                        pubkey_names: profile_map.pubkey,
                     })
                 })
                 .await?;
@@ -226,6 +241,9 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let rollup_summary = cached_db.rollup_summary;
     let total_summary = cached_db.total_summary;
     let census_summary = cached_db.census_summary;
+    let profiles_root_hash = cached_db.profiles_root_hash;
+    let total_profiles = cached_db.total_profiles;
+    let pubkey_names = cached_db.pubkey_names;
     data.total_views = total_summary.skips;
 
     let m = &state.metrics;
@@ -263,11 +281,18 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
         let genesis_match = p.genesis_hash.as_ref().map(|gh| gh == self_genesis);
         let lag_events = p.remote_latest_seq.saturating_sub(p.local_cursor_seq);
         let bad_score = p.effective_bad_score(now_ms);
+        let peer_name = p
+            .node_pubkey
+            .as_deref()
+            .and_then(|pk| pubkey_names.get(pk))
+            .cloned()
+            .unwrap_or_default();
         peer_dtos.push(PeerStatusDto {
             url: p.url,
             pinned: p.pinned,
             state: st.to_string(),
             node_pubkey: p.node_pubkey,
+            node_name: peer_name,
             genesis_match,
             remote_event_count: p.remote_event_count,
             remote_latest_seq: p.remote_latest_seq,
@@ -296,17 +321,22 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             bridges.sort();
             AnchorNodeDto {
                 pubkey: a.clone(),
+                node_name: pubkey_names.get(a).cloned().unwrap_or_default(),
                 seed: trust_snap.seed_pubkeys.contains(a),
                 bridges,
             }
         })
         .collect();
 
+    let self_pk = state.node_kp.pubkey_hex();
+    let self_node_name = pubkey_names.get(&self_pk).cloned().unwrap_or_default();
+
     NetworkStatsResponse {
         self_node: SelfNodeStats {
             protocol: "bsb-mesh/v1".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            node_pubkey: state.node_kp.pubkey_hex(),
+            node_pubkey: self_pk,
+            node_name: self_node_name,
             bridge_pubkey: state.bridge_kp.pubkey_hex(),
             public_url: state.config.node.public_url.clone(),
             genesis_hash: self_genesis.clone(),
@@ -364,6 +394,8 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             census_rollups_rejected: m.census_rollups_rejected.load(Ordering::Relaxed),
             node_heartbeats_accepted: m.node_heartbeats_accepted.load(Ordering::Relaxed),
             node_heartbeats_rejected: m.node_heartbeats_rejected.load(Ordering::Relaxed),
+            profiles_root_hash,
+            total_profiles,
         },
         security: SecurityFunnelStats {
             ingress_accepted: m.ingress_accepted.load(Ordering::Relaxed),
@@ -577,10 +609,15 @@ fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
     if path == "/api/viewedVideoSponsorTime" {
         return TrafficRouteCategory::ViewPing;
     }
-    if path == "/api/voteOnSponsorTime" {
+    if path == "/api/voteOnSponsorTime" || path == "/api/node/vote" {
         return TrafficRouteCategory::BridgeVote;
     }
-    if path == "/api/skipSegments" && *method == Method::POST {
+    if (path == "/api/skipSegments"
+        || path == "/api/setUsername"
+        || path == "/api/node/submitSegments"
+        || path == "/api/node/profile")
+        && *method == Method::POST
+    {
         return TrafficRouteCategory::BridgeSubmit;
     }
     if path.starts_with("/api/skipSegments/")
@@ -652,6 +689,7 @@ pub struct LocalMonitorEventDto {
     pub kind: String,
     pub origin: String,
     pub author: String,
+    pub author_name: String,
     pub created_at: u64,
     pub received_at: u64,
     pub video_id: Option<String>,
@@ -709,6 +747,7 @@ pub struct LocalMonitorResponse {
     pub now_ms: u64,
     pub uptime_secs: u64,
     pub node_pubkey: String,
+    pub node_name: String,
     pub version: String,
     pub traffic: LocalMonitorTraffic,
     pub cache: LocalMonitorCache,
@@ -756,29 +795,42 @@ pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
         }
     };
 
-    let recent_events = match state
+    let trust = state.db.current_trust();
+    let self_pk = state.node_kp.pubkey_hex();
+    let self_pk_q = self_pk.clone();
+    let (self_node_name, recent_events) = match state
         .db
         .reader
-        .with_db(|conn| repo::query_recent_events(conn, 40))
+        .with_db(move |conn| {
+            let profiles = db_profiles::load_display_profiles_map(conn, &trust)?;
+            let list = repo::query_recent_events(conn, 40)?;
+            let self_name = profiles.resolve_node_name(&self_pk_q);
+            let mapped = list
+                .into_iter()
+                .map(|r| {
+                    let author_name = profiles.resolve_pubkey_name(&r.author);
+                    LocalMonitorEventDto {
+                        ingest_seq: r.ingest_seq,
+                        event_id: r.event_id,
+                        kind: r.kind,
+                        origin: r.origin,
+                        author: r.author,
+                        author_name,
+                        created_at: r.created_at,
+                        received_at: r.received_at,
+                        video_id: r.video_id,
+                        target_uuid: r.target_uuid,
+                    }
+                })
+                .collect::<Vec<_>>();
+            Ok((self_name, mapped))
+        })
         .await
     {
-        Ok(list) => list
-            .into_iter()
-            .map(|r| LocalMonitorEventDto {
-                ingest_seq: r.ingest_seq,
-                event_id: r.event_id,
-                kind: r.kind,
-                origin: r.origin,
-                author: r.author,
-                created_at: r.created_at,
-                received_at: r.received_at,
-                video_id: r.video_id,
-                target_uuid: r.target_uuid,
-            })
-            .collect(),
+        Ok(pair) => pair,
         Err(e) => {
             error!("get_local_monitor db error: {e}");
-            Vec::new()
+            (String::new(), Vec::new())
         }
     };
 
@@ -787,7 +839,8 @@ pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
         generated_at: unix_ms_to_rfc3339_utc(now_ms),
         now_ms,
         uptime_secs: state.started_at.elapsed().as_secs(),
-        node_pubkey: state.node_kp.pubkey_hex(),
+        node_pubkey: self_pk,
+        node_name: self_node_name,
         version: env!("CARGO_PKG_VERSION").to_string(),
         traffic: LocalMonitorTraffic {
             total_requests: t.responses_total.load(Ordering::Relaxed),

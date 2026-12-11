@@ -1577,6 +1577,20 @@ pub mod pg {
             CREATE INDEX IF NOT EXISTS idx_daily_node_census_date ON daily_node_census(stat_date);
             CREATE INDEX IF NOT EXISTS idx_daily_node_census_node ON daily_node_census(node_pubkey);
 
+            CREATE TABLE IF NOT EXISTS display_profiles (
+                subject_kind TEXT COLLATE "C" NOT NULL,
+                subject_id TEXT COLLATE "C" NOT NULL,
+                display_name TEXT COLLATE "C" NOT NULL,
+                rev BIGINT NOT NULL,
+                updated_at BIGINT NOT NULL,
+                signer_pubkey TEXT COLLATE "C" NOT NULL,
+                profile_hash TEXT COLLATE "C" NOT NULL,
+                raw_json TEXT COLLATE "C" NOT NULL,
+                recv_seq BIGINT NOT NULL DEFAULT 0,
+                PRIMARY KEY (subject_kind, subject_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_display_profiles_seq ON display_profiles(recv_seq);
+
             CREATE TABLE IF NOT EXISTS peer_cursors (
                 peer_url TEXT COLLATE "C" PRIMARY KEY,
                 peer_pubkey TEXT COLLATE "C" NOT NULL DEFAULT '',

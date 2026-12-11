@@ -45,6 +45,10 @@ impl Default for Config {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConfig {
+    /// Optional human-readable display name for this node (mutable presentation alias only;
+    /// core protocol identity remains `node_pubkey`). Auto-signed & published on boot when set.
+    #[serde(default)]
+    pub name: String,
     #[serde(default = "default_listen")]
     pub listen: String,
     #[serde(default)]
@@ -70,11 +74,17 @@ pub struct NodeConfig {
     /// right and skipping trusted proxies (the left-most entries are client-controlled).
     #[serde(default)]
     pub client_ip_header: String,
+    /// Optional Bearer token for local/automated node write endpoints (`/api/node/*`).
+    /// Empty (default): allow direct unproxied loopback (`127.0.0.1` / `[::1]`) requests only.
+    /// Non-empty: require `Authorization: Bearer <local_api_token>` (enables authenticated remote scripts).
+    #[serde(default)]
+    pub local_api_token: String,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            name: String::new(),
             listen: default_listen(),
             public_url: String::new(),
             db_path: default_db_path(),
@@ -84,6 +94,7 @@ impl Default for NodeConfig {
             trusted_proxies: Vec::new(),
             allowed_origins: Vec::new(),
             client_ip_header: String::new(),
+            local_api_token: String::new(),
         }
     }
 }

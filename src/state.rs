@@ -3,21 +3,22 @@ use crate::crypto::{
     bsb_public_user_id, compute_key_id, compute_key_id_hex, ct_eq_32, decode_pubkey_b64,
     decode_sig_b64, hmac_sha256, parse_hex_32, sha256_hex, sig_len_for_suite, verify_ed25519_half,
     verify_mldsa_half_catching_panic, CryptoError, MlDsaVerifyOutcome, NodeKeyPair, PqKeyCache,
-    DOMAIN_EVENT_V2, DOMAIN_NODE_CENSUS_V1, DOMAIN_STATS_ROLLUP_V3, ED25519_PUBKEY_LEN,
-    ED25519_SIG_LEN,
+    DOMAIN_DISPLAY_PROFILE_V1, DOMAIN_EVENT_V2, DOMAIN_NODE_CENSUS_V1, DOMAIN_STATS_ROLLUP_V3,
+    ED25519_PUBKEY_LEN, ED25519_SIG_LEN,
 };
 use crate::db::{
-    node_census::LocalNodeCensusDraft, stats::StatsPolicyFilter, DbHandle, IngestSource,
-    LocalRollupDraft,
+    node_census::LocalNodeCensusDraft, profiles as db_profiles, stats::StatsPolicyFilter, DbHandle,
+    IngestSource, LocalRollupDraft,
 };
 use crate::network::{
     CENSUS_MAX_ENTRIES, MAX_NAT_NODES_PER_IP_DAY, MAX_PUBLIC_NODES_PER_IP_DAY,
     ROLLUP_MAX_ENTRIES, ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT,
 };
 use crate::protocol::{
-    now_unix_ms, sign_node_bridge_bind, unix_ms_to_cst_date, EventKind, NodeCensusEntry,
-    NodeReachability, ProtocolError, SignedEvent, SignedNodeCensusRollup, SignedStatsRollup,
-    NODE_CENSUS_FORMAT_VERSION,
+    normalize_display_name, now_unix_ms, sign_node_bridge_bind, unix_ms_to_cst_date, EventKind,
+    NodeCensusEntry, NodeReachability, ProfileSubjectKind, ProtocolError, SignedDisplayProfile,
+    SignedEvent, SignedNodeCensusRollup, SignedStatsRollup, DISPLAY_PROFILE_FORMAT_VERSION,
+    DISPLAY_PROFILE_MAX_POW_BITS, NODE_CENSUS_FORMAT_VERSION,
 };
 use anyhow::Result;
 use dashmap::DashMap;
@@ -519,6 +520,10 @@ pub struct PeerEntry {
     pub census_rescan_after_ms: u64,
     pub census_reread_members: Option<String>,
     pub census_full_reread_after_ms: u64,
+    /// Cursor (`recv_seq` on the peer) up to which this peer's signed display profiles were pulled.
+    pub profiles_cursor_seq: u64,
+    pub profiles_rescan_after_ms: u64,
+    pub profiles_full_reread_after_ms: u64,
 }
 
 const BAD_SCORE_QUARANTINE: u32 = 10;
@@ -551,6 +556,9 @@ impl PeerEntry {
             census_rescan_after_ms: 0,
             census_reread_members: None,
             census_full_reread_after_ms: 0,
+            profiles_cursor_seq: 0,
+            profiles_rescan_after_ms: 0,
+            profiles_full_reread_after_ms: 0,
         }
     }
 
@@ -839,6 +847,40 @@ impl PeerRegistry {
         }
         false
     }
+
+    pub fn profiles_cursor(&self, url: &str) -> u64 {
+        self.peers
+            .read()
+            .unwrap()
+            .get(url)
+            .map(|p| p.profiles_cursor_seq)
+            .unwrap_or(0)
+    }
+
+    pub fn set_profiles_cursor(&self, url: &str, seq: u64) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.profiles_cursor_seq = seq;
+        }
+    }
+
+    pub fn note_profiles_full_read(&self, url: &str, full_gap_ms: u64) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.profiles_full_reread_after_ms = self.now_ms().saturating_add(full_gap_ms);
+        }
+    }
+
+    pub fn rewind_profiles_cursor(&self, url: &str, min_gap_ms: u64) -> bool {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            let now = self.now_ms();
+            if now < p.profiles_rescan_after_ms || now < p.profiles_full_reread_after_ms {
+                return false;
+            }
+            p.profiles_cursor_seq = 0;
+            p.profiles_rescan_after_ms = now.saturating_add(min_gap_ms);
+            return true;
+        }
+        false
+    }
 }
 
 /// Strictly normalize peer URL to `scheme://host[:port]` (strips path, query, fragment, userinfo)
@@ -1109,9 +1151,17 @@ pub struct AppState {
 
 impl AppState {
     pub fn build(cfg: Config) -> Result<Self> {
-        let node_kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path)?;
-        let bridge_kp = NodeKeyPair::load_or_create(&cfg.node.bridge_key_path)?;
+        let node_kp = Arc::new(NodeKeyPair::load_or_create(&cfg.node.node_key_path)?);
+        let bridge_kp = Arc::new(NodeKeyPair::load_or_create(&cfg.node.bridge_key_path)?);
         let db = DbHandle::open(&cfg, &node_kp, &bridge_kp)?;
+        if !cfg.node.name.trim().is_empty() {
+            let profile_pow = db.network.vote_pow_bits.min(DISPLAY_PROFILE_MAX_POW_BITS);
+            db.sync_configured_node_name_blocking(
+                node_kp.clone(),
+                cfg.node.name.clone(),
+                profile_pow,
+            )?;
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(4))
@@ -1133,8 +1183,8 @@ impl AppState {
 
         Ok(Self {
             config: Arc::new(cfg),
-            node_kp: Arc::new(node_kp),
-            bridge_kp: Arc::new(bridge_kp),
+            node_kp,
+            bridge_kp,
             db,
             http,
             started_at: Instant::now(),
@@ -1185,6 +1235,11 @@ impl AppState {
     /// Proof-of-work the local bridge mines for the events it signs.
     pub fn bridge_pow_bits(&self, kind: EventKind) -> u32 {
         self.base_pow_bits(kind)
+    }
+
+    /// Required PoW bits for mutable `SignedDisplayProfile` records (`<= 14`, `0` on zero-PoW test nets).
+    pub fn profile_pow_bits(&self) -> u32 {
+        self.db.network.vote_pow_bits.min(DISPLAY_PROFILE_MAX_POW_BITS)
     }
 
     /// Ingress funnel for signed events (`docs/SIGNATURES.md` §4–§5):
@@ -2747,5 +2802,340 @@ impl AppState {
                 .fetch_add(outcome.equivocations as u64, Ordering::Relaxed);
         }
         Ok(stats)
+    }
+
+    /// Verify and merge a batch of `SignedDisplayProfile` records (both `Pubkey` self-signed and
+    /// `LegacyUser` Lamport hash-chain proved).
+    pub async fn verify_and_merge_display_profiles(
+        &self,
+        profiles: Vec<SignedDisplayProfile>,
+    ) -> Result<RollupVerifyStats> {
+        let mut stats = RollupVerifyStats::default();
+        if profiles.is_empty() {
+            return Ok(stats);
+        }
+
+        let trust = self.db.current_trust();
+        let now_ms = self.now_ms();
+        let req_pow = self.profile_pow_bits();
+
+        // Pre-pass: salvage valid attached pubkeys hashing to `signer_pubkey`.
+        let mut batch_keys: HashMap<String, (u8, Vec<u8>)> = HashMap::new();
+        for p in &profiles {
+            if parse_hex_32(&p.signer_pubkey).is_ok() {
+                if let Some(ref pk_b64) = p.pubkey {
+                    if !pk_b64.is_empty() {
+                        if let Ok((suite, pk_bytes)) = decode_pubkey_b64(pk_b64) {
+                            if compute_key_id_hex(&pk_bytes) == p.signer_pubkey {
+                                batch_keys
+                                    .entry(p.signer_pubkey.clone())
+                                    .or_insert((suite, pk_bytes));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        struct ProfileCandidate {
+            profile: SignedDisplayProfile,
+            signer_id: [u8; 32],
+            hash32: [u8; 32],
+            suite: u8,
+            pk_bytes: Vec<u8>,
+            sig_bytes: Vec<u8>,
+        }
+
+        let mut candidates: Vec<ProfileCandidate> = Vec::new();
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+
+        for p in profiles {
+            if !seen_hashes.insert(p.profile_hash.clone()) {
+                stats.duplicates += 1;
+                continue;
+            }
+            if p.v != DISPLAY_PROFILE_FORMAT_VERSION {
+                stats.rejected += 1;
+                stats.errors.push(format!(
+                    "{}: unsupported display profile version {}",
+                    p.subject_id, p.v
+                ));
+                continue;
+            }
+            if trust.is_banned(&p.signer_pubkey) {
+                stats.rejected += 1;
+                stats.errors.push(format!(
+                    "{}: signer {} is banned",
+                    p.subject_id, p.signer_pubkey
+                ));
+                continue;
+            }
+            match p.subject_kind {
+                ProfileSubjectKind::Pubkey if trust.is_banned(&p.subject_id) => {
+                    stats.rejected += 1;
+                    stats
+                        .errors
+                        .push(format!("{}: subject pubkey is banned", p.subject_id));
+                    continue;
+                }
+                ProfileSubjectKind::LegacyUser if trust.is_legacy_user_banned(&p.subject_id) => {
+                    stats.rejected += 1;
+                    stats
+                        .errors
+                        .push(format!("{}: legacy user is banned", p.subject_id));
+                    continue;
+                }
+                _ => {}
+            }
+
+            let hash32 = match p.validate_structure_and_pow(now_ms, req_pow) {
+                Ok(h) => h,
+                Err(e) => {
+                    if matches!(
+                        e,
+                        ProtocolError::EventIdMismatch { .. }
+                            | ProtocolError::Crypto(_)
+                            | ProtocolError::InvalidPayload(_, _)
+                    ) {
+                        stats.invalid += 1;
+                        if matches!(e, ProtocolError::Crypto(_)) {
+                            stats.bad_sigs += 1;
+                        }
+                    }
+                    stats.rejected += 1;
+                    stats.errors.push(format!("{}: {e}", p.subject_id));
+                    continue;
+                }
+            };
+            let Ok(signer_id) = parse_hex_32(&p.signer_pubkey) else {
+                stats.invalid += 1;
+                stats.rejected += 1;
+                continue;
+            };
+            let Ok(sig_bytes) = decode_sig_b64(&p.sig) else {
+                stats.invalid += 1;
+                stats.bad_sigs += 1;
+                stats.rejected += 1;
+                continue;
+            };
+
+            let attached_key = if let Some(ref pk_b64) = p.pubkey {
+                if pk_b64.is_empty() {
+                    stats.invalid += 1;
+                    stats.bad_sigs += 1;
+                    stats.rejected += 1;
+                    continue;
+                }
+                match decode_pubkey_b64(pk_b64) {
+                    Ok(k) => Some(k),
+                    Err(_) => {
+                        stats.invalid += 1;
+                        stats.bad_sigs += 1;
+                        stats.rejected += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let (suite, pk_bytes) = if let Some((s, pk)) = attached_key {
+                if compute_key_id(&pk) != signer_id {
+                    stats.invalid += 1;
+                    stats.bad_sigs += 1;
+                    stats.rejected += 1;
+                    stats.errors.push(format!(
+                        "{}: attached pubkey does not hash to signer_pubkey",
+                        p.signer_pubkey
+                    ));
+                    continue;
+                }
+                (s, pk)
+            } else if let Some((s, pk)) = batch_keys.get(&p.signer_pubkey) {
+                (*s, pk.clone())
+            } else if let Some((s, pk)) = self.db.get_key(&p.signer_pubkey) {
+                (s, pk)
+            } else {
+                stats.unknown_key += 1;
+                stats.rejected += 1;
+                stats
+                    .errors
+                    .push(format!("{}: unknown_key", p.signer_pubkey));
+                continue;
+            };
+
+            if Some(sig_bytes.len()) != sig_len_for_suite(suite) {
+                stats.invalid += 1;
+                stats.bad_sigs += 1;
+                stats.rejected += 1;
+                continue;
+            }
+
+            candidates.push(ProfileCandidate {
+                profile: p,
+                signer_id,
+                hash32,
+                suite,
+                pk_bytes,
+                sig_bytes,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Ok(stats);
+        }
+
+        let pq_cache = self.pq_key_cache.clone();
+        let (valid_profiles, invalid_msgs, fault_msgs) = tokio::task::spawn_blocking(move || {
+            let mut good: Vec<(SignedDisplayProfile, u8, Vec<u8>)> =
+                Vec::with_capacity(candidates.len());
+            let mut invalid_msgs: Vec<String> = Vec::new();
+            let mut fault_msgs: Vec<String> = Vec::new();
+
+            for c in candidates {
+                let ed_pk: &[u8; 32] = match c.pk_bytes[1..1 + ED25519_PUBKEY_LEN].try_into() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        invalid_msgs.push(format!(
+                            "{}: invalid ed25519 key slice",
+                            c.profile.signer_pubkey
+                        ));
+                        continue;
+                    }
+                };
+                let ed_sig: &[u8; 64] = match c.sig_bytes[..ED25519_SIG_LEN].try_into() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        invalid_msgs.push(format!(
+                            "{}: invalid ed25519 sig slice",
+                            c.profile.signer_pubkey
+                        ));
+                        continue;
+                    }
+                };
+                if verify_ed25519_half(ed_pk, DOMAIN_DISPLAY_PROFILE_V1, &c.hash32, ed_sig)
+                    .is_err()
+                {
+                    invalid_msgs.push(format!(
+                        "{}: invalid display profile ed25519 signature",
+                        c.profile.signer_pubkey
+                    ));
+                    continue;
+                }
+                match verify_mldsa_half_catching_panic(
+                    &pq_cache,
+                    &c.signer_id,
+                    c.suite,
+                    &c.pk_bytes[1 + ED25519_PUBKEY_LEN..],
+                    DOMAIN_DISPLAY_PROFILE_V1,
+                    &c.hash32,
+                    &c.sig_bytes[ED25519_SIG_LEN..],
+                ) {
+                    MlDsaVerifyOutcome::Valid => good.push((c.profile, c.suite, c.pk_bytes)),
+                    MlDsaVerifyOutcome::Invalid => {
+                        invalid_msgs.push(format!(
+                            "{}: invalid display profile ml-dsa signature",
+                            c.profile.signer_pubkey
+                        ));
+                    }
+                    MlDsaVerifyOutcome::LibraryFault(msg) => {
+                        error!(
+                            "ALARM: ML-DSA verifier panicked while checking display profile {}: {}",
+                            c.profile.profile_hash, msg
+                        );
+                        fault_msgs.push(format!(
+                            "{}: ml-dsa verifier fault ({msg})",
+                            c.profile.signer_pubkey
+                        ));
+                    }
+                }
+            }
+            (good, invalid_msgs, fault_msgs)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("display profile signature verification task failed: {e}"))?;
+
+        if !invalid_msgs.is_empty() {
+            let n = invalid_msgs.len();
+            stats.invalid += n;
+            stats.bad_sigs += n;
+            stats.rejected += n;
+            stats.errors.extend(invalid_msgs);
+        }
+        if !fault_msgs.is_empty() {
+            let n = fault_msgs.len();
+            stats.rejected += n;
+            stats.errors.extend(fault_msgs);
+        }
+
+        if valid_profiles.is_empty() {
+            return Ok(stats);
+        }
+
+        let outcome = self.db.merge_display_profiles(valid_profiles).await?;
+        stats.accepted = outcome.accepted;
+        stats.duplicates += outcome.duplicates;
+        Ok(stats)
+    }
+
+    /// Sign and store a new mutable display name for this node's own `node_kp` (`""` clears it).
+    /// Returns `(node_pubkey, normalized_name, rev, unchanged)`.
+    pub async fn publish_own_node_name(
+        &self,
+        raw_name: &str,
+    ) -> Result<(String, String, u32, bool)> {
+        let norm = normalize_display_name(raw_name)?;
+        let node_pk = self.node_kp.pubkey_hex();
+        let trust = self.db.current_trust();
+        let pk_q = node_pk.clone();
+        let existing = self
+            .db
+            .reader
+            .with_db(move |conn| {
+                db_profiles::query_subject_profile_state(
+                    conn,
+                    &trust,
+                    ProfileSubjectKind::Pubkey,
+                    &pk_q,
+                )
+            })
+            .await?;
+
+        let cur_rev = match existing {
+            Some((r, ref cur_name)) if cur_name == &norm => {
+                return Ok((node_pk, norm, r, true));
+            }
+            None if norm.is_empty() => {
+                return Ok((node_pk, norm, 0, true));
+            }
+            Some((r, _)) => r,
+            None => 0,
+        };
+        let next_rev = cur_rev.saturating_add(1);
+        let kp = self.node_kp.clone();
+        let now_ms = self.now_ms();
+        let pow_bits = self.profile_pow_bits();
+        let norm_c = norm.clone();
+        let prof = tokio::task::spawn_blocking(move || {
+            SignedDisplayProfile::build_and_sign_pubkey(&kp, &norm_c, next_rev, now_ms, pow_bits)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("node profile signing task panicked: {e}"))??;
+
+        let merge = self
+            .db
+            .merge_display_profiles(vec![(
+                prof.clone(),
+                self.node_kp.suite(),
+                self.node_kp.public_key_bytes().to_vec(),
+            )])
+            .await?;
+        if merge.accepted > 0 {
+            let st = self.clone();
+            tokio::spawn(async move {
+                crate::federation::broadcast_display_profile(&st, prof).await;
+            });
+        }
+        Ok((node_pk, norm, next_rev, false))
     }
 }

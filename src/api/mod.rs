@@ -43,6 +43,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/lockCategories", get(bsb::get_lock_categories))
         .route("/api/lockCategories/{prefix}", get(bsb::get_lock_categories_by_hash))
+        .route("/api/node/submitSegments", post(bsb::post_node_submit_segments))
+        .route("/api/node/vote", post(bsb::post_node_vote))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), bsb::refuse_until_established));
 
     let traffic_state = state.clone();
@@ -69,6 +71,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/status", get(bsb::get_status))
         .route("/api/localMonitor", get(telemetry::get_local_monitor))
         .route("/api/getUsername", get(bsb::get_username))
+        .route("/api/setUsername", post(bsb::post_set_username))
+        .route("/api/node/profile", post(bsb::post_node_profile))
         .route(
             "/api/viewedVideoSponsorTime",
             get(bsb::post_viewed_video_sponsor_time).post(bsb::post_viewed_video_sponsor_time),
@@ -89,6 +93,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/fed/v1/stats/nodes",
             get(fed::get_fed_node_census_rollups).post(fed::post_fed_node_census_rollups),
+        )
+        .route(
+            "/fed/v1/profiles",
+            get(fed::get_fed_profiles).post(fed::post_fed_profiles),
         )
         .route("/fed/v1/node-challenge", get(fed::get_fed_node_challenge))
         .route("/fed/v1/node-heartbeat", post(fed::post_fed_node_heartbeat))

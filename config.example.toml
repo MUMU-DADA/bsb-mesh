@@ -55,7 +55,11 @@ crowd_cap_milli = 1000
 council_notice_secs = 259200
 
 [node]
+# Optional human-readable display name for this node (mutable presentation alias only;
+# core identity remains node_pubkey). Auto-signed and synced across peers when non-empty.
+name = ""
 # Listening address for both BSB compatible /api/* and Federation /fed/v1/*
+# Use "[::]:9876" for native dual-stack IPv4 + IPv6 listening.
 listen = "127.0.0.1:9876"
 # Public base URL advertised to federation peers (optional; must be public https:// in production)
 public_url = ""
@@ -75,6 +79,11 @@ trusted_proxies = [
 # Header carrying the real client IP when the request comes from a trusted proxy, e.g.
 # "cf-connecting-ip" or "x-real-ip". Empty: use X-Forwarded-For, read from the right.
 client_ip_header = ""
+# Optional Bearer token for local/automated node write endpoints (/api/node/submitSegments,
+# /api/node/vote, /api/node/profile).
+# Empty (default): direct unproxied loopback (127.0.0.1 / [::1]) only; proxied traffic is rejected.
+# Non-empty: require `Authorization: Bearer <local_api_token>` (enables authenticated remote scripts).
+local_api_token = ""
 
 [storage]
 # Storage backend engine: "sqlite" (default, single-file WAL) or "postgres" (MVCC connection pool

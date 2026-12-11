@@ -1,7 +1,7 @@
 use crate::crypto::{parse_hex_32, sha256_hex};
 use crate::db::node_census::{self as db_census, NodeLeaderboardSort};
 use crate::db::repo;
-use crate::db::stats::{self as db_stats, LeaderboardSort};
+use crate::db::stats::{self as db_stats, LeaderboardFilter, LeaderboardSort};
 use crate::state::AppState;
 use axum::{
     extract::{Query, State},
@@ -97,6 +97,7 @@ pub async fn get_overview(
 #[derive(Debug, Deserialize)]
 pub struct LeaderboardQuery {
     pub sort: Option<String>,
+    pub filter: Option<String>,
     #[serde(default = "default_page")]
     pub page: usize,
     #[serde(default = "default_limit")]
@@ -111,7 +112,7 @@ fn default_limit() -> usize {
     20
 }
 
-/// Mainline BSB compatible `GET /api/leaderboard?sort={submissions|saved|skips}&page=1&limit=20`.
+/// Mainline BSB compatible `GET /api/leaderboard?sort={submissions|saved|skips}&filter={all|users|nodes}&page=1&limit=20`.
 pub async fn get_leaderboard(
     State(state): State<AppState>,
     Query(q): Query<LeaderboardQuery>,
@@ -120,11 +121,21 @@ pub async fn get_leaderboard(
         Ok(s) => s,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    let filter = match LeaderboardFilter::parse(q.filter.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
     let page = q.page.clamp(1, MAX_LEADERBOARD_PAGE);
     let limit = q.limit.clamp(1, 50);
     // Only cache standard top pages so page-enumeration scans cannot evict hot cache entries
     let allow_cache = page <= 10 && (limit == 20 || limit == 10 || limit == 50);
-    let cache_key = format!("leaderboard:{}:{}:{}", sort.as_str(), page, limit);
+    let cache_key = format!(
+        "leaderboard:{}:{}:{}:{}",
+        sort.as_str(),
+        filter.as_str(),
+        page,
+        limit
+    );
     let st = state.clone();
 
     let res = state
@@ -140,6 +151,7 @@ pub async fn get_leaderboard(
                         conn,
                         &policy,
                         sort,
+                        filter,
                         page,
                         limit,
                         now_ms,

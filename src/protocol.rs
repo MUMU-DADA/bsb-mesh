@@ -1,8 +1,8 @@
 use crate::crypto::{
-    canonical_json, decode_pubkey_b64, decode_sig_b64, leading_zero_bits, parse_hex_32,
-    sha256_bytes, verify_hybrid_signature, CryptoError, NodeKeyPair, DOMAIN_EVENT_V2,
-    DOMAIN_NODE_BRIDGE_BIND_V1, DOMAIN_NODE_CENSUS_V1, DOMAIN_NODE_HEARTBEAT_V1,
-    DOMAIN_NODE_PING_V1, DOMAIN_STATS_ROLLUP_V3,
+    bsb_iterated_hash, bsb_public_user_id, canonical_json, decode_pubkey_b64, decode_sig_b64,
+    leading_zero_bits, parse_hex_32, sha256_bytes, verify_hybrid_signature, CryptoError,
+    NodeKeyPair, DOMAIN_DISPLAY_PROFILE_V1, DOMAIN_EVENT_V2, DOMAIN_NODE_BRIDGE_BIND_V1,
+    DOMAIN_NODE_CENSUS_V1, DOMAIN_NODE_HEARTBEAT_V1, DOMAIN_NODE_PING_V1, DOMAIN_STATS_ROLLUP_V3,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +19,18 @@ pub const MAX_FUTURE_SKEW_MS: u64 = 300_000;
 pub const ROLLUP_FORMAT_VERSION: u32 = 3;
 /// Format version of `SignedNodeCensusRollup` and `NodeHeartbeatProof` (`v` field).
 pub const NODE_CENSUS_FORMAT_VERSION: u32 = 1;
+/// Format version of `SignedDisplayProfile` (`v` field).
+pub const DISPLAY_PROFILE_FORMAT_VERSION: u32 = 1;
+/// Maximum display name length in Unicode scalar values.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
+/// Maximum display name length in UTF-8 bytes.
+pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
+/// Maximum Lamport hash-chain rename revisions per legacy `userID` (`5000 - rev >= 4744`).
+pub const MAX_LEGACY_NAME_REV: u32 = 256;
+/// Maximum monotonic rename revisions per native/node `pubkey` (effectively unlimited).
+pub const MAX_PUBKEY_NAME_REV: u32 = 1_000_000;
+/// Cap on required PoW bits for `SignedDisplayProfile` (aligned with `vote_pow_bits`).
+pub const DISPLAY_PROFILE_MAX_POW_BITS: u32 = 14;
 pub const MAX_VOTE_REV: u32 = 32;
 pub const MAX_DESCRIPTION_LEN: usize = 256;
 pub const MAX_REASON_LEN: usize = 256;
@@ -1846,6 +1858,355 @@ impl SignedNodeCensusRollup {
     }
 }
 
+/// Subject class for a mutable display name profile.
+/// Display names are presentation-only labels and never replace `pubkey` / `publicUserID`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSubjectKind {
+    Pubkey,
+    LegacyUser,
+}
+
+impl ProfileSubjectKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pubkey => "pubkey",
+            Self::LegacyUser => "legacy_user",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "pubkey" => Some(Self::Pubkey),
+            "legacy_user" => Some(Self::LegacyUser),
+            _ => None,
+        }
+    }
+}
+
+/// Normalize and validate a mutable display name.
+/// Trims leading/trailing whitespace, allows `""` (clears custom name back to hash fallback),
+/// and rejects control characters or oversized strings (`<= 64` chars, `<= 128` UTF-8 bytes).
+pub fn normalize_display_name(raw: &str) -> Result<String, ProtocolError> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_DISPLAY_NAME_BYTES {
+        return Err(ProtocolError::InvalidPayload(
+            "display_profile".into(),
+            format!("display_name exceeds {MAX_DISPLAY_NAME_BYTES} UTF-8 bytes"),
+        ));
+    }
+    if trimmed.chars().count() > MAX_DISPLAY_NAME_CHARS {
+        return Err(ProtocolError::InvalidPayload(
+            "display_profile".into(),
+            format!("display_name exceeds {MAX_DISPLAY_NAME_CHARS} characters"),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(ProtocolError::InvalidPayload(
+            "display_profile".into(),
+            "display_name must not contain control characters".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Signed mutable display-name record synchronized across peers via `/fed/v1/profiles`.
+///
+/// - For `Pubkey` (nodes & native authors): self-signed by `subject_id == signer_pubkey`,
+///   monotonic `rev` in `1..=1_000_000`, `lamport_proof` empty.
+/// - For `LegacyUser` (mainline BSB plugin `userID`): carries a zero-trust Lamport hash-chain
+///   proof `lamport_proof = SHA256^(5000 - rev)(privateUserID)` for `rev` in `1..=256`. Any node
+///   verifies `SHA256^rev(lamport_proof) == subject_id` without ever learning `privateUserID`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedDisplayProfile {
+    pub v: u32,
+    pub subject_kind: ProfileSubjectKind,
+    pub subject_id: String,
+    pub display_name: String,
+    pub rev: u32,
+    pub updated_at: u64,
+    pub signer_pubkey: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lamport_proof: String,
+    pub pow_nonce: u64,
+    pub profile_hash: String,
+    pub sig: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_wire_pubkey"
+    )]
+    pub pubkey: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn display_profile_canon(
+    v: u32,
+    subject_kind: ProfileSubjectKind,
+    subject_id: &str,
+    display_name: &str,
+    rev: u32,
+    updated_at: u64,
+    signer_pubkey: &str,
+    lamport_proof: &str,
+    pow_nonce: u64,
+) -> Result<String, ProtocolError> {
+    let unsigned = json!({
+        "v": v,
+        "subject_kind": subject_kind,
+        "subject_id": subject_id,
+        "display_name": display_name,
+        "rev": rev,
+        "updated_at": updated_at,
+        "signer_pubkey": signer_pubkey,
+        "lamport_proof": lamport_proof,
+        "pow_nonce": pow_nonce,
+    });
+    Ok(canonical_json(&unsigned)?)
+}
+
+impl SignedDisplayProfile {
+    /// Sign a display name for a native keypair or node (`subject_id == kp.pubkey_hex()`).
+    pub fn build_and_sign_pubkey(
+        kp: &NodeKeyPair,
+        raw_name: &str,
+        rev: u32,
+        updated_at: u64,
+        min_pow_bits: u32,
+    ) -> Result<Self, ProtocolError> {
+        if rev == 0 || rev > MAX_PUBKEY_NAME_REV {
+            return Err(ProtocolError::InvalidPayload(
+                "display_profile".into(),
+                format!("pubkey profile rev must be 1..={MAX_PUBKEY_NAME_REV}"),
+            ));
+        }
+        let display_name = normalize_display_name(raw_name)?;
+        let pubkey_hex = kp.pubkey_hex();
+        Self::mine_and_sign(
+            kp,
+            ProfileSubjectKind::Pubkey,
+            pubkey_hex,
+            display_name,
+            rev,
+            updated_at,
+            String::new(),
+            min_pow_bits,
+        )
+    }
+
+    /// Sign a display name for a mainline BSB legacy `private_user_id` with a Lamport hash-chain
+    /// ownership proof (`lamport_proof = SHA256^(5000 - rev)(private_user_id)`).
+    pub fn build_and_sign_legacy_user(
+        signer_kp: &NodeKeyPair,
+        private_user_id: &str,
+        raw_name: &str,
+        rev: u32,
+        updated_at: u64,
+        min_pow_bits: u32,
+    ) -> Result<Self, ProtocolError> {
+        if private_user_id.len() < 8 || private_user_id.len() > 256 {
+            return Err(ProtocolError::InvalidPayload(
+                "display_profile".into(),
+                "private userID must be 8..=256 characters".into(),
+            ));
+        }
+        if rev == 0 || rev > MAX_LEGACY_NAME_REV {
+            return Err(ProtocolError::InvalidPayload(
+                "display_profile".into(),
+                format!("legacy user profile rev must be 1..={MAX_LEGACY_NAME_REV}"),
+            ));
+        }
+        let display_name = normalize_display_name(raw_name)?;
+        let lamport_proof = bsb_iterated_hash(private_user_id, 5000 - rev as usize);
+        let subject_id = bsb_iterated_hash(&lamport_proof, rev as usize);
+        debug_assert_eq!(subject_id, bsb_public_user_id(private_user_id));
+        Self::mine_and_sign(
+            signer_kp,
+            ProfileSubjectKind::LegacyUser,
+            subject_id,
+            display_name,
+            rev,
+            updated_at,
+            lamport_proof,
+            min_pow_bits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mine_and_sign(
+        signer_kp: &NodeKeyPair,
+        subject_kind: ProfileSubjectKind,
+        subject_id: String,
+        display_name: String,
+        rev: u32,
+        updated_at: u64,
+        lamport_proof: String,
+        min_pow_bits: u32,
+    ) -> Result<Self, ProtocolError> {
+        let signer_pubkey = signer_kp.pubkey_hex();
+        let mut nonce: u64 = 0;
+        let (hash32, hash_hex) = loop {
+            let canon = display_profile_canon(
+                DISPLAY_PROFILE_FORMAT_VERSION,
+                subject_kind,
+                &subject_id,
+                &display_name,
+                rev,
+                updated_at,
+                &signer_pubkey,
+                &lamport_proof,
+                nonce,
+            )?;
+            let hash = sha256_bytes(canon.as_bytes());
+            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
+                break (hash, hex::encode(hash));
+            }
+            nonce = nonce.wrapping_add(1);
+        };
+        let sig = signer_kp.sign_domain(DOMAIN_DISPLAY_PROFILE_V1, &hash32)?;
+        Ok(Self {
+            v: DISPLAY_PROFILE_FORMAT_VERSION,
+            subject_kind,
+            subject_id,
+            display_name,
+            rev,
+            updated_at,
+            signer_pubkey,
+            lamport_proof,
+            pow_nonce: nonce,
+            profile_hash: hash_hex,
+            sig,
+            pubkey: Some(signer_kp.public_key_b64().to_string()),
+        })
+    }
+
+    /// Validate version, field shapes, display-name normalization, future clock skew,
+    /// zero-trust ownership proof (self-sign or Lamport hash chain), canonical hash, and PoW.
+    pub fn validate_structure_and_pow(
+        &self,
+        now_ms: u64,
+        required_pow_bits: u32,
+    ) -> Result<[u8; 32], ProtocolError> {
+        if self.v != DISPLAY_PROFILE_FORMAT_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(self.v));
+        }
+        if !is_hex_key(&self.subject_id)
+            || !is_hex_key(&self.signer_pubkey)
+            || !is_hex_key(&self.profile_hash)
+        {
+            return Err(ProtocolError::InvalidPayload(
+                "display_profile".into(),
+                "subject_id, signer_pubkey, and profile_hash must be 64 lowercase hex chars".into(),
+            ));
+        }
+        let _ = decode_sig_b64(&self.sig)?;
+        let norm = normalize_display_name(&self.display_name)?;
+        if norm != self.display_name {
+            return Err(ProtocolError::InvalidPayload(
+                "display_profile".into(),
+                "display_name must already be trimmed".into(),
+            ));
+        }
+        if self.updated_at > now_ms {
+            let skew_ms = self.updated_at - now_ms;
+            if skew_ms > MAX_FUTURE_SKEW_MS {
+                return Err(ProtocolError::FutureTimestamp {
+                    skew_ms,
+                    max_ms: MAX_FUTURE_SKEW_MS,
+                });
+            }
+        }
+        match self.subject_kind {
+            ProfileSubjectKind::Pubkey => {
+                if self.rev == 0 || self.rev > MAX_PUBKEY_NAME_REV {
+                    return Err(ProtocolError::InvalidPayload(
+                        "display_profile".into(),
+                        format!("pubkey profile rev must be 1..={MAX_PUBKEY_NAME_REV}"),
+                    ));
+                }
+                if self.signer_pubkey != self.subject_id {
+                    return Err(ProtocolError::InvalidPayload(
+                        "display_profile".into(),
+                        "pubkey display profile must be self-signed by subject_id".into(),
+                    ));
+                }
+                if !self.lamport_proof.is_empty() {
+                    return Err(ProtocolError::InvalidPayload(
+                        "display_profile".into(),
+                        "pubkey display profile must not carry lamport_proof".into(),
+                    ));
+                }
+            }
+            ProfileSubjectKind::LegacyUser => {
+                if self.rev == 0 || self.rev > MAX_LEGACY_NAME_REV {
+                    return Err(ProtocolError::InvalidPayload(
+                        "display_profile".into(),
+                        format!("legacy user profile rev must be 1..={MAX_LEGACY_NAME_REV}"),
+                    ));
+                }
+                if !is_hex_key(&self.lamport_proof) {
+                    return Err(ProtocolError::InvalidPayload(
+                        "display_profile".into(),
+                        "legacy_user profile requires 64-hex lamport_proof".into(),
+                    ));
+                }
+                let derived = bsb_iterated_hash(&self.lamport_proof, self.rev as usize);
+                if derived != self.subject_id {
+                    return Err(ProtocolError::InvalidPayload(
+                        "display_profile".into(),
+                        "lamport_proof does not hash to subject_id".into(),
+                    ));
+                }
+            }
+        }
+
+        let canon = display_profile_canon(
+            self.v,
+            self.subject_kind,
+            &self.subject_id,
+            &self.display_name,
+            self.rev,
+            self.updated_at,
+            &self.signer_pubkey,
+            &self.lamport_proof,
+            self.pow_nonce,
+        )?;
+        let computed = sha256_bytes(canon.as_bytes());
+        let computed_hex = hex::encode(computed);
+        if computed_hex != self.profile_hash {
+            return Err(ProtocolError::EventIdMismatch {
+                computed: computed_hex,
+                got: self.profile_hash.clone(),
+            });
+        }
+        if required_pow_bits > 0 {
+            let got = leading_zero_bits(&computed);
+            if got < required_pow_bits {
+                return Err(ProtocolError::InsufficientPow {
+                    got,
+                    required: required_pow_bits,
+                });
+            }
+        }
+        Ok(computed)
+    }
+
+    pub fn verify_signature_with_pubkey(
+        &self,
+        pk_b64: &str,
+        hash32: &[u8; 32],
+    ) -> Result<(), ProtocolError> {
+        verify_hybrid_signature(
+            pk_b64,
+            &self.signer_pubkey,
+            DOMAIN_DISPLAY_PROFILE_V1,
+            hash32,
+            &self.sig,
+        )?;
+        Ok(())
+    }
+}
+
 pub const CST_OFFSET_MS: i64 = 8 * 3600 * 1000;
 pub const MS_PER_DAY: i64 = 86_400_000;
 
@@ -2591,5 +2952,108 @@ mod tests {
             }
         }
         assert!(bad_nat.validate_structure_and_hash(100).is_err());
+    }
+
+    #[test]
+    fn display_profile_pubkey_and_legacy_lamport_proof_verify_and_reject_forgeries() {
+        let node_kp = NodeKeyPair::generate();
+        let bridge_kp = NodeKeyPair::generate();
+        let now = 1_796_835_600_000u64;
+
+        // 1. Pubkey self-signed display name + empty clear
+        let p_node = SignedDisplayProfile::build_and_sign_pubkey(
+            &node_kp,
+            "  上海锚点-01  ",
+            1,
+            now,
+            6,
+        )
+        .unwrap();
+        assert_eq!(p_node.display_name, "上海锚点-01");
+        let h1 = p_node.validate_structure_and_pow(now + 1000, 6).unwrap();
+        p_node
+            .verify_signature_with_pubkey(node_kp.public_key_b64(), &h1)
+            .unwrap();
+
+        // Empty string clears display name
+        let p_clear =
+            SignedDisplayProfile::build_and_sign_pubkey(&node_kp, "   ", 2, now + 500, 0).unwrap();
+        assert_eq!(p_clear.display_name, "");
+        let h_clear = p_clear.validate_structure_and_pow(now + 1000, 0).unwrap();
+        p_clear
+            .verify_signature_with_pubkey(node_kp.public_key_b64(), &h_clear)
+            .unwrap();
+
+        // Control chars and oversized names rejected
+        assert!(SignedDisplayProfile::build_and_sign_pubkey(
+            &node_kp,
+            "bad\nname",
+            3,
+            now,
+            0
+        )
+        .is_err());
+        assert!(SignedDisplayProfile::build_and_sign_pubkey(
+            &node_kp,
+            &"a".repeat(65),
+            3,
+            now,
+            0
+        )
+        .is_err());
+
+        // Impersonation of another pubkey rejected
+        let other_kp = NodeKeyPair::generate();
+        let mut impersonated = p_node.clone();
+        impersonated.subject_id = other_kp.pubkey_hex();
+        assert!(impersonated.validate_structure_and_pow(now, 0).is_err());
+
+        // 2. LegacyUser zero-trust Lamport hash-chain proof across rev=1, rev=2, rev=256
+        let priv_uid = "legacy-secret-user-id-for-lamport-test";
+        let pub_uid = bsb_public_user_id(priv_uid);
+        for (rev, name) in [(1, "空降老兵"), (2, "空降老兵v2"), (256, "终极改名")] {
+            let p_leg = SignedDisplayProfile::build_and_sign_legacy_user(
+                &bridge_kp, priv_uid, name, rev, now, 0,
+            )
+            .unwrap();
+            assert_eq!(p_leg.subject_id, pub_uid);
+            assert_eq!(p_leg.lamport_proof.len(), 64);
+            let h = p_leg.validate_structure_and_pow(now, 0).unwrap();
+            p_leg
+                .verify_signature_with_pubkey(bridge_kp.public_key_b64(), &h)
+                .unwrap();
+        }
+        // rev=257 rejected
+        assert!(SignedDisplayProfile::build_and_sign_legacy_user(
+            &bridge_kp, priv_uid, "over", 257, now, 0
+        )
+        .is_err());
+
+        // Forged Lamport proof (using rev=1's revealed proof to claim rev=2) MUST fail!
+        let p_r1 = SignedDisplayProfile::build_and_sign_legacy_user(
+            &bridge_kp, priv_uid, "First", 1, now, 0,
+        )
+        .unwrap();
+        let mut forged_r2 = p_r1.clone();
+        forged_r2.rev = 2;
+        forged_r2.display_name = "Hijacked".into();
+        let canon = display_profile_canon(
+            forged_r2.v,
+            forged_r2.subject_kind,
+            &forged_r2.subject_id,
+            &forged_r2.display_name,
+            forged_r2.rev,
+            forged_r2.updated_at,
+            &forged_r2.signer_pubkey,
+            &forged_r2.lamport_proof,
+            forged_r2.pow_nonce,
+        )
+        .unwrap();
+        let h_forged = sha256_bytes(canon.as_bytes());
+        forged_r2.profile_hash = hex::encode(h_forged);
+        forged_r2.sig = bridge_kp
+            .sign_domain(DOMAIN_DISPLAY_PROFILE_V1, &h_forged)
+            .unwrap();
+        assert!(forged_r2.validate_structure_and_pow(now, 0).is_err());
     }
 }
