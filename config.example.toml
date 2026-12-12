@@ -103,6 +103,8 @@ cache_max_age_secs = 15
 stale_while_revalidate_secs = 60
 # Flush interval for async viewedVideoSponsorTime counter
 view_flush_interval_secs = 30
+# Optional path to a local JSON file served at GET /api/ota (empty = disabled, returns 503)
+ota_file = ""
 
 [legacy_bridge]
 # Allow existing unsigned BSB extensions (v0.18 / BiliFlashDrop / LSPosed) to submit & vote via this node

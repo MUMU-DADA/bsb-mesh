@@ -563,3 +563,490 @@ async fn hash_prefix_lock_categories_segment_info_and_forward_compat_sync() {
     let seg_check = get_json(&http, format!("{url}/api/segmentInfo?UUID={valid_v2_id}")).await;
     assert_eq!(seg_check[0]["description"], "survived future page");
 }
+
+/// Comprehensive verification of the remaining mainline BSB edge compatibility endpoints:
+/// `/api/capabilities`, `/api/ota`, `/api/videoLabels`, `/api/videoLabels/{prefix}`,
+/// `/api/isUserVIP`, `/api/getViewsForUser`, `/api/getSavedTimeForUser`, `/api/userID`,
+/// `/api/lockReason`, `/api/searchSegments`, `/api/status/{value}`, and explicit contracts
+/// for centralized-scraper endpoints (`/api/cidReplacement`, `/api/portVideo*`, `/api/votePort`,
+/// `/api/updatePortedSegments`).
+#[tokio::test]
+async fn mainline_edge_compat_endpoints_behave_as_specified() {
+    let root = temp_dir("edge_compat");
+    let mut cfg = node_cfg(&root, "main");
+    let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    cfg.network.seed_keys = vec![own.pubkey_hex()];
+
+    let vip_priv = "edge-compat-vip-private-user-0123456789";
+    let vip_pub = bsb_mesh::crypto::bsb_public_user_id(vip_priv);
+    let hidden_only_priv = "edge-compat-hidden-only-user-0123456789";
+    let hidden_only_pub = bsb_mesh::crypto::bsb_public_user_id(hidden_only_priv);
+    let short_name_pub = "short_name_legacy_uid_0001";
+
+    let zip_path = root.join("database.zip");
+    {
+        let f = std::fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("vipUsers.csv", SimpleFileOptions::default()).unwrap();
+        zw.write_all(format!("userID\n{vip_pub}\n").as_bytes())
+            .unwrap();
+
+        zw.start_file("userNames.csv", SimpleFileOptions::default()).unwrap();
+        zw.write_all(
+            format!(
+                "userID,userName\n\
+                 {vip_pub},Alice_100%_Original\n\
+                 {short_name_pub},Li\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        zw.start_file("lockCategories.csv", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(
+            b"videoID,category,actionType,reason,service\n\
+              BV1LblTest01,sponsor,skip,ads locked,Bilibili\n\
+              BV1LblTest01,exclusive_access,full,full locked,Bilibili\n",
+        )
+        .unwrap();
+
+        zw.start_file("sponsorTimes.csv", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(
+            format!(
+                "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n\
+                 BV1LblTest01,0,0,5,0,lbl-aigc-101,u_lbl,1700000001000,1,aigc_overall,full,Bilibili,300,0,0,,101,\n\
+                 BV1LblTest01,0,0,3,0,lbl-self-101,u_lbl,1700000002000,1,selfpromo,full,Bilibili,300,0,0,,101,\n\
+                 BV1LblTest01,0,0,2,0,lbl-excl-101,u_lbl,1700000003000,1,exclusive_access,full,Bilibili,300,0,0,,101,\n\
+                 BV1LblTest01,0,0,1,0,lbl-spon-101,u_lbl,1700000004000,1,sponsor,full,Bilibili,300,0,0,,101,\n\
+                 BV1LblTest01,0,0,10,0,lbl-spon-102,u_lbl,1700000005000,1,sponsor,full,Bilibili,300,0,0,,102,\n\
+                 BV1LblTest01,0,0,0,1,lbl-self-102,u_lbl,1700000006000,1,selfpromo,full,Bilibili,300,0,0,,102,\n\
+                 BV1LblTest01,0,0,-2,0,lbl-down-103,u_lbl,1700000007000,1,sponsor,full,Bilibili,300,0,0,,103,\n\
+                 BV1StatsUsr1,10.0,70.0,3,0,stats-vis-1,{vip_pub},1700000010000,5,sponsor,skip,Bilibili,200,0,0,,201,\n\
+                 BV1StatsUsr1,80.0,100.0,1,0,stats-hid-1,{vip_pub},1700000011000,3,intro,skip,Bilibili,200,1,0,,201,\n\
+                 BV1StatsUsr1,110.0,130.0,1,0,stats-shd-1,{vip_pub},1700000012000,99,outro,skip,Bilibili,200,0,1,,201,\n\
+                 BV1StatsUsr1,140.0,160.0,1,0,stats-honly-1,{hidden_only_pub},1700000013000,7,intro,skip,Bilibili,200,1,0,,201,\n\
+                 BV1Search01,10.0,20.0,5,1,srch-1,u_s,1700000020000,50,sponsor,skip,YouTube,300,0,0,,301,locked sponsor\n\
+                 BV1Search01,40.0,55.0,2,0,srch-2,u_s,1700000021000,20,sponsor,skip,Bilibili,300,0,0,,301,unlocked sponsor\n\
+                 BV1Search01,70.0,80.0,1,0,srch-3,u_s,1700000022000,10,intro,skip,Bilibili,300,1,0,,301,hidden intro\n\
+                 BV1Search01,90.0,100.0,-3,0,srch-4,u_s,1700000023000,2,sponsor,skip,Bilibili,300,0,0,,301,ignored sponsor\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+    import_database_zip(&cfg.node.db_path, &zip_path, None).unwrap();
+
+    let (state, url) = spawn(cfg).await;
+    assert!(vouch_for_own_bridge(&state).await.unwrap());
+    let http = reqwest::Client::new();
+
+    // 1. `/api/capabilities` (writable node) & `/api/ota` (disabled by default)
+    let cap_resp = http.get(format!("{url}/api/capabilities")).send().await.unwrap();
+    assert_eq!(cap_resp.status(), 200);
+    assert_eq!(
+        cap_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let cap: Value = cap_resp.json().await.unwrap();
+    assert_eq!(cap["apiVersion"], 1);
+    assert_eq!(cap["role"], "primary");
+    assert_eq!(cap["readOnly"], false);
+    assert_eq!(cap["writePolicy"], "local");
+    assert_eq!(cap["dataSource"], "authoritative");
+    assert_eq!(cap["cidReplacement"]["reporting"], false);
+    assert_eq!(cap["cidReplacement"]["endpoint"], "/api/cidReplacement");
+
+    let ota_disabled = http.get(format!("{url}/api/ota")).send().await.unwrap();
+    assert_eq!(ota_disabled.status(), 503);
+    assert_eq!(
+        ota_disabled.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(ota_disabled.json::<Value>().await.unwrap(), json!({ "error": "ota_disabled" }));
+
+    // Second node: read-only (`legacy_bridge.enabled = false`) + valid `ota_file`
+    let ota_path = root.join("ota.json");
+    std::fs::write(&ota_path, r#"{"latest":"1.9.0","minSupported":"1.0.0"}"#).unwrap();
+    let mut ro_cfg = node_cfg(&root, "readonly_ota");
+    let ro_own = NodeKeyPair::load_or_create(&ro_cfg.node.node_key_path).unwrap();
+    ro_cfg.network.seed_keys = vec![ro_own.pubkey_hex()];
+    ro_cfg.legacy_bridge.enabled = false;
+    ro_cfg.bsb_api.ota_file = ota_path.to_string_lossy().to_string();
+    let (_ro_state, ro_url) = spawn(ro_cfg).await;
+
+    let ro_cap = get_json(&http, format!("{ro_url}/api/capabilities")).await;
+    assert_eq!(ro_cap["readOnly"], true);
+    assert_eq!(ro_cap["writePolicy"], "disabled");
+
+    let ota_ok = http.get(format!("{ro_url}/api/ota")).send().await.unwrap();
+    assert_eq!(ota_ok.status(), 200);
+    assert_eq!(
+        ota_ok.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("public, max-age=300")
+    );
+    assert_eq!(
+        ota_ok.json::<Value>().await.unwrap(),
+        json!({ "latest": "1.9.0", "minSupported": "1.0.0" })
+    );
+
+    // Invalid/missing `ota_file` -> 503 `ota_unavailable`
+    std::fs::remove_file(&ota_path).unwrap();
+    let ota_missing = http.get(format!("{ro_url}/api/ota")).send().await.unwrap();
+    assert_eq!(ota_missing.status(), 503);
+    assert_eq!(
+        ota_missing.json::<Value>().await.unwrap(),
+        json!({ "error": "ota_unavailable" })
+    );
+
+    // 2. `/api/videoLabels` & `/api/videoLabels/{prefix}`
+    assert_eq!(http.get(format!("{url}/api/videoLabels")).send().await.unwrap().status(), 400);
+    assert_eq!(http.get(format!("{url}/api/videoLabels/zz")).send().await.unwrap().status(), 400);
+
+    // Submit a live `full` label on cid=104 (using category `selfpromo` which is unlocked on BV1LblTest01)
+    let sub_full = http
+        .post(format!("{url}/api/skipSegments"))
+        .json(&json!({
+            "videoID": "BV1LblTest01",
+            "cid": "104",
+            "userID": vip_priv,
+            "videoDuration": 300.0,
+            "segments": [{
+                "segment": [0.0, 0.0],
+                "category": "selfpromo",
+                "actionType": "full",
+                "description": ""
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_full.status(), 200);
+
+    let lbl_resp = http
+        .get(format!("{url}/api/videoLabels?videoID=BV1LblTest01"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lbl_resp.status(), 200);
+    assert!(lbl_resp.headers().contains_key("etag"));
+    assert!(lbl_resp.headers().contains_key("cache-control"));
+    let labels: Value = lbl_resp.json().await.unwrap();
+    let larr = labels.as_array().unwrap();
+    assert_eq!(larr.len(), 3, "cid 103 downvoted label excluded: {labels}");
+    assert_eq!(larr[0]["cid"], "101");
+    assert_eq!(larr[0]["category"], "sponsor", "sponsor outranks higher-vote lower-priority labels");
+    assert_eq!(larr[0]["UUID"], "lbl-spon-101");
+    assert_eq!(larr[1]["cid"], "102");
+    assert_eq!(larr[1]["category"], "selfpromo", "locked selfpromo beats unlocked sponsor");
+    assert_eq!(larr[1]["locked"], 1);
+    assert_eq!(larr[2]["cid"], "104");
+    assert_eq!(larr[2]["category"], "selfpromo");
+
+    let lbl_prefix = &video_id_sha256_hex("BV1LblTest01")[..4];
+    let lbl_hash = get_json(&http, format!("{url}/api/videoLabels/{lbl_prefix}")).await;
+    let harr = lbl_hash.as_array().unwrap();
+    assert_eq!(harr.len(), 1, "{lbl_hash}");
+    assert_eq!(harr[0]["videoID"], "BV1LblTest01");
+    assert_eq!(
+        harr[0]["segments"],
+        json!([
+            { "cid": "101", "category": "sponsor" },
+            { "cid": "102", "category": "selfpromo" },
+            { "cid": "104", "category": "selfpromo" }
+        ])
+    );
+
+    // 3. `/api/isUserVIP`
+    assert_eq!(http.get(format!("{url}/api/isUserVIP")).send().await.unwrap().status(), 400);
+    let vip_res = get_json(&http, format!("{url}/api/isUserVIP?userID={vip_priv}")).await;
+    assert_eq!(vip_res["hashedUserID"], vip_pub);
+    assert_eq!(vip_res["vip"], true);
+    let non_vip = get_json(&http, format!("{url}/api/isUserVIP?publicUserID=nobody_here")).await;
+    assert_eq!(non_vip["vip"], false);
+    let anchor_vip = get_json(
+        &http,
+        format!("{url}/api/isUserVIP?publicUserID={}", own.pubkey_hex()),
+    )
+    .await;
+    assert_eq!(anchor_vip["vip"], true);
+
+    // 4. `/api/getViewsForUser` & `/api/getSavedTimeForUser`
+    assert_eq!(http.get(format!("{url}/api/getViewsForUser")).send().await.unwrap().status(), 400);
+    assert_eq!(
+        http.get(format!("{url}/api/getViewsForUser?publicUserID=unknown_usr"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{url}/api/getSavedTimeForUser?publicUserID=unknown_usr"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let views_res = get_json(&http, format!("{url}/api/getViewsForUser?userID={vip_priv}")).await;
+    assert_eq!(views_res["viewCount"], 8, "5 visible + 3 hidden, excluding 99 shadowHidden");
+    let saved_res =
+        get_json(&http, format!("{url}/api/getSavedTimeForUser?userID={vip_priv}")).await;
+    assert!((saved_res["timeSaved"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{saved_res}");
+
+    let honly_views = get_json(
+        &http,
+        format!("{url}/api/getViewsForUser?publicUserID={hidden_only_pub}"),
+    )
+    .await;
+    assert_eq!(honly_views["viewCount"], 7);
+    assert_eq!(
+        http.get(format!("{url}/api/getSavedTimeForUser?publicUserID={hidden_only_pub}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // 5. `/api/userID` (genesis fallback, LIKE escaping, exact short name, dynamic rename & clear)
+    assert_eq!(http.get(format!("{url}/api/userID")).send().await.unwrap().status(), 400);
+    assert_eq!(
+        http.get(format!("{url}/api/userID?username=ab")).send().await.unwrap().status(),
+        400,
+        "fuzzy search requires >= 3 chars"
+    );
+    let exact_short =
+        get_json(&http, format!("{url}/api/userID?username=Li&exact=true")).await;
+    assert_eq!(
+        exact_short,
+        json!([{ "userName": "Li", "userID": short_name_pub }])
+    );
+    let fuzzy_pct = get_json(
+        &http,
+        format!("{url}/api/userID?username=alice_100%25"),
+    )
+    .await;
+    assert_eq!(
+        fuzzy_pct,
+        json!([{ "userName": "Alice_100%_Original", "userID": vip_pub }])
+    );
+    assert_eq!(
+        http.get(format!("{url}/api/userID?username=___")).send().await.unwrap().status(),
+        404,
+        "LIKE wildcards must be escaped"
+    );
+
+    // Rename `vip_priv` via `POST /api/setUsername` -> old genesis name disappears, new name resolves
+    let rename_res = http
+        .post(format!("{url}/api/setUsername"))
+        .json(&json!({ "userID": vip_priv, "username": "AliceRenamed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_res.status(), 200);
+    assert_eq!(
+        http.get(format!("{url}/api/userID?username=Alice_100%25"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404,
+        "stale genesis name must not match after rename"
+    );
+    let found_renamed =
+        get_json(&http, format!("{url}/api/userID?username=alicerenamed")).await;
+    assert_eq!(
+        found_renamed,
+        json!([{ "userName": "AliceRenamed", "userID": vip_pub }])
+    );
+
+    // Explicitly clear `vip_priv` display name -> neither old nor new name matches
+    let clear_res = http
+        .post(format!("{url}/api/setUsername"))
+        .json(&json!({ "userID": vip_priv, "username": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_res.status(), 200);
+    assert_eq!(
+        http.get(format!("{url}/api/userID?username=AliceRenamed&exact=true"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{url}/api/userID?username=Alice_100%25"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // 6. `/api/lockReason`
+    assert_eq!(http.get(format!("{url}/api/lockReason")).send().await.unwrap().status(), 400);
+    let lr_all = get_json(&http, format!("{url}/api/lockReason?videoID=BV1LblTest01")).await;
+    assert_eq!(
+        lr_all,
+        json!([{ "category": "sponsor", "locked": 1, "reason": "ads locked", "userID": "", "userName": "" }])
+    );
+    let lr_pair = get_json(
+        &http,
+        format!("{url}/api/lockReason?videoID=BV1LblTest01&categories=[\"sponsor\",\"intro\"]"),
+    )
+    .await;
+    assert_eq!(lr_pair[0]["category"], "sponsor");
+    assert_eq!(lr_pair[0]["locked"], 1);
+    assert_eq!(lr_pair[0]["reason"], "ads locked");
+    assert_eq!(lr_pair[1]["category"], "intro");
+    assert_eq!(lr_pair[1]["locked"], 0);
+    assert_eq!(lr_pair[1]["reason"], "");
+    // Explicit category incompatible with default skip/mute actionTypes returns `[]` (not all locks).
+    let lr_mismatch = get_json(
+        &http,
+        format!("{url}/api/lockReason?videoID=BV1LblTest01&categories=[\"poi_highlight\"]"),
+    )
+    .await;
+    assert_eq!(lr_mismatch, json!([]));
+    let lr_full = get_json(
+        &http,
+        format!(
+            "{url}/api/lockReason?videoID=BV1LblTest01&categories=[\"exclusive_access\"]&actionTypes=[\"full\"]"
+        ),
+    )
+    .await;
+    assert_eq!(lr_full[0]["locked"], 1);
+    assert_eq!(lr_full[0]["reason"], "full locked");
+
+    // 7. `/api/searchSegments`
+    assert_eq!(
+        http.get(format!("{url}/api/searchSegments?videoID=BV1Search01&bogus=1"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        http.get(format!(
+            "{url}/api/searchSegments?videoID=BV1Search01&category=sponsor&categories=[\"sponsor\"]"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        400
+    );
+    assert_eq!(
+        http.get(format!(
+            "{url}/api/searchSegments?videoID=BV1Search01&actionType=skip&actionTypes=[\"skip\"]"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        400
+    );
+    assert_eq!(
+        http.get(format!("{url}/api/searchSegments?videoID=BV1DoesNotExist"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let srch_all = get_json(&http, format!("{url}/api/searchSegments?videoID=BV1Search01")).await;
+    assert_eq!(srch_all["segmentCount"], 4);
+    assert_eq!(srch_all["page"], 0);
+    assert_eq!(srch_all["segments"].as_array().unwrap().len(), 4);
+
+    let srch_filtered = get_json(
+        &http,
+        format!(
+            "{url}/api/searchSegments?videoID=BV1Search01&categories=[\"sponsor\"]&ignored=false&sortBy=startTime&sortDir=desc&limit=1&page=0"
+        ),
+    )
+    .await;
+    assert_eq!(srch_filtered["segmentCount"], 2, "srch-1 and srch-2 survive; srch-4 ignored");
+    assert_eq!(srch_filtered["segments"][0]["UUID"], "srch-2", "startTime 40 > 10 when desc");
+
+    let srch_page1 = get_json(
+        &http,
+        format!(
+            "{url}/api/searchSegments?videoID=BV1Search01&categories=[\"sponsor\"]&ignored=false&sortBy=startTime&sortDir=desc&limit=1&page=1"
+        ),
+    )
+    .await;
+    assert_eq!(srch_page1["segmentCount"], 2);
+    assert_eq!(srch_page1["page"], 1);
+    assert_eq!(srch_page1["segments"][0]["UUID"], "srch-1");
+
+    let srch_unlocked = get_json(
+        &http,
+        format!("{url}/api/searchSegments?videoID=BV1Search01&locked=false&hidden=false&minVotes=0"),
+    )
+    .await;
+    assert_eq!(srch_unlocked["segmentCount"], 1);
+    assert_eq!(srch_unlocked["segments"][0]["UUID"], "srch-2");
+
+    // 8. `/api/status/{value}`
+    assert_eq!(
+        get_json(&http, format!("{url}/api/status/protocol")).await,
+        json!("bsb-mesh/v1")
+    );
+    assert_eq!(get_json(&http, format!("{url}/api/status/db")).await, json!(47));
+    assert_eq!(
+        http.get(format!("{url}/api/status/nonexistentField"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // 9. Explicit contracts for centralized-scraper endpoints
+    for resp in [
+        http.get(format!("{url}/api/cidReplacement")).send().await.unwrap(),
+        http.post(format!("{url}/api/cidReplacement")).send().await.unwrap(),
+    ] {
+        assert_eq!(resp.status(), 501);
+        assert_eq!(
+            resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(resp.json::<Value>().await.unwrap()["error"], "cid_replacement_unsupported");
+    }
+
+    assert_eq!(
+        http.get(format!("{url}/api/portVideo?videoID=BV1LblTest01"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{url}/api/portVideo/abcd"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    for path in ["/api/portVideo", "/api/votePort", "/api/updatePortedSegments"] {
+        let resp = http.post(format!("{url}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), 501, "{path}");
+        assert_eq!(
+            resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(resp.json::<Value>().await.unwrap()["error"], "port_video_unsupported");
+    }
+}

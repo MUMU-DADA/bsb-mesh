@@ -17,7 +17,7 @@
    - 多层入站漏斗（[docs/SIGNATURES.md](docs/SIGNATURES.md) §5）：512 KB / 25 条硬截断 + 单 IP 错签限流 → 形状校验（`v = 2`）→ 内存去重 → 信封哈希 → 时间窗与载荷 → PoW（提交 18 bits / 投票 14 bits，对所有人一视同仁）→ 公钥查表与绑定 → 先验 Ed25519（严格 RFC 8032）再验 ML-DSA（独立线程池 + `catch_unwind` + 1024 槽 LRU 缓存）。
 4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板 + 节点直投）**
    - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；全新 SQLite 启用原子暂存极速导入，1C1G 实测 17 秒、零双倍 WAL 峰值；整个导入要么全部提交要么原子回滚），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。创世数据（4 张只读创世表）是整个网络唯一不可变的根：导入后得到覆盖全部内容的指纹 `genesis_hash`，写进配置后，指纹不同的文件会被拒绝导入。
-   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/segmentInfo`、`/api/userInfo`、`/api/userStats`、`/api/getUsername`、`/api/setUsername`、`/api/ready`、`/api/status`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`（支持 `filter=all|users|nodes`）、`/api/contributionStats`、`/api/getTotalStats`。
+   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/videoLabels/:prefix`、`/api/videoLabels`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/lockReason`、`/api/segmentInfo`、`/api/searchSegments`、`/api/userInfo`、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/getUsername`、`/api/setUsername`、`/api/capabilities`、`/api/ota`（可选 `[bsb_api] ota_file`）、`/api/ready`、`/api/status`、`/api/status/:value`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`（支持 `filter=all|users|nodes`）、`/api/contributionStats`、`/api/getTotalStats`。
    - **可变展示名称叠加层（`display_profiles`，`profiles_root_hash`）**：节点与原生公钥可通过 `[node] name` / `POST /api/node/profile` / `bsb-mesh sign-profile` 随时设置或清空展示名称；主线插件老用户可通过 `POST /api/setUsername` 改名，由 **Lamport 哈希链零信任证明**（`SHA256^(5000 - rev)(privateUserID)`，单账号最多 256 次改名，不向联邦泄露原始 `userID`）防冒改并通过 `/fed/v1/profiles` 全网同步。名称仅作界面展示，**绝不修改不可变创世表 `user_names` 与 `genesis_hash`，核心识别与权限仍严格以 `pubkey` / `publicUserID` 为准**。
    - **节点本机自动化直投（`/api/node/*` + `bsb-mesh node` CLI）**：面向无人值守/自动化视频打标场景，节点可使用自身 `node.key` 原生身份（`origin = "native"`）通过 `POST /api/node/submitSegments`、`POST /api/node/vote`、`POST /api/node/profile` 直接签名入库并广播（批内与库内自动幂等去重，返回 `duplicate: true/false`）。默认仅放行**直连且无反代转发头**的本机回环连接，配置 `[node] local_api_token` 后启用常量时间 Bearer 鉴权。
 5. **去中心化防作弊全网统计与五项一致性根指纹**
@@ -179,13 +179,13 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 
 ## 与主线的兼容范围
 
-已对照主线服务端与当前插件源码核对：按哈希前缀拉取片段、提交、投票、上报跳过、`/api/ready`、`/api/userInfo`、`/api/userStats`、`/api/segmentInfo`、`/api/getUsername`、`/api/setUsername`（Lamport 哈希链零信任防冒改，最多 256 次改名并全网同步）、`/api/lockCategories?videoID=`、`/api/lockCategories/<前缀>`，以及用户 ID / 视频哈希算法。
+已对照主线 `BilibiliSponsorBlock/server` 与当前插件源码核对实现：按哈希前缀与直查拉取片段（`/api/skipSegments`、`/api/skipSegments/<前缀>`）、全视频标签（`/api/videoLabels`、`/api/videoLabels/<前缀>`，按锁定优先及主线 `sponsor > exclusive_access > selfpromo > aigc_*` 优先级挑选）、提交、投票、上报跳过、`/api/capabilities`、`/api/ota`（默认关闭返回 `503 ota_disabled`，可按需配置 `[bsb_api] ota_file` 提供静态 JSON）、`/api/ready`、`/api/status`、`/api/status/<字段>`、`/api/userInfo`、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/segmentInfo`、`/api/searchSegments`、`/api/getUsername`、`/api/setUsername`（Lamport 哈希链零信任防冒改，最多 256 次改名并全网同步）、`/api/lockCategories`、`/api/lockCategories/<前缀>`、`/api/lockReason`，以及用户 ID / 视频哈希算法。
 
 此外，节点还提供面向本机或授权自动化流水线的原生写接口：`POST /api/node/submitSegments`（自动幂等去重）、`POST /api/node/vote`、`POST /api/node/profile`。该组接口默认仅接受直连本机回环且不含任何反代转发头的请求；若需跨机调用，请在配置中设置 `[node] local_api_token` 并携带 `Authorization: Bearer <token>`（详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §5）。
 
-节点是不是锚点节点，不影响插件的用法，只影响分量（`tests/client_compat.rs` 按插件源码里的请求在两种节点上各走一遍）。在一个不是锚点节点的节点上：用户照常提交、拉取、投票、撤回，也能在“我的贡献”里看到自己经本节点的提交（只有本节点这样显示，全网的片段、票数、排行榜、合计不受影响）；但他们的票按匿名人群计（默认每票 0.3，整个人群合计封顶 1 票），本节点上报的跳过数不计入任何合计。节点成为锚点节点后，这些用户此前的提交和投票自动按完整分量重算。
+节点是不是锚点节点，不影响插件的用法，只影响分量（`tests/suite/client_compat.rs` 按插件源码里的请求在两种节点上各走一遍）。在一个不是锚点节点的节点上：用户照常提交、拉取、投票、撤回，也能在“我的贡献”里看到自己经本节点的提交（只有本节点这样显示，全网的片段、票数、排行榜、合计不受影响）；但他们的票按匿名人群计（默认每票 0.3，整个人群合计封顶 1 票），本节点上报的跳过数不计入任何合计。节点成为锚点节点后，这些用户此前的提交和投票自动按完整分量重算。
 
-尚未实现（插件调用时会得到 404 或空结果）：`/api/capabilities`、`/api/cidReplacement`、`/api/portVideo`、`/api/votePort`、`/api/updatePortedSegments`、`/api/chapterNames`、`/api/ota`；`/api/videoLabels/<前缀>` 目前恒返回空数组。
+刻意不支持的中心化抓取接口（需主站实时抓取 B 站 / YouTube 上游 API 与中心化锁，与去中心化多节点架构不兼容）：`GET/POST /api/cidReplacement` 显式返回 `501`（联邦内由锚点议会通过 `segment.cid_migrate` 签名事件完成 CID 迁移，且 `/api/capabilities` 已向插件声明 `cidReplacement.reporting = false`）；跨平台搬运读接口 `GET /api/portVideo` 与 `GET /api/portVideo/<前缀>` 返回 `404`（与主线无数据时行为一致，插件静默忽略），写接口 `POST /api/portVideo`、`POST /api/votePort`、`POST /api/updatePortedSegments` 显式返回 `501`。
 
 部署提示：节点只监听明文 HTTP（支持 `[::]:9876` 原生 IPv4/IPv6 双栈监听），生产环境请放在 HTTPS 反向代理或 Cloudflare 橙色云之后，开启抗量子混合 TLS 密钥交换（`X25519MLKEM768`），并把代理地址写入 `node.trusted_proxies`（否则所有用户共用一个限流桶）；PostgreSQL 切换、1C1G 调优、原生 IPv6、节点直投鉴权、`systemd` 模板与 Cloudflare 边缘缓存规则详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 

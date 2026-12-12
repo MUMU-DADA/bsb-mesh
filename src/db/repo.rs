@@ -1674,7 +1674,7 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
     Ok(())
 }
 
-fn service_matches(seg_service: &str, req_service: &str) -> bool {
+pub(crate) fn service_matches(seg_service: &str, req_service: &str) -> bool {
     if seg_service.eq_ignore_ascii_case(req_service) {
         return true;
     }
@@ -1884,6 +1884,177 @@ fn overlap_ratio(s1: i64, e1: i64, s2: i64, e2: i64) -> f64 {
     let ov = (e1.min(e2) - s1.max(s2)).max(0) as f64;
     let total = (e1.max(e2) - s1.min(s2)).max(1) as f64;
     ov / total
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbVideoLabelItem {
+    pub cid: String,
+    pub category: String,
+    #[serde(rename = "UUID")]
+    pub uuid: String,
+    pub locked: i64,
+    pub votes: i64,
+    #[serde(rename = "videoDuration")]
+    pub video_duration: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbVideoLabelHashEntry {
+    pub cid: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbVideoLabelHashGroup {
+    #[serde(rename = "videoID")]
+    pub video_id: String,
+    pub segments: Vec<BsbVideoLabelHashEntry>,
+}
+
+/// Mainline `fullVideoPriority` ordering for `actionType = "full"` video labels
+/// (`BilibiliSponsorBlock/server/src/config/categoryDefinitions.ts`).
+pub fn full_video_label_priority(category: &str) -> Option<u32> {
+    match category {
+        "sponsor" => Some(0),
+        "exclusive_access" => Some(1),
+        "selfpromo" => Some(2),
+        "aigc_voiceover" | "aigc_script" | "aigc_video" | "aigc_overall" => Some(u32::MAX),
+        _ => None,
+    }
+}
+
+fn choose_video_labels(rows: Vec<ViewSegmentRow>) -> Vec<BsbVideoLabelItem> {
+    let mut by_cid: BTreeMap<String, Vec<ViewSegmentRow>> = BTreeMap::new();
+    for r in rows {
+        if r.action_type == "full" && full_video_label_priority(&r.category).is_some() {
+            by_cid.entry(r.cid.clone()).or_default().push(r);
+        }
+    }
+    let mut out = Vec::with_capacity(by_cid.len());
+    for (_cid, mut choices) in by_cid {
+        if choices.len() > 1 && choices.iter().any(|c| c.locked != 0) {
+            choices.retain(|c| c.locked != 0);
+        }
+        choices.sort_by(|a, b| {
+            let pa = full_video_label_priority(&a.category).unwrap_or(u32::MAX);
+            let pb = full_video_label_priority(&b.category).unwrap_or(u32::MAX);
+            pa.cmp(&pb)
+                .then_with(|| b.votes.cmp(&a.votes))
+                .then_with(|| a.segment_id.cmp(&b.segment_id))
+        });
+        if let Some(best) = choices.into_iter().next() {
+            out.push(BsbVideoLabelItem {
+                cid: best.cid,
+                category: best.category,
+                uuid: best.segment_id,
+                locked: best.locked,
+                votes: best.votes,
+                video_duration: (best.video_duration_ms as f64) / 1000.0,
+            });
+        }
+    }
+    out
+}
+
+/// Mainline-compatible `GET /api/videoLabels?videoID=<vid>&service=<svc>`.
+pub fn query_video_labels_by_video_id<C: DbConn + ?Sized>(
+    conn: &C,
+    video_id: &str,
+    service: &str,
+) -> Result<Vec<BsbVideoLabelItem>> {
+    let mut rows = Vec::new();
+    conn.query_each(
+        "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
+                category, action_type, description, votes, vote_score, locked, service
+         FROM segments_view
+         WHERE video_id = ?1 AND action_type = 'full' AND hidden = 0 AND votes > -2",
+        sql_params![video_id],
+        |r| {
+            let seg_service: String = r.get(13)?;
+            if !service_matches(&seg_service, service) {
+                return Ok(());
+            }
+            rows.push(ViewSegmentRow {
+                segment_id: r.get(0)?,
+                video_id: r.get(1)?,
+                cid: r.get(2)?,
+                hash_full: r.get(3)?,
+                start_ms: r.get(4)?,
+                end_ms: r.get(5)?,
+                video_duration_ms: r.get(6)?,
+                category: r.get(7)?,
+                action_type: r.get(8)?,
+                description: r.get(9)?,
+                votes: r.get(10)?,
+                vote_score: r.get(11)?,
+                locked: r.get(12)?,
+            });
+            Ok(())
+        },
+    )?;
+    Ok(choose_video_labels(rows))
+}
+
+/// Mainline-compatible `GET /api/videoLabels/{prefix}?service=<svc>`.
+pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
+    conn: &C,
+    prefix: &str,
+    service: &str,
+) -> Result<Vec<BsbVideoLabelHashGroup>> {
+    let prefix4 = &prefix[..4];
+    let mut by_video: BTreeMap<String, Vec<ViewSegmentRow>> = BTreeMap::new();
+    conn.query_each(
+        "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
+                category, action_type, description, votes, vote_score, locked, service
+         FROM segments_view
+         WHERE hash_prefix4 = ?1 AND action_type = 'full' AND hidden = 0 AND votes > -2",
+        sql_params![prefix4],
+        |r| {
+            let seg_service: String = r.get(13)?;
+            if !service_matches(&seg_service, service) {
+                return Ok(());
+            }
+            let hash_full: String = r.get(3)?;
+            if !hash_full.starts_with(prefix) {
+                return Ok(());
+            }
+            let row = ViewSegmentRow {
+                segment_id: r.get(0)?,
+                video_id: r.get(1)?,
+                cid: r.get(2)?,
+                hash_full,
+                start_ms: r.get(4)?,
+                end_ms: r.get(5)?,
+                video_duration_ms: r.get(6)?,
+                category: r.get(7)?,
+                action_type: r.get(8)?,
+                description: r.get(9)?,
+                votes: r.get(10)?,
+                vote_score: r.get(11)?,
+                locked: r.get(12)?,
+            };
+            by_video.entry(row.video_id.clone()).or_default().push(row);
+            Ok(())
+        },
+    )?;
+
+    let mut out = Vec::with_capacity(by_video.len());
+    for (video_id, segs) in by_video {
+        let chosen = choose_video_labels(segs);
+        if !chosen.is_empty() {
+            out.push(BsbVideoLabelHashGroup {
+                video_id,
+                segments: chosen
+                    .into_iter()
+                    .map(|item| BsbVideoLabelHashEntry {
+                        cid: item.cid,
+                        category: item.category,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Soft byte budget for one page of events served to a peer. Together with the protocol's

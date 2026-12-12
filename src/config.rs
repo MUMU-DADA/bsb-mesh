@@ -150,6 +150,9 @@ pub struct BsbApiConfig {
     pub stale_while_revalidate_secs: u64,
     #[serde(default = "default_view_flush")]
     pub view_flush_interval_secs: u64,
+    /// Optional path to a static JSON file served at `GET /api/ota` (empty = disabled, returns 503).
+    #[serde(default)]
+    pub ota_file: String,
 }
 
 impl Default for BsbApiConfig {
@@ -159,6 +162,7 @@ impl Default for BsbApiConfig {
             cache_max_age_secs: default_cache_max_age(),
             stale_while_revalidate_secs: default_swr(),
             view_flush_interval_secs: default_view_flush(),
+            ota_file: String::new(),
         }
     }
 }

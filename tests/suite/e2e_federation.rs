@@ -980,6 +980,11 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     assert!(prom.contains("bsb_mesh_ingress_rejected_by_reason"));
     assert!(prom.contains("bsb_mesh_stats_skips_total"));
     assert!(prom.contains("bsb_mesh_stats_rollups_total"));
+    assert!(prom.contains("bsb_mesh_nodes_active_today"));
+    assert!(prom.contains("bsb_mesh_display_profiles_total"));
+    assert!(prom.contains("bsb_mesh_established 1"));
+    assert!(prom.contains("bsb_mesh_council_alarms 0"));
+    assert!(prom.contains("bsb_mesh_http_responses_total"));
 
     for path in ["/dashboard", "/stats", "/stats/overview"] {
         let html = http

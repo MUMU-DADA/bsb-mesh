@@ -2521,6 +2521,269 @@ pub fn query_bsb_user_info<C: DbConn + ?Sized>(
     })
 }
 
+/// Mainline-compatible VIP check (`GET /api/isUserVIP`).
+pub fn query_is_user_vip<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    public_user_id: &str,
+) -> Result<bool> {
+    let is_genesis_vip: bool = conn
+        .query_opt(
+            "SELECT 1 FROM genesis_vip_users WHERE legacy_user_id = ?1 LIMIT 1",
+            sql_params![public_user_id],
+            |_| Ok(true),
+        )?
+        .unwrap_or(false);
+    Ok(is_genesis_vip || trust.is_trusted(public_user_id))
+}
+
+#[derive(Debug, Clone)]
+pub struct BsbUserViewsSaved {
+    pub has_views_row: bool,
+    pub view_count: u64,
+    pub has_saved_row: bool,
+    pub minutes_saved: f64,
+}
+
+/// Mainline-compatible `GET /api/getViewsForUser` & `GET /api/getSavedTimeForUser`.
+pub fn query_bsb_user_views_and_saved<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    public_user_id: &str,
+    door_alias: &str,
+) -> Result<BsbUserViewsSaved> {
+    let legacy_prefixed = format!("genesis:{public_user_id}");
+    let mut has_views_row = false;
+    let mut view_count = 0u64;
+    let mut has_saved_row = false;
+    let mut saved_ms = 0u64;
+
+    conn.query_each(
+        "SELECT u.segment_id, u.start_ms, u.end_ms, u.action_type, u.votes, u.hidden, u.views,
+                COALESCE(g.base_shadow_hidden, 0)
+         FROM (
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views
+             FROM segments_view WHERE contributor_id = ?1
+             UNION
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views
+             FROM segments_view WHERE author = ?1
+             UNION
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views
+             FROM segments_view WHERE author = ?2
+             UNION
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views
+             FROM segments_view WHERE contributor_id = ?3
+         ) AS u
+         LEFT JOIN genesis_segments g ON g.segment_id = u.segment_id",
+        sql_params![public_user_id, legacy_prefixed, door_alias],
+        |r| {
+            let seg_id: String = r.get(0)?;
+            let start_ms: i64 = r.get(1)?;
+            let end_ms: i64 = r.get(2)?;
+            let action_type: String = r.get(3)?;
+            let votes: i64 = r.get(4)?;
+            let hidden: i64 = r.get(5)?;
+            let base_views = r.get::<i64>(6)?.max(0) as u64;
+            let shadow_hidden: i64 = r.get(7)?;
+            let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &seg_id)?;
+            let eff_skips = base_views.saturating_add(fed_skips);
+
+            has_views_row = true;
+            if shadow_hidden != 1 {
+                view_count = view_count.saturating_add(eff_skips);
+            }
+            if votes > -1 && hidden == 0 && shadow_hidden != 1 {
+                has_saved_row = true;
+                let dur = skip_duration_ms(&action_type, start_ms, end_ms);
+                saved_ms = saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+            }
+            Ok(())
+        },
+    )?;
+
+    Ok(BsbUserViewsSaved {
+        has_views_row,
+        view_count,
+        has_saved_row,
+        minutes_saved: saved_ms as f64 / 60_000.0,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbUserIdLookupItem {
+    #[serde(rename = "userName")]
+    pub user_name: String,
+    #[serde(rename = "userID")]
+    pub user_id: String,
+}
+
+fn escape_like_bang(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(ch, '!' | '%' | '_') {
+            out.push('!');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Mainline-compatible `GET /api/userID?username=<name>&exact=true|false`, searching both dynamic
+/// `display_profiles` (honoring renames & explicit clears) and immutable genesis `user_names`.
+pub fn query_user_ids_by_username<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    username: &str,
+    exact: bool,
+) -> Result<Vec<BsbUserIdLookupItem>> {
+    let mut by_uid: BTreeMap<String, String> = BTreeMap::new();
+    let mut overridden_legacy_ids: HashSet<String> = HashSet::new();
+
+    // Load all non-banned dynamic profiles so renamed/cleared genesis users never match stale names,
+    // and dynamic pubkey/legacy names match consistently (case-insensitively on fuzzy search) across SQLite & Postgres.
+    let profile_map = load_display_profiles_map(conn, trust)?;
+    let needle_lower = username.to_lowercase();
+    for (sid, name) in &profile_map.pubkey {
+        if !name.is_empty()
+            && ((exact && name == username)
+                || (!exact && name.to_lowercase().contains(&needle_lower)))
+        {
+            by_uid.entry(sid.clone()).or_insert_with(|| name.clone());
+        }
+    }
+    for (uid, name) in &profile_map.legacy {
+        overridden_legacy_ids.insert(uid.clone());
+        if !name.is_empty()
+            && ((exact && name == username)
+                || (!exact && name.to_lowercase().contains(&needle_lower)))
+        {
+            by_uid.entry(uid.clone()).or_insert_with(|| name.clone());
+        }
+    }
+
+    // 2. Immutable genesis `user_names` fallback (skip users whose name was dynamically overridden/cleared)
+    let (gen_sql, gen_pat) = if exact {
+        (
+            "SELECT public_user_id, user_name
+             FROM user_names
+             WHERE user_name = ?1
+             ORDER BY user_name ASC, public_user_id ASC
+             LIMIT 100",
+            username.to_string(),
+        )
+    } else {
+        (
+            "SELECT public_user_id, user_name
+             FROM user_names
+             WHERE LOWER(user_name) LIKE ?1 ESCAPE '!'
+             ORDER BY user_name ASC, public_user_id ASC
+             LIMIT 100",
+            format!("%{}%", escape_like_bang(&needle_lower)),
+        )
+    };
+    conn.query_each(gen_sql, sql_params![&gen_pat], |r| {
+        let uid: String = r.get(0)?;
+        let name: String = r.get(1)?;
+        if overridden_legacy_ids.contains(&uid)
+            || trust.is_legacy_user_banned(&uid)
+            || by_uid.contains_key(&uid)
+        {
+            return Ok(());
+        }
+        by_uid.insert(uid, name);
+        Ok(())
+    })?;
+
+    let mut out: Vec<BsbUserIdLookupItem> = by_uid
+        .into_iter()
+        .map(|(user_id, user_name)| BsbUserIdLookupItem { user_name, user_id })
+        .collect();
+    out.sort_by(|a, b| a.user_name.cmp(&b.user_name).then(a.user_id.cmp(&b.user_id)));
+    out.truncate(10);
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbLockReasonItem {
+    pub category: String,
+    pub locked: i64,
+    pub reason: String,
+    #[serde(rename = "userID")]
+    pub user_id: String,
+    #[serde(rename = "userName")]
+    pub user_name: String,
+}
+
+/// Mainline-compatible `GET /api/lockReason?videoID=<vid>&categories=[...]&actionTypes=[...]`.
+pub fn query_lock_reasons<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    video_id: &str,
+    categories: &[String],
+    action_types: &[String],
+) -> Result<Vec<BsbLockReasonItem>> {
+    let mut locked_map: BTreeMap<String, String> = BTreeMap::new();
+
+    conn.query_each(
+        "SELECT category, action_type, reason FROM genesis_lock_categories WHERE video_id = ?1",
+        sql_params![video_id],
+        |r| {
+            let cat: String = r.get(0)?;
+            let act: String = r.get(1)?;
+            let reason: String = r.get(2)?;
+            if !action_types.is_empty() && !action_types.iter().any(|a| a == &act) {
+                return Ok(());
+            }
+            let entry = locked_map.entry(cat).or_default();
+            if reason.len() > entry.len() || (reason.len() == entry.len() && reason > *entry) {
+                *entry = reason;
+            }
+            Ok(())
+        },
+    )?;
+
+    for ((vid, cat), &is_locked) in &trust.locked_video_categories {
+        if is_locked && vid == video_id {
+            locked_map.entry(cat.clone()).or_default();
+        }
+    }
+
+    if categories.is_empty() {
+        return Ok(locked_map
+            .into_iter()
+            .map(|(category, reason)| BsbLockReasonItem {
+                category,
+                locked: 1,
+                reason,
+                user_id: String::new(),
+                user_name: String::new(),
+            })
+            .collect());
+    }
+
+    let mut out = Vec::with_capacity(categories.len());
+    for cat in categories {
+        if let Some(reason) = locked_map.get(cat) {
+            out.push(BsbLockReasonItem {
+                category: cat.clone(),
+                locked: 1,
+                reason: reason.clone(),
+                user_id: String::new(),
+                user_name: String::new(),
+            });
+        } else {
+            out.push(BsbLockReasonItem {
+                category: cat.clone(),
+                locked: 0,
+                reason: String::new(),
+                user_id: String::new(),
+                user_name: String::new(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Mainline-compatible `GET /api/lockCategories?videoID=<vid>` merging genesis locks + Web-of-Trust locks.
 pub fn query_lock_categories<C: DbConn + ?Sized>(
     conn: &C,
@@ -2797,6 +3060,224 @@ pub fn query_bsb_segment_info<C: DbConn + ?Sized>(
     }
 
     Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSortField {
+    TimeSubmitted,
+    StartTime,
+    EndTime,
+    Votes,
+    Views,
+}
+
+#[derive(Debug, Clone)]
+pub struct BsbSearchSegmentsSpec {
+    pub video_id: String,
+    pub service: String,
+    pub categories: Vec<String>,
+    pub action_types: Vec<String>,
+    pub page: usize,
+    pub limit: usize,
+    pub sort_by: SearchSortField,
+    pub sort_desc: bool,
+    pub min_votes: i64,
+    pub max_votes: i64,
+    pub min_views: u64,
+    pub max_views: u64,
+    pub include_locked: bool,
+    pub include_hidden: bool,
+    pub include_ignored: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbSearchSegmentsResult {
+    #[serde(rename = "segmentCount")]
+    pub segment_count: usize,
+    pub page: usize,
+    pub segments: Vec<BsbSegmentInfoItem>,
+}
+
+/// Mainline-compatible `GET /api/searchSegments?videoID=<vid>&...`.
+/// Returns `Ok(None)` when no segments exist for `(video_id, service)` (mainline answers 404).
+pub fn query_bsb_search_segments<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    spec: &BsbSearchSegmentsSpec,
+    own_bridge_pubkey: &str,
+) -> Result<Option<BsbSearchSegmentsResult>> {
+    let own_bridge_prefix = format!(
+        "bridge:{}:",
+        &own_bridge_pubkey[..own_bridge_pubkey.len().min(24)]
+    );
+    let mut raw_rows = Vec::new();
+    conn.query_each(
+        "SELECT v.segment_id, v.video_id, v.cid, v.hash_full, v.start_ms, v.end_ms,
+                v.video_duration_ms, v.category, v.action_type, v.description, v.service,
+                v.author, v.contributor_id, v.votes, v.locked, v.hidden, v.views,
+                v.time_submitted_ms, COALESCE(g.base_hidden, 0), COALESCE(g.base_shadow_hidden, 0)
+         FROM segments_view v
+         LEFT JOIN genesis_segments g ON g.segment_id = v.segment_id
+         WHERE v.video_id = ?1
+         ORDER BY v.time_submitted_ms ASC, v.segment_id ASC",
+        sql_params![&spec.video_id],
+        |r| {
+            let seg_service: String = r.get(10)?;
+            if !crate::db::repo::service_matches(&seg_service, &spec.service) {
+                return Ok(());
+            }
+            raw_rows.push((
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<String>(2)?,
+                r.get::<String>(3)?,
+                r.get::<i64>(4)?,
+                r.get::<i64>(5)?,
+                r.get::<i64>(6)?,
+                r.get::<String>(7)?,
+                r.get::<String>(8)?,
+                r.get::<String>(9)?,
+                seg_service,
+                r.get::<String>(11)?,
+                r.get::<String>(12)?,
+                r.get::<i64>(13)?,
+                r.get::<i64>(14)?,
+                r.get::<i64>(15)?,
+                r.get::<i64>(16)?,
+                r.get::<i64>(17)?,
+                r.get::<i64>(18)?,
+                r.get::<i64>(19)?,
+            ));
+            Ok(())
+        },
+    )?;
+
+    if raw_rows.is_empty() {
+        return Ok(None);
+    }
+
+    let mut items = Vec::with_capacity(raw_rows.len());
+    for (
+        seg_id,
+        video_id,
+        cid,
+        hash_full,
+        start_ms,
+        end_ms,
+        video_duration_ms,
+        category,
+        action_type,
+        description,
+        service,
+        author,
+        contributor_id,
+        votes,
+        locked,
+        v_hidden,
+        base_views,
+        time_submitted_ms,
+        base_hidden,
+        base_shadow_hidden,
+    ) in raw_rows
+    {
+        if !spec.categories.is_empty() && !spec.categories.iter().any(|c| c == &category) {
+            continue;
+        }
+        if !spec.action_types.is_empty() && !spec.action_types.iter().any(|a| a == &action_type) {
+            continue;
+        }
+        let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &seg_id)?;
+        let views = (base_views.max(0) as u64).saturating_add(fed_skips);
+        let user_id = contributor_id
+            .strip_prefix(&own_bridge_prefix)
+            .unwrap_or(&contributor_id)
+            .to_string();
+        let is_banned = policy.trust.is_banned(&author)
+            || policy.trust.is_legacy_user_banned(&contributor_id)
+            || policy.trust.is_legacy_user_banned(&user_id);
+        let shadow_hidden = if v_hidden != 0 && (base_shadow_hidden != 0 || is_banned) {
+            1
+        } else {
+            0
+        };
+        let hidden = if v_hidden != 0 && shadow_hidden == 0 {
+            1
+        } else if v_hidden != 0 && base_hidden != 0 {
+            1
+        } else {
+            0
+        };
+
+        let is_ignored = votes <= -2 || hidden != 0 || shadow_hidden != 0;
+        if votes < spec.min_votes
+            || votes > spec.max_votes
+            || views < spec.min_views
+            || views > spec.max_views
+            || (!spec.include_locked && locked != 0)
+            || (!spec.include_hidden && hidden != 0)
+            || (!spec.include_ignored && is_ignored)
+        {
+            continue;
+        }
+
+        let vip = is_genesis_vip(conn, &user_id)?
+            || policy.trust.is_trusted(&author)
+            || policy.trust.is_trusted(&user_id);
+        items.push(BsbSegmentInfoItem {
+            video_id,
+            cid,
+            start_time: start_ms as f64 / 1000.0,
+            end_time: end_ms as f64 / 1000.0,
+            votes,
+            locked,
+            uuid: seg_id,
+            user_id,
+            time_submitted: time_submitted_ms,
+            views,
+            category,
+            action_type,
+            service,
+            video_duration: video_duration_ms as f64 / 1000.0,
+            hidden,
+            reputation: if vip { 10.0 } else { 0.0 },
+            shadow_hidden,
+            hashed_video_id: hash_full,
+            user_agent: String::new(),
+            description,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        let ord = match spec.sort_by {
+            SearchSortField::TimeSubmitted => a.time_submitted.cmp(&b.time_submitted),
+            SearchSortField::StartTime => a
+                .start_time
+                .partial_cmp(&b.start_time)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SearchSortField::EndTime => a
+                .end_time
+                .partial_cmp(&b.end_time)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SearchSortField::Votes => a.votes.cmp(&b.votes),
+            SearchSortField::Views => a.views.cmp(&b.views),
+        };
+        let directed = if spec.sort_desc { ord.reverse() } else { ord };
+        directed.then_with(|| a.uuid.cmp(&b.uuid))
+    });
+
+    let segment_count = items.len();
+    let start = spec.page.saturating_mul(spec.limit);
+    let page_items = if start >= segment_count {
+        Vec::new()
+    } else {
+        items.into_iter().skip(start).take(spec.limit).collect()
+    };
+
+    Ok(Some(BsbSearchSegmentsResult {
+        segment_count,
+        page: spec.page,
+        segments: page_items,
+    }))
 }
 
 /// Mainline-compatible `GET /api/userStats` returning overall saved time & segment count plus

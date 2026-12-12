@@ -528,6 +528,15 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
          # HELP bsb_mesh_nodes_verified_lifetime Cumulative verified nodes across history\n\
          # TYPE bsb_mesh_nodes_verified_lifetime gauge\n\
          bsb_mesh_nodes_verified_lifetime {}\n\
+         # HELP bsb_mesh_display_profiles_total Active mutable display name profiles\n\
+         # TYPE bsb_mesh_display_profiles_total gauge\n\
+         bsb_mesh_display_profiles_total {}\n\
+         # HELP bsb_mesh_established Whether this node has established the anchor chain (1=yes, 0=no)\n\
+         # TYPE bsb_mesh_established gauge\n\
+         bsb_mesh_established {}\n\
+         # HELP bsb_mesh_council_alarms Active council governance conflict/backdating alarms\n\
+         # TYPE bsb_mesh_council_alarms gauge\n\
+         bsb_mesh_council_alarms {}\n\
          # HELP bsb_mesh_http_responses_total Local HTTP responses served by this node\n\
          # TYPE bsb_mesh_http_responses_total counter\n\
          bsb_mesh_http_responses_total {}\n\
@@ -570,6 +579,9 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         s.stats_federation.views_deduped_or_limited,
         s.stats_federation.today_active_nodes,
         s.stats_federation.lifetime_verified_nodes,
+        s.stats_federation.total_profiles,
+        if s.trust.established { 1 } else { 0 },
+        s.trust.council_alarms,
         state.traffic.responses_total.load(Ordering::Relaxed),
         state.traffic.response_bytes_total.load(Ordering::Relaxed),
     );
@@ -623,6 +635,7 @@ fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
     if path.starts_with("/api/skipSegments/")
         || path.starts_with("/api/lockCategories/")
         || path.starts_with("/api/videoLabels/")
+        || path.starts_with("/api/portVideo/")
     {
         return TrafficRouteCategory::BsbPrefixRead;
     }
@@ -630,14 +643,25 @@ fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
         path,
         "/api/skipSegments"
             | "/api/lockCategories"
+            | "/api/lockReason"
+            | "/api/videoLabels"
+            | "/api/searchSegments"
             | "/api/segmentInfo"
             | "/api/userInfo"
             | "/api/userStats"
+            | "/api/isUserVIP"
+            | "/api/getViewsForUser"
+            | "/api/getSavedTimeForUser"
+            | "/api/userID"
             | "/api/getTotalStats"
             | "/api/getUsername"
+            | "/api/capabilities"
+            | "/api/ota"
+            | "/api/portVideo"
             | "/api/status"
             | "/api/ready"
-    ) {
+    ) || path.starts_with("/api/status/")
+    {
         return TrafficRouteCategory::BsbDirectRead;
     }
     TrafficRouteCategory::StatsAndUiRead

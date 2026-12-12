@@ -69,7 +69,7 @@ pub async fn refuse_until_established(
     }
 }
 
-pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
+async fn build_status_value(state: &AppState) -> Value {
     let reqs = state.status_requests.fetch_add(1, Ordering::Relaxed) + 1;
     let uptime = state.started_at.elapsed().as_secs_f64();
     let peers = state.peers.list_all();
@@ -79,9 +79,9 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         .filter(|p| p.fail_count == 0 && p.effective_bad_score(now_ms) < 5)
         .count();
 
-    let summary = cached_total_stats_summary(&state).await;
+    let summary = cached_total_stats_summary(state).await;
 
-    Json(json!({
+    json!({
         "uptime": uptime,
         "protocol": "bsb-mesh/v1",
         "role": "federated-peer",
@@ -97,7 +97,98 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         "peersHealthy": healthy_peers,
         "statusRequests": reqs,
         "db": 47
-    }))
+    })
+}
+
+pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
+    Json(build_status_value(&state).await)
+}
+
+/// Mainline-compatible `GET /api/status/{value}` returning a single field from `/api/status`.
+pub async fn get_status_value(
+    State(state): State<AppState>,
+    Path(value): Path<String>,
+) -> Response {
+    let full = build_status_value(&state).await;
+    if let Some(field) = full.get(&value) {
+        Json(field.clone()).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "Status value not found").into_response()
+    }
+}
+
+/// Mainline-compatible `GET /api/capabilities` advertising node read/write and feature capabilities.
+pub async fn get_capabilities(State(state): State<AppState>) -> Response {
+    let read_only = !state.config.legacy_bridge.enabled;
+    let payload = json!({
+        "apiVersion": 1,
+        "role": "primary",
+        "readOnly": read_only,
+        "writePolicy": if read_only { "disabled" } else { "local" },
+        "dataSource": "authoritative",
+        "cidReplacement": {
+            "reporting": false,
+            "endpoint": "/api/cidReplacement",
+            "requiresVIP": true,
+            "singlePartOnly": true
+        }
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, headers, Json(payload)).into_response()
+}
+
+/// Mainline-compatible `GET /api/ota`.
+/// Disabled by default (503 `{"error":"ota_disabled"}`, matching mainline); optionally serves a
+/// validated local JSON file when `[bsb_api] ota_file` is configured by the node operator.
+pub async fn get_ota(State(state): State<AppState>) -> Response {
+    let path = state.config.bsb_api.ota_file.trim();
+    if path.is_empty() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            Json(json!({ "error": "ota_disabled" })),
+        )
+            .into_response();
+    }
+    let path_owned = path.to_string();
+    let read_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let meta = std::fs::metadata(&path_owned)?;
+        if meta.len() > 512 * 1024 {
+            anyhow::bail!("ota_file exceeds 512 KiB cap");
+        }
+        let bytes = std::fs::read(&path_owned)?;
+        let _: Value = serde_json::from_slice(&bytes)?;
+        Ok(bytes)
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok(bytes)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            );
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        _ => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                headers,
+                Json(json!({ "error": "ota_unavailable" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 pub async fn get_total_stats(State(state): State<AppState>) -> impl IntoResponse {
@@ -2095,12 +2186,427 @@ pub async fn get_user_stats(
     }
 }
 
-/// Minimal compatible stub for hash-prefix videoLabels (returns empty array / 200)
-pub async fn get_empty_list_stub(Path(prefix): Path<String>) -> Response {
-    if prefix.len() < 4 || prefix.len() > 32 {
-        return (StatusCode::BAD_REQUEST, "invalid hash prefix").into_response();
+/// Mainline-compatible `GET /api/videoLabels?videoID=<vid>&service=<svc>`.
+pub async fn get_video_labels(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    state
+        .metrics
+        .bsb_queries_served
+        .fetch_add(1, Ordering::Relaxed);
+    let Some(video_id) = q.get("videoID").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "videoID not specified").into_response();
+    };
+    if video_id.len() > 64 {
+        return (StatusCode::BAD_REQUEST, "invalid videoID").into_response();
     }
-    Json(Vec::<Value>::new()).into_response()
+    let service = q
+        .get("service")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Bilibili")
+        .to_string();
+    let vid = video_id.to_string();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| repo::query_video_labels_by_video_id(conn, &vid, &service))
+        .await
+    {
+        Ok(labels) => json_with_short_cache(&state, &labels),
+        Err(e) => {
+            error!("get_video_labels db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline-compatible `GET /api/videoLabels/{prefix}?service=<svc>` (privacy hash-prefix full-video labels).
+pub async fn get_video_labels_by_hash(
+    State(state): State<AppState>,
+    Path(prefix): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    state
+        .metrics
+        .bsb_queries_served
+        .fetch_add(1, Ordering::Relaxed);
+    let prefix = prefix.to_ascii_lowercase();
+    if prefix.len() < 4
+        || prefix.len() > 32
+        || !prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Hash prefix does not match format requirements.",
+        )
+            .into_response();
+    }
+    let service = q
+        .get("service")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Bilibili")
+        .to_string();
+    let p_clone = prefix.clone();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| repo::query_video_labels_by_hash(conn, &p_clone, &service))
+        .await
+    {
+        Ok(groups) => json_with_short_cache(&state, &groups),
+        Err(e) => {
+            error!("get_video_labels_by_hash db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline-compatible `GET /api/isUserVIP?userID=<private>` (also supports `publicUserID`).
+pub async fn get_is_user_vip(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let hashed = if let Some(priv_uid) = q.get("userID").filter(|s| !s.is_empty()) {
+        state.cached_public_user_id(priv_uid)
+    } else if let Some(pub_uid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
+        pub_uid.clone()
+    } else {
+        return (StatusCode::BAD_REQUEST, "userID parameter required").into_response();
+    };
+    let trust = state.db.current_trust();
+    let h_q = hashed.clone();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| db_stats::query_is_user_vip(conn, &trust, &h_q))
+        .await
+    {
+        Ok(vip) => Json(json!({ "hashedUserID": hashed, "vip": vip })).into_response(),
+        Err(e) => {
+            error!("get_is_user_vip db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline-compatible `GET /api/getViewsForUser?userID=<private>` (also supports `publicUserID`).
+pub async fn get_views_for_user(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let resolved_uid = if let Some(priv_uid) = q.get("userID").filter(|s| !s.is_empty()) {
+        state.cached_public_user_id(priv_uid)
+    } else if let Some(pub_uid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
+        pub_uid.clone()
+    } else {
+        return (StatusCode::BAD_REQUEST, "userID parameter required").into_response();
+    };
+    let policy = state.stats_policy();
+    let door_alias = repo::bridge_namespaced_id(&state.bridge_kp.pubkey_hex(), &resolved_uid);
+    match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            db_stats::query_bsb_user_views_and_saved(conn, &policy, &resolved_uid, &door_alias)
+        })
+        .await
+    {
+        Ok(res) if res.has_views_row => Json(json!({ "viewCount": res.view_count })).into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            error!("get_views_for_user db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline-compatible `GET /api/getSavedTimeForUser?userID=<private>` (also supports `publicUserID`).
+pub async fn get_saved_time_for_user(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let resolved_uid = if let Some(priv_uid) = q.get("userID").filter(|s| !s.is_empty()) {
+        state.cached_public_user_id(priv_uid)
+    } else if let Some(pub_uid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
+        pub_uid.clone()
+    } else {
+        return (StatusCode::BAD_REQUEST, "userID parameter required").into_response();
+    };
+    let policy = state.stats_policy();
+    let door_alias = repo::bridge_namespaced_id(&state.bridge_kp.pubkey_hex(), &resolved_uid);
+    match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            db_stats::query_bsb_user_views_and_saved(conn, &policy, &resolved_uid, &door_alias)
+        })
+        .await
+    {
+        Ok(res) if res.has_saved_row => {
+            Json(json!({ "timeSaved": res.minutes_saved })).into_response()
+        }
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            error!("get_saved_time_for_user db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline-compatible `GET /api/userID?username=<name>&exact=true|false`.
+pub async fn get_user_id(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(username) = q.get("username").cloned() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let exact = q
+        .get("exact")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let char_len = username.chars().count();
+    if username.is_empty() || char_len > 64 || (!exact && char_len < 3) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let trust = state.db.current_trust();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| db_stats::query_user_ids_by_username(conn, &trust, &username, exact))
+        .await
+    {
+        Ok(items) if !items.is_empty() => Json(items).into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            error!("get_user_id db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline-compatible `GET /api/lockReason?videoID=<vid>&categories=[...]&actionTypes=[...]`.
+pub async fn get_lock_reason(
+    State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let filters = match parse_raw_segment_query(raw_query.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "No videoID provided").into_response();
+    };
+    let action_types = if filters.action_types.is_empty() {
+        vec!["skip".to_string(), "mute".to_string()]
+    } else {
+        filters.action_types
+    };
+    let requested_cats_empty = filters.categories.is_empty();
+    let categories: Vec<String> = filters
+        .categories
+        .into_iter()
+        .filter(|cat| {
+            action_types
+                .iter()
+                .any(|act| action_allowed_for_category(cat, act))
+        })
+        .collect();
+    if !requested_cats_empty && categories.is_empty() {
+        return json_with_short_cache(&state, &Vec::<db_stats::BsbLockReasonItem>::new());
+    }
+    let trust = state.db.current_trust();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            db_stats::query_lock_reasons(conn, &trust, &video_id, &categories, &action_types)
+        })
+        .await
+    {
+        Ok(items) => json_with_short_cache(&state, &items),
+        Err(e) => {
+            error!("get_lock_reason db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Mainline-compatible `GET /api/searchSegments?videoID=<vid>&...`.
+pub async fn get_search_segments(
+    State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    const ALLOWED_FIELDS: &[&str] = &[
+        "videoID",
+        "category",
+        "categories",
+        "actionType",
+        "actionTypes",
+        "service",
+        "page",
+        "limit",
+        "sortBy",
+        "sortDir",
+        "minVotes",
+        "maxVotes",
+        "minViews",
+        "maxViews",
+        "locked",
+        "hidden",
+        "ignored",
+    ];
+
+    let mut params: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(raw) = raw_query.as_deref() {
+        for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
+            let key = k.into_owned();
+            if !ALLOWED_FIELDS.contains(&key.as_str()) {
+                return (StatusCode::BAD_REQUEST, "Unknown parameter provided.").into_response();
+            }
+            params.entry(key).or_default().push(v.into_owned());
+        }
+    }
+    if (params.contains_key("category") && params.contains_key("categories"))
+        || (params.contains_key("actionType") && params.contains_key("actionTypes"))
+    {
+        return (StatusCode::BAD_REQUEST, "Conflicting parameters provided.").into_response();
+    }
+
+    let filters = match parse_raw_segment_query(raw_query.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "videoID not specified").into_response();
+    };
+    for c in &filters.categories {
+        if !VALID_CATEGORIES.contains(&c.as_str()) {
+            return (StatusCode::BAD_REQUEST, "Unknown category provided.").into_response();
+        }
+    }
+    let action_types = if filters.action_types.is_empty() {
+        vec!["skip".to_string()]
+    } else {
+        for a in &filters.action_types {
+            if !VALID_ACTION_TYPES.contains(&a.as_str()) {
+                return (StatusCode::BAD_REQUEST, "Unknown actionType provided.").into_response();
+            }
+        }
+        filters.action_types
+    };
+
+    let first_param = |k: &str| params.get(k).and_then(|v| v.first()).map(|s| s.as_str());
+    let page: usize = first_param("page")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit: usize = first_param("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| (1..=100).contains(&n))
+        .unwrap_or(10);
+    let sort_by = match first_param("sortBy")
+        .unwrap_or("timeSubmitted")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "starttime" => db_stats::SearchSortField::StartTime,
+        "endtime" => db_stats::SearchSortField::EndTime,
+        "votes" => db_stats::SearchSortField::Votes,
+        "views" => db_stats::SearchSortField::Views,
+        _ => db_stats::SearchSortField::TimeSubmitted,
+    };
+    let sort_desc = first_param("sortDir")
+        .map(|s| s.eq_ignore_ascii_case("desc"))
+        .unwrap_or(false);
+    let min_votes: i64 = first_param("minVotes")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(-3);
+    let max_votes: i64 = first_param("maxVotes")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(i64::MAX);
+    let min_views: u64 = first_param("minViews")
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|v| v.max(0) as u64)
+        .unwrap_or(0);
+    let max_views: u64 = first_param("maxViews")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    let include_locked = first_param("locked").unwrap_or("") != "false";
+    let include_hidden = first_param("hidden").unwrap_or("") != "false";
+    let include_ignored = first_param("ignored").unwrap_or("") != "false";
+
+    let spec = db_stats::BsbSearchSegmentsSpec {
+        video_id,
+        service: filters.service,
+        categories: filters.categories,
+        action_types,
+        page,
+        limit,
+        sort_by,
+        sort_desc,
+        min_votes,
+        max_votes,
+        min_views,
+        max_views,
+        include_locked,
+        include_hidden,
+        include_ignored,
+    };
+    let policy = state.stats_policy();
+    let own_bridge = state.bridge_kp.pubkey_hex();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| db_stats::query_bsb_search_segments(conn, &policy, &spec, &own_bridge))
+        .await
+    {
+        Ok(Some(res)) => Json(res).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            error!("get_search_segments db error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Centralized Bilibili scraper CID replacement is intentionally disabled on decentralized nodes;
+/// anchor councils perform CID migrations via signed `segment.cid_migrate` events.
+pub async fn cid_replacement_unsupported() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        headers,
+        Json(json!({
+            "error": "cid_replacement_unsupported",
+            "message": "Centralized Bilibili CID scraping is disabled on bsb-mesh; use anchor-signed segment.cid_migrate events."
+        })),
+    )
+        .into_response()
+}
+
+/// Read-only `GET /api/portVideo` & `/api/portVideo/{prefix}` return 404 (matching mainline empty result).
+pub async fn get_port_video_empty() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Cross-platform YouTube porting writes require centralized YouTube/Bilibili API scraping.
+pub async fn port_video_write_unsupported() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        headers,
+        Json(json!({
+            "error": "port_video_unsupported",
+            "message": "Cross-platform YouTube portVideo writes require centralized upstream scraping and are not supported on bsb-mesh."
+        })),
+    )
+        .into_response()
 }
 
 /// Rate-limit key for an address: IPv4 as-is, IPv6 by its /64 (one subscriber owns a whole /64, so

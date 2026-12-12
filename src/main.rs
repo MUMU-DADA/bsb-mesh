@@ -1061,10 +1061,15 @@ fn print_pretty_network_status(v: &serde_json::Value) {
     );
     println!("==============================================================");
     println!("Node Pubkey  : {}", sn["node_pubkey"].as_str().unwrap_or("?"));
+    if let Some(name) = sn["node_name"].as_str().filter(|s| !s.is_empty()) {
+        println!("Node Name    : {name}");
+    }
     println!("Genesis Hash : {}", sn["genesis_hash"].as_str().unwrap_or("?"));
     println!("Network ID   : {}", sn["network_id"].as_str().unwrap_or("?"));
     println!("Events XOR   : {}", rec["root_xor_hash"].as_str().unwrap_or("?"));
     println!("Stats Root   : {}", sf["stats_root_hash"].as_str().unwrap_or("?"));
+    println!("Nodes Root   : {}", sf["nodes_root_hash"].as_str().unwrap_or("?"));
+    println!("Profiles Root: {}", sf["profiles_root_hash"].as_str().unwrap_or("?"));
     println!(
         "Uptime       : {}s | latest_seq={} | buckets={}/{}",
         sn["uptime_secs"].as_u64().unwrap_or(0),
@@ -1096,6 +1101,14 @@ fn print_pretty_network_status(v: &serde_json::Value) {
         sf["rollups_equivocations_detected"].as_u64().unwrap_or(0),
     );
     println!(
+        "Node Census  : active_today={} lifetime={} reporting_anchors={} rollups={} | profiles={}",
+        sf["today_active_nodes"].as_u64().unwrap_or(0),
+        sf["lifetime_verified_nodes"].as_u64().unwrap_or(0),
+        sf["census_reporting_anchors"].as_u64().unwrap_or(0),
+        sf["census_total_rollups"].as_u64().unwrap_or(0),
+        sf["total_profiles"].as_u64().unwrap_or(0),
+    );
+    println!(
         "Security     : events(acc={} dup={} rej={}: sig={} pow={} ban={} fut={} quota={}) | views_dedup={} | adaptive_pow={}",
         sec["ingress_accepted"].as_u64().unwrap_or(0),
         sec["ingress_duplicates"].as_u64().unwrap_or(0),
@@ -1109,9 +1122,12 @@ fn print_pretty_network_status(v: &serde_json::Value) {
         sec["adaptive_pow_active"].as_bool().unwrap_or(false),
     );
     println!(
-        "Authority    : anchor_nodes={} (appointment no. {}) banned_pk={} banned_legacy={} hidden_seg={} | this node is {}an anchor node, its bridge's users {}count in full",
+        "Authority    : established={} alarms={} anchor_nodes={} (appointment no. {}, steps={}) banned_pk={} banned_legacy={} hidden_seg={} | this node is {}an anchor node, its bridge's users {}count in full",
+        trust["established"].as_bool().unwrap_or(false),
+        trust["council_alarms"].as_u64().unwrap_or(0),
         trust["anchor_nodes"].as_array().map(|a| a.len()).unwrap_or(0),
         trust["appointment_seq"].as_u64().unwrap_or(0),
+        trust["council_steps"].as_u64().unwrap_or(0),
         trust["banned_pubkeys"].as_u64().unwrap_or(0),
         trust["banned_legacy_users"].as_u64().unwrap_or(0),
         trust["hidden_segments"].as_u64().unwrap_or(0),
@@ -1133,8 +1149,13 @@ fn print_pretty_network_status(v: &serde_json::Value) {
                 .as_u64()
                 .map(|m| format!("{m}ms"))
                 .unwrap_or_else(|| "-".into());
+            let name_tag = p["node_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
             println!(
-                "  - {:36} [{:11}] rtt={:<6} lag={:<4} events={} fail={}/bad={}",
+                "  - {:36} [{:11}] rtt={:<6} lag={:<4} events={} fail={}/bad={}{}",
                 p["url"].as_str().unwrap_or("?"),
                 p["state"].as_str().unwrap_or("?"),
                 rtt,
@@ -1142,6 +1163,7 @@ fn print_pretty_network_status(v: &serde_json::Value) {
                 p["remote_event_count"].as_u64().unwrap_or(0),
                 p["fail_count"].as_u64().unwrap_or(0),
                 p["bad_score"].as_u64().unwrap_or(0),
+                name_tag,
             );
         }
     }

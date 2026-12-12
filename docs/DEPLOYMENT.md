@@ -152,9 +152,9 @@ client_ip_header = "cf-connecting-ip"
 
 ## 4. Cloudflare 边缘缓存规则（Edge Cache Rule）模板
 
-`bsb-mesh` 已为全部幂等公开读接口（`/api/skipSegments*`、`/api/lockCategories*`、`/api/overview`、`/api/leaderboard`、`/api/communityStats`、`/api/nodeStats`、`/api/nodeContribution` 等）设置短 TTL `Cache-Control: public, max-age=...` 响应头，同时为实时监控与联邦接口设置 `Cache-Control: no-store`。
+`bsb-mesh` 已为全部幂等公开读接口（`/api/skipSegments*`、`/api/videoLabels*`、`/api/lockCategories*`、`/api/lockReason`、`/api/overview`、`/api/leaderboard`、`/api/communityStats`、`/api/nodeStats`、`/api/nodeContribution` 等）设置短 TTL `Cache-Control: public, max-age=...` 响应头，同时为能力探测、实时监控与联邦接口设置 `Cache-Control: no-store`（`/api/ota` 在未配置 `[bsb_api] ota_file` 时返回 `503` + `no-store`，配置后返回 `200` + `public, max-age=300`）。
 
-由于 Cloudflare 默认仅缓存静态文件扩展名，不会缓存无后缀的 JSON API，推荐在 Cloudflare **Rules → Cache Rules**（阶段 `http_request_cache_settings`）中配置一条精准白名单规则，只缓存指定域名的幂等 `GET /api/*` 读接口，**严禁缓存 `/fed/v1/*`、`/api/localMonitor`、`/api/ready`、`/api/status`、`/metrics` 以及任何 `POST` 写请求**：
+由于 Cloudflare 默认仅缓存静态文件扩展名，不会缓存无后缀的 JSON API，推荐在 Cloudflare **Rules → Cache Rules**（阶段 `http_request_cache_settings`）中配置一条精准白名单规则，只缓存指定域名的幂等 `GET /api/*` 读接口，**严禁缓存 `/fed/v1/*`、`/api/capabilities`、`/api/localMonitor`、`/api/ready`、`/api/status*`、`/metrics` 以及任何 `POST` 写请求**：
 
 ### 4.1 规则表达式（Expression）
 
@@ -164,8 +164,10 @@ client_ip_header = "cf-connecting-ip"
   and http.request.method eq "GET"
   and (
     starts_with(http.request.uri.path, "/api/skipSegments")
+    or starts_with(http.request.uri.path, "/api/videoLabels")
     or starts_with(http.request.uri.path, "/api/lockCategories")
     or http.request.uri.path in {
+      "/api/lockReason"
       "/api/overview"
       "/api/leaderboard"
       "/api/communityStats"
