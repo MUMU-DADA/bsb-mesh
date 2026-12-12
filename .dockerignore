@@ -1,0 +1,36 @@
+# Version control & editor junk
+.git
+.gitignore
+.DS_Store
+__pycache__
+*.pyc
+
+# Rust build artifacts (rebuilt inside builder stage)
+/target
+
+# Local runtime data, databases, secrets & test outputs
+/data
+*.db
+*.db-shm
+*.db-wal
+*.council.json
+*.council.json.lock
+*.key
+*.pem
+*.crt
+*.csr
+*.env
+.env
+config.toml
+database.zip
+TODO.md
+loadtest-*.json
+testnet-*.toml
+
+# Non-build files (keep Cargo.toml, Cargo.lock, src/, networks/mainnet.toml, config.example.toml, LICENSE)
+/docs
+/scripts
+/tests
+/.github
+Dockerfile*
+docker-compose*.yml

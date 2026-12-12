@@ -32,7 +32,7 @@
    - `/council`（议会与治理：当前任命纪元、锚点节点可读名称与绑定桥单元、独立决议与逐票明细）
    - `/monitor`（实时监控与本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与带可读作者名的最新事件流，不同步全网）
 7. **灵活存储、原生 IPv6 双栈与生产级自愈（[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）**
-   - 默认零外置依赖单二进制：Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index + 启动创世统计基线预计算 + 原子暂存极速 `import-genesis`），1C1G 低内存主机稳态仅约 70 MB RSS。
+   - 默认零外置依赖单二进制：Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index + 启动创世统计基线预计算 + 原子暂存极速 `import-genesis`），1C1G 低内存主机稳态仅约 70 MB RSS；亦内置可选多阶段 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)（支持 SQLite / PostgreSQL / Cloudflare Tunnel 组合）与 GitHub Actions CI/多架构单二进制 Release 流水线。
    - 原生支持 `[storage]` 多数据库切换：通过抽象仓储层支持 `sqlite`（默认）与 `postgres`（纯 Rust `postgres` 驱动、零 OpenSSL 依赖、全列 `TEXT COLLATE "C"` 保证跨引擎五项根指纹逐字节一致、断线自动重连自愈、单连接 Prepared Statement 缓存与多行批量 `VALUES` 写入），高流量节点可直接接入 PostgreSQL 并配合 Cloudflare 边缘缓存横向扩展。
    - 原生 IPv6 双栈与运维自愈：监听 `[::]:9876` 时自动启用 `IPV6_V6ONLY = false` 同时服务 IPv4/IPv6，完备覆盖 IPv6 过渡/保留段 SSRF 拦截；议会链文件 `*.council.json` 自动镜像至数据库 `meta` 表兜底恢复；每 30 分钟后台自动清理早于 7 日且已签名归档的本机草稿行并对 SQLite 执行非阻塞 `wal_checkpoint(PASSIVE)` 与 `optimize`。
 

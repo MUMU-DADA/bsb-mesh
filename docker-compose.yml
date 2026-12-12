@@ -1,0 +1,88 @@
+# bsb-mesh Docker Compose deployment templates
+#
+# Quick start (SQLite, default):
+#   1. Initialize config & keys (listen on 0.0.0.0:9876 inside container; host binds 127.0.0.1 only):
+#        mkdir -p data
+#        docker compose run --rm bsb-mesh init --config /data/config.toml --listen 0.0.0.0:9876 --data-dir /data
+#   2. Import genesis snapshot (place database.zip inside ./data first):
+#        docker compose run --rm bsb-mesh import-genesis --config /data/config.toml /data/database.zip
+#   3. Start node:
+#        docker compose up -d
+#
+# Optional profiles:
+#   - High-traffic PostgreSQL 16 backend:
+#       BSB_PG_PASSWORD='strong-random-password' docker compose --profile postgres up -d
+#       (set [storage] backend = "postgres" and url = "postgres://bsb_mesh:<pw>@postgres:5432/bsb_mesh" in data/config.toml)
+#   - Zero-open-port Cloudflare Tunnel ingress:
+#       CLOUDFLARE_TUNNEL_TOKEN='<token>' docker compose --profile tunnel up -d
+#       (point Tunnel Public Hostname to http://bsb-mesh:9876 and add Docker bridge CIDR to [node] trusted_proxies)
+
+services:
+  bsb-mesh:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bsb-mesh:local
+    container_name: bsb-mesh
+    restart: unless-stopped
+    init: true
+    ports:
+      # Bound to host loopback only; place Nginx / Caddy / Cloudflare in front for HTTPS.
+      - "127.0.0.1:9876:9876"
+    volumes:
+      - ./data:/data
+    environment:
+      RUST_LOG: ${RUST_LOG:-bsb_mesh=info,tower_http=info}
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9876/api/status"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: bsb-mesh-postgres
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${BSB_PG_DB:-bsb_mesh}
+      POSTGRES_USER: ${BSB_PG_USER:-bsb_mesh}
+      POSTGRES_PASSWORD: ${BSB_PG_PASSWORD:?set BSB_PG_PASSWORD in environment or .env}
+    volumes:
+      - bsb_pgdata:/var/lib/postgresql/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: bsb-mesh-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in environment or .env}
+    depends_on:
+      bsb-mesh:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  bsb_pgdata:

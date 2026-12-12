@@ -276,3 +276,51 @@ client_ip_header = "cf-connecting-ip"
       ]
     }'
   ```
+
+---
+
+## 6. 容器部署（Docker / Compose）与多架构预编译包
+
+对于 1C1G 低配 VPS，**裸机单二进制 + `systemd` 仍是内存最省、链路最直接的首选**。若需在 NAS、容器面板或需要快速编排 PostgreSQL / Cloudflare Tunnel 的环境部署，仓库内置了精简多阶段 [Dockerfile](../Dockerfile) 与 [docker-compose.yml](../docker-compose.yml)。
+
+### 6.1 Docker Compose 快速部署
+
+```bash
+# 1. 准备数据目录（入口脚本会自动修正 `/data` 权限并降权至非 root UID/GID 10001 运行 `bsb-mesh`）
+mkdir -p ./data
+
+# 2. 初始化配置与密钥（容器内需监听 0.0.0.0:9876，宿主机映射仅绑定 127.0.0.1:9876）
+docker compose run --rm bsb-mesh init \
+  --config /data/config.toml --listen 0.0.0.0:9876 --data-dir /data
+
+# 3. 将官方 database.zip 放入 ./data 后导入创世快照
+docker compose run --rm bsb-mesh import-genesis --config /data/config.toml /data/database.zip
+
+# 4. 启动默认 SQLite 单容器节点
+docker compose up -d
+```
+
+可选组合 Profile：
+- **高并发 PostgreSQL 16 组合**：在 `./data/config.toml` 中设置 `[storage] backend = "postgres"` 与 `url = "postgres://bsb_mesh:<密码>@postgres:5432/bsb_mesh"` 后启动：
+  ```bash
+  BSB_PG_PASSWORD='replace-with-strong-password' docker compose --profile postgres up -d
+  ```
+- **零公网端口 Cloudflare Tunnel 组合**：在 Cloudflare Zero Trust 中将 Public Hostname 指向 `http://bsb-mesh:9876`，并在 `config.toml` 的 `[node] trusted_proxies` 中加入 Docker 桥接网段（如 `172.16.0.0/12`）与 `client_ip_header = "cf-connecting-ip"`：
+  ```bash
+  CLOUDFLARE_TUNNEL_TOKEN='<tunnel-token>' docker compose --profile tunnel up -d
+  ```
+- **纯 SQLite 极简镜像构建**（移除 PostgreSQL 驱动）：
+  ```bash
+  docker build --build-arg CARGO_NO_DEFAULT_FEATURES=1 -t bsb-mesh:sqlite-only .
+  ```
+
+> **容器健康检查说明**：镜像内置 `HEALTHCHECK` 探测 `GET /api/status`（进程存活），避免新加入节点在等待置顶节点确立锚点链期间被编排器误杀；外部反向代理或负载均衡请使用 `GET /api/ready` 作为业务就绪探针。
+
+### 6.2 CI 与多平台预编译发布（`.github/workflows/`）
+
+- **[ci.yml](../.github/workflows/ci.yml)**：自动校验 `src/db/` 外零 `rusqlite` 引用、`--no-default-features` 纯 SQLite 零警告编译、全量单元/集成测试、真实 PostgreSQL 16 跨引擎对等/断线重连/展示名测试，以及 `Dockerfile` 构建验证。
+- **[release.yml](../.github/workflows/release.yml)**：推送 `v*` 标签（或手动 `workflow_dispatch` 预演）时，在全量测试通过后自动交叉编译并打包 5 份单二进制发行包及 `SHA256SUMS.txt`：
+  - `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`（全静态链接，跨发行版零 `glibc` 依赖）
+  - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`（基于 `glibc 2.31` 目标的高吞吐发行版，兼容 Debian 11+ / Ubuntu 20.04+ / RHEL 9+）
+  - `aarch64-apple-darwin`（macOS Apple Silicon 原生构建）
+  - 如需同时向 GHCR 推送 `linux/amd64` + `linux/arm64` 多架构容器镜像，可在仓库 Variables 中设置 `ENABLE_GHCR_PUBLISH = true`。

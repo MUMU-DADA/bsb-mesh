@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-check:
+    name: Rust Build & Test Suite
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Enforce storage abstraction boundary (zero rusqlite outside src/db)
+        run: |
+          if grep -rn "rusqlite" src/ --exclude-dir=db; then
+            echo "::error::Direct rusqlite reference found outside src/db/"
+            exit 1
+          fi
+
+      - name: Check pure-SQLite minimal build (--no-default-features)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --locked --no-default-features
+
+      - name: Run full unit & integration test suite
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --locked
+
+  postgres-parity:
+    name: PostgreSQL 16 Cross-Backend Parity & Hardening
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: bsb_mesh
+          POSTGRES_PASSWORD: bsb_ci_password
+          POSTGRES_DB: bsb_mesh_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U bsb_mesh -d bsb_mesh_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run SQLite/PostgreSQL parity, reconnect, and profile tests (serial on shared DB)
+        env:
+          BSB_TEST_POSTGRES_URL: postgres://bsb_mesh:bsb_ci_password@127.0.0.1:5432/bsb_mesh_test
+        run: >-
+          cargo test --locked --test suite
+          storage_backends ipv6_and_db_hardening identities_and_node_submit
+          -- --test-threads=1 --nocapture
+
+  docker-build:
+    name: Docker Image Build Check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Verify Dockerfile builds cleanly (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
