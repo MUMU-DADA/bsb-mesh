@@ -1,4 +1,4 @@
-use crate::db::backend::{DbConn, DbConnExt, SqlDialect};
+use crate::db::backend::{DbConn, DbConnExt, SqlDialect, SqlParam};
 use crate::db::profiles::{
     load_display_profiles_map, load_known_node_identities, query_one_dynamic_display_name,
     NodeIdentityMeta,
@@ -439,17 +439,27 @@ pub(crate) fn effective_contributor_id(contributor_id: String, author: String) -
     }
 }
 
-fn load_user_names_map<C: DbConn + ?Sized>(conn: &C) -> Result<HashMap<String, String>> {
-    let mut map = HashMap::new();
-    conn.query_each(
-        "SELECT public_user_id, user_name FROM user_names",
-        sql_params![],
-        |r| {
-            map.insert(r.get::<String>(0)?, r.get::<String>(1)?);
-            Ok(())
-        },
-    )?;
-    Ok(map)
+/// Lookup one immutable genesis display name by `public_user_id` via PK/secondary index (O(log N)),
+/// eliminating the need to hold hundreds of thousands of `user_names` rows in memory.
+fn lookup_genesis_user_name<C: DbConn + ?Sized>(
+    conn: &C,
+    public_user_id: &str,
+    service_filter: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(svc) = service_filter {
+        conn.query_opt(
+            "SELECT user_name FROM user_names WHERE scope = ?1 AND public_user_id = ?2 LIMIT 1",
+            sql_params![svc, public_user_id],
+            |r| r.get::<String>(0),
+        )
+    } else {
+        conn.query_opt(
+            "SELECT user_name FROM user_names WHERE public_user_id = ?1
+             ORDER BY CASE WHEN scope = 'Bilibili' THEN 0 ELSE 1 END, scope ASC LIMIT 1",
+            sql_params![public_user_id],
+            |r| r.get::<String>(0),
+        )
+    }
 }
 
 /// RAII read snapshot guard (`SAVEPOINT` on SQLite WAL, `REPEATABLE READ READ ONLY` transaction on
@@ -481,11 +491,16 @@ impl<C: DbConn + ?Sized> Drop for ReadSnapshotGuard<'_, C> {
     }
 }
 
-/// Immutable aggregates precomputed once at `DbHandle::open` over `genesis_segments` & `user_names`.
-/// Eliminates 480k-row SQLite full scans on every cold `/api/overview`, `/api/leaderboard`,
-/// `/api/getTotalStats`, and `/fed/v1/network` query while keeping memory footprint ~10 MB.
-#[derive(Debug)]
-pub struct GenesisStatsBaseline {
+const GENESIS_STATS_BASELINE_SCHEMA_V: &str = "v1";
+
+/// Compact immutable aggregates for one logical scope (`""` for all imported genesis sites combined,
+/// or a canonical site name like `"Bilibili"` / `"YouTube"`).
+///
+/// Heavy per-video and per-contributor maps are NOT kept in RAM: delta video counts probe
+/// `idx_seg_vid` on `segments_view`, and contributor counts / leaderboards stream from the
+/// persisted indexed `genesis_stats_contributors` summary table.
+#[derive(Debug, Clone, Default)]
+pub struct ScopeStatsBaseline {
     pub all_segments: u64,
     pub not_hidden_segments: u64,
     pub all_base_views: i128,
@@ -494,58 +509,211 @@ pub struct GenesisStatsBaseline {
     pub visible_base_saved_ms: u64,
     pub all_videos_count: u64,
     pub visible_videos_count: u64,
-    /// `video_id -> (all_genesis_count, visible_genesis_count)`
-    pub video_counts: HashMap<Box<str>, (u32, u32)>,
+    pub visible_contributors_count: u64,
     /// `category -> visible_genesis_count`
     pub category_counts: HashMap<String, u64>,
-    /// `legacy_user_id -> (visible_submissions, base_skips, base_saved_ms)` (non-empty IDs only)
-    pub contributors: HashMap<Box<str>, (u64, u64, u64)>,
     /// `Asia/Shanghai YYYY-MM-DD -> visible_genesis_count` (for `time_submitted_ms > 0`)
     pub daily_submissions: HashMap<Box<str>, u64>,
-    /// `public_user_id -> user_name`
-    pub user_names: HashMap<Box<str>, Box<str>>,
+}
+
+/// Persisted per-site & global immutable aggregates over genesis rows (`has_genesis_base = 1`).
+///
+/// Loaded in O(1) (`< 2 ms`, `< 1 MiB` RAM) at `DbHandle::open` from `genesis_stats_scalars`,
+/// `genesis_stats_categories`, and `genesis_stats_daily`, while `/api/leaderboard` streams from
+/// `genesis_stats_contributors` using covering sort indexes.
+#[derive(Debug)]
+pub struct GenesisStatsBaseline {
+    /// Keyed by `""` (global all-sites combined) plus each imported canonical site name.
+    pub scopes: BTreeMap<String, ScopeStatsBaseline>,
+    /// When the database holds genesis data for exactly one site (e.g. `"Bilibili"`),
+    /// `genesis_stats_contributors` stores rows only once under that site key instead of
+    /// duplicating them under `""`, cutting contributor summary disk space in half.
+    sole_site_scope: Option<String>,
+    empty_scope: ScopeStatsBaseline,
+}
+
+#[derive(Default)]
+struct ScopeAccumulator {
+    all_segments: u64,
+    not_hidden_segments: u64,
+    all_base_views: i128,
+    visible_segments: u64,
+    visible_base_skips: u64,
+    visible_base_saved_ms: u64,
+    all_videos_count: u64,
+    visible_videos_count: u64,
+    visible_contributors_count: u64,
+    category_counts: HashMap<String, u64>,
+    contributors: HashMap<Box<str>, (u64, u64, u64)>,
+    daily_submissions: HashMap<Box<str>, u64>,
+}
+
+impl ScopeAccumulator {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn add_row(
+        &mut self,
+        cat: &str,
+        act: &str,
+        start_ms: i64,
+        end_ms: i64,
+        luid: &str,
+        submitted_ms: i64,
+        raw_views: i64,
+        is_not_hidden: bool,
+        is_visible: bool,
+        record_contributor: bool,
+    ) {
+        self.all_segments += 1;
+        self.all_base_views += raw_views as i128;
+        if is_not_hidden {
+            self.not_hidden_segments += 1;
+        }
+
+        if is_visible {
+            let clamped_views = raw_views.max(0) as u64;
+            let dur = skip_duration_ms(act, start_ms, end_ms);
+            let saved = clamped_views.saturating_mul(dur);
+            self.visible_segments += 1;
+            self.visible_base_skips = self.visible_base_skips.saturating_add(clamped_views);
+            self.visible_base_saved_ms = self.visible_base_saved_ms.saturating_add(saved);
+
+            if let Some(c) = self.category_counts.get_mut(cat) {
+                *c += 1;
+            } else {
+                self.category_counts.insert(cat.to_string(), 1);
+            }
+
+            if record_contributor && !luid.is_empty() {
+                if let Some(e) = self.contributors.get_mut(luid) {
+                    e.0 = e.0.saturating_add(1);
+                    e.1 = e.1.saturating_add(clamped_views);
+                    e.2 = e.2.saturating_add(saved);
+                } else {
+                    self.contributors.insert(luid.into(), (1, clamped_views, saved));
+                }
+            }
+
+            if submitted_ms > 0 {
+                let d = unix_ms_to_cst_date(submitted_ms as u64);
+                if let Some(cnt) = self.daily_submissions.get_mut(d.as_str()) {
+                    *cnt += 1;
+                } else {
+                    self.daily_submissions.insert(d.into_boxed_str(), 1);
+                }
+            }
+        }
+    }
+}
+
+fn flush_contributor_baseline_batch<C: DbConn + ?Sized>(
+    conn: &C,
+    scope: &str,
+    batch: &mut Vec<(&str, u64, u64, u64)>,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let mut sql = String::from(
+        "INSERT INTO genesis_stats_contributors
+         (scope, contributor_id, visible_submissions, base_skips, base_saved_ms) VALUES ",
+    );
+    let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(batch.len() * 5);
+    for (i, &(uid, subs, skips, saved)) in batch.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        let b = i * 5;
+        sql.push_str(&format!(
+            "(?{},?{},?{},?{},?{})",
+            b + 1,
+            b + 2,
+            b + 3,
+            b + 4,
+            b + 5
+        ));
+        params.push(SqlParam::Text(scope));
+        params.push(SqlParam::Text(uid));
+        params.push(SqlParam::Int(subs as i64));
+        params.push(SqlParam::Int(skips as i64));
+        params.push(SqlParam::Int(saved as i64));
+    }
+    conn.execute(&sql, &params)?;
+    batch.clear();
+    Ok(())
 }
 
 impl GenesisStatsBaseline {
-    /// Build baseline aggregates in one sequential scan of `genesis_segments` + `user_names`.
-    /// Returns `Ok(None)` when the database has no genesis rows or when `segments_view` contains
-    /// synthetic `origin = 'genesis'` rows that do not come from `genesis_segments`.
-    pub fn build<C: DbConn + ?Sized>(conn: &C, total_view_segments: u64) -> Result<Option<Arc<Self>>> {
-        let gen_cnt: i64 =
-            conn.query_row("SELECT COUNT(*) FROM genesis_segments", sql_params![], |r| r.get(0))?;
-        if gen_cnt <= 0 {
-            return Ok(None);
+    pub fn global_scope(&self) -> Option<&ScopeStatsBaseline> {
+        self.scopes.get("")
+    }
+
+    pub fn all_segments(&self) -> u64 {
+        self.global_scope().map(|s| s.all_segments).unwrap_or(0)
+    }
+
+    pub fn scope_for(&self, service_filter: Option<&str>) -> Option<&ScopeStatsBaseline> {
+        match service_filter {
+            None => self.scopes.get(""),
+            Some(svc) => self
+                .scopes
+                .get(svc)
+                .or_else(|| self.scopes.contains_key("").then_some(&self.empty_scope)),
         }
-        // Uses partial index `idx_seg_non_genesis` (0 genesis rows touched) instead of scanning all
-        // 480k `segments_view` rows on slow-disk cold startups.
-        let non_gen_cnt: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM segments_view WHERE origin != 'genesis'",
-            sql_params![],
-            |r| r.get(0),
-        )?;
-        let view_gen_cnt = total_view_segments.saturating_sub(non_gen_cnt.max(0) as u64);
-        if gen_cnt as u64 != view_gen_cnt {
-            return Ok(None);
+    }
+
+    pub fn contributors_scope_key<'a>(&'a self, service_filter: Option<&'a str>) -> &'a str {
+        match service_filter {
+            Some(svc) => svc,
+            None => self.sole_site_scope.as_deref().unwrap_or(""),
+        }
+    }
+
+    fn version_marker(genesis_hash: &str) -> String {
+        format!("{GENESIS_STATS_BASELINE_SCHEMA_V}:{genesis_hash}")
+    }
+
+    /// Recompute per-site and combined genesis aggregates in one sequential scan of
+    /// `segments_view WHERE has_genesis_base = 1` and persist them into the 4 summary tables.
+    pub fn rebuild_and_persist<C: DbConn + ?Sized>(conn: &C, genesis_hash: &str) -> Result<()> {
+        let marker = Self::version_marker(genesis_hash);
+        let has_any = conn
+            .query_opt(
+                "SELECT 1 FROM segments_view WHERE has_genesis_base = 1 LIMIT 1",
+                sql_params![],
+                |_| Ok(true),
+            )?
+            .unwrap_or(false);
+        if !has_any {
+            conn.with_tx(|tx| {
+                tx.execute("DELETE FROM genesis_stats_scalars", sql_params![])?;
+                tx.execute("DELETE FROM genesis_stats_categories", sql_params![])?;
+                tx.execute("DELETE FROM genesis_stats_daily", sql_params![])?;
+                tx.execute("DELETE FROM genesis_stats_contributors", sql_params![])?;
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('genesis_stats_baseline_v', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    sql_params![&marker],
+                )?;
+                Ok(())
+            })?;
+            return Ok(());
         }
 
-        let mut all_segments = 0u64;
-        let mut not_hidden_segments = 0u64;
-        let mut all_base_views = 0i128;
-        let mut visible_segments = 0u64;
-        let mut visible_base_skips = 0u64;
-        let mut visible_base_saved_ms = 0u64;
-        let mut video_counts: HashMap<Box<str>, (u32, u32)> = HashMap::new();
-        let mut category_counts: HashMap<String, u64> = HashMap::new();
-        let mut contributors: HashMap<Box<str>, (u64, u64, u64)> = HashMap::new();
-        let mut daily_submissions: HashMap<Box<str>, u64> = HashMap::new();
+        let mut accs: BTreeMap<String, ScopeAccumulator> = BTreeMap::new();
+        accs.insert(String::new(), ScopeAccumulator::default());
 
+        // Pass 1: single sequential scan for scalars, categories, daily submissions, and per-site
+        // contributors (~45 MiB RAM on 23M rows; no duplicate global contributor map or video map).
         conn.query_stream(
-            "SELECT video_id, category, action_type, start_ms, end_ms, legacy_user_id,
-                    time_submitted_ms, base_votes, base_hidden, base_shadow_hidden, base_views
-             FROM genesis_segments",
+            "SELECT service, base_category, action_type, start_ms, end_ms,
+                    contributor_id, time_submitted_ms, base_votes, base_hidden,
+                    base_shadow_hidden, base_views
+             FROM segments_view
+             WHERE has_genesis_base = 1",
             sql_params![],
             |r| {
-                let vid = r.get_str(0)?;
+                let svc = r.get_str(0)?;
                 let cat = r.get_str(1)?;
                 let act = r.get_str(2)?;
                 let start_ms: i64 = r.get(3)?;
@@ -559,95 +727,373 @@ impl GenesisStatsBaseline {
 
                 let is_not_hidden = base_hidden == 0 && base_shadow_hidden == 0;
                 let is_visible = is_not_hidden && base_votes > -2;
-                let clamped_views = raw_views.max(0) as u64;
 
-                all_segments += 1;
-                all_base_views += raw_views as i128;
-                if is_not_hidden {
-                    not_hidden_segments += 1;
+                accs.get_mut("").unwrap().add_row(
+                    cat,
+                    act,
+                    start_ms,
+                    end_ms,
+                    luid,
+                    submitted_ms,
+                    raw_views,
+                    is_not_hidden,
+                    is_visible,
+                    false,
+                );
+                if !accs.contains_key(svc) {
+                    accs.insert(svc.to_string(), ScopeAccumulator::default());
                 }
-
-                if let Some(vc) = video_counts.get_mut(vid) {
-                    vc.0 += 1;
-                    if is_visible {
-                        vc.1 += 1;
-                    }
-                } else {
-                    video_counts.insert(vid.into(), (1, u32::from(is_visible)));
-                }
-
-                if is_visible {
-                    visible_segments += 1;
-                    let dur = skip_duration_ms(act, start_ms, end_ms);
-                    let saved = clamped_views.saturating_mul(dur);
-                    visible_base_skips = visible_base_skips.saturating_add(clamped_views);
-                    visible_base_saved_ms = visible_base_saved_ms.saturating_add(saved);
-
-                    if let Some(c) = category_counts.get_mut(cat) {
-                        *c += 1;
-                    } else {
-                        category_counts.insert(cat.to_string(), 1);
-                    }
-
-                    if !luid.is_empty() {
-                        if let Some(e) = contributors.get_mut(luid) {
-                            e.0 = e.0.saturating_add(1);
-                            e.1 = e.1.saturating_add(clamped_views);
-                            e.2 = e.2.saturating_add(saved);
-                        } else {
-                            contributors.insert(luid.into(), (1, clamped_views, saved));
-                        }
-                    }
-
-                    if submitted_ms > 0 {
-                        let d = unix_ms_to_cst_date(submitted_ms as u64);
-                        if let Some(cnt) = daily_submissions.get_mut(d.as_str()) {
-                            *cnt += 1;
-                        } else {
-                            daily_submissions.insert(d.into_boxed_str(), 1);
-                        }
-                    }
-                }
+                accs.get_mut(svc).unwrap().add_row(
+                    cat,
+                    act,
+                    start_ms,
+                    end_ms,
+                    luid,
+                    submitted_ms,
+                    raw_views,
+                    is_not_hidden,
+                    is_visible,
+                    true,
+                );
                 Ok(())
             },
         )?;
 
-        let mut user_names: HashMap<Box<str>, Box<str>> = HashMap::new();
-        conn.query_stream(
-            "SELECT public_user_id, user_name FROM user_names",
+        // Pass 2: bounded-RAM disk-sorted distinct video counting (`video_id || ''` forces a
+        // sequential table scan + disk merge-sort on SQLite instead of random index seeks).
+        let is_sqlite = conn.dialect() == SqlDialect::Sqlite;
+        if is_sqlite {
+            conn.execute_batch("PRAGMA temp_store = FILE;")?;
+        }
+        let mut cur_vid = String::new();
+        let mut has_cur_vid = false;
+        let mut cur_global_vis = false;
+        let video_scan_res = conn.query_stream(
+            "SELECT video_id || '',
+                    service,
+                    MAX(CASE WHEN base_hidden = 0 AND base_shadow_hidden = 0 AND base_votes > -2 THEN 1 ELSE 0 END)
+             FROM segments_view
+             WHERE has_genesis_base = 1
+             GROUP BY video_id || '', service
+             ORDER BY video_id || '' ASC",
             sql_params![],
             |r| {
-                let uid = r.get_str(0)?;
-                let uname = r.get_str(1)?;
-                user_names.insert(uid.into(), uname.into());
+                let vid = r.get_str(0)?;
+                let svc = r.get_str(1)?;
+                let has_vis = r.get::<i64>(2)? != 0;
+                if let Some(site_acc) = accs.get_mut(svc) {
+                    site_acc.all_videos_count += 1;
+                    if has_vis {
+                        site_acc.visible_videos_count += 1;
+                    }
+                }
+                if !has_cur_vid || vid != cur_vid {
+                    if has_cur_vid {
+                        let g = accs.get_mut("").unwrap();
+                        g.all_videos_count += 1;
+                        if cur_global_vis {
+                            g.visible_videos_count += 1;
+                        }
+                    }
+                    cur_vid.clear();
+                    cur_vid.push_str(vid);
+                    has_cur_vid = true;
+                    cur_global_vis = has_vis;
+                } else if has_vis {
+                    cur_global_vis = true;
+                }
+                Ok(())
+            },
+        );
+        if is_sqlite && !crate::config::is_low_memory_host() {
+            let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
+        }
+        video_scan_res?;
+        if has_cur_vid {
+            let g = accs.get_mut("").unwrap();
+            g.all_videos_count += 1;
+            if cur_global_vis {
+                g.visible_videos_count += 1;
+            }
+        }
+
+        let site_names: Vec<String> = accs.keys().filter(|k| !k.is_empty()).cloned().collect();
+        for svc in &site_names {
+            if let Some(a) = accs.get_mut(svc) {
+                a.visible_contributors_count = a.contributors.len() as u64;
+            }
+        }
+
+        // Drop secondary contributor sort indexes on SQLite before bulk sequential PK insertion so
+        // mechanical HDDs avoid 4x random B-tree page splits, then rebuild them sequentially.
+        if is_sqlite {
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_gsc_subs;
+                 DROP INDEX IF EXISTS idx_gsc_saved;
+                 DROP INDEX IF EXISTS idx_gsc_skips;",
+            )?;
+        }
+
+        conn.with_tx(|tx| {
+            tx.execute("DELETE FROM genesis_stats_scalars", sql_params![])?;
+            tx.execute("DELETE FROM genesis_stats_categories", sql_params![])?;
+            tx.execute("DELETE FROM genesis_stats_daily", sql_params![])?;
+            tx.execute("DELETE FROM genesis_stats_contributors", sql_params![])?;
+
+            // Sort per-site contributors ascending by `contributor_id` so PK `(scope, contributor_id)`
+            // inserts append sequentially with zero random B-tree splits.
+            let mut per_site_sorted: Vec<(&str, Vec<(&str, u64, u64, u64)>)> =
+                Vec::with_capacity(site_names.len());
+            for svc in &site_names {
+                let acc = &accs[svc];
+                let mut rows: Vec<(&str, u64, u64, u64)> = acc
+                    .contributors
+                    .iter()
+                    .map(|(uid, &(subs, skips, saved))| (uid.as_ref(), subs, skips, saved))
+                    .collect();
+                rows.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+                let mut batch: Vec<(&str, u64, u64, u64)> = Vec::with_capacity(150);
+                for &row in &rows {
+                    batch.push(row);
+                    if batch.len() >= 150 {
+                        flush_contributor_baseline_batch(tx, svc.as_str(), &mut batch)?;
+                    }
+                }
+                if !batch.is_empty() {
+                    flush_contributor_baseline_batch(tx, svc.as_str(), &mut batch)?;
+                }
+                per_site_sorted.push((svc.as_str(), rows));
+            }
+
+            // Streaming k-way merge across sorted per-site contributor slices for `scope = ""`
+            // (0 extra HashMaps; single-site databases skip duplicating rows under `""`).
+            let global_vis_contribs: u64 = if per_site_sorted.is_empty() {
+                0
+            } else if per_site_sorted.len() == 1 {
+                per_site_sorted[0].1.len() as u64
+            } else {
+                let mut cursors = vec![0usize; per_site_sorted.len()];
+                let mut batch: Vec<(&str, u64, u64, u64)> = Vec::with_capacity(150);
+                let mut count = 0u64;
+                loop {
+                    let mut min_uid: Option<&str> = None;
+                    for (idx, (_, rows)) in per_site_sorted.iter().enumerate() {
+                        if let Some(&(uid, _, _, _)) = rows.get(cursors[idx]) {
+                            if min_uid.map(|m| uid < m).unwrap_or(true) {
+                                min_uid = Some(uid);
+                            }
+                        }
+                    }
+                    let Some(uid) = min_uid else {
+                        break;
+                    };
+                    let mut subs = 0u64;
+                    let mut skips = 0u64;
+                    let mut saved = 0u64;
+                    for (idx, (_, rows)) in per_site_sorted.iter().enumerate() {
+                        if let Some(&(r_uid, r_subs, r_skips, r_saved)) = rows.get(cursors[idx]) {
+                            if r_uid == uid {
+                                subs = subs.saturating_add(r_subs);
+                                skips = skips.saturating_add(r_skips);
+                                saved = saved.saturating_add(r_saved);
+                                cursors[idx] += 1;
+                            }
+                        }
+                    }
+                    count += 1;
+                    batch.push((uid, subs, skips, saved));
+                    if batch.len() >= 150 {
+                        flush_contributor_baseline_batch(tx, "", &mut batch)?;
+                    }
+                }
+                if !batch.is_empty() {
+                    flush_contributor_baseline_batch(tx, "", &mut batch)?;
+                }
+                count
+            };
+            drop(per_site_sorted);
+            if let Some(g) = accs.get_mut("") {
+                g.visible_contributors_count = global_vis_contribs;
+            }
+
+            for (scope, acc) in &accs {
+                let all_base_views_str = acc.all_base_views.to_string();
+
+                tx.execute(
+                    "INSERT INTO genesis_stats_scalars (
+                        scope, all_segments, not_hidden_segments, all_base_views,
+                        visible_segments, visible_base_skips, visible_base_saved_ms,
+                        all_videos_count, visible_videos_count, visible_contributors_count
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    sql_params![
+                        scope.as_str(),
+                        acc.all_segments as i64,
+                        acc.not_hidden_segments as i64,
+                        &all_base_views_str,
+                        acc.visible_segments as i64,
+                        acc.visible_base_skips as i64,
+                        acc.visible_base_saved_ms as i64,
+                        acc.all_videos_count as i64,
+                        acc.visible_videos_count as i64,
+                        acc.visible_contributors_count as i64,
+                    ],
+                )?;
+
+                for (cat, &cnt) in &acc.category_counts {
+                    tx.execute(
+                        "INSERT INTO genesis_stats_categories (scope, category, visible_segments)
+                         VALUES (?1, ?2, ?3)",
+                        sql_params![scope.as_str(), cat.as_str(), cnt as i64],
+                    )?;
+                }
+
+                for (day, &cnt) in &acc.daily_submissions {
+                    tx.execute(
+                        "INSERT INTO genesis_stats_daily (scope, stat_date, visible_submissions)
+                         VALUES (?1, ?2, ?3)",
+                        sql_params![scope.as_str(), day.as_ref(), cnt as i64],
+                    )?;
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('genesis_stats_baseline_v', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                sql_params![&marker],
+            )?;
+            Ok(())
+        })?;
+
+        if is_sqlite {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_gsc_subs
+                    ON genesis_stats_contributors(scope, visible_submissions DESC, base_saved_ms DESC, base_skips DESC, contributor_id ASC);
+                 CREATE INDEX IF NOT EXISTS idx_gsc_saved
+                    ON genesis_stats_contributors(scope, base_saved_ms DESC, base_skips DESC, visible_submissions DESC, contributor_id ASC);
+                 CREATE INDEX IF NOT EXISTS idx_gsc_skips
+                    ON genesis_stats_contributors(scope, base_skips DESC, base_saved_ms DESC, visible_submissions DESC, contributor_id ASC);",
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Load persisted `GenesisStatsBaseline` summary tables in O(1) (`< 2 ms`, `< 1 MiB` RAM).
+    pub fn load_persisted<C: DbConn + ?Sized>(conn: &C) -> Result<Option<Arc<Self>>> {
+        let mut scopes: BTreeMap<String, ScopeStatsBaseline> = BTreeMap::new();
+        conn.query_each(
+            "SELECT scope, all_segments, not_hidden_segments, all_base_views,
+                    visible_segments, visible_base_skips, visible_base_saved_ms,
+                    all_videos_count, visible_videos_count, visible_contributors_count
+             FROM genesis_stats_scalars",
+            sql_params![],
+            |r| {
+                let scope: String = r.get(0)?;
+                let views_str: String = r.get(3)?;
+                let all_base_views: i128 = views_str.parse().unwrap_or(0);
+                scopes.insert(
+                    scope,
+                    ScopeStatsBaseline {
+                        all_segments: r.get::<i64>(1)?.max(0) as u64,
+                        not_hidden_segments: r.get::<i64>(2)?.max(0) as u64,
+                        all_base_views,
+                        visible_segments: r.get::<i64>(4)?.max(0) as u64,
+                        visible_base_skips: r.get::<i64>(5)?.max(0) as u64,
+                        visible_base_saved_ms: r.get::<i64>(6)?.max(0) as u64,
+                        all_videos_count: r.get::<i64>(7)?.max(0) as u64,
+                        visible_videos_count: r.get::<i64>(8)?.max(0) as u64,
+                        visible_contributors_count: r.get::<i64>(9)?.max(0) as u64,
+                        category_counts: HashMap::new(),
+                        daily_submissions: HashMap::new(),
+                    },
+                );
+                Ok(())
+            },
+        )?;
+        if !scopes.contains_key("") {
+            return Ok(None);
+        }
+
+        conn.query_each(
+            "SELECT scope, category, visible_segments FROM genesis_stats_categories",
+            sql_params![],
+            |r| {
+                let scope: String = r.get(0)?;
+                let cat: String = r.get(1)?;
+                let cnt = r.get::<i64>(2)?.max(0) as u64;
+                if let Some(s) = scopes.get_mut(&scope) {
+                    s.category_counts.insert(cat, cnt);
+                }
                 Ok(())
             },
         )?;
 
-        let all_videos_count = video_counts.len() as u64;
-        let visible_videos_count = video_counts.values().filter(|&&(_, vis)| vis > 0).count() as u64;
+        conn.query_each(
+            "SELECT scope, stat_date, visible_submissions FROM genesis_stats_daily",
+            sql_params![],
+            |r| {
+                let scope: String = r.get(0)?;
+                let day: String = r.get(1)?;
+                let cnt = r.get::<i64>(2)?.max(0) as u64;
+                if let Some(s) = scopes.get_mut(&scope) {
+                    s.daily_submissions.insert(day.into_boxed_str(), cnt);
+                }
+                Ok(())
+            },
+        )?;
 
-        video_counts.shrink_to_fit();
-        category_counts.shrink_to_fit();
-        contributors.shrink_to_fit();
-        daily_submissions.shrink_to_fit();
-        user_names.shrink_to_fit();
-
+        for s in scopes.values_mut() {
+            s.category_counts.shrink_to_fit();
+            s.daily_submissions.shrink_to_fit();
+        }
+        let non_empty_sites: Vec<&String> = scopes.keys().filter(|k| !k.is_empty()).collect();
+        let sole_site_scope = (non_empty_sites.len() == 1).then(|| non_empty_sites[0].clone());
         Ok(Some(Arc::new(Self {
-            all_segments,
-            not_hidden_segments,
-            all_base_views,
-            visible_segments,
-            visible_base_skips,
-            visible_base_saved_ms,
-            all_videos_count,
-            visible_videos_count,
-            video_counts,
-            category_counts,
-            contributors,
-            daily_submissions,
-            user_names,
+            scopes,
+            sole_site_scope,
+            empty_scope: ScopeStatsBaseline::default(),
         })))
+    }
+
+    /// Load persisted baseline in O(1) when matching `genesis_hash`, or build & persist it once
+    /// when upgrading an existing genesis DB. Returns `Ok(None)` when no genesis rows were imported.
+    pub fn load_or_build_persisted<C: DbConn + ?Sized>(
+        conn: &C,
+        genesis_hash: &str,
+    ) -> Result<Option<Arc<Self>>> {
+        if genesis_hash == "none" || genesis_hash.is_empty() {
+            return Ok(None);
+        }
+        let expected = Self::version_marker(genesis_hash);
+        let stored: Option<String> = conn.query_opt(
+            "SELECT value FROM meta WHERE key = 'genesis_stats_baseline_v'",
+            sql_params![],
+            |r| r.get(0),
+        )?;
+        if stored.as_deref() == Some(expected.as_str()) {
+            return Self::load_persisted(conn);
+        }
+
+        // First startup after upgrading a pre-Item-4 database: verify no synthetic un-baselined
+        // `origin = 'genesis'` rows exist, then build and persist the summary tables once.
+        let total_segs: i64 =
+            conn.query_row("SELECT COUNT(*) FROM segments_view", sql_params![], |r| r.get(0))?;
+        let non_gen_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM segments_view WHERE origin != 'genesis'",
+            sql_params![],
+            |r| r.get(0),
+        )?;
+        let gen_base_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM segments_view WHERE has_genesis_base = 1",
+            sql_params![],
+            |r| r.get(0),
+        )?;
+        if gen_base_cnt == 0 || gen_base_cnt != total_segs.saturating_sub(non_gen_cnt) {
+            return Ok(None);
+        }
+        Self::rebuild_and_persist(conn, genesis_hash)?;
+        Self::load_persisted(conn)
     }
 }
 
@@ -726,13 +1172,55 @@ impl ViewDelta {
         }
     }
 
-    pub(crate) fn adjust_all_videos(&self, baseline: &GenesisStatsBaseline) -> u64 {
+    fn query_genesis_video_counts<C: DbConn + ?Sized>(
+        conn: &C,
+        scope_key: &str,
+        vid: &str,
+    ) -> Result<(i32, i32)> {
+        let mut all_cnt = 0i32;
+        let mut vis_cnt = 0i32;
+        let mut handle = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+            all_cnt += 1;
+            let votes: i64 = r.get(0)?;
+            let hid: i64 = r.get(1)?;
+            let shid: i64 = r.get(2)?;
+            if hid == 0 && shid == 0 && votes > -2 {
+                vis_cnt += 1;
+            }
+            Ok(())
+        };
+        if scope_key.is_empty() {
+            conn.query_each(
+                "SELECT base_votes, base_hidden, base_shadow_hidden
+                 FROM segments_view
+                 WHERE video_id = ?1 AND has_genesis_base = 1",
+                sql_params![vid],
+                &mut handle,
+            )?;
+        } else {
+            conn.query_each(
+                "SELECT base_votes, base_hidden, base_shadow_hidden
+                 FROM segments_view
+                 WHERE video_id = ?1 AND has_genesis_base = 1 AND service = ?2",
+                sql_params![vid, scope_key],
+                &mut handle,
+            )?;
+        }
+        Ok((all_cnt, vis_cnt))
+    }
+
+    pub(crate) fn adjust_all_videos<C: DbConn + ?Sized>(
+        &self,
+        conn: &C,
+        scope_key: &str,
+        baseline: &ScopeStatsBaseline,
+    ) -> Result<u64> {
         let mut total = baseline.all_videos_count as i64;
         for (vid, &(d_all, _)) in &self.video_deltas {
             if d_all == 0 {
                 continue;
             }
-            let base = baseline.video_counts.get(vid.as_str()).map(|c| c.0).unwrap_or(0) as i32;
+            let (base, _) = Self::query_genesis_video_counts(conn, scope_key, vid)?;
             let after = base + d_all;
             if base == 0 && after > 0 {
                 total += 1;
@@ -740,16 +1228,21 @@ impl ViewDelta {
                 total -= 1;
             }
         }
-        total.max(0) as u64
+        Ok(total.max(0) as u64)
     }
 
-    pub(crate) fn adjust_visible_videos(&self, baseline: &GenesisStatsBaseline) -> u64 {
+    pub(crate) fn adjust_visible_videos<C: DbConn + ?Sized>(
+        &self,
+        conn: &C,
+        scope_key: &str,
+        baseline: &ScopeStatsBaseline,
+    ) -> Result<u64> {
         let mut total = baseline.visible_videos_count as i64;
         for (vid, &(_, d_vis)) in &self.video_deltas {
             if d_vis == 0 {
                 continue;
             }
-            let base = baseline.video_counts.get(vid.as_str()).map(|c| c.1).unwrap_or(0) as i32;
+            let (_, base) = Self::query_genesis_video_counts(conn, scope_key, vid)?;
             let after = base + d_vis;
             if base == 0 && after > 0 {
                 total += 1;
@@ -757,19 +1250,27 @@ impl ViewDelta {
                 total -= 1;
             }
         }
-        total.max(0) as u64
+        Ok(total.max(0) as u64)
     }
 
-    pub(crate) fn adjust_contributors(&self, baseline: &GenesisStatsBaseline) -> u64 {
-        let mut total = baseline.contributors.len() as i64;
+    pub(crate) fn adjust_contributors<C: DbConn + ?Sized>(
+        &self,
+        conn: &C,
+        scope_key: &str,
+        baseline: &ScopeStatsBaseline,
+    ) -> Result<u64> {
+        let mut total = baseline.visible_contributors_count as i64;
         for (uid, &(d_sub, _, _)) in &self.contrib_deltas {
             if d_sub == 0 {
                 continue;
             }
-            let base = baseline
-                .contributors
-                .get(uid.as_str())
-                .map(|c| c.0 as i64)
+            let base: i64 = conn
+                .query_opt(
+                    "SELECT visible_submissions FROM genesis_stats_contributors
+                     WHERE scope = ?1 AND contributor_id = ?2",
+                    sql_params![scope_key, uid],
+                    |r| r.get::<i64>(0),
+                )?
                 .unwrap_or(0);
             let after = base + d_sub;
             if base == 0 && after > 0 {
@@ -778,13 +1279,20 @@ impl ViewDelta {
                 total -= 1;
             }
         }
-        total.max(0) as u64
+        Ok(total.max(0) as u64)
     }
 }
 
 /// Collect exact delta between `genesis_segments` baseline and current `segments_view` rows
 /// without scanning untouched genesis rows.
 pub(crate) fn collect_view_delta<C: DbConn + ?Sized>(conn: &C) -> Result<ViewDelta> {
+    collect_view_delta_for_service(conn, None)
+}
+
+pub(crate) fn collect_view_delta_for_service<C: DbConn + ?Sized>(
+    conn: &C,
+    service_filter: Option<&str>,
+) -> Result<ViewDelta> {
     let mut deviating_genesis_ids: BTreeSet<String> = BTreeSet::new();
 
     // 1. All segments ever voted on (superset of vote/category-altered genesis segments)
@@ -824,7 +1332,7 @@ pub(crate) fn collect_view_delta<C: DbConn + ?Sized>(conn: &C) -> Result<ViewDel
     )?;
     for uid in legacy_users {
         conn.query_each(
-            "SELECT segment_id FROM genesis_segments WHERE legacy_user_id = ?1",
+            "SELECT segment_id FROM segments_view WHERE contributor_id = ?1 AND has_genesis_base = 1",
             sql_params![&uid],
             |r| {
                 deviating_genesis_ids.insert(r.get(0)?);
@@ -835,185 +1343,191 @@ pub(crate) fn collect_view_delta<C: DbConn + ?Sized>(conn: &C) -> Result<ViewDel
 
     let mut delta = ViewDelta::default();
 
-    // 3. For each candidate deviating genesis segment, subtract plain genesis row & add materialized view row
+    // 3. For each candidate deviating genesis segment, subtract plain genesis baseline & add live view
+    // in a single PK lookup on unified `segments_view`.
     for sid in &deviating_genesis_ids {
-        let g_opt = conn.query_opt(
-            "SELECT video_id, category, action_type, start_ms, end_ms, legacy_user_id,
-                    time_submitted_ms, base_votes, base_hidden, base_shadow_hidden, base_views
-             FROM genesis_segments WHERE segment_id = ?1",
+        let row_opt = conn.query_opt(
+            "SELECT video_id, action_type, start_ms, end_ms, time_submitted_ms,
+                    author, contributor_id,
+                    base_category, base_votes, base_hidden, base_shadow_hidden, base_views,
+                    category, votes, hidden, views, service
+             FROM segments_view
+             WHERE segment_id = ?1 AND has_genesis_base = 1",
             sql_params![sid],
             |r| {
                 Ok((
                     r.get::<String>(0)?,
                     r.get::<String>(1)?,
-                    r.get::<String>(2)?,
+                    r.get::<i64>(2)?,
                     r.get::<i64>(3)?,
                     r.get::<i64>(4)?,
                     r.get::<String>(5)?,
-                    r.get::<i64>(6)?,
-                    r.get::<i64>(7)?,
+                    r.get::<String>(6)?,
+                    r.get::<String>(7)?,
                     r.get::<i64>(8)?,
                     r.get::<i64>(9)?,
                     r.get::<i64>(10)?,
+                    r.get::<i64>(11)?,
+                    r.get::<String>(12)?,
+                    r.get::<i64>(13)?,
+                    r.get::<i64>(14)?,
+                    r.get::<i64>(15)?,
+                    r.get::<String>(16)?,
                 ))
             },
         )?;
         let Some((
-            g_vid,
+            vid,
+            act,
+            start_ms,
+            end_ms,
+            sub_ms,
+            v_author,
+            v_cid,
             g_cat,
-            g_act,
-            g_start,
-            g_end,
-            g_luid,
-            g_sub_ms,
             g_votes,
             g_hid,
             g_shid,
             g_views,
-        )) = g_opt
+            v_cat,
+            v_votes,
+            v_hid,
+            v_views,
+            v_service,
+        )) = row_opt
         else {
             continue;
         };
+        if let Some(req_svc) = service_filter {
+            if v_service != req_svc {
+                continue;
+            }
+        }
         let g_not_hidden = g_hid == 0 && g_shid == 0;
         let g_visible = g_not_hidden && g_votes > -2;
         delta.apply_row(
             -1,
-            &g_vid,
-            &g_luid,
+            &vid,
+            &v_cid,
             &g_cat,
-            &g_act,
-            g_start,
-            g_end,
+            &act,
+            start_ms,
+            end_ms,
             g_views,
-            g_sub_ms,
+            sub_ms,
             g_not_hidden,
             g_visible,
             true,
         );
 
-        let v_opt = conn.query_opt(
-            "SELECT video_id, author, contributor_id, category, action_type, start_ms, end_ms,
-                    views, time_submitted_ms, hidden, votes
-             FROM segments_view WHERE segment_id = ?1",
-            sql_params![sid],
-            |r| {
-                Ok((
-                    r.get::<String>(0)?,
-                    r.get::<String>(1)?,
-                    r.get::<String>(2)?,
-                    r.get::<String>(3)?,
-                    r.get::<String>(4)?,
-                    r.get::<i64>(5)?,
-                    r.get::<i64>(6)?,
-                    r.get::<i64>(7)?,
-                    r.get::<i64>(8)?,
-                    r.get::<i64>(9)?,
-                    r.get::<i64>(10)?,
-                ))
-            },
-        )?;
-        if let Some((
-            v_vid,
-            v_author,
-            v_cid,
-            v_cat,
-            v_act,
-            v_start,
-            v_end,
+        let v_not_hidden = v_hid == 0;
+        let v_visible = v_not_hidden && v_votes > -2;
+        let contrib = effective_contributor_id(v_cid, v_author);
+        delta.apply_row(
+            1,
+            &vid,
+            &contrib,
+            &v_cat,
+            &act,
+            start_ms,
+            end_ms,
             v_views,
-            v_sub_ms,
-            v_hid,
-            v_votes,
-        )) = v_opt
-        {
-            let v_not_hidden = v_hid == 0;
-            let v_visible = v_not_hidden && v_votes > -2;
-            let contrib = effective_contributor_id(v_cid, v_author);
-            delta.apply_row(
-                1,
-                &v_vid,
-                &contrib,
-                &v_cat,
-                &v_act,
-                v_start,
-                v_end,
-                v_views,
-                v_sub_ms,
-                v_not_hidden,
-                v_visible,
-                true,
-            );
-        }
+            sub_ms,
+            v_not_hidden,
+            v_visible,
+            true,
+        );
     }
 
     // 4. Add all federated segments via partial index `idx_seg_non_genesis` (0 genesis rows touched)
-    conn.query_each(
-        "SELECT video_id, author, contributor_id, category, action_type, start_ms, end_ms,
-                views, time_submitted_ms, hidden, votes
-         FROM segments_view
-         WHERE origin != 'genesis'",
-        sql_params![],
-        |r| {
-            let vid: String = r.get(0)?;
-            let author: String = r.get(1)?;
-            let cid: String = r.get(2)?;
-            let cat: String = r.get(3)?;
-            let act: String = r.get(4)?;
-            let start_ms: i64 = r.get(5)?;
-            let end_ms: i64 = r.get(6)?;
-            let views: i64 = r.get(7)?;
-            let sub_ms: i64 = r.get(8)?;
-            let hidden: i64 = r.get(9)?;
-            let votes: i64 = r.get(10)?;
+    let mut handle_fed = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let vid: String = r.get(0)?;
+        let author: String = r.get(1)?;
+        let cid: String = r.get(2)?;
+        let cat: String = r.get(3)?;
+        let act: String = r.get(4)?;
+        let start_ms: i64 = r.get(5)?;
+        let end_ms: i64 = r.get(6)?;
+        let views: i64 = r.get(7)?;
+        let sub_ms: i64 = r.get(8)?;
+        let hidden: i64 = r.get(9)?;
+        let votes: i64 = r.get(10)?;
 
-            delta.federated_total_count += 1;
-            let is_not_hidden = hidden == 0;
-            let is_visible = is_not_hidden && votes > -2;
-            let contrib = effective_contributor_id(cid, author);
-            delta.apply_row(
-                1,
-                &vid,
-                &contrib,
-                &cat,
-                &act,
-                start_ms,
-                end_ms,
-                views,
-                sub_ms,
-                is_not_hidden,
-                is_visible,
-                true,
-            );
-            Ok(())
-        },
-    )?;
+        delta.federated_total_count += 1;
+        let is_not_hidden = hidden == 0;
+        let is_visible = is_not_hidden && votes > -2;
+        let contrib = effective_contributor_id(cid, author);
+        delta.apply_row(
+            1,
+            &vid,
+            &contrib,
+            &cat,
+            &act,
+            start_ms,
+            end_ms,
+            views,
+            sub_ms,
+            is_not_hidden,
+            is_visible,
+            true,
+        );
+        Ok(())
+    };
+    if let Some(req_svc) = service_filter {
+        conn.query_each(
+            "SELECT video_id, author, contributor_id, category, action_type, start_ms, end_ms,
+                    views, time_submitted_ms, hidden, votes
+             FROM segments_view
+             WHERE origin != 'genesis' AND service = ?1",
+            sql_params![req_svc],
+            &mut handle_fed,
+        )?;
+    } else {
+        conn.query_each(
+            "SELECT video_id, author, contributor_id, category, action_type, start_ms, end_ms,
+                    views, time_submitted_ms, hidden, votes
+             FROM segments_view
+             WHERE origin != 'genesis'",
+            sql_params![],
+            &mut handle_fed,
+        )?;
+    }
 
     Ok(delta)
 }
 
-fn scan_stats_root<C: DbConn + ?Sized>(
+fn scan_stats_root_filtered<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
+    services: Option<&[String]>,
 ) -> Result<(String, HashSet<String>, usize)> {
     let mut hasher = Sha256::new();
     let mut nodes: HashSet<String> = HashSet::new();
     let mut total_rollups = 0usize;
     conn.query_each(
-        "SELECT stat_date, node_pubkey, rev, rollup_hash
+        "SELECT service, stat_date, node_pubkey, rev, rollup_hash
          FROM stats_rollups
          WHERE stat_date >= ?1
-         ORDER BY stat_date ASC, node_pubkey ASC",
+         ORDER BY service ASC, stat_date ASC, node_pubkey ASC",
         sql_params![&policy.active_since_date],
         |r| {
-            let stat_date: String = r.get(0)?;
-            let node_pk: String = r.get(1)?;
-            let rev: i64 = r.get(2)?;
-            let rhash: String = r.get(3)?;
+            let service: String = r.get(0)?;
+            if let Some(allowed) = services {
+                if !allowed.iter().any(|s| s == &service) {
+                    return Ok(());
+                }
+            }
+            let stat_date: String = r.get(1)?;
+            let node_pk: String = r.get(2)?;
+            let rev: i64 = r.get(3)?;
+            let rhash: String = r.get(4)?;
             if !policy.is_node_eligible(&node_pk) {
                 return Ok(());
             }
             nodes.insert(node_pk.clone());
             total_rollups += 1;
+            hasher.update(service.as_bytes());
+            hasher.update(b"|");
             hasher.update(stat_date.as_bytes());
             hasher.update(b"|");
             hasher.update(node_pk.as_bytes());
@@ -1032,7 +1546,30 @@ pub fn query_stats_root_hash<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
 ) -> Result<String> {
-    Ok(scan_stats_root(conn, policy)?.0)
+    Ok(scan_stats_root_filtered(conn, policy, None)?.0)
+}
+
+pub fn query_stats_root_hash_for_services<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    services: Option<&[String]>,
+) -> Result<String> {
+    Ok(scan_stats_root_filtered(conn, policy, services)?.0)
+}
+
+/// Deterministic per-site stats rollup root hashes (`site -> sha256_hex`).
+pub fn query_site_stats_roots<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    services: &[String],
+) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for svc in services {
+        let single = [svc.clone()];
+        let (hash, _, _) = scan_stats_root_filtered(conn, policy, Some(&single))?;
+        out.insert(svc.clone(), hash);
+    }
+    Ok(out)
 }
 
 /// Root hash plus local/federated skip totals (telemetry; scans the skip counters).
@@ -1040,43 +1577,68 @@ pub fn query_stats_rollup_summary<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
 ) -> Result<StatsRollupSummary> {
-    let (stats_root_hash, mut nodes, total_rollups) = scan_stats_root(conn, policy)?;
+    query_stats_rollup_summary_for_service(conn, policy, None)
+}
+
+pub fn query_stats_rollup_summary_for_service<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    service_filter: Option<&str>,
+) -> Result<StatsRollupSummary> {
+    let filter_slice: Option<[String; 1]> = service_filter.map(|s| [s.to_string()]);
+    let (stats_root_hash, mut nodes, total_rollups) =
+        scan_stats_root_filtered(conn, policy, filter_slice.as_ref().map(|a| a.as_slice()))?;
 
     let mut local_skips = 0u64;
     let mut federated_skips = 0u64;
-    let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
-    conn.query_each(
-        "SELECT d.stat_date, d.node_pubkey, d.segment_id, d.skip_count
-         FROM daily_skip_counters d
-         INNER JOIN segments_view s ON s.segment_id = d.segment_id
-         WHERE s.hidden = 0 AND s.votes > -2
-         ORDER BY d.stat_date ASC, d.node_pubkey ASC, d.segment_id ASC",
-        sql_params![],
-        |r| {
-            let stat_date: String = r.get(0)?;
-            let node_pk: String = r.get(1)?;
-            if !policy.is_node_eligible(&node_pk) {
-                return Ok(());
-            }
-            let cnt = apply_daily_budgets(
-                policy,
-                &stat_date,
-                &node_pk,
-                r.get::<i64>(3)?.max(0) as u64,
-                &mut per_node_day,
-            );
-            if cnt == 0 {
-                return Ok(());
-            }
-            if node_pk == policy.self_pubkey {
-                local_skips = local_skips.saturating_add(cnt);
-            } else {
-                federated_skips = federated_skips.saturating_add(cnt);
-            }
-            nodes.insert(node_pk);
-            Ok(())
-        },
-    )?;
+    let mut per_node_day: HashMap<(String, String, String), u64> = HashMap::new();
+    let mut handle_row = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let svc: String = r.get(0)?;
+        let stat_date: String = r.get(1)?;
+        let node_pk: String = r.get(2)?;
+        if !policy.is_node_eligible(&node_pk) {
+            return Ok(());
+        }
+        let cnt = apply_daily_budgets(
+            policy,
+            &svc,
+            &stat_date,
+            &node_pk,
+            r.get::<i64>(4)?.max(0) as u64,
+            &mut per_node_day,
+        );
+        if cnt == 0 {
+            return Ok(());
+        }
+        if node_pk == policy.self_pubkey {
+            local_skips = local_skips.saturating_add(cnt);
+        } else {
+            federated_skips = federated_skips.saturating_add(cnt);
+        }
+        nodes.insert(node_pk);
+        Ok(())
+    };
+    if let Some(req_svc) = service_filter {
+        conn.query_each(
+            "SELECT d.service, d.stat_date, d.node_pubkey, d.segment_id, d.skip_count
+             FROM daily_skip_counters d
+             INNER JOIN segments_view s ON s.segment_id = d.segment_id
+             WHERE d.service = ?1 AND s.service = ?1 AND s.hidden = 0 AND s.votes > -2
+             ORDER BY d.service ASC, d.stat_date ASC, d.node_pubkey ASC, d.segment_id ASC",
+            sql_params![req_svc],
+            &mut handle_row,
+        )?;
+    } else {
+        conn.query_each(
+            "SELECT d.service, d.stat_date, d.node_pubkey, d.segment_id, d.skip_count
+             FROM daily_skip_counters d
+             INNER JOIN segments_view s ON s.segment_id = d.segment_id
+             WHERE s.hidden = 0 AND s.votes > -2
+             ORDER BY d.service ASC, d.stat_date ASC, d.node_pubkey ASC, d.segment_id ASC",
+            sql_params![],
+            &mut handle_row,
+        )?;
+    }
 
     Ok(StatsRollupSummary {
         reporting_nodes: nodes.len(),
@@ -1087,20 +1649,21 @@ pub fn query_stats_rollup_summary<C: DbConn + ?Sized>(
     })
 }
 
-/// Apply the per-entry and per-node-per-day caps (in the caller's deterministic row order).
+/// Apply the per-entry and per-node-per-day-per-site caps (in the caller's deterministic row order).
 pub(crate) fn apply_daily_budgets(
     policy: &StatsPolicyFilter,
+    service: &str,
     stat_date: &str,
     node_pk: &str,
     raw_skips: u64,
-    per_node_day: &mut HashMap<(String, String), u64>,
+    per_node_day: &mut HashMap<(String, String, String), u64>,
 ) -> u64 {
     let mut cnt = policy.clamp_skips(node_pk, raw_skips);
     if cnt == 0 {
         return 0;
     }
     let used = per_node_day
-        .entry((stat_date.to_string(), node_pk.to_string()))
+        .entry((service.to_string(), stat_date.to_string(), node_pk.to_string()))
         .or_insert(0);
     let rem = policy.max_node_daily_skips.saturating_sub(*used);
     cnt = cnt.min(rem);
@@ -1130,12 +1693,36 @@ pub fn query_eligible_rollups_page<C: DbConn + ?Sized>(
     policy: &StatsPolicyFilter,
     limit: usize,
 ) -> Result<RollupPage> {
-    let stats_root_hash = query_stats_root_hash(conn, policy)?;
+    query_eligible_rollups_page_for_services(conn, since_date, since_seq, policy, None, limit)
+}
+
+/// Service-filtered variant of [`query_eligible_rollups_page`]: returns only rollups whose
+/// `service` is in `services` (when `Some`) and computes `stats_root_hash` over that exact slice.
+pub fn query_eligible_rollups_page_for_services<C: DbConn + ?Sized>(
+    conn: &C,
+    since_date: &str,
+    since_seq: u64,
+    policy: &StatsPolicyFilter,
+    services: Option<&[String]>,
+    limit: usize,
+) -> Result<RollupPage> {
+    let stats_root_hash = query_stats_root_hash_for_services(conn, policy, services)?;
     let latest_seq: i64 = conn.query_row(
         "SELECT COALESCE(MAX(recv_seq), 0) FROM stats_rollups",
         sql_params![],
         |r| r.get(0),
     )?;
+    if let Some(allowed) = services {
+        if allowed.is_empty() {
+            return Ok(RollupPage {
+                stats_root_hash,
+                rollups: Vec::new(),
+                last_seq: latest_seq.max(0) as u64,
+                latest_seq: latest_seq.max(0) as u64,
+                has_more: false,
+            });
+        }
+    }
     let limit = limit.clamp(1, 500);
     let mut rollups = Vec::new();
     let mut seen_authors: HashSet<String> = HashSet::new();
@@ -1143,7 +1730,7 @@ pub fn query_eligible_rollups_page<C: DbConn + ?Sized>(
     let mut bytes = 0usize;
     let mut has_more = false;
     conn.query_each(
-        "SELECT recv_seq, node_pubkey, raw_json
+        "SELECT recv_seq, service, node_pubkey, raw_json
          FROM stats_rollups
          WHERE recv_seq > ?1 AND stat_date >= ?2
          ORDER BY recv_seq ASC",
@@ -1157,11 +1744,17 @@ pub fn query_eligible_rollups_page<C: DbConn + ?Sized>(
                 return Ok(());
             }
             last_seq = r.get::<i64>(0)?.max(0) as u64;
-            let node_pk: String = r.get(1)?;
+            let svc: String = r.get(1)?;
+            if let Some(allowed) = services {
+                if !allowed.iter().any(|s| s == &svc) {
+                    return Ok(());
+                }
+            }
+            let node_pk: String = r.get(2)?;
             if !policy.is_node_eligible(&node_pk) {
                 return Ok(());
             }
-            let raw: String = r.get(2)?;
+            let raw: String = r.get(3)?;
             if let Ok(mut rollup) = serde_json::from_str::<SignedStatsRollup>(&raw) {
                 if rollup.v != crate::protocol::ROLLUP_FORMAT_VERSION {
                     return Ok(());
@@ -1207,36 +1800,51 @@ pub fn query_eligible_rollups_page<C: DbConn + ?Sized>(
 fn load_eligible_skips_by_segment<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
+    service_filter: Option<&str>,
 ) -> Result<HashMap<String, u64>> {
     let mut by_seg: HashMap<String, u64> = HashMap::new();
-    let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
-    conn.query_each(
-        "SELECT stat_date, node_pubkey, segment_id, skip_count
-         FROM daily_skip_counters
-         WHERE skip_count > 0
-         ORDER BY stat_date ASC, node_pubkey ASC, segment_id ASC",
-        sql_params![],
-        |r| {
-            let stat_date: String = r.get(0)?;
-            let node_pk: String = r.get(1)?;
-            if !policy.is_node_eligible(&node_pk) {
-                return Ok(());
-            }
-            let seg_id: String = r.get(2)?;
-            let cnt = apply_daily_budgets(
-                policy,
-                &stat_date,
-                &node_pk,
-                r.get::<i64>(3)?.max(0) as u64,
-                &mut per_node_day,
-            );
-            if cnt > 0 {
-                let e = by_seg.entry(seg_id).or_insert(0);
-                *e = e.saturating_add(cnt);
-            }
-            Ok(())
-        },
-    )?;
+    let mut per_node_day: HashMap<(String, String, String), u64> = HashMap::new();
+    let mut handle = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let svc: String = r.get(0)?;
+        let stat_date: String = r.get(1)?;
+        let node_pk: String = r.get(2)?;
+        if !policy.is_node_eligible(&node_pk) {
+            return Ok(());
+        }
+        let seg_id: String = r.get(3)?;
+        let cnt = apply_daily_budgets(
+            policy,
+            &svc,
+            &stat_date,
+            &node_pk,
+            r.get::<i64>(4)?.max(0) as u64,
+            &mut per_node_day,
+        );
+        if cnt > 0 {
+            let e = by_seg.entry(seg_id).or_insert(0);
+            *e = e.saturating_add(cnt);
+        }
+        Ok(())
+    };
+    if let Some(req_svc) = service_filter {
+        conn.query_each(
+            "SELECT service, stat_date, node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE service = ?1 AND skip_count > 0
+             ORDER BY service ASC, stat_date ASC, node_pubkey ASC, segment_id ASC",
+            sql_params![req_svc],
+            &mut handle,
+        )?;
+    } else {
+        conn.query_each(
+            "SELECT service, stat_date, node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE skip_count > 0
+             ORDER BY service ASC, stat_date ASC, node_pubkey ASC, segment_id ASC",
+            sql_params![],
+            &mut handle,
+        )?;
+    }
     Ok(by_seg)
 }
 
@@ -1254,21 +1862,43 @@ pub fn query_total_stats_with_baseline<C: DbConn + ?Sized>(
     policy: &StatsPolicyFilter,
     baseline: Option<&GenesisStatsBaseline>,
 ) -> Result<TotalStatsSummary> {
-    if let Some(base) = baseline {
+    query_total_stats_for_service(conn, policy, baseline, None)
+}
+
+/// Site-filterable variant of [`query_total_stats_with_baseline`].
+pub fn query_total_stats_for_service<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    baseline: Option<&GenesisStatsBaseline>,
+    service_filter: Option<&str>,
+) -> Result<TotalStatsSummary> {
+    let scope_key = service_filter.unwrap_or("");
+    if let Some((b_all, base)) = baseline.and_then(|b| b.scope_for(service_filter).map(|s| (b, s))) {
+        let contrib_scope_key = b_all.contributors_scope_key(service_filter);
         let _snap = ReadSnapshotGuard::enter(conn)?;
-        let delta = collect_view_delta(conn)?;
-        let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+        let delta = collect_view_delta_for_service(conn, service_filter)?;
+        let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
 
         let mut extra_skips = 0u64;
         let mut extra_saved_ms = 0u64;
         for (seg_id, sk) in &daily_by_seg {
-            if let Some((act, start_ms, end_ms)) = conn.query_opt(
-                "SELECT action_type, start_ms, end_ms
+            if let Some((act, start_ms, end_ms, seg_svc)) = conn.query_opt(
+                "SELECT action_type, start_ms, end_ms, service
                  FROM segments_view
                  WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
                 sql_params![seg_id],
-                |r| Ok((r.get::<String>(0)?, r.get::<i64>(1)?, r.get::<i64>(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<String>(0)?,
+                        r.get::<i64>(1)?,
+                        r.get::<i64>(2)?,
+                        r.get::<String>(3)?,
+                    ))
+                },
             )? {
+                if service_filter.map(|req| req != seg_svc).unwrap_or(false) {
+                    continue;
+                }
                 let dur = skip_duration_ms(&act, start_ms, end_ms);
                 extra_skips = extra_skips.saturating_add(*sk);
                 extra_saved_ms = extra_saved_ms.saturating_add(sk.saturating_mul(dur));
@@ -1278,59 +1908,85 @@ pub fn query_total_stats_with_baseline<C: DbConn + ?Sized>(
         let segments = (base.visible_segments as i64 + delta.d_visible_segments).max(0) as u64;
         let base_skips = (base.visible_base_skips as i128 + delta.d_base_skips).max(0) as u64;
         let base_saved = (base.visible_base_saved_ms as i128 + delta.d_base_saved_ms).max(0) as u64;
-        let total_events: i64 =
-            conn.query_row("SELECT COUNT(*) FROM events", sql_params![], |r| r.get(0))?;
+        let total_events: i64 = if let Some(req_svc) = service_filter {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE scope = ?1",
+                sql_params![req_svc],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row("SELECT COUNT(*) FROM events", sql_params![], |r| r.get(0))?
+        };
 
         return Ok(TotalStatsSummary {
-            contributors: delta.adjust_contributors(base),
+            contributors: delta.adjust_contributors(conn, contrib_scope_key, base)?,
             segments,
-            videos: delta.adjust_visible_videos(base),
+            videos: delta.adjust_visible_videos(conn, scope_key, base)?,
             skips: base_skips.saturating_add(extra_skips),
             saved_ms: base_saved.saturating_add(extra_saved_ms),
             total_events: total_events as u64,
         });
     }
 
-    let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+    let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
     let mut contributors: HashSet<String> = HashSet::new();
     let mut videos: HashSet<String> = HashSet::new();
     let mut segments = 0u64;
     let mut skips = 0u64;
     let mut saved_ms = 0u64;
 
-    conn.query_stream(
-        "SELECT segment_id, video_id, author, contributor_id, action_type, start_ms, end_ms, views
-         FROM segments_view
-         WHERE hidden = 0 AND votes > -2",
-        sql_params![],
-        |r| {
-            let seg_id: String = r.get(0)?;
-            let vid: String = r.get(1)?;
-            let author: String = r.get(2)?;
-            let cid: String = r.get(3)?;
-            let act: String = r.get(4)?;
-            let start_ms: i64 = r.get(5)?;
-            let end_ms: i64 = r.get(6)?;
-            let base_views = r.get::<i64>(7)?.max(0) as u64;
+    let mut handle = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let seg_id: String = r.get(0)?;
+        let vid: String = r.get(1)?;
+        let author: String = r.get(2)?;
+        let cid: String = r.get(3)?;
+        let act: String = r.get(4)?;
+        let start_ms: i64 = r.get(5)?;
+        let end_ms: i64 = r.get(6)?;
+        let base_views = r.get::<i64>(7)?.max(0) as u64;
 
-            let contrib = effective_contributor_id(cid, author);
-            if !contrib.is_empty() {
-                contributors.insert(contrib);
-            }
-            videos.insert(vid);
-            segments += 1;
+        let contrib = effective_contributor_id(cid, author);
+        if !contrib.is_empty() {
+            contributors.insert(contrib);
+        }
+        videos.insert(vid);
+        segments += 1;
 
-            let eff_skips =
-                base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
-            skips = skips.saturating_add(eff_skips);
-            let dur = skip_duration_ms(&act, start_ms, end_ms);
-            saved_ms = saved_ms.saturating_add(eff_skips.saturating_mul(dur));
-            Ok(())
-        },
-    )?;
+        let eff_skips =
+            base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
+        skips = skips.saturating_add(eff_skips);
+        let dur = skip_duration_ms(&act, start_ms, end_ms);
+        saved_ms = saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+        Ok(())
+    };
 
-    let total_events: i64 =
-        conn.query_row("SELECT COUNT(*) FROM events", sql_params![], |r| r.get(0))?;
+    if let Some(req_svc) = service_filter {
+        conn.query_stream(
+            "SELECT segment_id, video_id, author, contributor_id, action_type, start_ms, end_ms, views
+             FROM segments_view
+             WHERE service = ?1 AND hidden = 0 AND votes > -2",
+            sql_params![req_svc],
+            &mut handle,
+        )?;
+    } else {
+        conn.query_stream(
+            "SELECT segment_id, video_id, author, contributor_id, action_type, start_ms, end_ms, views
+             FROM segments_view
+             WHERE hidden = 0 AND votes > -2",
+            sql_params![],
+            &mut handle,
+        )?;
+    }
+
+    let total_events: i64 = if let Some(req_svc) = service_filter {
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE scope = ?1",
+            sql_params![req_svc],
+            |r| r.get(0),
+        )?
+    } else {
+        conn.query_row("SELECT COUNT(*) FROM events", sql_params![], |r| r.get(0))?
+    };
     Ok(TotalStatsSummary {
         contributors: contributors.len() as u64,
         segments,
@@ -1375,15 +2031,43 @@ pub fn query_bsb_overview_with_baseline<C: DbConn + ?Sized>(
     events_root_xor: String,
     baseline: Option<&GenesisStatsBaseline>,
 ) -> Result<BsbOverviewResponse> {
-    if let Some(base) = baseline {
+    query_bsb_overview_for_service(
+        conn,
+        policy,
+        collection_enabled,
+        collection_started_date,
+        now_ms,
+        days,
+        events_root_xor,
+        baseline,
+        None,
+    )
+}
+
+/// Site-filterable variant of [`query_bsb_overview_with_baseline`].
+#[allow(clippy::too_many_arguments)]
+pub fn query_bsb_overview_for_service<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    collection_enabled: bool,
+    collection_started_date: &str,
+    now_ms: u64,
+    days: usize,
+    events_root_xor: String,
+    baseline: Option<&GenesisStatsBaseline>,
+    service_filter: Option<&str>,
+) -> Result<BsbOverviewResponse> {
+    let scope_key = service_filter.unwrap_or("");
+    if let Some((b_all, base)) = baseline.and_then(|b| b.scope_for(service_filter).map(|s| (b, s))) {
+        let contrib_scope_key = b_all.contributors_scope_key(service_filter);
         let _snap = ReadSnapshotGuard::enter(conn)?;
         let days = days.clamp(1, 90);
         let dates = last_n_cst_dates(now_ms, days);
         let first_date = dates.first().cloned().unwrap_or_default();
 
-        let rollup_summary = query_stats_rollup_summary(conn, policy)?;
-        let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
-        let delta = collect_view_delta(conn)?;
+        let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
+        let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
+        let delta = collect_view_delta_for_service(conn, service_filter)?;
 
         let mut seg_dur_cache: HashMap<String, Option<u64>> = HashMap::new();
         let mut extra_skips = 0u64;
@@ -1395,7 +2079,7 @@ pub fn query_bsb_overview_with_baseline<C: DbConn + ?Sized>(
                 return Ok(cached);
             }
             let found = conn.query_opt(
-                "SELECT action_type, start_ms, end_ms
+                "SELECT action_type, start_ms, end_ms, service
                  FROM segments_view
                  WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
                 sql_params![seg_id],
@@ -1403,11 +2087,19 @@ pub fn query_bsb_overview_with_baseline<C: DbConn + ?Sized>(
                     let act: String = r.get(0)?;
                     let start_ms: i64 = r.get(1)?;
                     let end_ms: i64 = r.get(2)?;
-                    Ok(skip_duration_ms(&act, start_ms, end_ms))
+                    let seg_svc: String = r.get(3)?;
+                    Ok((skip_duration_ms(&act, start_ms, end_ms), seg_svc))
                 },
             )?;
-            cache.insert(seg_id.to_string(), found);
-            Ok(found)
+            let matched = found.and_then(|(dur, seg_svc)| {
+                if service_filter.map(|req| req != seg_svc).unwrap_or(false) {
+                    None
+                } else {
+                    Some(dur)
+                }
+            });
+            cache.insert(seg_id.to_string(), matched);
+            Ok(matched)
         };
 
         for (seg_id, sk) in &daily_by_seg {
@@ -1418,28 +2110,39 @@ pub fn query_bsb_overview_with_baseline<C: DbConn + ?Sized>(
         }
 
         let mut daily_skips_saved: HashMap<String, (u64, u64)> = HashMap::new();
-        conn.query_each(
-            "SELECT stat_date, node_pubkey, segment_id, skip_count
-             FROM daily_skip_counters
-             WHERE stat_date >= ?1 AND skip_count > 0",
-            sql_params![&first_date],
-            |r| {
-                let d: String = r.get(0)?;
-                let node_pk: String = r.get(1)?;
-                if !policy.is_node_eligible(&node_pk) {
-                    return Ok(());
-                }
-                let seg_id: String = r.get(2)?;
-                let Some(dur) = lookup_dur(&seg_id, &mut seg_dur_cache)? else {
-                    return Ok(());
-                };
-                let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(3)?.max(0) as u64);
-                let entry = daily_skips_saved.entry(d).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(cnt);
-                entry.1 = entry.1.saturating_add(cnt.saturating_mul(dur));
-                Ok(())
-            },
-        )?;
+        let mut handle_daily = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+            let d: String = r.get(0)?;
+            let node_pk: String = r.get(1)?;
+            if !policy.is_node_eligible(&node_pk) {
+                return Ok(());
+            }
+            let seg_id: String = r.get(2)?;
+            let Some(dur) = lookup_dur(&seg_id, &mut seg_dur_cache)? else {
+                return Ok(());
+            };
+            let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(3)?.max(0) as u64);
+            let entry = daily_skips_saved.entry(d).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(cnt);
+            entry.1 = entry.1.saturating_add(cnt.saturating_mul(dur));
+            Ok(())
+        };
+        if let Some(req_svc) = service_filter {
+            conn.query_each(
+                "SELECT stat_date, node_pubkey, segment_id, skip_count
+                 FROM daily_skip_counters
+                 WHERE service = ?1 AND stat_date >= ?2 AND skip_count > 0",
+                sql_params![req_svc, &first_date],
+                &mut handle_daily,
+            )?;
+        } else {
+            conn.query_each(
+                "SELECT stat_date, node_pubkey, segment_id, skip_count
+                 FROM daily_skip_counters
+                 WHERE stat_date >= ?1 AND skip_count > 0",
+                sql_params![&first_date],
+                &mut handle_daily,
+            )?;
+        }
 
         let history: Vec<BsbOverviewHistoryRow> = dates
             .into_iter()
@@ -1501,9 +2204,9 @@ pub fn query_bsb_overview_with_baseline<C: DbConn + ?Sized>(
             api_version: 1,
             generated_at: unix_ms_to_rfc3339_utc(now_ms),
             totals: BsbOverviewTotals {
-                contributors: delta.adjust_contributors(base),
+                contributors: delta.adjust_contributors(conn, contrib_scope_key, base)?,
                 segments: total_segments,
-                videos: delta.adjust_visible_videos(base),
+                videos: delta.adjust_visible_videos(conn, scope_key, base)?,
                 skips: base_skips.saturating_add(extra_skips),
                 saved_ms: base_saved.saturating_add(extra_saved_ms),
             },
@@ -1530,8 +2233,8 @@ pub fn query_bsb_overview_with_baseline<C: DbConn + ?Sized>(
     let first_date = dates.first().cloned().unwrap_or_default();
     let window_start_ms = cst_date_bounds_ms(&first_date).map(|(s, _)| s).unwrap_or(0);
 
-    let rollup_summary = query_stats_rollup_summary(conn, policy)?;
-    let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+    let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
+    let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
 
     let mut contributors: HashSet<String> = HashSet::new();
     let mut videos: HashSet<String> = HashSet::new();
@@ -1542,70 +2245,93 @@ pub fn query_bsb_overview_with_baseline<C: DbConn + ?Sized>(
     let mut daily_submissions: HashMap<String, u64> = HashMap::new();
     let mut seg_dur_map: HashMap<String, u64> = HashMap::new();
 
-    conn.query_stream(
-        "SELECT segment_id, video_id, author, contributor_id, category, action_type,
-                start_ms, end_ms, views, time_submitted_ms
-         FROM segments_view
-         WHERE hidden = 0 AND votes > -2",
-        sql_params![],
-        |r| {
-            let seg_id: String = r.get(0)?;
-            let vid: String = r.get(1)?;
-            let author: String = r.get(2)?;
-            let cid: String = r.get(3)?;
-            let cat: String = r.get(4)?;
-            let act: String = r.get(5)?;
-            let start_ms: i64 = r.get(6)?;
-            let end_ms: i64 = r.get(7)?;
-            let base_views = r.get::<i64>(8)?.max(0) as u64;
-            let submitted_ms: i64 = r.get(9)?;
+    let mut handle_seg = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let seg_id: String = r.get(0)?;
+        let vid: String = r.get(1)?;
+        let author: String = r.get(2)?;
+        let cid: String = r.get(3)?;
+        let cat: String = r.get(4)?;
+        let act: String = r.get(5)?;
+        let start_ms: i64 = r.get(6)?;
+        let end_ms: i64 = r.get(7)?;
+        let base_views = r.get::<i64>(8)?.max(0) as u64;
+        let submitted_ms: i64 = r.get(9)?;
 
-            let contrib = effective_contributor_id(cid, author);
-            if !contrib.is_empty() {
-                contributors.insert(contrib);
-            }
-            videos.insert(vid);
-            total_segments += 1;
-            *cat_counts.entry(cat).or_insert(0) += 1;
+        let contrib = effective_contributor_id(cid, author);
+        if !contrib.is_empty() {
+            contributors.insert(contrib);
+        }
+        videos.insert(vid);
+        total_segments += 1;
+        *cat_counts.entry(cat).or_insert(0) += 1;
 
-            let dur = skip_duration_ms(&act, start_ms, end_ms);
-            let eff_skips =
-                base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
-            total_skips = total_skips.saturating_add(eff_skips);
-            total_saved_ms = total_saved_ms.saturating_add(eff_skips.saturating_mul(dur));
-            seg_dur_map.insert(seg_id, dur);
+        let dur = skip_duration_ms(&act, start_ms, end_ms);
+        let eff_skips =
+            base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
+        total_skips = total_skips.saturating_add(eff_skips);
+        total_saved_ms = total_saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+        seg_dur_map.insert(seg_id, dur);
 
-            if submitted_ms >= window_start_ms && submitted_ms > 0 {
-                let d = unix_ms_to_cst_date(submitted_ms as u64);
-                *daily_submissions.entry(d).or_insert(0) += 1;
-            }
-            Ok(())
-        },
-    )?;
+        if submitted_ms >= window_start_ms && submitted_ms > 0 {
+            let d = unix_ms_to_cst_date(submitted_ms as u64);
+            *daily_submissions.entry(d).or_insert(0) += 1;
+        }
+        Ok(())
+    };
+    if let Some(req_svc) = service_filter {
+        conn.query_stream(
+            "SELECT segment_id, video_id, author, contributor_id, category, action_type,
+                    start_ms, end_ms, views, time_submitted_ms
+             FROM segments_view
+             WHERE service = ?1 AND hidden = 0 AND votes > -2",
+            sql_params![req_svc],
+            &mut handle_seg,
+        )?;
+    } else {
+        conn.query_stream(
+            "SELECT segment_id, video_id, author, contributor_id, category, action_type,
+                    start_ms, end_ms, views, time_submitted_ms
+             FROM segments_view
+             WHERE hidden = 0 AND votes > -2",
+            sql_params![],
+            &mut handle_seg,
+        )?;
+    }
 
     let mut daily_skips_saved: HashMap<String, (u64, u64)> = HashMap::new();
-    conn.query_each(
-        "SELECT stat_date, node_pubkey, segment_id, skip_count
-         FROM daily_skip_counters
-         WHERE stat_date >= ?1 AND skip_count > 0",
-        sql_params![&first_date],
-        |r| {
-            let d: String = r.get(0)?;
-            let node_pk: String = r.get(1)?;
-            if !policy.is_node_eligible(&node_pk) {
-                return Ok(());
-            }
-            let seg_id: String = r.get(2)?;
-            let Some(&dur) = seg_dur_map.get(&seg_id) else {
-                return Ok(());
-            };
-            let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(3)?.max(0) as u64);
-            let entry = daily_skips_saved.entry(d).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(cnt);
-            entry.1 = entry.1.saturating_add(cnt.saturating_mul(dur));
-            Ok(())
-        },
-    )?;
+    let mut handle_daily = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let d: String = r.get(0)?;
+        let node_pk: String = r.get(1)?;
+        if !policy.is_node_eligible(&node_pk) {
+            return Ok(());
+        }
+        let seg_id: String = r.get(2)?;
+        let Some(&dur) = seg_dur_map.get(&seg_id) else {
+            return Ok(());
+        };
+        let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(3)?.max(0) as u64);
+        let entry = daily_skips_saved.entry(d).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(cnt);
+        entry.1 = entry.1.saturating_add(cnt.saturating_mul(dur));
+        Ok(())
+    };
+    if let Some(req_svc) = service_filter {
+        conn.query_each(
+            "SELECT stat_date, node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE service = ?1 AND stat_date >= ?2 AND skip_count > 0",
+            sql_params![req_svc, &first_date],
+            &mut handle_daily,
+        )?;
+    } else {
+        conn.query_each(
+            "SELECT stat_date, node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE stat_date >= ?1 AND skip_count > 0",
+            sql_params![&first_date],
+            &mut handle_daily,
+        )?;
+    }
 
     let history: Vec<BsbOverviewHistoryRow> = dates
         .into_iter()
@@ -1703,6 +2429,24 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
     now_ms: u64,
     baseline: Option<&GenesisStatsBaseline>,
 ) -> Result<BsbLeaderboardResponse> {
+    query_bsb_leaderboard_for_service(
+        conn, policy, sort, filter, page, limit, now_ms, baseline, None,
+    )
+}
+
+/// Site-filterable variant of [`query_bsb_leaderboard_with_baseline`].
+#[allow(clippy::too_many_arguments)]
+pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    sort: LeaderboardSort,
+    filter: LeaderboardFilter,
+    page: usize,
+    limit: usize,
+    now_ms: u64,
+    baseline: Option<&GenesisStatsBaseline>,
+    service_filter: Option<&str>,
+) -> Result<BsbLeaderboardResponse> {
     let node_meta_of = |nodes: &HashMap<String, NodeIdentityMeta>, uid: &str| {
         match nodes.get(uid) {
             Some(m) => (true, Some(m.role.clone()), m.is_seed),
@@ -1710,20 +2454,42 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
         }
     };
 
-    if let Some(base) = baseline {
+    let cmp_lb = |a: &(&str, u64, u64, u64), b: &(&str, u64, u64, u64)| match sort {
+        LeaderboardSort::Submissions => b
+            .1
+            .cmp(&a.1)
+            .then(b.3.cmp(&a.3))
+            .then(b.2.cmp(&a.2))
+            .then(a.0.cmp(b.0)),
+        LeaderboardSort::Saved => b
+            .3
+            .cmp(&a.3)
+            .then(b.2.cmp(&a.2))
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(b.0)),
+        LeaderboardSort::Skips => b
+            .2
+            .cmp(&a.2)
+            .then(b.3.cmp(&a.3))
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(b.0)),
+    };
+
+    if let Some((b_all, base)) = baseline.and_then(|b| b.scope_for(service_filter).map(|s| (b, s))) {
+        let scope_key = b_all.contributors_scope_key(service_filter);
         let _snap = ReadSnapshotGuard::enter(conn)?;
         let page = page.max(1);
         let limit = limit.clamp(1, 50);
 
-        let rollup_summary = query_stats_rollup_summary(conn, policy)?;
-        let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
+        let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
+        let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
         let profiles = load_display_profiles_map(conn, &policy.trust)?;
         let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
-        let mut delta = collect_view_delta(conn)?;
+        let mut delta = collect_view_delta_for_service(conn, service_filter)?;
 
         for (seg_id, sk) in &daily_by_seg {
             let row_opt = conn.query_opt(
-                "SELECT author, contributor_id, action_type, start_ms, end_ms
+                "SELECT author, contributor_id, action_type, start_ms, end_ms, service
                  FROM segments_view
                  WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
                 sql_params![seg_id],
@@ -1734,12 +2500,16 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
                         r.get::<String>(2)?,
                         r.get::<i64>(3)?,
                         r.get::<i64>(4)?,
+                        r.get::<String>(5)?,
                     ))
                 },
             )?;
-            let Some((author, cid, act, start_ms, end_ms)) = row_opt else {
+            let Some((author, cid, act, start_ms, end_ms, seg_svc)) = row_opt else {
                 continue;
             };
+            if service_filter.map(|req| req != seg_svc).unwrap_or(false) {
+                continue;
+            }
             let contrib = effective_contributor_id(cid, author);
             if contrib.is_empty() {
                 continue;
@@ -1751,89 +2521,214 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
             e.2 += saved as i128;
         }
 
-        let mut list: Vec<(&str, u64, u64, u64)> =
-            Vec::with_capacity(base.contributors.len() + delta.contrib_deltas.len());
-        for (uid, &(b_sub, b_sk, b_sv)) in &base.contributors {
-            let (subs, skips, saved_ms) = if let Some(&(d_sub, d_sk, d_sv)) =
-                delta.contrib_deltas.get(uid.as_ref())
-            {
-                (
-                    (b_sub as i64 + d_sub).max(0) as u64,
-                    (b_sk as i128 + d_sk).max(0) as u64,
-                    (b_sv as i128 + d_sv).max(0) as u64,
-                )
+        let offset = (page - 1).saturating_mul(limit);
+        let (total, page_items): (usize, Vec<(String, u64, u64, u64)>) =
+            if filter == LeaderboardFilter::Nodes {
+                let mut list: Vec<(String, u64, u64, u64)> = Vec::new();
+                for uid in node_ids.keys() {
+                    let (b_sub, b_sk, b_sv) = conn
+                        .query_opt(
+                            "SELECT visible_submissions, base_skips, base_saved_ms
+                             FROM genesis_stats_contributors
+                             WHERE scope = ?1 AND contributor_id = ?2",
+                            sql_params![scope_key, uid],
+                            |r| {
+                                Ok((
+                                    r.get::<i64>(0)?.max(0) as u64,
+                                    r.get::<i64>(1)?.max(0) as u64,
+                                    r.get::<i64>(2)?.max(0) as u64,
+                                ))
+                            },
+                        )?
+                        .unwrap_or((0, 0, 0));
+                    let (subs, skips, saved_ms) = if let Some(&(d_sub, d_sk, d_sv)) =
+                        delta.contrib_deltas.get(uid)
+                    {
+                        (
+                            (b_sub as i64 + d_sub).max(0) as u64,
+                            (b_sk as i128 + d_sk).max(0) as u64,
+                            (b_sv as i128 + d_sv).max(0) as u64,
+                        )
+                    } else {
+                        (b_sub, b_sk, b_sv)
+                    };
+                    if subs > 0 {
+                        list.push((uid.clone(), subs, skips, saved_ms));
+                    }
+                }
+                list.sort_unstable_by(|a, b| {
+                    cmp_lb(
+                        &(a.0.as_str(), a.1, a.2, a.3),
+                        &(b.0.as_str(), b.1, b.2, b.3),
+                    )
+                });
+                let total = list.len();
+                let page_items = list.into_iter().skip(offset).take(limit).collect();
+                (total, page_items)
             } else {
-                (b_sub, b_sk, b_sv)
+                // Exact total count for `All` or `Users` in O(|delta| + |node_ids|)
+                let mut total_i64 = base.visible_contributors_count as i64;
+                if filter == LeaderboardFilter::Users {
+                    for n_uid in node_ids.keys() {
+                        let has_base = conn
+                            .query_opt(
+                                "SELECT 1 FROM genesis_stats_contributors
+                                 WHERE scope = ?1 AND contributor_id = ?2",
+                                sql_params![scope_key, n_uid],
+                                |_| Ok(true),
+                            )?
+                            .unwrap_or(false);
+                        if has_base {
+                            total_i64 -= 1;
+                        }
+                    }
+                }
+
+                let mut modified: Vec<(String, u64, u64, u64)> = Vec::new();
+                for (uid, &(d_sub, d_sk, d_sv)) in &delta.contrib_deltas {
+                    if !filter.matches(node_ids.contains_key(uid)) {
+                        continue;
+                    }
+                    let base_opt = conn.query_opt(
+                        "SELECT visible_submissions, base_skips, base_saved_ms
+                         FROM genesis_stats_contributors
+                         WHERE scope = ?1 AND contributor_id = ?2",
+                        sql_params![scope_key, uid],
+                        |r| {
+                            Ok((
+                                r.get::<i64>(0)?.max(0) as u64,
+                                r.get::<i64>(1)?.max(0) as u64,
+                                r.get::<i64>(2)?.max(0) as u64,
+                            ))
+                        },
+                    )?;
+                    let had_base = base_opt.map(|b| b.0 > 0).unwrap_or(false);
+                    let (b_sub, b_sk, b_sv) = base_opt.unwrap_or((0, 0, 0));
+                    let subs = (b_sub as i64 + d_sub).max(0) as u64;
+                    let skips = (b_sk as i128 + d_sk).max(0) as u64;
+                    let saved_ms = (b_sv as i128 + d_sv).max(0) as u64;
+                    if !had_base && subs > 0 {
+                        total_i64 += 1;
+                    } else if had_base && subs == 0 {
+                        total_i64 -= 1;
+                    }
+                    if subs > 0 {
+                        modified.push((uid.clone(), subs, skips, saved_ms));
+                    }
+                }
+                modified.sort_unstable_by(|a, b| {
+                    cmp_lb(
+                        &(a.0.as_str(), a.1, a.2, a.3),
+                        &(b.0.as_str(), b.1, b.2, b.3),
+                    )
+                });
+
+                // Stream at most `offset + limit + |delta| + |node_ids|` pre-sorted rows from
+                // covering index and merge-sort on the fly with `modified`.
+                let order_sql = match sort {
+                    LeaderboardSort::Submissions => {
+                        "SELECT contributor_id, visible_submissions, base_skips, base_saved_ms
+                         FROM genesis_stats_contributors
+                         WHERE scope = ?1
+                         ORDER BY visible_submissions DESC, base_saved_ms DESC, base_skips DESC, contributor_id ASC
+                         LIMIT ?2"
+                    }
+                    LeaderboardSort::Saved => {
+                        "SELECT contributor_id, visible_submissions, base_skips, base_saved_ms
+                         FROM genesis_stats_contributors
+                         WHERE scope = ?1
+                         ORDER BY base_saved_ms DESC, base_skips DESC, visible_submissions DESC, contributor_id ASC
+                         LIMIT ?2"
+                    }
+                    LeaderboardSort::Skips => {
+                        "SELECT contributor_id, visible_submissions, base_skips, base_saved_ms
+                         FROM genesis_stats_contributors
+                         WHERE scope = ?1
+                         ORDER BY base_skips DESC, base_saved_ms DESC, visible_submissions DESC, contributor_id ASC
+                         LIMIT ?2"
+                    }
+                };
+                let sql_limit = offset
+                    .saturating_add(limit)
+                    .saturating_add(delta.contrib_deltas.len())
+                    .saturating_add(node_ids.len())
+                    .saturating_add(1) as i64;
+                let mut page_items: Vec<(String, u64, u64, u64)> = Vec::with_capacity(limit);
+                let mut emitted = 0usize;
+                let mut mod_idx = 0usize;
+                let target_end = offset.saturating_add(limit);
+
+                conn.query_stream(order_sql, sql_params![scope_key, sql_limit], |r| {
+                    if emitted >= target_end {
+                        return Ok(());
+                    }
+                    let uid = r.get_str(0)?;
+                    if delta.contrib_deltas.contains_key(uid)
+                        || !filter.matches(node_ids.contains_key(uid))
+                    {
+                        return Ok(());
+                    }
+                    let subs = r.get::<i64>(1)?.max(0) as u64;
+                    let skips = r.get::<i64>(2)?.max(0) as u64;
+                    let saved_ms = r.get::<i64>(3)?.max(0) as u64;
+                    let db_item = (uid, subs, skips, saved_ms);
+
+                    while mod_idx < modified.len() && emitted < target_end {
+                        let m = &modified[mod_idx];
+                        let m_ref = (m.0.as_str(), m.1, m.2, m.3);
+                        if cmp_lb(&m_ref, &db_item) != std::cmp::Ordering::Greater {
+                            if emitted >= offset {
+                                page_items.push(m.clone());
+                            }
+                            emitted += 1;
+                            mod_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if emitted < target_end {
+                        if emitted >= offset {
+                            page_items.push((uid.to_string(), subs, skips, saved_ms));
+                        }
+                        emitted += 1;
+                    }
+                    Ok(())
+                })?;
+
+                while mod_idx < modified.len() && emitted < target_end {
+                    if emitted >= offset {
+                        page_items.push(modified[mod_idx].clone());
+                    }
+                    emitted += 1;
+                    mod_idx += 1;
+                }
+                (total_i64.max(0) as usize, page_items)
             };
-            if subs > 0 && filter.matches(node_ids.contains_key(uid.as_ref())) {
-                list.push((uid.as_ref(), subs, skips, saved_ms));
-            }
-        }
-        for (uid, &(d_sub, d_sk, d_sv)) in &delta.contrib_deltas {
-            if !base.contributors.contains_key(uid.as_str())
-                && d_sub > 0
-                && filter.matches(node_ids.contains_key(uid.as_str()))
-            {
-                list.push((
-                    uid.as_str(),
-                    d_sub as u64,
-                    d_sk.max(0) as u64,
-                    d_sv.max(0) as u64,
-                ));
-            }
-        }
 
-        list.sort_unstable_by(|a, b| match sort {
-            LeaderboardSort::Submissions => b
-                .1
-                .cmp(&a.1)
-                .then(b.3.cmp(&a.3))
-                .then(b.2.cmp(&a.2))
-                .then(a.0.cmp(b.0)),
-            LeaderboardSort::Saved => b
-                .3
-                .cmp(&a.3)
-                .then(b.2.cmp(&a.2))
-                .then(b.1.cmp(&a.1))
-                .then(a.0.cmp(b.0)),
-            LeaderboardSort::Skips => b
-                .2
-                .cmp(&a.2)
-                .then(b.3.cmp(&a.3))
-                .then(b.1.cmp(&a.1))
-                .then(a.0.cmp(b.0)),
-        });
-
-        let total = list.len();
         let total_pages = if total == 0 {
             0
         } else {
             total.div_ceil(limit)
         };
-        let offset = (page - 1).saturating_mul(limit);
-        let rows: Vec<BsbLeaderboardRow> = list
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .enumerate()
-            .map(|(idx, (uid, submissions, skips, saved_ms))| {
-                let gen_name = base.user_names.get(uid).map(|b| b.as_ref());
-                let (user_name, has_custom_name) = profiles.resolve_user_display(uid, gen_name);
-                let (is_node, node_role, is_seed) = node_meta_of(&node_ids, uid);
-                BsbLeaderboardRow {
-                    rank: offset + idx + 1,
-                    user_name,
-                    has_custom_name,
-                    is_node,
-                    node_role,
-                    is_seed,
-                    public_user_id: uid.to_string(),
-                    submissions,
-                    skips,
-                    saved_ms,
-                }
-            })
-            .collect();
+        let mut rows: Vec<BsbLeaderboardRow> = Vec::with_capacity(page_items.len());
+        for (idx, (uid, submissions, skips, saved_ms)) in page_items.into_iter().enumerate() {
+            let gen_name = lookup_genesis_user_name(conn, &uid, service_filter)?;
+            let (user_name, has_custom_name) =
+                profiles.resolve_user_display(&uid, gen_name.as_deref());
+            let (is_node, node_role, is_seed) = node_meta_of(&node_ids, &uid);
+            rows.push(BsbLeaderboardRow {
+                rank: offset + idx + 1,
+                user_name,
+                has_custom_name,
+                is_node,
+                node_role,
+                is_seed,
+                public_user_id: uid,
+                submissions,
+                skips,
+                saved_ms,
+            });
+        }
 
         return Ok(BsbLeaderboardResponse {
             api_version: 1,
@@ -1860,44 +2755,54 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
     let page = page.max(1);
     let limit = limit.clamp(1, 50);
 
-    let rollup_summary = query_stats_rollup_summary(conn, policy)?;
-    let daily_by_seg = load_eligible_skips_by_segment(conn, policy)?;
-    let user_names = load_user_names_map(conn)?;
+    let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
+    let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
     let profiles = load_display_profiles_map(conn, &policy.trust)?;
     let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
 
     // contributor_id -> (submissions, skips, saved_ms)
     let mut agg: HashMap<String, (u64, u64, u64)> = HashMap::new();
-    conn.query_stream(
-        "SELECT segment_id, author, contributor_id, action_type, start_ms, end_ms, views
-         FROM segments_view
-         WHERE hidden = 0 AND votes > -2",
-        sql_params![],
-        |r| {
-            let seg_id: String = r.get(0)?;
-            let author: String = r.get(1)?;
-            let cid: String = r.get(2)?;
-            let act: String = r.get(3)?;
-            let start_ms: i64 = r.get(4)?;
-            let end_ms: i64 = r.get(5)?;
-            let base_views = r.get::<i64>(6)?.max(0) as u64;
+    let mut handle = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let seg_id: String = r.get(0)?;
+        let author: String = r.get(1)?;
+        let cid: String = r.get(2)?;
+        let act: String = r.get(3)?;
+        let start_ms: i64 = r.get(4)?;
+        let end_ms: i64 = r.get(5)?;
+        let base_views = r.get::<i64>(6)?.max(0) as u64;
 
-            let contrib = effective_contributor_id(cid, author);
-            if contrib.is_empty() {
-                return Ok(());
-            }
-            let eff_skips =
-                base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
-            let dur = skip_duration_ms(&act, start_ms, end_ms);
-            let saved = eff_skips.saturating_mul(dur);
+        let contrib = effective_contributor_id(cid, author);
+        if contrib.is_empty() {
+            return Ok(());
+        }
+        let eff_skips =
+            base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
+        let dur = skip_duration_ms(&act, start_ms, end_ms);
+        let saved = eff_skips.saturating_mul(dur);
 
-            let e = agg.entry(contrib).or_insert((0, 0, 0));
-            e.0 = e.0.saturating_add(1);
-            e.1 = e.1.saturating_add(eff_skips);
-            e.2 = e.2.saturating_add(saved);
-            Ok(())
-        },
-    )?;
+        let e = agg.entry(contrib).or_insert((0, 0, 0));
+        e.0 = e.0.saturating_add(1);
+        e.1 = e.1.saturating_add(eff_skips);
+        e.2 = e.2.saturating_add(saved);
+        Ok(())
+    };
+    if let Some(req_svc) = service_filter {
+        conn.query_stream(
+            "SELECT segment_id, author, contributor_id, action_type, start_ms, end_ms, views
+             FROM segments_view
+             WHERE service = ?1 AND hidden = 0 AND votes > -2",
+            sql_params![req_svc],
+            &mut handle,
+        )?;
+    } else {
+        conn.query_stream(
+            "SELECT segment_id, author, contributor_id, action_type, start_ms, end_ms, views
+             FROM segments_view
+             WHERE hidden = 0 AND votes > -2",
+            sql_params![],
+            &mut handle,
+        )?;
+    }
 
     let mut list: Vec<(String, u64, u64, u64)> = agg
         .into_iter()
@@ -1934,29 +2839,30 @@ pub fn query_bsb_leaderboard_with_baseline<C: DbConn + ?Sized>(
         total.div_ceil(limit)
     };
     let offset = (page - 1).saturating_mul(limit);
-    let rows: Vec<BsbLeaderboardRow> = list
+    let mut rows: Vec<BsbLeaderboardRow> = Vec::with_capacity(limit);
+    for (idx, (uid, submissions, skips, saved_ms)) in list
         .into_iter()
         .skip(offset)
         .take(limit)
         .enumerate()
-        .map(|(idx, (uid, submissions, skips, saved_ms))| {
-            let gen_name = user_names.get(&uid).map(|s| s.as_str());
-            let (user_name, has_custom_name) = profiles.resolve_user_display(&uid, gen_name);
-            let (is_node, node_role, is_seed) = node_meta_of(&node_ids, &uid);
-            BsbLeaderboardRow {
-                rank: offset + idx + 1,
-                user_name,
-                has_custom_name,
-                is_node,
-                node_role,
-                is_seed,
-                public_user_id: uid,
-                submissions,
-                skips,
-                saved_ms,
-            }
-        })
-        .collect();
+    {
+        let gen_name = lookup_genesis_user_name(conn, &uid, service_filter)?;
+        let (user_name, has_custom_name) =
+            profiles.resolve_user_display(&uid, gen_name.as_deref());
+        let (is_node, node_role, is_seed) = node_meta_of(&node_ids, &uid);
+        rows.push(BsbLeaderboardRow {
+            rank: offset + idx + 1,
+            user_name,
+            has_custom_name,
+            is_node,
+            node_role,
+            is_seed,
+            public_user_id: uid,
+            submissions,
+            skips,
+            saved_ms,
+        });
+    }
 
     Ok(BsbLeaderboardResponse {
         api_version: 1,
@@ -2007,25 +2913,38 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
     now_ms: u64,
     baseline: Option<&GenesisStatsBaseline>,
 ) -> Result<BsbCommunityStatsResponse> {
+    query_bsb_community_stats_for_service(
+        conn,
+        policy,
+        collection_enabled,
+        collection_started_date,
+        now_ms,
+        baseline,
+        None,
+    )
+}
+
+/// Site-filterable variant of [`query_bsb_community_stats_with_baseline`].
+pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    collection_enabled: bool,
+    collection_started_date: &str,
+    now_ms: u64,
+    baseline: Option<&GenesisStatsBaseline>,
+    service_filter: Option<&str>,
+) -> Result<BsbCommunityStatsResponse> {
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
-    let rollup_summary = query_stats_rollup_summary(conn, policy)?;
+    let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
     let profiles = load_display_profiles_map(conn, &policy.trust)?;
     let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
-    let loaded_names = if baseline.is_some() {
-        None
-    } else {
-        Some(load_user_names_map(conn)?)
-    };
+    let _ = baseline;
     let resolve_name = |uid: &str| -> (String, bool) {
-        let gen_fallback = if let Some(base) = baseline {
-            base.user_names.get(uid).map(|b| b.as_ref())
-        } else if let Some(ref map) = loaded_names {
-            map.get(uid).map(|s| s.as_str())
-        } else {
-            None
-        };
-        profiles.resolve_user_display(uid, gen_fallback)
+        let gen_fallback = lookup_genesis_user_name(conn, uid, service_filter)
+            .ok()
+            .flatten();
+        profiles.resolve_user_display(uid, gen_fallback.as_deref())
     };
     let node_meta_of = |uid: &str| match node_ids.get(uid) {
         Some(m) => (true, Some(m.role.clone()), m.is_seed),
@@ -2034,25 +2953,36 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
 
     // 1. Aggregate today's eligible skips per segment_id
     let mut today_skips_by_seg: HashMap<String, u64> = HashMap::new();
-    conn.query_each(
-        "SELECT node_pubkey, segment_id, skip_count
-         FROM daily_skip_counters
-         WHERE stat_date = ?1 AND skip_count > 0",
-        sql_params![&today],
-        |r| {
-            let node_pk: String = r.get(0)?;
-            if !policy.is_node_eligible(&node_pk) {
-                return Ok(());
-            }
-            let seg_id: String = r.get(1)?;
-            let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(2)?.max(0) as u64);
-            if cnt > 0 {
-                let e = today_skips_by_seg.entry(seg_id).or_insert(0);
-                *e = e.saturating_add(cnt);
-            }
-            Ok(())
-        },
-    )?;
+    let mut handle_today = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let node_pk: String = r.get(0)?;
+        if !policy.is_node_eligible(&node_pk) {
+            return Ok(());
+        }
+        let seg_id: String = r.get(1)?;
+        let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(2)?.max(0) as u64);
+        if cnt > 0 {
+            let e = today_skips_by_seg.entry(seg_id).or_insert(0);
+            *e = e.saturating_add(cnt);
+        }
+        Ok(())
+    };
+    if let Some(req_svc) = service_filter {
+        conn.query_each(
+            "SELECT node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE service = ?1 AND stat_date = ?2 AND skip_count > 0",
+            sql_params![req_svc, &today],
+            &mut handle_today,
+        )?;
+    } else {
+        conn.query_each(
+            "SELECT node_pubkey, segment_id, skip_count
+             FROM daily_skip_counters
+             WHERE stat_date = ?1 AND skip_count > 0",
+            sql_params![&today],
+            &mut handle_today,
+        )?;
+    }
 
     // 2. Join with visible segments_view for topSegments, topSaved, and today's totals
     let mut total_skips = 0u64;
@@ -2063,7 +2993,7 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
 
     for (seg_id, skips) in &today_skips_by_seg {
         let row_opt = conn.query_opt(
-            "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type, author, contributor_id
+            "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type, author, contributor_id, service
              FROM segments_view
              WHERE segment_id = ?1 AND hidden = 0 AND votes > -2",
             sql_params![seg_id],
@@ -2078,14 +3008,28 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
                     r.get::<String>(6)?,
                     r.get::<String>(7)?,
                     r.get::<String>(8)?,
+                    r.get::<String>(9)?,
                 ))
             },
         )?;
-        let Some((uuid, video_id, cid, start_ms, end_ms, category, act, author, contrib_raw)) =
-            row_opt
+        let Some((
+            uuid,
+            video_id,
+            cid,
+            start_ms,
+            end_ms,
+            category,
+            act,
+            author,
+            contrib_raw,
+            seg_svc,
+        )) = row_opt
         else {
             continue;
         };
+        if service_filter.map(|req| req != seg_svc).unwrap_or(false) {
+            continue;
+        }
         let dur = skip_duration_ms(&act, start_ms, end_ms);
         let saved_ms = skips.saturating_mul(dur);
         total_skips = total_skips.saturating_add(*skips);
@@ -2148,29 +3092,41 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
 
     // 3. Today's top submissions (by time_submitted_ms in Asia/Shanghai today bounds)
     let mut subs_by_user: HashMap<String, (u64, HashSet<String>)> = HashMap::new();
-    conn.query_each(
-        "SELECT video_id, author, contributor_id
-         FROM segments_view
-         WHERE hidden = 0 AND votes > -2
-           AND time_submitted_ms >= ?1 AND time_submitted_ms < ?2",
-        sql_params![today_start_ms, today_end_ms],
-        |r| {
-            let vid: String = r.get(0)?;
-            let author: String = r.get(1)?;
-            let contrib_raw: String = r.get(2)?;
-            let contrib = effective_contributor_id(contrib_raw, author);
-            if contrib.is_empty() {
-                return Ok(());
-            }
-            today_contributors.insert(contrib.clone());
-            let entry = subs_by_user
-                .entry(contrib)
-                .or_insert_with(|| (0, HashSet::new()));
-            entry.0 += 1;
-            entry.1.insert(vid);
-            Ok(())
-        },
-    )?;
+    let mut handle_sub = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let vid: String = r.get(0)?;
+        let author: String = r.get(1)?;
+        let contrib_raw: String = r.get(2)?;
+        let contrib = effective_contributor_id(contrib_raw, author);
+        if contrib.is_empty() {
+            return Ok(());
+        }
+        today_contributors.insert(contrib.clone());
+        let entry = subs_by_user
+            .entry(contrib)
+            .or_insert_with(|| (0, HashSet::new()));
+        entry.0 += 1;
+        entry.1.insert(vid);
+        Ok(())
+    };
+    if let Some(req_svc) = service_filter {
+        conn.query_each(
+            "SELECT video_id, author, contributor_id
+             FROM segments_view
+             WHERE service = ?1 AND hidden = 0 AND votes > -2
+               AND time_submitted_ms >= ?2 AND time_submitted_ms < ?3",
+            sql_params![req_svc, today_start_ms, today_end_ms],
+            &mut handle_sub,
+        )?;
+    } else {
+        conn.query_each(
+            "SELECT video_id, author, contributor_id
+             FROM segments_view
+             WHERE hidden = 0 AND votes > -2
+               AND time_submitted_ms >= ?1 AND time_submitted_ms < ?2",
+            sql_params![today_start_ms, today_end_ms],
+            &mut handle_sub,
+        )?;
+    }
 
     let mut top_submissions: Vec<BsbCommunityTopSubmission> = subs_by_user
         .into_iter()
@@ -2263,7 +3219,6 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
 
-    let legacy_prefixed = format!("genesis:{public_user_id}");
     let mut today_submissions = 0u64;
     let mut lifetime = BsbContributionLifetime {
         submissions: 0,
@@ -2285,18 +3240,14 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
              UNION
              SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
                     votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE author = ?1
+             FROM segments_view WHERE author = ?1 AND origin != 'genesis'
              UNION
              SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
                     votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE author = ?2
-             UNION
-             SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
-                    votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE contributor_id = ?3
+             FROM segments_view WHERE contributor_id = ?2
          ) AS u
          ORDER BY time_submitted_ms DESC, segment_id ASC",
-        sql_params![public_user_id, legacy_prefixed, door_alias],
+        sql_params![public_user_id, door_alias],
         |r| {
             let uuid: String = r.get(0)?;
             let video_id: String = r.get(1)?;
@@ -2423,7 +3374,8 @@ pub fn query_bsb_username<C: DbConn + ?Sized>(
         return Ok(dyn_name);
     }
     let uname: Option<String> = conn.query_opt(
-        "SELECT user_name FROM user_names WHERE public_user_id = ?1",
+        "SELECT user_name FROM user_names WHERE public_user_id = ?1
+         ORDER BY CASE WHEN scope = 'Bilibili' THEN 0 ELSE 1 END, scope ASC LIMIT 1",
         sql_params![public_user_id],
         |r| r.get(0),
     )?;
@@ -2452,7 +3404,6 @@ pub fn query_bsb_user_info<C: DbConn + ?Sized>(
         || policy.trust.is_legacy_user_banned(public_user_id)
         || policy.trust.is_legacy_user_banned(door_alias);
 
-    let legacy_prefixed = format!("genesis:{public_user_id}");
     let mut segment_count = 0u64;
     let mut ignored_segment_count = 0u64;
     let mut view_count = 0u64;
@@ -2467,16 +3418,13 @@ pub fn query_bsb_user_info<C: DbConn + ?Sized>(
              FROM segments_view WHERE contributor_id = ?1
              UNION
              SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE author = ?1
+             FROM segments_view WHERE author = ?1 AND origin != 'genesis'
              UNION
              SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE author = ?2
-             UNION
-             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE contributor_id = ?3
+             FROM segments_view WHERE contributor_id = ?2
          ) AS u
          ORDER BY time_submitted_ms DESC, segment_id ASC",
-        sql_params![public_user_id, legacy_prefixed, door_alias],
+        sql_params![public_user_id, door_alias],
         |r| {
             let seg_id: String = r.get(0)?;
             if last_segment_id.is_none() {
@@ -2552,30 +3500,24 @@ pub fn query_bsb_user_views_and_saved<C: DbConn + ?Sized>(
     public_user_id: &str,
     door_alias: &str,
 ) -> Result<BsbUserViewsSaved> {
-    let legacy_prefixed = format!("genesis:{public_user_id}");
     let mut has_views_row = false;
     let mut view_count = 0u64;
     let mut has_saved_row = false;
     let mut saved_ms = 0u64;
 
     conn.query_each(
-        "SELECT u.segment_id, u.start_ms, u.end_ms, u.action_type, u.votes, u.hidden, u.views,
-                COALESCE(g.base_shadow_hidden, 0)
+        "SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, base_shadow_hidden
          FROM (
-             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, base_shadow_hidden
              FROM segments_view WHERE contributor_id = ?1
              UNION
-             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views
-             FROM segments_view WHERE author = ?1
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, base_shadow_hidden
+             FROM segments_view WHERE author = ?1 AND origin != 'genesis'
              UNION
-             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views
-             FROM segments_view WHERE author = ?2
-             UNION
-             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views
-             FROM segments_view WHERE contributor_id = ?3
-         ) AS u
-         LEFT JOIN genesis_segments g ON g.segment_id = u.segment_id",
-        sql_params![public_user_id, legacy_prefixed, door_alias],
+             SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, base_shadow_hidden
+             FROM segments_view WHERE contributor_id = ?2
+         ) AS u",
+        sql_params![public_user_id, door_alias],
         |r| {
             let seg_id: String = r.get(0)?;
             let start_ms: i64 = r.get(1)?;
@@ -2714,19 +3656,21 @@ pub struct BsbLockReasonItem {
     pub user_name: String,
 }
 
-/// Mainline-compatible `GET /api/lockReason?videoID=<vid>&categories=[...]&actionTypes=[...]`.
+/// Mainline-compatible `GET /api/lockReason?videoID=<vid>&categories=[...]&actionTypes=[...]&service=<svc>`.
 pub fn query_lock_reasons<C: DbConn + ?Sized>(
     conn: &C,
     trust: &TrustSnapshot,
     video_id: &str,
     categories: &[String],
     action_types: &[String],
+    service: &str,
 ) -> Result<Vec<BsbLockReasonItem>> {
     let mut locked_map: BTreeMap<String, String> = BTreeMap::new();
 
     conn.query_each(
-        "SELECT category, action_type, reason FROM genesis_lock_categories WHERE video_id = ?1",
-        sql_params![video_id],
+        "SELECT category, action_type, reason FROM genesis_lock_categories
+         WHERE scope = ?1 AND video_id = ?2",
+        sql_params![service, video_id],
         |r| {
             let cat: String = r.get(0)?;
             let act: String = r.get(1)?;
@@ -2742,8 +3686,8 @@ pub fn query_lock_reasons<C: DbConn + ?Sized>(
         },
     )?;
 
-    for ((vid, cat), &is_locked) in &trust.locked_video_categories {
-        if is_locked && vid == video_id {
+    for ((svc, vid, cat), &is_locked) in &trust.locked_video_categories {
+        if is_locked && svc == service && vid == video_id {
             locked_map.entry(cat.clone()).or_default();
         }
     }
@@ -2784,19 +3728,22 @@ pub fn query_lock_reasons<C: DbConn + ?Sized>(
     Ok(out)
 }
 
-/// Mainline-compatible `GET /api/lockCategories?videoID=<vid>` merging genesis locks + Web-of-Trust locks.
+/// Mainline-compatible `GET /api/lockCategories?videoID=<vid>&service=<svc>` merging genesis locks
+/// + Web-of-Trust locks.
 pub fn query_lock_categories<C: DbConn + ?Sized>(
     conn: &C,
     trust: &TrustSnapshot,
     video_id: &str,
     action_types: &[String],
+    service: &str,
 ) -> Result<(String, Vec<String>)> {
     let mut cats: HashSet<String> = HashSet::new();
     let mut best_reason = String::new();
 
     conn.query_each(
-        "SELECT category, action_type, reason FROM genesis_lock_categories WHERE video_id = ?1",
-        sql_params![video_id],
+        "SELECT category, action_type, reason FROM genesis_lock_categories
+         WHERE scope = ?1 AND video_id = ?2",
+        sql_params![service, video_id],
         |r| {
             let cat: String = r.get(0)?;
             let act: String = r.get(1)?;
@@ -2812,8 +3759,8 @@ pub fn query_lock_categories<C: DbConn + ?Sized>(
         },
     )?;
 
-    for ((vid, cat), &locked) in &trust.locked_video_categories {
-        if locked && vid == video_id {
+    for ((svc, vid, cat), &locked) in &trust.locked_video_categories {
+        if locked && svc == service && vid == video_id {
             cats.insert(cat.clone());
         }
     }
@@ -2832,13 +3779,14 @@ pub struct BsbLockCategoriesByHashItem {
     pub categories: Vec<String>,
 }
 
-/// Mainline-compatible `GET /api/lockCategories/{prefix}` merging indexed genesis locks +
-/// anchor `trust.attest` video-category locks.
+/// Mainline-compatible `GET /api/lockCategories/{prefix}?service=<svc>` merging indexed genesis
+/// locks + anchor `trust.attest` video-category locks.
 pub fn query_lock_categories_by_hash<C: DbConn + ?Sized>(
     conn: &C,
     trust: &TrustSnapshot,
     prefix: &str,
     action_types: &[String],
+    service: &str,
 ) -> Result<Vec<BsbLockCategoriesByHashItem>> {
     let p4 = &prefix[..4];
     let mut by_video: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
@@ -2847,8 +3795,8 @@ pub fn query_lock_categories_by_hash<C: DbConn + ?Sized>(
         "SELECT l.video_id, h.hash_full, l.category, l.action_type, l.reason
          FROM lock_category_hashes h
          JOIN genesis_lock_categories l ON l.video_id = h.video_id
-         WHERE h.hash_prefix4 = ?1",
-        sql_params![p4],
+         WHERE h.hash_prefix4 = ?1 AND l.scope = ?2",
+        sql_params![p4, service],
         |r| {
             let vid: String = r.get(0)?;
             let hash_full: String = r.get(1)?;
@@ -2874,8 +3822,8 @@ pub fn query_lock_categories_by_hash<C: DbConn + ?Sized>(
         },
     )?;
 
-    for ((vid, cat), &locked) in &trust.locked_video_categories {
-        if !locked {
+    for ((svc, vid, cat), &locked) in &trust.locked_video_categories {
+        if !locked || svc != service {
             continue;
         }
         let h = crate::crypto::video_id_sha256_hex(vid);
@@ -2950,13 +3898,12 @@ pub fn query_bsb_segment_info<C: DbConn + ?Sized>(
     let mut out = Vec::with_capacity(uuids.len());
     for uuid in uuids {
         let row = conn.query_opt(
-            "SELECT v.segment_id, v.video_id, v.cid, v.hash_full, v.start_ms, v.end_ms,
-                    v.video_duration_ms, v.category, v.action_type, v.description, v.service,
-                    v.author, v.contributor_id, v.votes, v.locked, v.hidden, v.views,
-                    v.time_submitted_ms, COALESCE(g.base_hidden, 0), COALESCE(g.base_shadow_hidden, 0)
-             FROM segments_view v
-             LEFT JOIN genesis_segments g ON g.segment_id = v.segment_id
-             WHERE v.segment_id = ?1",
+            "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms,
+                    video_duration_ms, category, action_type, description, service,
+                    author, contributor_id, votes, locked, hidden, views,
+                    time_submitted_ms, base_hidden, base_shadow_hidden
+             FROM segments_view
+             WHERE segment_id = ?1",
             sql_params![uuid],
             |r| {
                 Ok((
@@ -3112,14 +4059,13 @@ pub fn query_bsb_search_segments<C: DbConn + ?Sized>(
     );
     let mut raw_rows = Vec::new();
     conn.query_each(
-        "SELECT v.segment_id, v.video_id, v.cid, v.hash_full, v.start_ms, v.end_ms,
-                v.video_duration_ms, v.category, v.action_type, v.description, v.service,
-                v.author, v.contributor_id, v.votes, v.locked, v.hidden, v.views,
-                v.time_submitted_ms, COALESCE(g.base_hidden, 0), COALESCE(g.base_shadow_hidden, 0)
-         FROM segments_view v
-         LEFT JOIN genesis_segments g ON g.segment_id = v.segment_id
-         WHERE v.video_id = ?1
-         ORDER BY v.time_submitted_ms ASC, v.segment_id ASC",
+        "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms,
+                video_duration_ms, category, action_type, description, service,
+                author, contributor_id, votes, locked, hidden, views,
+                time_submitted_ms, base_hidden, base_shadow_hidden
+         FROM segments_view
+         WHERE video_id = ?1
+         ORDER BY time_submitted_ms ASC, segment_id ASC",
         sql_params![&spec.video_id],
         |r| {
             let seg_service: String = r.get(10)?;
@@ -3291,7 +4237,6 @@ pub fn query_bsb_user_stats<C: DbConn + ?Sized>(
     include_actions: bool,
 ) -> Result<serde_json::Value> {
     let user_name = query_bsb_username(conn, &policy.trust, public_user_id)?;
-    let legacy_prefixed = format!("genesis:{public_user_id}");
 
     let mut category_counts: BTreeMap<String, u64> = crate::protocol::VALID_CATEGORIES
         .iter()
@@ -3311,15 +4256,12 @@ pub fn query_bsb_user_stats<C: DbConn + ?Sized>(
              FROM segments_view WHERE contributor_id = ?1
              UNION
              SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
-             FROM segments_view WHERE author = ?1
+             FROM segments_view WHERE author = ?1 AND origin != 'genesis'
              UNION
              SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
-             FROM segments_view WHERE author = ?2
-             UNION
-             SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
-             FROM segments_view WHERE contributor_id = ?3
+             FROM segments_view WHERE contributor_id = ?2
          ) AS u",
-        sql_params![public_user_id, legacy_prefixed, door_alias],
+        sql_params![public_user_id, door_alias],
         |r| {
             let seg_id: String = r.get(0)?;
             let start_ms: i64 = r.get(1)?;
@@ -3435,7 +4377,7 @@ mod tests {
         drop(ro);
         {
             let rw = rusqlite::Connection::open(&db_path).unwrap();
-            rw.execute("UPDATE genesis_segments SET base_views = 999 WHERE segment_id = 'g-seg-a'", [])
+            rw.execute("UPDATE segments_view SET base_views = 999 WHERE segment_id = 'g-seg-a'", [])
                 .unwrap();
             let actual = genesis::compute_genesis_fingerprint(&rw).unwrap().unwrap();
             assert_ne!(actual, rep.genesis_hash);
@@ -3535,6 +4477,7 @@ mod tests {
                         subject_id: subj,
                         action: TrustAction::Trust,
                         category: None,
+                        service: None,
                         reason: "unit".into(),
                         expires_at: None,
                     })
@@ -3631,6 +4574,7 @@ mod tests {
                     rev: 1,
                     vote_type: VoteType::Down,
                     category: None,
+                    service: "Bilibili".into(),
                     legacy_user_hash: None,
                 })
                 .unwrap(),
@@ -3650,6 +4594,7 @@ mod tests {
                     rev: 1,
                     vote_type: VoteType::Up,
                     category: None,
+                    service: "Bilibili".into(),
                     legacy_user_hash: None,
                 })
                 .unwrap(),
@@ -3669,6 +4614,7 @@ mod tests {
                     rev: 1,
                     vote_type: VoteType::Category,
                     category: Some("intro".into()),
+                    service: "Bilibili".into(),
                     legacy_user_hash: None,
                 })
                 .unwrap(),
@@ -3690,6 +4636,7 @@ mod tests {
                     subject_id: "g-sole-vid3".into(),
                     action: TrustAction::Hide,
                     category: None,
+                    service: None,
                     reason: "hide test".into(),
                     expires_at: None,
                 })
@@ -3710,6 +4657,7 @@ mod tests {
                     subject_id: "g-hide-revoke".into(),
                     action: TrustAction::Hide,
                     category: None,
+                    service: None,
                     reason: "temp hide".into(),
                     expires_at: None,
                 })
@@ -3729,6 +4677,7 @@ mod tests {
                     subject_id: "g-hide-revoke".into(),
                     action: TrustAction::Revoke,
                     category: None,
+                    service: None,
                     reason: "unhide".into(),
                     expires_at: None,
                 })
@@ -3749,6 +4698,7 @@ mod tests {
                     subject_id: u3.clone(),
                     action: TrustAction::Ban,
                     category: None,
+                    service: None,
                     reason: "ban u3".into(),
                     expires_at: None,
                 })
@@ -3899,6 +4849,312 @@ mod tests {
                     "community_stats mismatch"
                 );
 
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dual_site_persisted_baseline_matches_full_scan_and_hot_cache() {
+        let now_ms = now_unix_ms();
+        let today = unix_ms_to_cst_date(now_ms);
+        let two_days_ago_ms = now_ms.saturating_sub(2 * 86_400_000);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bsb-mesh-dual-baseline-{}-{}",
+            std::process::id(),
+            now_ms
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("node.db");
+        let bili_zip = tmp.join("bili.zip");
+        let yt_dir = tmp.join("yt_csv");
+        std::fs::create_dir_all(&yt_dir).unwrap();
+
+        let u_b1 = "a".repeat(64);
+        let u_shared = "b".repeat(64);
+        let u_y1 = "c".repeat(64);
+
+        let bili_csv = format!(
+            "videoID,cid,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,reputation,shadowHidden,hashedVideoID,description\n\
+             BV1Dual00001,10,10,30,2,0,bili-g-1,{u_b1},{two_days_ago_ms},11,sponsor,skip,YouTube,200,0,0,0,,\n\
+             BV1Dual00002,20,5,15,1,0,bili-g-2,{u_shared},{two_days_ago_ms},4,intro,skip,YouTube,120,0,0,0,,\n\
+             BV1Dual00002,20,25,35,-3,0,bili-g-down,{u_b1},{two_days_ago_ms},2,outro,skip,YouTube,120,0,0,0,,\n"
+        );
+        write_test_zip(
+            &bili_zip,
+            &[
+                ("sponsorTimes.csv", bili_csv),
+                (
+                    "userNames.csv",
+                    format!("userID,userName\n{u_b1},BiliAlice\n{u_shared},SharedBili\n"),
+                ),
+            ],
+        );
+
+        std::fs::write(
+            yt_dir.join("sponsorTimes.csv"),
+            format!(
+                "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,reputation,shadowHidden,hashedVideoID,description\n\
+                 dQw4w9WgXcQ,10,25,3,0,yt-g-1,{u_y1},{two_days_ago_ms},20,hook,skip,YouTube,213,0,0,0,,\n\
+                 9bZkp7q19f0,30,60,1,0,yt-g-2,{u_shared},{two_days_ago_ms},9,sponsor,skip,YouTube,252,0,0,0,,\n\
+                 9bZkp7q19f0,70,80,1,0,yt-g-hid,{u_y1},{two_days_ago_ms},5,outro,skip,YouTube,252,1,0,0,,\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            yt_dir.join("userNames.csv"),
+            format!("userID,userName\n{u_y1},YtBob\n{u_shared},SharedYT\n"),
+        )
+        .unwrap();
+
+        let rep_b = genesis::import_database_zip_for_service(&db_path, &bili_zip, None, "Bilibili")
+            .unwrap();
+        let rep_y = genesis::import_database_zip_for_service(&db_path, &yt_dir, None, "YouTube")
+            .unwrap();
+        assert_eq!(rep_b.segments_imported, 3);
+        assert_eq!(rep_y.segments_imported, 3);
+
+        let anchor_kp = NodeKeyPair::generate();
+        let bridge_kp = NodeKeyPair::generate();
+        let node_key_path = tmp.join("node.key");
+        let bridge_key_path = tmp.join("bridge.key");
+        anchor_kp.save_to_file(&node_key_path).unwrap();
+        bridge_kp.save_to_file(&bridge_key_path).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.node.db_path = db_path.clone();
+        cfg.node.node_key_path = node_key_path;
+        cfg.node.bridge_key_path = bridge_key_path;
+        cfg.node.read_pool_size = 2;
+        cfg.federation.enabled = false;
+        cfg.network.genesis_hash = String::new();
+        cfg.network
+            .genesis_hashes
+            .insert("Bilibili".into(), rep_b.genesis_hash.clone());
+        cfg.network
+            .genesis_hashes
+            .insert("YouTube".into(), rep_y.genesis_hash.clone());
+        cfg.network.seed_keys = vec![anchor_kp.pubkey_hex()];
+        cfg.network.submit_pow_bits = 0;
+        cfg.network.vote_pow_bits = 0;
+        cfg.network.council_notice_secs = 0;
+
+        let state = AppState::build(cfg).unwrap();
+        let baseline = state
+            .db
+            .genesis_baseline
+            .clone()
+            .expect("persisted dual-site GenesisStatsBaseline must load in O(1)");
+        assert_eq!(baseline.scope_for(Some("Bilibili")).unwrap().all_segments, 3);
+        assert_eq!(baseline.scope_for(Some("YouTube")).unwrap().all_segments, 3);
+        assert_eq!(baseline.scope_for(None).unwrap().all_segments, 6);
+
+        // Mutate both sites: federated submit on YouTube, hide one Bilibili genesis segment, merge rollups.
+        let yt_submit = SignedEvent::build_and_sign(
+            &anchor_kp,
+            EventOrigin::Native,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "jNQXAC9IVRw".into(),
+                cid: String::new(),
+                start_ms: 1_000,
+                end_ms: 6_000,
+                video_duration_ms: 19_000,
+                category: "sponsor".into(),
+                action_type: "skip".into(),
+                description: String::new(),
+                service: "YouTube".into(),
+                legacy_user_hash: None,
+            })
+            .unwrap(),
+            now_ms.saturating_sub(2_000),
+            0,
+        )
+        .unwrap();
+        let hide_bili = SignedEvent::build_and_sign(
+            &anchor_kp,
+            EventOrigin::Native,
+            EventKind::TrustAttest,
+            serde_json::to_value(TrustAttestPayload {
+                subject_type: TrustSubjectType::Segment,
+                subject_id: "bili-g-2".into(),
+                action: TrustAction::Hide,
+                category: None,
+                service: Some("Bilibili".into()),
+                reason: "hide".into(),
+                expires_at: None,
+            })
+            .unwrap(),
+            now_ms.saturating_sub(1_500),
+            0,
+        )
+        .unwrap();
+        let ingest = state
+            .verify_and_ingest_batch(vec![yt_submit.clone(), hide_bili], IngestSource::Local)
+            .await
+            .unwrap();
+        assert_eq!(ingest.accepted, 2);
+
+        let r_bili = SignedStatsRollup::build_and_sign_for_service(
+            &anchor_kp,
+            "Bilibili".into(),
+            today.clone(),
+            1,
+            now_ms.saturating_sub(1_000),
+            vec![DailySkipEntry {
+                segment_id: "bili-g-1".into(),
+                skips: 7,
+            }],
+            0,
+        )
+        .unwrap();
+        let r_yt = SignedStatsRollup::build_and_sign_for_service(
+            &anchor_kp,
+            "YouTube".into(),
+            today.clone(),
+            1,
+            now_ms.saturating_sub(900),
+            vec![DailySkipEntry {
+                segment_id: yt_submit.event_id.clone(),
+                skips: 13,
+            }],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            state
+                .verify_and_merge_rollups(vec![r_bili, r_yt])
+                .await
+                .unwrap()
+                .accepted,
+            2
+        );
+
+        // Verify hot-cache SegmentIdSet mode matches PK index lookups & caches misses/hits cleanly.
+        {
+            *state.db.known_segment_ids.write().unwrap() = SegmentIdSet::new_hot_cache();
+        }
+        assert!(!state.db.known_segment_ids.read().unwrap().is_complete());
+        assert!(state.db.has_segment("bili-g-1"));
+        assert!(state.db.has_segment("yt-g-1"));
+        assert!(state.db.has_segment(&yt_submit.event_id));
+        assert!(!state.db.has_segment("definitely-not-a-segment"));
+        assert_eq!(
+            state
+                .db
+                .known_segment_ids
+                .read()
+                .unwrap()
+                .lookup_cached("yt-g-1"),
+            Some(true)
+        );
+        assert_eq!(
+            state
+                .db
+                .known_segment_ids
+                .read()
+                .unwrap()
+                .lookup_cached("definitely-not-a-segment"),
+            Some(false)
+        );
+
+        let policy = state.stats_policy();
+        let (_, _, root_xor) = state.db.reconcile_index.read().unwrap().summary();
+
+        state
+            .db
+            .reader
+            .with_conn(move |conn| {
+                let b_net = repo::query_network_breakdown_with_baseline(conn, Some(&baseline))?;
+                let f_net = repo::query_network_breakdown_with_baseline(conn, None)?;
+                assert_eq!(serde_json::to_value(&b_net)?, serde_json::to_value(&f_net)?);
+
+                let started = collection_started_date(conn, &policy, now_ms)?;
+                for svc_filter in [None, Some("Bilibili"), Some("YouTube")] {
+                    let b_tot =
+                        query_total_stats_for_service(conn, &policy, Some(&baseline), svc_filter)?;
+                    let f_tot = query_total_stats_for_service(conn, &policy, None, svc_filter)?;
+                    assert_eq!(
+                        serde_json::to_value(&b_tot)?,
+                        serde_json::to_value(&f_tot)?,
+                        "total_stats mismatch for service={svc_filter:?}"
+                    );
+
+                    let b_ov = query_bsb_overview_for_service(
+                        conn,
+                        &policy,
+                        true,
+                        &started,
+                        now_ms,
+                        7,
+                        root_xor.clone(),
+                        Some(&baseline),
+                        svc_filter,
+                    )?;
+                    let f_ov = query_bsb_overview_for_service(
+                        conn,
+                        &policy,
+                        true,
+                        &started,
+                        now_ms,
+                        7,
+                        root_xor.clone(),
+                        None,
+                        svc_filter,
+                    )?;
+                    assert_eq!(
+                        serde_json::to_value(&b_ov)?,
+                        serde_json::to_value(&f_ov)?,
+                        "overview mismatch for service={svc_filter:?}"
+                    );
+
+                    for sort in [
+                        LeaderboardSort::Submissions,
+                        LeaderboardSort::Saved,
+                        LeaderboardSort::Skips,
+                    ] {
+                        for filter in [
+                            LeaderboardFilter::All,
+                            LeaderboardFilter::Users,
+                            LeaderboardFilter::Nodes,
+                        ] {
+                            for page in [1, 2] {
+                                let b_lb = query_bsb_leaderboard_for_service(
+                                    conn,
+                                    &policy,
+                                    sort,
+                                    filter,
+                                    page,
+                                    2,
+                                    now_ms,
+                                    Some(&baseline),
+                                    svc_filter,
+                                )?;
+                                let f_lb = query_bsb_leaderboard_for_service(
+                                    conn,
+                                    &policy,
+                                    sort,
+                                    filter,
+                                    page,
+                                    2,
+                                    now_ms,
+                                    None,
+                                    svc_filter,
+                                )?;
+                                assert_eq!(
+                                    serde_json::to_value(&b_lb)?,
+                                    serde_json::to_value(&f_lb)?,
+                                    "leaderboard mismatch svc={svc_filter:?} sort={sort:?} filter={filter:?} page={page}"
+                                );
+                            }
+                        }
+                    }
+                }
                 Ok(())
             })
             .await

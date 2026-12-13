@@ -16,6 +16,7 @@ clap = { version = "4", features = ["derive"] }
 csv = "1"
 dashmap = "6"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+flate2 = "1"
 hex = "0.4"
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 postgres = { version = "0.19", optional = true }

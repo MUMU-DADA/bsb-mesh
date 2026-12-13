@@ -18,7 +18,7 @@ use crate::state::{
 };
 use axum::{
     extract::{ConnectInfo, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -74,9 +74,79 @@ pub async fn get_fed_info(
 pub struct ReconcileQuery {
     #[serde(default)]
     pub prefix: String,
+    pub scope: Option<String>,
+}
+
+fn canonicalize_scope(raw: &str) -> Result<&'static str, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case(crate::sites::GLOBAL_SCOPE) {
+        return Ok(crate::sites::GLOBAL_SCOPE);
+    }
+    crate::sites::lookup_site(trimmed)
+        .map(|s| s.name)
+        .ok_or_else(|| {
+            format!(
+                "invalid scope '{trimmed}' (expected global or one of: {})",
+                crate::sites::supported_service_names().join(", ")
+            )
+        })
+}
+
+fn parse_scopes_filter(
+    single: Option<&str>,
+    csv: Option<&str>,
+) -> Result<Option<Vec<String>>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in [single, csv].into_iter().flatten() {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canon = canonicalize_scope(trimmed)?;
+            if !out.iter().any(|x| x == canon) {
+                out.push(canon.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+fn parse_services_filter(
+    single: Option<&str>,
+    csv: Option<&str>,
+) -> Result<Option<Vec<String>>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in [single, csv].into_iter().flatten() {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(site) = crate::sites::lookup_site(trimmed) else {
+                return Err(format!(
+                    "unsupported service '{trimmed}' (supported: {})",
+                    crate::sites::supported_service_names().join(", ")
+                ));
+            };
+            if !out.iter().any(|x| x == site.name) {
+                out.push(site.name.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
 }
 
 /// Zero-DB-I/O in-memory 65,536-bucket 16-way prefix-split reconciliation endpoint.
+/// Supports optional `?scope=global|<Site>` for per-scope multi-site reconciliation.
 pub async fn get_fed_reconcile(
     State(state): State<AppState>,
     Query(q): Query<ReconcileQuery>,
@@ -85,12 +155,20 @@ pub async fn get_fed_reconcile(
         .metrics
         .reconcile_queries_served
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let res = state
-        .db
-        .reconcile_index
-        .read()
-        .unwrap()
-        .query_children(&q.prefix);
+    let scope_opt = match q.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match canonicalize_scope(raw) {
+            Ok(sc) => Some(sc),
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        },
+        None => None,
+    };
+    let res = {
+        let idx = state.db.reconcile_index.read().unwrap();
+        match scope_opt {
+            Some(sc) => idx.query_children_scoped(Some(sc), &q.prefix),
+            None => idx.query_children(&q.prefix),
+        }
+    };
     match res {
         Ok(buckets) => Json(buckets).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -103,6 +181,8 @@ pub struct FedEventsQuery {
     pub prefix: Option<String>,
     pub after_id: Option<String>,
     pub ids: Option<String>,
+    pub scope: Option<String>,
+    pub scopes: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
 }
@@ -163,6 +243,11 @@ pub async fn get_fed_events(
         };
     }
 
+    let scopes_opt = match parse_scopes_filter(q.scope.as_deref(), q.scopes.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+
     if let Some(prefix) = q.prefix {
         let prefix = prefix.to_ascii_lowercase();
         if prefix.is_empty()
@@ -172,12 +257,19 @@ pub async fn get_fed_events(
             return (StatusCode::BAD_REQUEST, "invalid bucket hex prefix (1..=4 hex chars)")
                 .into_response();
         }
+        let bucket_scope = scopes_opt.as_ref().and_then(|v| v.first().cloned());
         let after_id = q.after_id;
         let res = state
             .db
             .reader
             .with_db(move |conn| {
-                repo::query_events_by_bucket(conn, &prefix, after_id.as_deref(), limit)
+                repo::query_events_by_bucket_scoped(
+                    conn,
+                    bucket_scope.as_deref(),
+                    &prefix,
+                    after_id.as_deref(),
+                    limit,
+                )
             })
             .await;
         return match res {
@@ -199,7 +291,9 @@ pub async fn get_fed_events(
     let res = state
         .db
         .reader
-        .with_db(move |conn| repo::query_events_since_seq(conn, since, limit))
+        .with_db(move |conn| {
+            repo::query_events_since_seq_scoped(conn, since, scopes_opt.as_deref(), limit)
+        })
         .await;
     match res {
         Ok(page) => Json(FedEventsPage {
@@ -394,6 +488,9 @@ pub async fn get_fed_network_definition(State(state): State<AppState>) -> Respon
         "network_id": net.network_id,
         "rules_version": crate::network::RULES_VERSION,
         "genesis_hash": net.genesis_hash,
+        "genesis_hashes": net.genesis_hashes,
+        "supported_services": crate::sites::supported_service_names(),
+        "enabled_services": state.effective_enabled_services(),
         "genesis_keys": net.genesis_keys,
         "genesis_keys_required": net.genesis_keys_required,
         "seed_keys": net.seed_keys,
@@ -634,6 +731,8 @@ pub struct FedRollupsQuery {
     pub since_date: Option<String>,
     /// Resume after this `recv_seq` (from the previous page's `last_seq`).
     pub since_seq: Option<u64>,
+    pub service: Option<String>,
+    pub services: Option<String>,
     #[serde(default = "default_rollup_limit")]
     pub limit: usize,
 }
@@ -680,22 +779,38 @@ pub async fn get_fed_stats_rollups(
             day_index_to_cst_date(idx)
         }
     };
+    let services_opt = match parse_services_filter(q.service.as_deref(), q.services.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
     let since_seq = q.since_seq.unwrap_or(0);
     let limit = q.limit.clamp(1, 500);
     let policy = state.stats_policy();
     let anchors_digest = policy.trust.members_digest();
+    let enabled_services = state.effective_enabled_services();
 
     let res = state
         .db
         .reader
         .with_db(move |conn| {
-            db_stats::query_eligible_rollups_page(conn, &since_date, since_seq, &policy, limit)
+            let page = db_stats::query_eligible_rollups_page_for_services(
+                conn,
+                &since_date,
+                since_seq,
+                &policy,
+                services_opt.as_deref(),
+                limit,
+            )?;
+            let site_stats_roots =
+                db_stats::query_site_stats_roots(conn, &policy, &enabled_services)?;
+            Ok((page, site_stats_roots))
         })
         .await;
 
     match res {
-        Ok(page) => Json(FedStatsRollupsPage {
+        Ok((page, site_stats_roots)) => Json(FedStatsRollupsPage {
             stats_root_hash: page.stats_root_hash,
+            site_stats_roots,
             rollups: page.rollups,
             last_seq: page.last_seq,
             latest_seq: page.latest_seq,
@@ -880,12 +995,20 @@ pub async fn post_fed_node_heartbeat(
     }
 
     let net_id = state.db.network.network_id.clone();
-    let gen_hash = state.db.genesis_hash.as_ref().clone();
+    let expected_gen_hash = if state
+        .db
+        .network
+        .accepts_peer_genesis_hash(&state.db.genesis_hash, &proof.genesis_hash)
+    {
+        proof.genesis_hash.clone()
+    } else {
+        state.db.genesis_hash.as_ref().clone()
+    };
     let now_ms = state.now_ms();
     let required_pow = state.db.network.submit_pow_bits;
     let proof_clone = proof.clone();
     let verify_res = tokio::task::spawn_blocking(move || {
-        proof_clone.validate_and_verify(&net_id, &gen_hash, now_ms, required_pow)
+        proof_clone.validate_and_verify(&net_id, &expected_gen_hash, now_ms, required_pow)
     })
     .await;
 
@@ -1299,6 +1422,121 @@ pub async fn post_fed_profiles(
         Err(e) => {
             error!("post_fed_profiles error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Advertise which canonical sites have verified genesis snapshots available on this node
+/// for zero-touch P2P genesis bootstrap (`GET /fed/v1/genesis/manifest`).
+pub async fn get_fed_genesis_manifest(State(state): State<AppState>) -> Response {
+    let network_id = state.db.network.network_id.clone();
+    let genesis_hash = state.db.genesis_hash.as_ref().clone();
+    let primary = state.db.genesis_primary_service.as_ref().clone();
+    let enabled: std::collections::BTreeSet<String> =
+        state.effective_enabled_services().into_iter().collect();
+
+    match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            crate::db::genesis::build_genesis_manifest(
+                conn,
+                &network_id,
+                &genesis_hash,
+                &primary,
+                &enabled,
+            )
+        })
+        .await
+    {
+        Ok(manifest) => Json(manifest).into_response(),
+        Err(e) => {
+            error!("get_fed_genesis_manifest error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FedGenesisChunkQuery {
+    pub service: String,
+    pub table: String,
+    #[serde(default)]
+    pub cursor: String,
+    #[serde(default = "default_genesis_chunk_limit")]
+    pub limit: usize,
+}
+
+fn default_genesis_chunk_limit() -> usize {
+    100_000
+}
+
+/// Stream a compressed binary cursor chunk of immutable genesis rows (`GET /fed/v1/genesis/chunk`).
+/// Bounded by a dedicated concurrency semaphore and per-IP rate limit so bootstrap traffic
+/// never starves live `/api/skipSegments` reads.
+pub async fn get_fed_genesis_chunk(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<FedGenesisChunkQuery>,
+) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.fed_genesis_limiter.allow(&ip_key, 1_200) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "genesis bootstrap rate limit exceeded",
+        )
+            .into_response();
+    }
+    let Some(site) = crate::sites::lookup_site(&q.service) else {
+        return (StatusCode::BAD_REQUEST, "unsupported service").into_response();
+    };
+    if !state.is_service_enabled(site.name) {
+        return (
+            StatusCode::NOT_FOUND,
+            "requested service genesis is not hosted on this node",
+        )
+            .into_response();
+    }
+    if !matches!(q.table.as_str(), "vips" | "locks" | "usernames" | "segments") {
+        return (
+            StatusCode::BAD_REQUEST,
+            "table must be one of: vips, locks, usernames, segments",
+        )
+            .into_response();
+    }
+    let Ok(_permit) = state.genesis_egress_sem.acquire().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "genesis export unavailable").into_response();
+    };
+
+    let svc = site.name.to_string();
+    let table = q.table;
+    let cursor = q.cursor;
+    let limit = q.limit.clamp(1, 100_000);
+
+    match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            crate::db::genesis::export_genesis_chunk_compressed(conn, &svc, &table, &cursor, limit)
+        })
+        .await
+    {
+        Ok(bytes) => {
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            resp_headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            (StatusCode::OK, resp_headers, bytes).into_response()
+        }
+        Err(e) => {
+            error!("get_fed_genesis_chunk error: {e}");
+            (StatusCode::BAD_REQUEST, format!("genesis chunk error: {e}")).into_response()
         }
     }
 }

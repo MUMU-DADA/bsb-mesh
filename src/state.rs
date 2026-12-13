@@ -24,10 +24,11 @@ use anyhow::Result;
 use dashmap::DashMap;
 use rand::{rngs::OsRng, RngCore};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{error, warn};
@@ -502,6 +503,10 @@ pub struct PeerEntry {
     pub local_cursor_seq: u64,
     /// Cursor (`recv_seq` on the peer) up to which this peer's stats rollups were pulled.
     pub rollup_cursor_seq: u64,
+    /// Hosted sites advertised by this peer in `/fed/v1/info` (empty for legacy peers -> Bilibili).
+    pub remote_enabled_services: Vec<String>,
+    /// Local `service_scope_epoch` when `rollup_cursor_seq` was last synchronized.
+    pub rollup_scope_epoch: u64,
     pub rtt_ms: Option<u64>,
     /// When `bad_score` was last raised; the score halves for every `BAD_SCORE_HALF_LIFE_MS` since.
     pub last_penalty_ms: u64,
@@ -545,6 +550,8 @@ impl PeerEntry {
             remote_latest_seq: 0,
             local_cursor_seq: 0,
             rollup_cursor_seq: 0,
+            remote_enabled_services: Vec::new(),
+            rollup_scope_epoch: 0,
             rtt_ms: None,
             last_penalty_ms: 0,
             quarantine_until_ms: 0,
@@ -773,6 +780,36 @@ impl PeerRegistry {
     pub fn set_rollup_cursor(&self, url: &str, seq: u64) {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             p.rollup_cursor_seq = seq;
+        }
+    }
+
+    /// Record the hosted site list advertised by a peer in `/fed/v1/info`.
+    pub fn record_peer_services(&self, url: &str, services: Vec<String>) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.remote_enabled_services = services;
+        }
+    }
+
+    /// Return the last advertised hosted site list for a peer (empty if unseen or legacy peer).
+    pub fn peer_enabled_services(&self, url: &str) -> Vec<String> {
+        self.peers
+            .read()
+            .unwrap()
+            .get(url)
+            .map(|p| p.remote_enabled_services.clone())
+            .unwrap_or_default()
+    }
+
+    /// If the local node's effective hosted site set expanded (`epoch > p.rollup_scope_epoch`),
+    /// immediately rewind this peer's rollup cursor to 0 so historical rollups for the newly
+    /// enabled site(s) backfill without waiting for the periodic full re-read timer.
+    pub fn sync_rollup_scope_epoch(&self, url: &str, epoch: u64) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            if epoch > p.rollup_scope_epoch {
+                p.rollup_scope_epoch = epoch;
+                p.rollup_cursor_seq = 0;
+                p.rollup_rescan_after_ms = 0;
+            }
         }
     }
 
@@ -1097,6 +1134,171 @@ pub struct RollupVerifyStats {
     pub errors: Vec<String>,
 }
 
+/// Cached serialized + optional pre-gzipped payload for `/api/skipSegments` endpoints.
+#[derive(Clone)]
+pub struct CachedSegmentResponse {
+    pub epoch: (u64, u32),
+    pub is_empty: bool,
+    pub etag: String,
+    pub raw_json: axum::body::Bytes,
+    pub gzip_json: Option<axum::body::Bytes>,
+    pub byte_cost: usize,
+}
+
+impl CachedSegmentResponse {
+    pub fn empty(epoch: (u64, u32)) -> Self {
+        Self {
+            epoch,
+            is_empty: true,
+            etag: String::new(),
+            raw_json: axum::body::Bytes::new(),
+            gzip_json: None,
+            byte_cost: 96,
+        }
+    }
+
+    pub fn from_json_bytes(epoch: (u64, u32), serialized: Vec<u8>) -> Self {
+        let etag = format!("\"{}\"", &sha256_hex(&serialized)[..16]);
+        let gzip_json = if serialized.len() >= 256 {
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            if enc.write_all(&serialized).is_ok() {
+                enc.finish().ok().map(axum::body::Bytes::from)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let gz_len = gzip_json.as_ref().map_or(0, |b| b.len());
+        let raw_len = serialized.len();
+        Self {
+            epoch,
+            is_empty: false,
+            etag,
+            raw_json: axum::body::Bytes::from(serialized),
+            gzip_json,
+            byte_cost: raw_len + gz_len + 96,
+        }
+    }
+}
+
+struct SegmentCacheInner {
+    map: HashMap<String, (u64, CachedSegmentResponse)>,
+    order: BTreeMap<u64, String>,
+    used_bytes: usize,
+    tick: u64,
+}
+
+/// Optional byte-bounded in-process LRU response cache for `/api/skipSegments` and
+/// `/api/skipSegments/{prefix}`, invalidated lock-free via `SegmentEpochTracker`.
+pub struct SegmentResponseCache {
+    max_bytes: usize,
+    inner: StdMutex<SegmentCacheInner>,
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+}
+
+impl SegmentResponseCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            inner: StdMutex::new(SegmentCacheInner {
+                map: HashMap::new(),
+                order: BTreeMap::new(),
+                used_bytes: 0,
+                tick: 0,
+            }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.max_bytes > 0
+    }
+
+    pub fn get(&self, key: &str, expected_epoch: (u64, u32)) -> Option<CachedSegmentResponse> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let found = g.map.get(key).map(|(t, v)| (*t, v.epoch));
+        match found {
+            Some((old_tick, ep)) if ep == expected_epoch => {
+                g.order.remove(&old_tick);
+                g.tick = g.tick.wrapping_add(1);
+                let new_tick = g.tick;
+                g.order.insert(new_tick, key.to_string());
+                let val = if let Some((t, v)) = g.map.get_mut(key) {
+                    *t = new_tick;
+                    v.clone()
+                } else {
+                    return None;
+                };
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Some(val)
+            }
+            Some((old_tick, _)) => {
+                g.order.remove(&old_tick);
+                if let Some((_, old)) = g.map.remove(key) {
+                    g.used_bytes = g.used_bytes.saturating_sub(old.byte_cost + key.len());
+                }
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    pub fn insert(&self, key: String, entry: CachedSegmentResponse) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let cost = entry.byte_cost + key.len();
+        if cost > self.max_bytes {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((old_tick, old)) = g.map.remove(&key) {
+            g.order.remove(&old_tick);
+            g.used_bytes = g.used_bytes.saturating_sub(old.byte_cost + key.len());
+        }
+        while g.used_bytes + cost > self.max_bytes {
+            let Some((&oldest_tick, _)) = g.order.iter().next() else {
+                break;
+            };
+            let Some(oldest_key) = g.order.remove(&oldest_tick) else {
+                break;
+            };
+            if let Some((_, evicted)) = g.map.remove(&oldest_key) {
+                g.used_bytes = g.used_bytes.saturating_sub(evicted.byte_cost + oldest_key.len());
+            }
+        }
+        g.tick = g.tick.wrapping_add(1);
+        let new_tick = g.tick;
+        g.order.insert(new_tick, key.clone());
+        g.map.insert(key, (new_tick, entry));
+        g.used_bytes += cost;
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).used_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -1119,6 +1321,7 @@ pub struct AppState {
     pub view_dedup: Arc<DashMap<String, Instant>>,
     pub stats_cache: Arc<DashMap<String, (u64, Instant, Vec<u8>)>>,
     pub stats_singleflight: Arc<DashMap<String, Arc<AsyncMutex<()>>>>,
+    pub segment_cache: Arc<SegmentResponseCache>,
     pub user_hash_cache: Arc<DashMap<String, String>>,
     pub flush_lock: Arc<AsyncMutex<()>>,
     pub surge_monitor: Arc<SurgeMonitor>,
@@ -1130,8 +1333,8 @@ pub struct AppState {
     /// Bounds how many expensive whole-table statistics queries run at once, so they can never
     /// occupy every read connection that `/api/skipSegments` needs.
     pub heavy_read_sem: Arc<Semaphore>,
-    /// When each day's rollup was last signed (spacing out signing and publishing).
-    pub last_rollup_signed: Arc<DashMap<String, Instant>>,
+    /// When each `(service, stat_date)` rollup was last signed (spacing out signing and publishing).
+    pub last_rollup_signed: Arc<DashMap<(String, String), Instant>>,
     /// `(client ip, segment)` -> legacy user that voted from there (mainline: one user per IP per segment).
     pub vote_ip_guard: Arc<DashMap<String, (String, Instant)>>,
     /// Random 32-byte per-boot HMAC secret for stateless 60s NAT heartbeat challenges.
@@ -1140,6 +1343,8 @@ pub struct AppState {
     pub own_bridge_bind_sig: String,
     pub fed_challenge_limiter: Arc<RateLimiter>,
     pub fed_heartbeat_limiter: Arc<RateLimiter>,
+    pub fed_genesis_limiter: Arc<RateLimiter>,
+    pub genesis_egress_sem: Arc<Semaphore>,
     pub census_lock: Arc<AsyncMutex<()>>,
     /// When each day's node census rollup was last signed.
     pub last_census_signed: Arc<DashMap<String, Instant>>,
@@ -1181,6 +1386,8 @@ impl AppState {
             String::new()
         };
 
+        let segment_cache_bytes = cfg.bsb_api.segment_cache_mb.saturating_mul(1024 * 1024);
+
         Ok(Self {
             config: Arc::new(cfg),
             node_kp,
@@ -1200,6 +1407,7 @@ impl AppState {
             view_dedup: Arc::new(DashMap::new()),
             stats_cache: Arc::new(DashMap::new()),
             stats_singleflight: Arc::new(DashMap::new()),
+            segment_cache: Arc::new(SegmentResponseCache::new(segment_cache_bytes)),
             user_hash_cache: Arc::new(DashMap::new()),
             flush_lock: Arc::new(AsyncMutex::new(())),
             surge_monitor: Arc::new(SurgeMonitor::new()),
@@ -1214,6 +1422,8 @@ impl AppState {
             own_bridge_bind_sig,
             fed_challenge_limiter: Arc::new(RateLimiter::new()),
             fed_heartbeat_limiter: Arc::new(RateLimiter::new()),
+            fed_genesis_limiter: Arc::new(RateLimiter::new()),
+            genesis_egress_sem: Arc::new(Semaphore::new(4)),
             census_lock: Arc::new(AsyncMutex::new(())),
             last_census_signed: Arc::new(DashMap::new()),
             census_ip_budget: Arc::new(DashMap::new()),
@@ -1223,6 +1433,14 @@ impl AppState {
 
     pub fn now_ms(&self) -> u64 {
         self.db.now_ms()
+    }
+
+    pub fn effective_enabled_services(&self) -> Vec<String> {
+        self.db.effective_enabled_services()
+    }
+
+    pub fn is_service_enabled(&self, service: &str) -> bool {
+        self.db.is_service_enabled(service)
     }
 
     /// Proof-of-work every event of this kind must carry on this network, whoever signed it.
@@ -1398,8 +1616,26 @@ impl AppState {
             if source == IngestSource::DirectPost && trust.is_banned(&ev.author) {
                 decline!(rejected_banned_author, format!("{}: author banned", ev.event_id));
             }
-            if let Err(e) = ev.parse_and_validate_payload() {
-                decline!(rejected_bad_payload_or_hash, format!("{}: {e}", ev.event_id));
+            let parsed = match ev.parse_and_validate_payload() {
+                Ok(p) => p,
+                Err(e) => {
+                    let is_unsupported_svc = matches!(
+                        &e,
+                        ProtocolError::InvalidPayload(_, msg) if msg.starts_with("unsupported service ")
+                    );
+                    if is_unsupported_svc {
+                        decline!(rejected_bridge_policy, format!("{}: {e}", ev.event_id));
+                    } else {
+                        decline!(rejected_bad_payload_or_hash, format!("{}: {e}", ev.event_id));
+                    }
+                }
+            };
+            let scope = SignedEvent::logical_scope_from_parsed(&parsed);
+            if scope != crate::sites::GLOBAL_SCOPE && !self.is_service_enabled(scope) {
+                decline!(
+                    rejected_bridge_policy,
+                    format!("{}: service '{scope}' is not enabled on this node", ev.event_id)
+                );
             }
 
             // Step 5: Proof-of-work: declined.
@@ -1774,17 +2010,20 @@ impl AppState {
         for draft in drafts {
             let kp = self.node_kp.clone();
             let now = self.now_ms();
+            let service = draft.service;
             let stat_date = draft.stat_date;
             let rev = draft.rev;
             let entries = draft.entries;
             let signed = tokio::task::spawn_blocking(move || {
-                SignedStatsRollup::build_and_sign(&kp, stat_date, rev, now, entries, pow_bits)
+                SignedStatsRollup::build_and_sign_for_service(
+                    &kp, service, stat_date, rev, now, entries, pow_bits,
+                )
             })
             .await;
 
             match signed {
                 Ok(Ok(rollup)) => {
-                    let date = rollup.stat_date.clone();
+                    let key = (rollup.service.clone(), rollup.stat_date.clone());
                     if let Err(e) = self
                         .db
                         .store_local_rollup(
@@ -1796,10 +2035,10 @@ impl AppState {
                     {
                         warn!("failed storing signed local stats rollup: {e}");
                     } else {
-                        if self.last_rollup_signed.len() > 400 {
+                        if self.last_rollup_signed.len() > 800 {
                             self.last_rollup_signed.clear();
                         }
-                        self.last_rollup_signed.insert(date, Instant::now());
+                        self.last_rollup_signed.insert(key, Instant::now());
                     }
                 }
                 Ok(Err(e)) => warn!("failed signing local stats rollup: {e}"),
@@ -1881,7 +2120,7 @@ impl AppState {
                 sign_now
                     || self
                         .last_rollup_signed
-                        .get(&d.stat_date)
+                        .get(&(d.service.clone(), d.stat_date.clone()))
                         .map(|t| t.elapsed() >= min_gap)
                         .unwrap_or(true)
             })
@@ -2038,6 +2277,19 @@ impl AppState {
                     continue;
                 }
             };
+            // Decline rollups for sites not enabled on this node (policy -> 0 invalid, 0 bad_sigs).
+            if !self.is_service_enabled(&r.service) {
+                stats.rejected += 1;
+                self.metrics.rollups_rejected.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rollups_rejected_untrusted_policy
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.errors.push(format!(
+                    "{}: service '{}' is not enabled on this node",
+                    r.node_pubkey, r.service
+                ));
+                continue;
+            }
             // Anti-inflation daily caps
             if r.max_entry_skips() > ROLLUP_MAX_SKIPS_PER_SEGMENT
                 || r.total_skips() > ROLLUP_MAX_SKIPS_PER_NODE_DAY

@@ -1,6 +1,7 @@
 use crate::network::NetworkConfig;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +80,38 @@ pub struct NodeConfig {
     /// Non-empty: require `Authorization: Bearer <local_api_token>` (enables authenticated remote scripts).
     #[serde(default)]
     pub local_api_token: String,
+    /// Video sites hosted by this community node (must contain at least 1 supported built-in site,
+    /// default `["Bilibili"]`). Active anchor nodes and nodes proposed as anchors during the
+    /// council notice period automatically expand to host all built-in sites.
+    #[serde(default = "default_enabled_services")]
+    pub enabled_services: Vec<String>,
+}
+
+impl NodeConfig {
+    /// Normalize and validate `[node] enabled_services`, enforcing `>= 1` supported built-in site.
+    pub fn validated_enabled_services(&self) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        for raw in &self.enabled_services {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(site) = crate::sites::lookup_site(trimmed) else {
+                bail!(
+                    "[node] enabled_services contains unsupported site '{raw}' (supported: {})",
+                    crate::sites::supported_service_names().join(", ")
+                );
+            };
+            out.insert(site.name.to_string());
+        }
+        if out.is_empty() {
+            bail!(
+                "[node] enabled_services must select at least 1 supported site (supported: {})",
+                crate::sites::supported_service_names().join(", ")
+            );
+        }
+        Ok(out)
+    }
 }
 
 impl Default for NodeConfig {
@@ -95,6 +128,7 @@ impl Default for NodeConfig {
             allowed_origins: Vec::new(),
             client_ip_header: String::new(),
             local_api_token: String::new(),
+            enabled_services: default_enabled_services(),
         }
     }
 }
@@ -112,6 +146,11 @@ pub struct StorageConfig {
     /// `[node] read_pool_size` on SQLite, or `16` on PostgreSQL.
     #[serde(default)]
     pub max_connections: usize,
+    /// Build a covering partial index (`idx_seg_prefix_cover`) for `hash_prefix4` segment/label
+    /// queries so mechanical HDD storage nodes serve cold 4-hex prefix lookups in 1 sequential
+    /// index scan instead of hundreds of random table seeks. Default `false` (saves ~2.2 GiB on SSDs).
+    #[serde(default)]
+    pub hdd_covering_index: bool,
 }
 
 impl Default for StorageConfig {
@@ -120,6 +159,7 @@ impl Default for StorageConfig {
             backend: default_storage_backend(),
             url: String::new(),
             max_connections: 0,
+            hdd_covering_index: false,
         }
     }
 }
@@ -153,6 +193,11 @@ pub struct BsbApiConfig {
     /// Optional path to a static JSON file served at `GET /api/ota` (empty = disabled, returns 503).
     #[serde(default)]
     pub ota_file: String,
+    /// Optional in-process LRU response cache size in MiB for `/api/skipSegments` and
+    /// `/api/skipSegments/{prefix}` (stores pre-compressed gzip + raw JSON, invalidated immediately
+    /// per 4-hex prefix bucket on segment/vote/trust updates). `0` (default) disables the cache.
+    #[serde(default)]
+    pub segment_cache_mb: usize,
 }
 
 impl Default for BsbApiConfig {
@@ -163,6 +208,7 @@ impl Default for BsbApiConfig {
             stale_while_revalidate_secs: default_swr(),
             view_flush_interval_secs: default_view_flush(),
             ota_file: String::new(),
+            segment_cache_mb: 0,
         }
     }
 }
@@ -427,14 +473,23 @@ pub fn detect_host_ram_mb() -> Option<u64> {
     }
 }
 
+/// Total usable RAM in MiB detected on Linux hosts (minimum of `/proc/meminfo` and cgroup limit).
+pub fn host_total_ram_mib() -> Option<u64> {
+    static TOTAL_MB: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL_MB.get_or_init(detect_host_ram_mb)
+}
+
 /// True on constrained hosts (<= 2 GiB RAM) where SQLite mmap/cache and default pool size should stay frugal.
 pub fn is_low_memory_host() -> bool {
     static LOW_MEM: OnceLock<bool> = OnceLock::new();
-    *LOW_MEM.get_or_init(|| detect_host_ram_mb().is_some_and(|mb| mb <= 2048))
+    *LOW_MEM.get_or_init(|| host_total_ram_mib().is_some_and(|mb| mb <= 2048))
 }
 
 fn default_listen() -> String {
     "127.0.0.1:9876".to_string()
+}
+fn default_enabled_services() -> Vec<String> {
+    vec![crate::sites::DEFAULT_SITE.to_string()]
 }
 fn default_db_path() -> PathBuf {
     PathBuf::from("./data/bsb-mesh.db")

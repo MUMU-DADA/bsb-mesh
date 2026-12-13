@@ -69,6 +69,9 @@ RUN printf '%s\n' \
       '#!/bin/sh' \
       'set -eu' \
       'export HOME=/data' \
+      'export SQLITE_TMPDIR="${SQLITE_TMPDIR:-/data}"' \
+      'export BSB_INIT_LISTEN="${BSB_INIT_LISTEN:-0.0.0.0:9876}"' \
+      'export BSB_INIT_DATA_DIR="${BSB_INIT_DATA_DIR:-/data}"' \
       'if [ "$(id -u)" = "0" ]; then' \
       '    mkdir -p /data' \
       '    chown bsb-mesh:bsb-mesh /data 2>/dev/null || true' \

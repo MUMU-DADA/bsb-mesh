@@ -29,19 +29,18 @@ use crate::db::traits::{
 };
 use crate::network::NetworkParams;
 use crate::protocol::{
-    now_unix_ms, parse_cst_date, unix_ms_to_cst_date, DailySkipEntry, NodeCensusEntry,
-    ProfileSubjectKind, ReconcileIndex, SignedDisplayProfile, SignedEvent, SignedNodeCensusRollup,
-    SignedStatsRollup, TrustAction,
+    now_unix_ms, parse_cst_date, unix_ms_to_cst_date, DailySkipEntry, EventKind, EventOrigin,
+    NodeCensusEntry, ProfileSubjectKind, ScopedReconcileIndex, SignedDisplayProfile, SignedEvent,
+    SignedNodeCensusRollup, SignedStatsRollup, TrustAction,
 };
 use crate::sql_params;
 use crate::trust::{MembershipRules, TrustSnapshot};
-#[cfg(feature = "postgres")]
-use anyhow::bail;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tracing::{error, info, warn};
@@ -103,36 +102,14 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             value TEXT NOT NULL
         );
 
-        -- Immutable genesis snapshot imported from official database.zip
-        CREATE TABLE IF NOT EXISTS genesis_segments (
-            segment_id TEXT PRIMARY KEY,
-            video_id TEXT NOT NULL,
-            cid TEXT NOT NULL DEFAULT '',
-            hash_full TEXT NOT NULL,
-            hash_prefix4 TEXT NOT NULL,
-            start_ms INTEGER NOT NULL,
-            end_ms INTEGER NOT NULL,
-            video_duration_ms INTEGER NOT NULL DEFAULT 0,
-            category TEXT NOT NULL,
-            action_type TEXT NOT NULL DEFAULT 'skip',
-            description TEXT NOT NULL DEFAULT '',
-            service TEXT NOT NULL DEFAULT 'Bilibili',
-            legacy_user_id TEXT NOT NULL DEFAULT '',
-            time_submitted_ms INTEGER NOT NULL DEFAULT 0,
-            base_votes INTEGER NOT NULL DEFAULT 0,
-            base_locked INTEGER NOT NULL DEFAULT 0,
-            base_hidden INTEGER NOT NULL DEFAULT 0,
-            base_shadow_hidden INTEGER NOT NULL DEFAULT 0,
-            base_views INTEGER NOT NULL DEFAULT 0
-        );
-
         CREATE TABLE IF NOT EXISTS genesis_lock_categories (
+            scope TEXT NOT NULL DEFAULT 'Bilibili',
             video_id TEXT NOT NULL,
             category TEXT NOT NULL,
             action_type TEXT NOT NULL DEFAULT 'skip',
             reason TEXT NOT NULL DEFAULT '',
             service TEXT NOT NULL DEFAULT 'Bilibili',
-            PRIMARY KEY (video_id, category, action_type, service)
+            PRIMARY KEY (scope, video_id, category, action_type, service)
         );
 
         -- Derived lookup index for `/api/lockCategories/{prefix}` (kept outside genesis tables so
@@ -144,7 +121,9 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
         );
 
         CREATE TABLE IF NOT EXISTS genesis_vip_users (
-            legacy_user_id TEXT PRIMARY KEY
+            scope TEXT NOT NULL DEFAULT 'Bilibili',
+            legacy_user_id TEXT NOT NULL,
+            PRIMARY KEY (scope, legacy_user_id)
         );
 
         -- Public keys by key_id (`SHA-256("bsb-mesh:key-id:v2:" || pk)`).
@@ -171,7 +150,8 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             sig TEXT NOT NULL,
             target_uuid TEXT,
             video_id TEXT,
-            legacy_user_hash TEXT
+            legacy_user_hash TEXT,
+            scope TEXT NOT NULL DEFAULT 'Bilibili'
         );
 
         -- Events that do not satisfy the network definition the node works under (see
@@ -190,13 +170,16 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             sig TEXT NOT NULL,
             target_uuid TEXT,
             video_id TEXT,
-            legacy_user_hash TEXT
+            legacy_user_hash TEXT,
+            scope TEXT NOT NULL DEFAULT 'Bilibili'
         );
 
         -- (Databases written before rule set 3 also hold `trust_source_snapshots`, the cache of
         -- subscribed trust lists. Nothing reads it any more; it is left alone.)
 
-        -- Deterministic materialized query view for millisecond BSB reads
+        -- Deterministic materialized query view for millisecond BSB reads.
+        -- Genesis rows (`has_genesis_base = 1`) carry read-only `base_*` baseline columns so
+        -- `genesis_hash` v2 and deterministic recomputation work without a duplicate physical table.
         CREATE TABLE IF NOT EXISTS segments_view (
             segment_id TEXT PRIMARY KEY,
             video_id TEXT NOT NULL,
@@ -218,28 +201,79 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             locked INTEGER NOT NULL DEFAULT 0,
             hidden INTEGER NOT NULL DEFAULT 0,
             views INTEGER NOT NULL DEFAULT 0,
-            time_submitted_ms INTEGER NOT NULL DEFAULT 0
+            time_submitted_ms INTEGER NOT NULL DEFAULT 0,
+            has_genesis_base INTEGER NOT NULL DEFAULT 0,
+            base_cid TEXT NOT NULL DEFAULT '',
+            base_category TEXT NOT NULL DEFAULT '',
+            base_service TEXT NOT NULL DEFAULT '',
+            base_votes INTEGER NOT NULL DEFAULT 0,
+            base_locked INTEGER NOT NULL DEFAULT 0,
+            base_hidden INTEGER NOT NULL DEFAULT 0,
+            base_shadow_hidden INTEGER NOT NULL DEFAULT 0,
+            base_views INTEGER NOT NULL DEFAULT 0
         );
 
         -- Optional contributor display names (imported from userNames.csv if present)
         CREATE TABLE IF NOT EXISTS user_names (
-            public_user_id TEXT PRIMARY KEY,
-            user_name TEXT NOT NULL
+            scope TEXT NOT NULL DEFAULT 'Bilibili',
+            public_user_id TEXT NOT NULL,
+            user_name TEXT NOT NULL,
+            PRIMARY KEY (scope, public_user_id)
         );
+
+        -- Persisted immutable genesis stats baseline aggregates (rebuilt at import-genesis /
+        -- first migration so 10M+ row databases start in O(1) without scanning `segments_view`).
+        CREATE TABLE IF NOT EXISTS genesis_stats_scalars (
+            scope TEXT PRIMARY KEY,
+            all_segments INTEGER NOT NULL,
+            not_hidden_segments INTEGER NOT NULL,
+            all_base_views TEXT NOT NULL,
+            visible_segments INTEGER NOT NULL,
+            visible_base_skips INTEGER NOT NULL,
+            visible_base_saved_ms INTEGER NOT NULL,
+            all_videos_count INTEGER NOT NULL,
+            visible_videos_count INTEGER NOT NULL,
+            visible_contributors_count INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS genesis_stats_categories (
+            scope TEXT NOT NULL,
+            category TEXT NOT NULL,
+            visible_segments INTEGER NOT NULL,
+            PRIMARY KEY (scope, category)
+        );
+
+        CREATE TABLE IF NOT EXISTS genesis_stats_daily (
+            scope TEXT NOT NULL,
+            stat_date TEXT NOT NULL,
+            visible_submissions INTEGER NOT NULL,
+            PRIMARY KEY (scope, stat_date)
+        );
+
+        CREATE TABLE IF NOT EXISTS genesis_stats_contributors (
+            scope TEXT NOT NULL,
+            contributor_id TEXT NOT NULL,
+            visible_submissions INTEGER NOT NULL,
+            base_skips INTEGER NOT NULL,
+            base_saved_ms INTEGER NOT NULL,
+            PRIMARY KEY (scope, contributor_id)
+        ) WITHOUT ROWID;
 
         -- This node's own raw skip counters. They only become part of any total once they are
         -- published in a signed rollup; `daily_skip_counters` holds exactly what was published, for
         -- this node like for every other, so a node counts of itself what its peers count of it.
         CREATE TABLE IF NOT EXISTS local_skip_counters (
+            service TEXT NOT NULL DEFAULT 'Bilibili',
             stat_date TEXT NOT NULL,
             segment_id TEXT NOT NULL,
             skip_count INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (stat_date, segment_id)
+            PRIMARY KEY (service, stat_date, segment_id)
         );
 
-        -- Verified signed daily stats rollups (LWW-CRDT per (stat_date, node_pubkey))
+        -- Verified signed daily stats rollups (LWW-CRDT per (service, stat_date, node_pubkey))
         CREATE TABLE IF NOT EXISTS stats_rollups (
+            service TEXT NOT NULL DEFAULT 'Bilibili',
             stat_date TEXT NOT NULL,
             node_pubkey TEXT NOT NULL,
             rev INTEGER NOT NULL,
@@ -247,17 +281,18 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             rollup_hash TEXT NOT NULL,
             raw_json TEXT NOT NULL,
             recv_seq INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (stat_date, node_pubkey)
+            PRIMARY KEY (service, stat_date, node_pubkey)
         );
 
-        -- Per-node, per-day, per-segment skip counters (authoritative federated G-Counter state)
+        -- Per-site, per-node, per-day, per-segment skip counters (authoritative federated G-Counter state)
         CREATE TABLE IF NOT EXISTS daily_skip_counters (
+            service TEXT NOT NULL DEFAULT 'Bilibili',
             stat_date TEXT NOT NULL,
             node_pubkey TEXT NOT NULL,
             segment_id TEXT NOT NULL,
             skip_count INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
-            PRIMARY KEY (stat_date, node_pubkey, segment_id)
+            PRIMARY KEY (service, stat_date, node_pubkey, segment_id)
         );
 
         -- Local anchor's raw witnessed live nodes before/after daily census signing
@@ -329,10 +364,49 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
 
 /// Create all secondary and partial indexes on a SQLite database (idempotent).
 pub(crate) fn init_secondary_indexes_sqlite(conn: &Connection) -> rusqlite::Result<()> {
+    let has_cover: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_seg_prefix_cover'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    init_secondary_indexes_sqlite_with_options(conn, has_cover)
+}
+
+pub(crate) fn init_secondary_indexes_sqlite_with_options(
+    conn: &Connection,
+    hdd_covering_index: bool,
+) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_gen_vid;
+         DROP INDEX IF EXISTS idx_gen_legacy_user;
+         DROP INDEX IF EXISTS idx_seg_contributor;",
+    )?;
+    let old_author_idx: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_seg_author_all'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if matches!(old_author_idx, Some(ref s) if !s.contains("origin != 'genesis'")) {
+        conn.execute("DROP INDEX idx_seg_author_all", [])?;
+    }
+
     conn.execute_batch(
         r#"
-        CREATE INDEX IF NOT EXISTS idx_gen_vid ON genesis_segments(video_id);
-        CREATE INDEX IF NOT EXISTS idx_gen_legacy_user ON genesis_segments(legacy_user_id);
+        CREATE INDEX IF NOT EXISTS idx_glc_video ON genesis_lock_categories(video_id);
+        CREATE INDEX IF NOT EXISTS idx_gvip_uid ON genesis_vip_users(legacy_user_id);
+        CREATE INDEX IF NOT EXISTS idx_unames_uid ON user_names(public_user_id);
+        CREATE INDEX IF NOT EXISTS idx_gsc_subs
+            ON genesis_stats_contributors(scope, visible_submissions DESC, base_saved_ms DESC, base_skips DESC, contributor_id ASC);
+        CREATE INDEX IF NOT EXISTS idx_gsc_saved
+            ON genesis_stats_contributors(scope, base_saved_ms DESC, base_skips DESC, visible_submissions DESC, contributor_id ASC);
+        CREATE INDEX IF NOT EXISTS idx_gsc_skips
+            ON genesis_stats_contributors(scope, base_skips DESC, base_saved_ms DESC, visible_submissions DESC, contributor_id ASC);
+
         CREATE INDEX IF NOT EXISTS idx_lock_hash4 ON lock_category_hashes(hash_prefix4);
 
         CREATE INDEX IF NOT EXISTS idx_ev_author ON events(author);
@@ -343,31 +417,38 @@ pub(crate) fn init_secondary_indexes_sqlite(conn: &Connection) -> rusqlite::Resu
             ON events(author, kind, received_at);
         CREATE INDEX IF NOT EXISTS idx_ev_bucket_eid
             ON events(bucket4, event_id);
+        CREATE INDEX IF NOT EXISTS idx_ev_scope_seq
+            ON events(scope, ingest_seq);
+        CREATE INDEX IF NOT EXISTS idx_ev_scope_bucket_eid
+            ON events(scope, bucket4, event_id);
         CREATE INDEX IF NOT EXISTS idx_ev_target_author ON events(target_uuid, author);
         CREATE INDEX IF NOT EXISTS idx_ev_legacy_user
             ON events(legacy_user_hash) WHERE legacy_user_hash IS NOT NULL;
 
-        CREATE INDEX IF NOT EXISTS idx_seg_hash4
-            ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;
         CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
             ON segments_view(video_id, cid) WHERE hidden = 0 AND votes > -2;
         CREATE INDEX IF NOT EXISTS idx_seg_non_genesis
             ON segments_view(segment_id) WHERE origin != 'genesis';
-        CREATE INDEX IF NOT EXISTS idx_seg_contributor
-            ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
         CREATE INDEX IF NOT EXISTS idx_seg_category
             ON segments_view(category) WHERE hidden = 0 AND votes > -2;
         CREATE INDEX IF NOT EXISTS idx_seg_submitted
             ON segments_view(time_submitted_ms) WHERE hidden = 0 AND votes > -2;
-        -- Full (non-partial) indexes: lookups that must also see hidden/downvoted rows
-        -- (per-user pages, trust-change rematerialization, CID migration) cannot use the partial ones.
+        CREATE INDEX IF NOT EXISTS idx_seg_service_vis
+            ON segments_view(service) WHERE hidden = 0 AND votes > -2;
+        -- Lookups that must also see hidden/downvoted rows (per-user pages, trust-change
+        -- rematerialization, CID migration) use `idx_seg_contributor_all` / `idx_seg_video_all`;
+        -- `idx_seg_author_all` is partial (`WHERE origin != 'genesis'`) because every genesis row's
+        -- contributor identity is already indexed in `idx_seg_contributor_all`.
         CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id);
-        CREATE INDEX IF NOT EXISTS idx_seg_author_all ON segments_view(author);
+        CREATE INDEX IF NOT EXISTS idx_seg_author_all
+            ON segments_view(author) WHERE origin != 'genesis';
         CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid);
 
         CREATE INDEX IF NOT EXISTS idx_rollups_date ON stats_rollups(stat_date);
+        CREATE INDEX IF NOT EXISTS idx_rollups_service_date ON stats_rollups(service, stat_date);
         CREATE INDEX IF NOT EXISTS idx_rollups_recv_seq ON stats_rollups(recv_seq);
         CREATE INDEX IF NOT EXISTS idx_daily_skips_date ON daily_skip_counters(stat_date);
+        CREATE INDEX IF NOT EXISTS idx_daily_skips_service_date ON daily_skip_counters(service, stat_date);
         CREATE INDEX IF NOT EXISTS idx_daily_skips_seg ON daily_skip_counters(segment_id);
 
         CREATE INDEX IF NOT EXISTS idx_node_census_rollups_date ON node_census_rollups(stat_date);
@@ -398,6 +479,100 @@ pub(crate) fn init_secondary_indexes_sqlite(conn: &Connection) -> rusqlite::Resu
             WHERE kind IN ('council.appoint', 'council.propose')",
         [],
     )?;
+    if hdd_covering_index {
+        conn.execute("DROP INDEX IF EXISTS idx_seg_hash4", [])?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
+                ON segments_view(
+                    hash_prefix4, action_type, service, video_id, segment_id,
+                    cid, hash_full, start_ms, end_ms, video_duration_ms,
+                    category, description, votes, vote_score, locked
+                ) WHERE hidden = 0 AND votes > -2",
+            [],
+        )?;
+    } else {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_seg_hash4
+                ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Synchronize the optional HDD covering index (`idx_seg_prefix_cover`) with `[storage] hdd_covering_index`.
+///
+/// - When `enabled == true`: drops redundant `idx_seg_hash4` and creates `idx_seg_prefix_cover` covering
+///   all columns read by `/api/skipSegments/{prefix}` and `/api/videoLabels/{prefix}` so mechanical HDDs
+///   perform a single contiguous index scan instead of hundreds of random 4 KiB table seeks.
+/// - When `enabled == false` (default): drops `idx_seg_prefix_cover` if present and restores lightweight
+///   `idx_seg_hash4` so SSD nodes spend zero extra disk space.
+/// - No-op (`0 ms`) when the database is already in the requested state.
+pub(crate) fn sync_hdd_covering_index<C: DbConn + ?Sized>(conn: &C, enabled: bool) -> Result<()> {
+    let has_index = |name: &str| -> Result<bool> {
+        let sql = match conn.dialect() {
+            SqlDialect::Sqlite => {
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1 LIMIT 1"
+            }
+            SqlDialect::Postgres => {
+                "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?1 LIMIT 1"
+            }
+        };
+        Ok(conn.query_opt(sql, sql_params![name], |_| Ok(true))?.unwrap_or(false))
+    };
+
+    let has_cover = has_index("idx_seg_prefix_cover")?;
+    let has_hash4 = has_index("idx_seg_hash4")?;
+
+    if enabled {
+        if has_cover && !has_hash4 {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        if has_hash4 {
+            conn.execute("DROP INDEX IF EXISTS idx_seg_hash4", sql_params![])?;
+        }
+        if !has_cover {
+            let ddl = match conn.dialect() {
+                SqlDialect::Sqlite => {
+                    "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
+                        ON segments_view(
+                            hash_prefix4, action_type, service, video_id, segment_id,
+                            cid, hash_full, start_ms, end_ms, video_duration_ms,
+                            category, description, votes, vote_score, locked
+                        ) WHERE hidden = 0 AND votes > -2"
+                }
+                SqlDialect::Postgres => {
+                    "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
+                        ON segments_view(hash_prefix4, action_type)
+                        INCLUDE (
+                            service, video_id, segment_id, cid, hash_full, start_ms, end_ms,
+                            video_duration_ms, category, description, votes, vote_score, locked
+                        ) WHERE hidden = 0 AND votes > -2"
+                }
+            };
+            conn.execute(ddl, sql_params![])?;
+            info!(
+                "Built optional HDD covering index `idx_seg_prefix_cover` in {:.2}s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    } else {
+        if !has_cover && has_hash4 {
+            return Ok(());
+        }
+        if has_cover {
+            conn.execute("DROP INDEX IF EXISTS idx_seg_prefix_cover", sql_params![])?;
+            info!("Dropped optional HDD covering index `idx_seg_prefix_cover`");
+        }
+        if !has_hash4 {
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_seg_hash4
+                    ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2",
+                sql_params![],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -446,11 +621,185 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     if !table_has_col("events", "legacy_user_hash")? {
         conn.execute("ALTER TABLE events ADD COLUMN legacy_user_hash TEXT", [])?;
     }
+    if !table_has_col("events", "scope")? {
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN scope TEXT NOT NULL DEFAULT 'Bilibili'",
+            [],
+        )?;
+    }
+    if !table_has_col("events_set_aside", "scope")? {
+        conn.execute(
+            "ALTER TABLE events_set_aside ADD COLUMN scope TEXT NOT NULL DEFAULT 'Bilibili'",
+            [],
+        )?;
+    }
     if !table_has_col("stats_rollups", "recv_seq")? {
         conn.execute(
             "ALTER TABLE stats_rollups ADD COLUMN recv_seq INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
+    }
+    // Upgrade pre-scope genesis tables to include leading `scope` PK column (atomic via SAVEPOINT).
+    let needs_lock_scope = !table_has_col("genesis_lock_categories", "scope")?;
+    let needs_vip_scope = !table_has_col("genesis_vip_users", "scope")?;
+    let needs_uname_scope = !table_has_col("user_names", "scope")?;
+    if needs_lock_scope || needs_vip_scope || needs_uname_scope {
+        let primary_scope = genesis::read_genesis_primary_service(conn);
+        conn.execute_batch("SAVEPOINT v8_genesis_scope;")?;
+        let mig_res = (|| -> rusqlite::Result<()> {
+            if needs_lock_scope {
+                conn.execute_batch(
+                    r#"
+                    CREATE TABLE genesis_lock_categories_v8 (
+                        scope TEXT NOT NULL DEFAULT 'Bilibili',
+                        video_id TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        action_type TEXT NOT NULL DEFAULT 'skip',
+                        reason TEXT NOT NULL DEFAULT '',
+                        service TEXT NOT NULL DEFAULT 'Bilibili',
+                        PRIMARY KEY (scope, video_id, category, action_type, service)
+                    );
+                    "#,
+                )?;
+                conn.execute(
+                    "INSERT INTO genesis_lock_categories_v8 (scope, video_id, category, action_type, reason, service)
+                     SELECT ?1, video_id, category, action_type, reason, service FROM genesis_lock_categories",
+                    [&primary_scope],
+                )?;
+                conn.execute_batch(
+                    "DROP TABLE genesis_lock_categories;
+                     ALTER TABLE genesis_lock_categories_v8 RENAME TO genesis_lock_categories;",
+                )?;
+            }
+            if needs_vip_scope {
+                conn.execute_batch(
+                    r#"
+                    CREATE TABLE genesis_vip_users_v8 (
+                        scope TEXT NOT NULL DEFAULT 'Bilibili',
+                        legacy_user_id TEXT NOT NULL,
+                        PRIMARY KEY (scope, legacy_user_id)
+                    );
+                    "#,
+                )?;
+                conn.execute(
+                    "INSERT INTO genesis_vip_users_v8 (scope, legacy_user_id)
+                     SELECT ?1, legacy_user_id FROM genesis_vip_users",
+                    [&primary_scope],
+                )?;
+                conn.execute_batch(
+                    "DROP TABLE genesis_vip_users;
+                     ALTER TABLE genesis_vip_users_v8 RENAME TO genesis_vip_users;",
+                )?;
+            }
+            if needs_uname_scope {
+                conn.execute_batch(
+                    r#"
+                    CREATE TABLE user_names_v8 (
+                        scope TEXT NOT NULL DEFAULT 'Bilibili',
+                        public_user_id TEXT NOT NULL,
+                        user_name TEXT NOT NULL,
+                        PRIMARY KEY (scope, public_user_id)
+                    );
+                    "#,
+                )?;
+                conn.execute(
+                    "INSERT INTO user_names_v8 (scope, public_user_id, user_name)
+                     SELECT ?1, public_user_id, user_name FROM user_names",
+                    [&primary_scope],
+                )?;
+                conn.execute_batch(
+                    "DROP TABLE user_names;
+                     ALTER TABLE user_names_v8 RENAME TO user_names;",
+                )?;
+            }
+            Ok(())
+        })();
+        match mig_res {
+            Ok(()) => conn.execute_batch("RELEASE SAVEPOINT v8_genesis_scope;")?,
+            Err(e) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT v8_genesis_scope; RELEASE SAVEPOINT v8_genesis_scope;",
+                );
+                return Err(e);
+            }
+        }
+    }
+    // Upgrade pre-v8 stats tables to include leading `service` PK column (atomic via SAVEPOINT).
+    let needs_local_svc = !table_has_col("local_skip_counters", "service")?;
+    let needs_rollups_svc = !table_has_col("stats_rollups", "service")?;
+    let needs_daily_svc = !table_has_col("daily_skip_counters", "service")?;
+    if needs_local_svc || needs_rollups_svc || needs_daily_svc {
+        conn.execute_batch("SAVEPOINT v8_stats_service;")?;
+        let mig_res = (|| -> rusqlite::Result<()> {
+            if needs_local_svc {
+                conn.execute_batch(
+                    r#"
+                    CREATE TABLE local_skip_counters_v8 (
+                        service TEXT NOT NULL DEFAULT 'Bilibili',
+                        stat_date TEXT NOT NULL,
+                        segment_id TEXT NOT NULL,
+                        skip_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (service, stat_date, segment_id)
+                    );
+                    INSERT INTO local_skip_counters_v8 (service, stat_date, segment_id, skip_count, updated_at)
+                    SELECT 'Bilibili', stat_date, segment_id, skip_count, updated_at FROM local_skip_counters;
+                    DROP TABLE local_skip_counters;
+                    ALTER TABLE local_skip_counters_v8 RENAME TO local_skip_counters;
+                    "#,
+                )?;
+            }
+            if needs_rollups_svc {
+                conn.execute_batch(
+                    r#"
+                    CREATE TABLE stats_rollups_v8 (
+                        service TEXT NOT NULL DEFAULT 'Bilibili',
+                        stat_date TEXT NOT NULL,
+                        node_pubkey TEXT NOT NULL,
+                        rev INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        rollup_hash TEXT NOT NULL,
+                        raw_json TEXT NOT NULL,
+                        recv_seq INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (service, stat_date, node_pubkey)
+                    );
+                    INSERT INTO stats_rollups_v8 (service, stat_date, node_pubkey, rev, updated_at, rollup_hash, raw_json, recv_seq)
+                    SELECT 'Bilibili', stat_date, node_pubkey, rev, updated_at, rollup_hash, raw_json, recv_seq FROM stats_rollups;
+                    DROP TABLE stats_rollups;
+                    ALTER TABLE stats_rollups_v8 RENAME TO stats_rollups;
+                    "#,
+                )?;
+            }
+            if needs_daily_svc {
+                conn.execute_batch(
+                    r#"
+                    CREATE TABLE daily_skip_counters_v8 (
+                        service TEXT NOT NULL DEFAULT 'Bilibili',
+                        stat_date TEXT NOT NULL,
+                        node_pubkey TEXT NOT NULL,
+                        segment_id TEXT NOT NULL,
+                        skip_count INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (service, stat_date, node_pubkey, segment_id)
+                    );
+                    INSERT INTO daily_skip_counters_v8 (service, stat_date, node_pubkey, segment_id, skip_count, updated_at)
+                    SELECT 'Bilibili', stat_date, node_pubkey, segment_id, skip_count, updated_at FROM daily_skip_counters;
+                    DROP TABLE daily_skip_counters;
+                    ALTER TABLE daily_skip_counters_v8 RENAME TO daily_skip_counters;
+                    "#,
+                )?;
+            }
+            Ok(())
+        })();
+        match mig_res {
+            Ok(()) => conn.execute_batch("RELEASE SAVEPOINT v8_stats_service;")?,
+            Err(e) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT v8_stats_service; RELEASE SAVEPOINT v8_stats_service;",
+                );
+                return Err(e);
+            }
+        }
     }
     // Backfills are idempotent and run on every start, so a crash between adding a column and
     // filling it cannot leave the new column empty for good.
@@ -485,13 +834,14 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             }
         }
     }
-    // Rollups signed in an older format can no longer be verified by anyone. Mark them stale so
-    // this node re-signs its own days (see `RecoverUnsignedLocalDrafts`) and any current-format
-    // rollup replaces a remote one; they are never served (`query_eligible_rollups_page`).
+    // Rollups signed in an older format (or pre-v8 rollups lacking `"service"`) can no longer be
+    // verified under Rule Set 8. Mark them stale so this node re-signs its own days (see
+    // `RecoverUnsignedLocalDrafts`) and any current-format rollup replaces a remote one.
     conn.execute(
         &format!(
             "UPDATE stats_rollups SET updated_at = 0
-             WHERE updated_at != 0 AND json_extract(raw_json, '$.v') != {}",
+             WHERE updated_at != 0
+               AND (json_extract(raw_json, '$.v') != {} OR json_extract(raw_json, '$.service') IS NULL)",
             crate::protocol::ROLLUP_FORMAT_VERSION
         ),
         [],
@@ -526,9 +876,209 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    for (col, ddl) in [
+        ("has_genesis_base", "INTEGER NOT NULL DEFAULT 0"),
+        ("base_cid", "TEXT NOT NULL DEFAULT ''"),
+        ("base_category", "TEXT NOT NULL DEFAULT ''"),
+        ("base_service", "TEXT NOT NULL DEFAULT ''"),
+        ("base_votes", "INTEGER NOT NULL DEFAULT 0"),
+        ("base_locked", "INTEGER NOT NULL DEFAULT 0"),
+        ("base_hidden", "INTEGER NOT NULL DEFAULT 0"),
+        ("base_shadow_hidden", "INTEGER NOT NULL DEFAULT 0"),
+        ("base_views", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !table_has_col("segments_view", col)? {
+            conn.execute(&format!("ALTER TABLE segments_view ADD COLUMN {col} {ddl}"), [])?;
+        }
+    }
+    let has_legacy_genesis_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'genesis_segments'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .is_some();
+    if has_legacy_genesis_table {
+        conn.execute_batch("SAVEPOINT l2_merge_genesis;")?;
+        let mig_res = conn.execute_batch(
+            r#"
+            INSERT INTO segments_view (
+                segment_id, video_id, cid, hash_full, hash_prefix4,
+                start_ms, end_ms, video_duration_ms, category, action_type,
+                description, service, author, contributor_id, origin,
+                votes, vote_score, locked, hidden, views, time_submitted_ms,
+                has_genesis_base, base_cid, base_category, base_service,
+                base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+            )
+            SELECT
+                g.segment_id, g.video_id, g.cid, g.hash_full, g.hash_prefix4,
+                g.start_ms, g.end_ms, g.video_duration_ms, g.category, g.action_type,
+                g.description, g.service, '', g.legacy_user_id, 'genesis',
+                g.base_votes, CAST(g.base_votes AS REAL),
+                CASE WHEN g.base_locked != 0 THEN 1 ELSE 0 END,
+                CASE WHEN g.base_hidden != 0 OR g.base_shadow_hidden != 0 THEN 1 ELSE 0 END,
+                g.base_views, g.time_submitted_ms,
+                1, g.cid, g.category, g.service,
+                g.base_votes, g.base_locked, g.base_hidden, g.base_shadow_hidden, g.base_views
+            FROM genesis_segments g
+            WHERE true
+            ON CONFLICT(segment_id) DO UPDATE SET
+                author = '',
+                contributor_id = excluded.contributor_id,
+                origin = 'genesis',
+                has_genesis_base = 1,
+                base_cid = excluded.base_cid,
+                base_category = excluded.base_category,
+                base_service = excluded.base_service,
+                base_votes = excluded.base_votes,
+                base_locked = excluded.base_locked,
+                base_hidden = excluded.base_hidden,
+                base_shadow_hidden = excluded.base_shadow_hidden,
+                base_views = excluded.base_views;
+            DROP INDEX IF EXISTS idx_gen_vid;
+            DROP INDEX IF EXISTS idx_gen_legacy_user;
+            DROP TABLE genesis_segments;
+            RELEASE SAVEPOINT l2_merge_genesis;
+            "#,
+        );
+        if let Err(e) = mig_res {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT l2_merge_genesis; RELEASE SAVEPOINT l2_merge_genesis;",
+            );
+            return Err(e);
+        }
+    }
+
+    backfill_event_scopes_if_needed(conn)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+    normalize_legacy_genesis_service_if_needed(conn)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
 
     init_secondary_indexes_sqlite(conn)?;
     Ok(())
+}
+
+/// One-time idempotent backfill computing canonical `scope` (`"global"` or canonical built-in site
+/// name) on every row of `events` and `events_set_aside` for databases upgraded from pre-v8 schemas.
+pub(crate) fn backfill_event_scopes_if_needed<C: DbConn + ?Sized>(conn: &C) -> Result<()> {
+    let done = conn
+        .query_opt(
+            "SELECT 1 FROM meta WHERE key = 'multisite_events_scope_v1'",
+            sql_params![],
+            |_| Ok(true),
+        )?
+        .unwrap_or(false);
+    if done {
+        return Ok(());
+    }
+    conn.with_tx(|tx| {
+        for table in ["events", "events_set_aside"] {
+            let rows: Vec<(String, String, String, String, String)> = tx.query_collect(
+                &format!("SELECT event_id, kind, origin, payload_json, scope FROM {table}"),
+                sql_params![],
+                |r| {
+                    Ok((
+                        r.get::<String>(0)?,
+                        r.get::<String>(1)?,
+                        r.get::<String>(2)?,
+                        r.get::<String>(3)?,
+                        r.get::<String>(4)?,
+                    ))
+                },
+            )?;
+            let upd = format!("UPDATE {table} SET scope = ?1 WHERE event_id = ?2");
+            for (eid, kind_s, origin_s, payload_json, cur_scope) in rows {
+                let derived = derive_event_scope_from_raw(&kind_s, &origin_s, &payload_json);
+                if cur_scope != derived {
+                    tx.execute(&upd, sql_params![derived, &eid])?;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('multisite_events_scope_v1', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            sql_params![],
+        )?;
+        Ok(())
+    })
+}
+
+fn derive_event_scope_from_raw(kind_s: &str, origin_s: &str, payload_json: &str) -> &'static str {
+    let kind: Option<EventKind> = serde_json::from_value(serde_json::Value::String(kind_s.to_string())).ok();
+    let origin: Option<EventOrigin> =
+        serde_json::from_value(serde_json::Value::String(origin_s.to_string())).ok();
+    let payload: Option<serde_json::Value> = serde_json::from_str(payload_json).ok();
+    if let (Some(k), Some(o), Some(val)) = (kind, origin, payload) {
+        if let Ok(parsed) = crate::protocol::validate_payload(k, o, &val) {
+            return SignedEvent::logical_scope_from_parsed(&parsed);
+        }
+        return match k {
+            EventKind::CouncilAppoint | EventKind::CouncilPropose | EventKind::CouncilVote => {
+                crate::sites::GLOBAL_SCOPE
+            }
+            EventKind::TrustAttest => {
+                let st = val
+                    .get("subject_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if st == "video_category" {
+                    val.get("service")
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::sites::lookup_site)
+                        .map(|s| s.name)
+                        .unwrap_or(crate::sites::DEFAULT_SITE)
+                } else if st == "segment" {
+                    val.get("service")
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::sites::lookup_site)
+                        .map(|s| s.name)
+                        .unwrap_or(crate::sites::GLOBAL_SCOPE)
+                } else {
+                    crate::sites::GLOBAL_SCOPE
+                }
+            }
+            EventKind::SegmentSubmit | EventKind::SegmentVote | EventKind::SegmentCidMigrate => val
+                .get("service")
+                .and_then(|v| v.as_str())
+                .and_then(crate::sites::lookup_site)
+                .map(|s| s.name)
+                .unwrap_or(crate::sites::DEFAULT_SITE),
+        };
+    }
+    crate::sites::DEFAULT_SITE
+}
+
+/// One-time idempotent migration for pre-v8 Bilibili genesis databases: normalizes live
+/// `segments_view.service` to `"Bilibili"` on `has_genesis_base = 1` rows (whose historical CSV
+/// rows may carry `service = 'YouTube'`) WITHOUT mutating `base_service`, preserving `genesis_hash`
+/// v2 byte-for-byte while isolating native YouTube queries.
+pub(crate) fn normalize_legacy_genesis_service_if_needed<C: DbConn + ?Sized>(conn: &C) -> Result<()> {
+    let done = conn
+        .query_opt(
+            "SELECT 1 FROM meta WHERE key = 'multisite_genesis_service_v1'",
+            sql_params![],
+            |_| Ok(true),
+        )?
+        .unwrap_or(false);
+    if done {
+        return Ok(());
+    }
+    conn.with_tx(|tx| {
+        tx.execute(
+            "UPDATE segments_view
+             SET service = 'Bilibili'
+             WHERE has_genesis_base = 1
+               AND (service = '' OR LOWER(service) IN ('bilibili', 'youtube'))",
+            sql_params![],
+        )?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('multisite_genesis_service_v1', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            sql_params![],
+        )?;
+        Ok(())
+    })
 }
 
 enum ReadPoolInner {
@@ -701,6 +1251,41 @@ impl ReadPool {
         }
     }
 
+    /// Run a short synchronous point query on a read connection (used for bounded hot-cache misses
+    /// in `DbHandle::has_segment` on 10M+ row databases without allocating a 500 MiB in-memory set).
+    pub fn with_db_sync<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn DbConn) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        match &self.inner {
+            ReadPoolInner::Sqlite { path, conns, .. } => {
+                let existing = conns
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pop();
+                match existing {
+                    Some(c) => {
+                        let guard = PooledConn {
+                            conn: Some(c),
+                            pool: conns.clone(),
+                        };
+                        match guard.conn.as_ref() {
+                            Some(conn) => f(conn),
+                            None => Err(anyhow::anyhow!("read connection unavailable")),
+                        }
+                    }
+                    None => {
+                        let conn = open_read_conn(path)?;
+                        f(&conn)
+                    }
+                }
+            }
+            #[cfg(feature = "postgres")]
+            ReadPoolInner::Postgres(pg) => pg.with_db_sync(f),
+        }
+    }
+
     pub fn idle_count(&self) -> usize {
         match &self.inner {
             ReadPoolInner::Sqlite { conns, .. } => {
@@ -733,13 +1318,76 @@ pub struct IngestOutcome {
     pub quota_errors: Vec<String>,
     pub new_event_ids: Vec<String>,
     pub latest_seq: u64,
+    pub touched_prefixes: Vec<u16>,
+    pub invalidate_all_segments: bool,
+}
+
+/// Lock-free per-4-hex-prefix (`0x0000..=0xffff`) plus global epoch tracker for the optional
+/// in-memory `/api/skipSegments` response cache (fixed 256 KiB footprint).
+pub struct SegmentEpochTracker {
+    global: AtomicU64,
+    buckets: Box<[AtomicU32]>,
+}
+
+impl SegmentEpochTracker {
+    pub fn new() -> Self {
+        let mut v = Vec::with_capacity(65_536);
+        for _ in 0..65_536 {
+            v.push(AtomicU32::new(0));
+        }
+        Self {
+            global: AtomicU64::new(1),
+            buckets: v.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn version_for(&self, prefix4: u16) -> (u64, u32) {
+        (
+            self.global.load(Ordering::Acquire),
+            self.buckets[prefix4 as usize].load(Ordering::Acquire),
+        )
+    }
+
+    #[inline]
+    pub fn bump_prefixes(&self, prefixes: &[u16]) {
+        for &p in prefixes {
+            self.buckets[p as usize].fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn bump_all(&self) {
+        self.global.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Default for SegmentEpochTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct LocalRollupDraft {
+    pub service: String,
     pub stat_date: String,
     pub rev: u64,
     pub entries: Vec<DailySkipEntry>,
+}
+
+/// Active anchor-promotion notice raised when a community node is named in an open council
+/// resolution (`add: [self_pubkey]`). While active, the node proactively expands its hosted
+/// sites to all built-in sites and rewinds peer cursors to backfill missing sites during the
+/// notice window before promotion takes effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotionNoticeStatus {
+    pub resolution_id: String,
+    pub status: String,
+    pub ripe_at_ms: Option<u64>,
+    pub missing_services: Vec<String>,
+    pub backfilling_services: Vec<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -800,9 +1448,9 @@ pub fn mirror_council_chain_for_config(cfg: &Config, chain: &ChainState) -> Resu
 /// Upsert a signed rollup and stamp it with a fresh local `recv_seq`, the cursor peers page by.
 /// (A rollup's own `updated_at` is the author's clock and can arrive out of order over several hops.)
 const UPSERT_ROLLUP_SQL: &str =
-    "INSERT INTO stats_rollups (stat_date, node_pubkey, rev, updated_at, rollup_hash, raw_json, recv_seq)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(recv_seq), 0) + 1 FROM stats_rollups))
-     ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
+    "INSERT INTO stats_rollups (service, stat_date, node_pubkey, rev, updated_at, rollup_hash, raw_json, recv_seq)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT COALESCE(MAX(recv_seq), 0) + 1 FROM stats_rollups))
+     ON CONFLICT(service, stat_date, node_pubkey) DO UPDATE SET
        rev = excluded.rev,
        updated_at = excluded.updated_at,
        rollup_hash = excluded.rollup_hash,
@@ -898,11 +1546,30 @@ impl Drop for WriterInner {
     }
 }
 
+/// Maximum number of segments held eagerly in [`SegmentIdSet`]. Larger databases (e.g. 22.7M
+/// YouTube SponsorBlock genesis) automatically switch to bounded hot-cache mode backed by O(log N)
+/// PK index probes, eliminating ~540 MiB RAM allocation and full-table scans on startup.
+pub const EAGER_SEGMENT_SET_MAX: u64 = 1_000_000;
+const HOT_CACHE_MAX_TAGS: usize = 65_536;
+
 /// Compact 128-bit cryptographic tag set for O(1) `has_segment` pre-filtering.
-/// Stores 480k+ segment IDs in ~9 MB contiguous memory instead of ~48 MB of individual heap strings.
-#[derive(Debug, Default)]
+/// Stores up to 1M segment IDs eagerly in contiguous memory (~18 MB max), or switches to a bounded
+/// two-set hot cache (`< 2.5 MB`) backed by primary-key index probes on 10M+ segment databases.
+#[derive(Debug)]
 pub struct SegmentIdSet {
+    complete: bool,
     tags: HashSet<[u8; 16]>,
+    absent: HashSet<[u8; 16]>,
+}
+
+impl Default for SegmentIdSet {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            tags: HashSet::new(),
+            absent: HashSet::new(),
+        }
+    }
 }
 
 impl SegmentIdSet {
@@ -916,12 +1583,73 @@ impl SegmentIdSet {
 
     pub fn with_capacity(cap: usize) -> Self {
         Self {
+            complete: true,
             tags: HashSet::with_capacity(cap),
+            absent: HashSet::new(),
         }
     }
 
+    /// Bounded hot-cache mode for 10M+ databases: newly ingested and recently probed IDs are cached
+    /// in memory (capped at 65,536 tags per polarity), while cold misses probe `segments_view` PK.
+    pub fn new_hot_cache() -> Self {
+        Self {
+            complete: false,
+            tags: HashSet::new(),
+            absent: HashSet::new(),
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
     pub fn insert(&mut self, segment_id: &str) -> bool {
-        self.tags.insert(Self::tag(segment_id))
+        let t = Self::tag(segment_id);
+        if !self.complete {
+            self.absent.remove(&t);
+            if self.tags.len() >= HOT_CACHE_MAX_TAGS {
+                self.tags.clear();
+            }
+        }
+        self.tags.insert(t)
+    }
+
+    /// Lookup without DB access: returns `Some(bool)` on authoritative answer (always `Some` when
+    /// `complete == true`, or cached hit/miss when in hot-cache mode) and `None` on cold miss.
+    pub fn lookup_cached(&self, segment_id: &str) -> Option<bool> {
+        let t = Self::tag(segment_id);
+        if self.complete {
+            return Some(self.tags.contains(&t));
+        }
+        if self.tags.contains(&t) {
+            Some(true)
+        } else if self.absent.contains(&t) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn cache_probe_result(&mut self, segment_id: &str, exists: bool) {
+        if self.complete {
+            if exists {
+                self.tags.insert(Self::tag(segment_id));
+            }
+            return;
+        }
+        let t = Self::tag(segment_id);
+        if exists {
+            self.absent.remove(&t);
+            if self.tags.len() >= HOT_CACHE_MAX_TAGS {
+                self.tags.clear();
+            }
+            self.tags.insert(t);
+        } else if !self.tags.contains(&t) {
+            if self.absent.len() >= HOT_CACHE_MAX_TAGS {
+                self.absent.clear();
+            }
+            self.absent.insert(t);
+        }
     }
 
     pub fn contains(&self, segment_id: &str) -> bool {
@@ -938,21 +1666,23 @@ impl SegmentIdSet {
 }
 
 /// Dedicated single-writer database Actor: serializes writes deterministically while keeping
-/// in-memory 65,536-bucket XOR reconcile index and TrustSnapshot strictly consistent across
-/// both SQLite and PostgreSQL backends.
+/// in-memory per-scope 65,536-bucket XOR reconcile indexes and TrustSnapshot strictly consistent
+/// across both SQLite and PostgreSQL backends.
 #[derive(Clone)]
 pub struct DbHandle {
     pub reader: Arc<ReadPool>,
     writer: Arc<WriterInner>,
-    pub reconcile_index: Arc<RwLock<ReconcileIndex>>,
+    pub reconcile_index: Arc<RwLock<ScopedReconcileIndex>>,
     pub trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     pub known_event_ids: Arc<RwLock<HashSet<String>>>,
     pub known_segment_ids: Arc<RwLock<SegmentIdSet>>,
     pub known_keys: Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
     pub latest_seq: Arc<AtomicU64>,
     pub stats_epoch: Arc<AtomicU64>,
+    pub segment_epochs: Arc<SegmentEpochTracker>,
     pub stats_collection_started_date: Arc<RwLock<String>>,
     pub genesis_hash: Arc<String>,
+    pub genesis_primary_service: Arc<String>,
     /// Precomputed immutable aggregates over `genesis_segments` & `user_names` (built once at open).
     pub genesis_baseline: Option<Arc<stats::GenesisStatsBaseline>>,
     /// The network definition this node works under (same on every node of the network).
@@ -961,6 +1691,16 @@ pub struct DbHandle {
     pub membership: MembershipRules,
     /// Simulated wall-clock advance in milliseconds (0 in production; shared in tests).
     pub clock_offset_ms: Arc<AtomicU64>,
+    /// Local node public key id (for anchor-role & promotion-notice scope checks).
+    pub node_pubkey: Arc<String>,
+    /// Validated `[node] enabled_services` configured by the operator (used when non-anchor).
+    pub configured_services: Arc<BTreeSet<String>>,
+    /// Active promotion notice when this community node is proposed as an anchor in an open resolution.
+    pub promotion_notice: Arc<RwLock<Option<PromotionNoticeStatus>>>,
+    /// Sites last synced into this DB (`meta['active_synced_services']`), used to detect scope expansion.
+    pub active_synced_services: Arc<RwLock<BTreeSet<String>>>,
+    /// Monotonically incremented whenever effective hosted sites expand (triggers rollup cursor rewind).
+    pub service_scope_epoch: Arc<AtomicU64>,
 }
 
 impl DbHandle {
@@ -982,6 +1722,7 @@ impl DbHandle {
         bridge_kp: &crate::crypto::NodeKeyPair,
     ) -> Result<Self> {
         let node_pubkey = node_kp.pubkey_hex();
+        let configured_services = Arc::new(cfg.node.validated_enabled_services()?);
         let db_path: &Path = &cfg.node.db_path;
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -990,7 +1731,7 @@ impl DbHandle {
         }
 
         let backend_kind = cfg.storage_backend_kind()?;
-        let conn: Box<dyn DbConn + Send> = match backend_kind {
+        let mut conn: Box<dyn DbConn + Send> = match backend_kind {
             StorageBackendKind::Sqlite => {
                 let c = Connection::open(db_path)
                     .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
@@ -1006,6 +1747,42 @@ impl DbHandle {
             #[cfg(not(feature = "postgres"))]
             StorageBackendKind::Postgres => unreachable!(),
         };
+
+        // Zero-touch P2P genesis bootstrap: if pinned genesis data is absent locally and pinned
+        // federation peers are configured, automatically stream, verify, and stage it before opening.
+        let missing_genesis = genesis::required_missing_genesis_sites(
+            cfg,
+            conn.as_ref(),
+            &node_pubkey,
+            &configured_services,
+        )?;
+        if !missing_genesis.is_empty()
+            && cfg.federation.enabled
+            && !cfg.federation.pinned_peers.is_empty()
+        {
+            match backend_kind {
+                StorageBackendKind::Sqlite => {
+                    drop(conn);
+                    genesis::bootstrap_genesis_from_peers_sqlite(cfg, &missing_genesis)?;
+                    let c = Connection::open(db_path).with_context(|| {
+                        format!(
+                            "failed to reopen sqlite db after P2P genesis bootstrap at {}",
+                            db_path.display()
+                        )
+                    })?;
+                    init_schema(&c)?;
+                    conn = Box::new(c);
+                }
+                #[cfg(feature = "postgres")]
+                StorageBackendKind::Postgres => {
+                    genesis::bootstrap_genesis_from_peers_pg(conn.as_ref(), cfg, &missing_genesis)?;
+                }
+                #[cfg(not(feature = "postgres"))]
+                StorageBackendKind::Postgres => unreachable!(),
+            }
+        }
+
+        sync_hdd_covering_index(conn.as_ref(), cfg.storage.hdd_covering_index)?;
 
         // Persist this node's own node and bridge public keys so they are always known locally.
         for own_kp in [node_kp, bridge_kp] {
@@ -1023,7 +1800,35 @@ impl DbHandle {
         // Load the stored v2 genesis fingerprint (recomputing only when missing/older format or
         // when empty/"none" disagrees with table presence); full verification is `verify-genesis`.
         let genesis_hash: String = genesis::load_or_refresh_genesis_fingerprint(conn.as_ref())?;
+        let genesis_primary_service: String = genesis::read_genesis_primary_service(conn.as_ref());
         let network = NetworkParams::resolve(&cfg.network, &genesis_hash)?;
+        if !network.genesis_hashes.is_empty() {
+            for svc in configured_services.iter() {
+                if let Some(expected_site_hash) = network.genesis_hashes.get(svc) {
+                    let per_site_key = format!("genesis_hash:{svc}");
+                    let actual: Option<String> = conn.query_opt(
+                        "SELECT value FROM meta WHERE key = ?1",
+                        sql_params![&per_site_key],
+                        |r| r.get(0),
+                    )?;
+                    let effective_actual = match actual {
+                        Some(v) if !v.is_empty() => v,
+                        _ if genesis_hash != "none" && genesis_primary_service == *svc => {
+                            genesis_hash.clone()
+                        }
+                        _ => "none".to_string(),
+                    };
+                    if effective_actual != *expected_site_hash {
+                        bail!(
+                            "this node enables '{svc}' and [network.genesis_hashes] pins\n  {expected_site_hash}\n\
+                             but the database holds\n  {effective_actual}\n\
+                             Import the genesis data for '{svc}' (`bsb-mesh import-genesis --service {svc}`), \
+                             or correct `[network.genesis_hashes]`."
+                        );
+                    }
+                }
+            }
+        }
         let mat = repo::MaterializeParams::from_network(&network);
         // This node's memory of how the anchor list came about: a file of its own next to the
         // database, so that it survives the database being rebuilt (council.rs).
@@ -1131,21 +1936,22 @@ impl DbHandle {
         }
         migrate_local_skip_counters(conn.as_ref(), &node_pubkey)?;
 
-        // Hydrate in-memory reconcile index, known event IDs, known segment IDs & latest_seq
-        let mut reconcile = ReconcileIndex::new();
+        // Hydrate in-memory scoped reconcile index, known event IDs, known segment IDs & latest_seq
+        let mut reconcile = ScopedReconcileIndex::new();
         let mut known_ids = HashSet::new();
         let mut max_seq: u64 = 0;
         conn.query_stream(
-            "SELECT ingest_seq, event_id FROM events",
+            "SELECT ingest_seq, scope, event_id FROM events",
             sql_params![],
             |row| {
                 let seq: i64 = row.get(0)?;
-                let eid: String = row.get(1)?;
+                let scope: String = row.get(1)?;
+                let eid: String = row.get(2)?;
                 if seq as u64 > max_seq {
                     max_seq = seq as u64;
                 }
                 if let Ok(arr) = parse_hex_32(&eid) {
-                    reconcile.insert(&arr);
+                    reconcile.insert(&scope, &arr);
                 }
                 known_ids.insert(eid);
                 Ok(())
@@ -1213,6 +2019,89 @@ impl DbHandle {
         let trust_snap = repo::compile_trust(conn.as_ref(), &rules, open_now_ms())?;
         let initial_chain_json = mirror_council_chain_to_meta(conn.as_ref(), &rules.chain.chain())
             .unwrap_or_default();
+
+        // Hydrate previously synced site scopes, evaluate anchor role / open promotion notice, and
+        // rewind peer cursors automatically if the effective hosted site set expanded.
+        let stored_synced: Option<String> = conn.query_opt(
+            "SELECT value FROM meta WHERE key = 'active_synced_services'",
+            sql_params![],
+            |r| r.get(0),
+        )?;
+        let initial_synced_set: BTreeSet<String> = match stored_synced {
+            Some(raw) => raw
+                .split(',')
+                .filter_map(|s| crate::sites::lookup_site_exact(s.trim()).map(|sp| sp.name.to_string()))
+                .collect(),
+            None => {
+                let has_cursors = conn
+                    .query_opt("SELECT 1 FROM peer_cursors LIMIT 1", sql_params![], |_| Ok(true))?
+                    .unwrap_or(false);
+                if has_cursors {
+                    (*configured_services).clone()
+                } else if trust_snap.is_anchor(&node_pubkey) {
+                    crate::sites::supported_service_names().into_iter().collect()
+                } else {
+                    (*configured_services).clone()
+                }
+            }
+        };
+        let promotion_notice: Arc<RwLock<Option<PromotionNoticeStatus>>> =
+            Arc::new(RwLock::new(None));
+        let active_synced_services: Arc<RwLock<BTreeSet<String>>> =
+            Arc::new(RwLock::new(initial_synced_set));
+        let service_scope_epoch = Arc::new(AtomicU64::new(0));
+        evaluate_promotion_and_sync_scope(
+            conn.as_ref(),
+            &node_pubkey,
+            &configured_services,
+            &trust_snap,
+            &rules,
+            open_now_ms(),
+            &promotion_notice,
+            &active_synced_services,
+            &service_scope_epoch,
+        )?;
+        // Enforce optional per-site `[network.genesis_hashes]` for every site this node hosts.
+        // Anchors must hold pinned genesis for every built-in site; community nodes must hold
+        // pinned genesis for every site in `configured_services`, while emitting a warning if a
+        // newly-expanded promotion-notice site has not had its genesis snapshot imported yet.
+        if !network.genesis_hashes.is_empty() {
+            let is_anchor_now = trust_snap.is_anchor(&node_pubkey);
+            let effective_now = active_synced_services.read().unwrap().clone();
+            for (svc, expected_fp) in &network.genesis_hashes {
+                if !effective_now.contains(svc) {
+                    continue;
+                }
+                let meta_key = format!("genesis_hash:{svc}");
+                let actual_fp = conn
+                    .query_opt(
+                        "SELECT value FROM meta WHERE key = ?1",
+                        sql_params![&meta_key],
+                        |r| r.get::<String>(0),
+                    )?
+                    .or_else(|| {
+                        (svc == &genesis_primary_service && genesis_hash != "none")
+                            .then(|| genesis_hash.clone())
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                if &actual_fp != expected_fp {
+                    let must_hard_fail = is_anchor_now || configured_services.contains(svc);
+                    if must_hard_fail {
+                        bail!(
+                            "this node hosts site '{svc}' and [network.genesis_hashes] pins\n  {expected_fp}\n\
+                             but the database holds\n  {actual_fp}\n\
+                             Import the genesis snapshot with `bsb-mesh import-genesis --service {svc} ...`."
+                        );
+                    } else {
+                        warn!(
+                            "Promotion-notice backfill site '{svc}' is missing pinned genesis {expected_fp} \
+                             (currently {actual_fp}); run `bsb-mesh import-genesis --service {svc} ...` before \
+                             anchor promotion takes effect."
+                        );
+                    }
+                }
+            }
+        }
         let trust_digest = trust_snap.digest();
         let import_pending: bool = conn
             .query_opt(
@@ -1271,17 +2160,40 @@ impl DbHandle {
             }
         }
 
-        // (Read after the repair above, which may have removed rows.)
-        let seg_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM segments_view", sql_params![], |r| r.get(0))?;
-        let mut known_segs = SegmentIdSet::with_capacity(seg_count.max(0) as usize);
-        conn.query_stream("SELECT segment_id FROM segments_view", sql_params![], |row| {
-            known_segs.insert(row.get_str(0)?);
-            Ok(())
-        })?;
-
+        // Load persisted per-site + global GenesisStatsBaseline in O(1) when present & matching
+        // `genesis_hash`, otherwise build & persist it once. Also avoid scanning 10M+ segments_view
+        // rows for `known_segment_ids` by switching automatically to bounded hot-cache mode.
         let genesis_baseline =
-            stats::GenesisStatsBaseline::build(conn.as_ref(), seg_count.max(0) as u64)?;
+            stats::GenesisStatsBaseline::load_or_build_persisted(conn.as_ref(), &genesis_hash)?;
+
+        let non_gen_segs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM segments_view WHERE origin != 'genesis'",
+            sql_params![],
+            |r| r.get(0),
+        )?;
+        let seg_count: u64 = if let Some(ref base) = genesis_baseline {
+            base.all_segments().saturating_add(non_gen_segs.max(0) as u64)
+        } else {
+            conn.query_row("SELECT COUNT(*) FROM segments_view", sql_params![], |r| {
+                r.get::<i64>(0)
+            })?
+            .max(0) as u64
+        };
+
+        let known_segs = if seg_count <= EAGER_SEGMENT_SET_MAX {
+            let mut set = SegmentIdSet::with_capacity(seg_count as usize);
+            conn.query_stream("SELECT segment_id FROM segments_view", sql_params![], |row| {
+                set.insert(row.get_str(0)?);
+                Ok(())
+            })?;
+            set
+        } else {
+            info!(
+                "Segment count ({seg_count}) exceeds eager threshold ({EAGER_SEGMENT_SET_MAX}); \
+                 using bounded hot-cache SegmentIdSet backed by PK index lookups"
+            );
+            SegmentIdSet::new_hot_cache()
+        };
 
         let reader = Arc::new(ReadPool::open_for_config(cfg)?);
         let reconcile_index = Arc::new(RwLock::new(reconcile));
@@ -1291,6 +2203,7 @@ impl DbHandle {
         let known_keys = Arc::new(RwLock::new(keys_map));
         let latest_seq = Arc::new(AtomicU64::new(max_seq));
         let stats_epoch = Arc::new(AtomicU64::new(1));
+        let segment_epochs = Arc::new(SegmentEpochTracker::new());
         let stats_collection_started_date = Arc::new(RwLock::new(started_date));
 
         let (tx, rx) = mpsc::channel::<WriteCommand>(512);
@@ -1304,8 +2217,13 @@ impl DbHandle {
         let w_known_keys = known_keys.clone();
         let w_seq = latest_seq.clone();
         let w_epoch = stats_epoch.clone();
+        let w_seg_epochs = segment_epochs.clone();
         let w_started = stats_collection_started_date.clone();
-        let w_node_pk = node_pubkey;
+        let w_node_pk = node_pubkey.clone();
+        let w_configured_services = configured_services.clone();
+        let w_promotion_notice = promotion_notice.clone();
+        let w_active_synced = active_synced_services.clone();
+        let w_scope_epoch = service_scope_epoch.clone();
         let w_mat = mat;
         let w_rules = rules;
         let w_db_path = PathBuf::from(db_path);
@@ -1327,8 +2245,13 @@ impl DbHandle {
                         w_known_keys,
                         w_seq,
                         w_epoch,
+                        w_seg_epochs,
                         w_started,
                         w_node_pk,
+                        w_configured_services,
+                        w_promotion_notice,
+                        w_active_synced,
+                        w_scope_epoch,
                         w_rules,
                         w_mat,
                         max_daily_submits,
@@ -1358,12 +2281,19 @@ impl DbHandle {
             known_keys,
             latest_seq,
             stats_epoch,
+            segment_epochs,
             stats_collection_started_date,
             genesis_hash: Arc::new(genesis_hash),
+            genesis_primary_service: Arc::new(genesis_primary_service),
             genesis_baseline,
             network: Arc::new(network),
             membership,
             clock_offset_ms,
+            node_pubkey: Arc::new(node_pubkey),
+            configured_services,
+            promotion_notice,
+            active_synced_services,
+            service_scope_epoch,
         })
     }
 
@@ -1634,7 +2564,27 @@ impl DbHandle {
     }
 
     pub fn has_segment(&self, segment_id: &str) -> bool {
-        self.known_segment_ids.read().unwrap().contains(segment_id)
+        if let Some(hit) = self.known_segment_ids.read().unwrap().lookup_cached(segment_id) {
+            return hit;
+        }
+        let sid = segment_id.to_string();
+        let exists = self
+            .reader
+            .with_db_sync(move |conn| {
+                Ok(conn
+                    .query_opt(
+                        "SELECT 1 FROM segments_view WHERE segment_id = ?1 LIMIT 1",
+                        sql_params![&sid],
+                        |_| Ok(true),
+                    )?
+                    .unwrap_or(false))
+            })
+            .unwrap_or(false);
+        self.known_segment_ids
+            .write()
+            .unwrap()
+            .cache_probe_result(segment_id, exists);
+        exists
     }
 
     pub fn get_key(&self, key_id: &str) -> Option<(u8, Vec<u8>)> {
@@ -1644,6 +2594,181 @@ impl DbHandle {
     pub fn current_trust(&self) -> TrustSnapshot {
         self.trust_snapshot.read().unwrap().clone()
     }
+
+    /// True when this node is currently in the active anchor set.
+    pub fn is_anchor(&self) -> bool {
+        self.trust_snapshot.read().unwrap().is_anchor(&self.node_pubkey)
+    }
+
+    /// Validated `[node] enabled_services` configured by the operator, in registry order.
+    pub fn configured_enabled_services(&self) -> Vec<String> {
+        crate::sites::BUILTIN_SITES
+            .iter()
+            .filter(|s| self.configured_services.contains(s.name))
+            .map(|s| s.name.to_string())
+            .collect()
+    }
+
+    /// Effective hosted sites right now:
+    /// - Anchor nodes ALWAYS host every built-in site automatically.
+    /// - Community nodes undergoing an active anchor-promotion resolution proactively host every
+    ///   built-in site so missing sites backfill during the notice window.
+    /// - Regular community nodes host their configured `[node] enabled_services`.
+    pub fn effective_enabled_services(&self) -> Vec<String> {
+        if self.is_anchor() || self.promotion_notice.read().unwrap().is_some() {
+            crate::sites::supported_service_names()
+        } else {
+            self.configured_enabled_services()
+        }
+    }
+
+    pub fn is_service_enabled(&self, service: &str) -> bool {
+        let Some(spec) = crate::sites::lookup_site_exact(service) else {
+            return false;
+        };
+        if self.is_anchor() || self.promotion_notice.read().unwrap().is_some() {
+            true
+        } else {
+            self.configured_services.contains(spec.name)
+        }
+    }
+
+    pub fn current_promotion_notice(&self) -> Option<PromotionNoticeStatus> {
+        self.promotion_notice.read().unwrap().clone()
+    }
+
+    pub fn service_scope_epoch(&self) -> u64 {
+        self.service_scope_epoch.load(Ordering::Acquire)
+    }
+}
+
+/// Evaluate whether this community node is named in an open council promotion resolution, keep
+/// `promotion_notice` in sync, and automatically rewind peer sync cursors (`peer_cursors.last_seq
+/// = 0` + bump `service_scope_epoch`) whenever the effective hosted site set gains a new site.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_promotion_and_sync_scope<C: DbConn + ?Sized>(
+    conn: &C,
+    node_pubkey: &str,
+    configured_services: &BTreeSet<String>,
+    trust_snap: &TrustSnapshot,
+    rules: &MembershipRules,
+    now_ms: u64,
+    promotion_notice: &Arc<RwLock<Option<PromotionNoticeStatus>>>,
+    active_synced_services: &Arc<RwLock<BTreeSet<String>>>,
+    service_scope_epoch: &Arc<AtomicU64>,
+) -> Result<()> {
+    let is_anchor = trust_snap.is_anchor(node_pubkey);
+    let mut new_notice: Option<PromotionNoticeStatus> = None;
+
+    if !is_anchor {
+        let chain = rules.chain.chain();
+        if chain.established {
+            if let Ok(history) = repo::load_council_history(conn, &rules.council, &chain) {
+                let gov = crate::council::inspect_governance(
+                    &rules.council,
+                    &chain,
+                    &history,
+                    now_ms,
+                    None,
+                );
+                if let Some(res) = gov
+                    .resolutions
+                    .into_iter()
+                    .find(|r| r.status.is_open() && r.add.iter().any(|k| k == node_pubkey))
+                {
+                    let all_sites: Vec<String> = crate::sites::supported_service_names();
+                    let missing: Vec<String> = all_sites
+                        .iter()
+                        .filter(|s| !configured_services.contains(s.as_str()))
+                        .cloned()
+                        .collect();
+                    let status_s = match res.status {
+                        crate::council::ResolutionStatus::Voting => "voting",
+                        crate::council::ResolutionStatus::Notice => "notice",
+                        crate::council::ResolutionStatus::Settling => "settling",
+                        _ => "open",
+                    }
+                    .to_string();
+                    let msg = if missing.is_empty() {
+                        format!(
+                            "Anchor promotion resolution {} is currently {status_s}; all built-in sites are already enabled.",
+                            &res.resolution_id[..res.resolution_id.len().min(12)]
+                        )
+                    } else {
+                        format!(
+                            "Anchor promotion resolution {} is currently {status_s}: automatically backfilling missing site(s) [{}] so this node holds full multi-site state before anchor role takes effect.",
+                            &res.resolution_id[..res.resolution_id.len().min(12)],
+                            missing.join(", ")
+                        )
+                    };
+                    new_notice = Some(PromotionNoticeStatus {
+                        resolution_id: res.resolution_id,
+                        status: status_s,
+                        ripe_at_ms: res.ripe_at_ms,
+                        missing_services: missing.clone(),
+                        backfilling_services: missing,
+                        message: msg,
+                    });
+                }
+            }
+        }
+    }
+
+    {
+        let mut guard = promotion_notice.write().unwrap();
+        let changed = match (guard.as_ref(), new_notice.as_ref()) {
+            (Some(a), Some(b)) => a.resolution_id != b.resolution_id || a.status != b.status,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if changed {
+            if let Some(ref notice) = new_notice {
+                warn!("{}", notice.message);
+            }
+        }
+        *guard = new_notice.clone();
+    }
+
+    let effective_set: BTreeSet<String> = if is_anchor || new_notice.is_some() {
+        crate::sites::supported_service_names().into_iter().collect()
+    } else {
+        configured_services.clone()
+    };
+
+    let prev_synced = active_synced_services.read().unwrap().clone();
+    let expanded = effective_set.iter().any(|s| !prev_synced.contains(s));
+    if expanded {
+        conn.execute("UPDATE peer_cursors SET last_seq = 0", sql_params![])?;
+        service_scope_epoch.fetch_add(1, Ordering::SeqCst);
+        info!(
+            "Hosted site scope expanded ({:?} -> {:?}); rewound peer sync cursors for automatic backfill",
+            prev_synced, effective_set
+        );
+    }
+
+    let serialized: String = crate::sites::BUILTIN_SITES
+        .iter()
+        .filter(|s| effective_set.contains(s.name))
+        .map(|s| s.name)
+        .collect::<Vec<_>>()
+        .join(",");
+    if expanded || effective_set != prev_synced {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('active_synced_services', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            sql_params![&serialized],
+        )?;
+        *active_synced_services.write().unwrap() = effective_set;
+    } else {
+        // Ensure first run persists `active_synced_services` so future restarts detect expansions.
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('active_synced_services', ?1)
+             ON CONFLICT(key) DO NOTHING",
+            sql_params![&serialized],
+        )?;
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1651,15 +2776,20 @@ fn writer_loop(
     conn: Box<dyn DbConn + Send>,
     _db_path: PathBuf,
     mut rx: mpsc::Receiver<WriteCommand>,
-    reconcile_index: Arc<RwLock<ReconcileIndex>>,
+    reconcile_index: Arc<RwLock<ScopedReconcileIndex>>,
     trust_snapshot: Arc<RwLock<TrustSnapshot>>,
     known_event_ids: Arc<RwLock<HashSet<String>>>,
     known_segment_ids: Arc<RwLock<SegmentIdSet>>,
     known_keys: Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
     latest_seq: Arc<AtomicU64>,
     stats_epoch: Arc<AtomicU64>,
+    segment_epochs: Arc<SegmentEpochTracker>,
     stats_collection_started_date: Arc<RwLock<String>>,
     node_pubkey: String,
+    configured_services: Arc<BTreeSet<String>>,
+    promotion_notice: Arc<RwLock<Option<PromotionNoticeStatus>>>,
+    active_synced_services: Arc<RwLock<BTreeSet<String>>>,
+    service_scope_epoch: Arc<AtomicU64>,
     rules: MembershipRules,
     mat: repo::MaterializeParams,
     max_daily_submits: u32,
@@ -1701,6 +2831,11 @@ fn writer_loop(
                 if let Ok(ref out) = res {
                     if out.inserted > 0 {
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
+                        if out.invalidate_all_segments {
+                            segment_epochs.bump_all();
+                        } else if !out.touched_prefixes.is_empty() {
+                            segment_epochs.bump_prefixes(&out.touched_prefixes);
+                        }
                     }
                     let cur_chain = rules.chain.chain();
                     if let Ok(cur_json) = serde_json::to_string(&cur_chain) {
@@ -1709,6 +2844,29 @@ fn writer_loop(
                                 last_mirrored_chain_json = cur_json;
                             }
                         }
+                    }
+                    let had_council = out.inserted > 0
+                        && events.iter().any(|(e, _, _)| {
+                            matches!(
+                                e.kind,
+                                EventKind::CouncilAppoint
+                                    | EventKind::CouncilPropose
+                                    | EventKind::CouncilVote
+                            )
+                        });
+                    if had_council {
+                        let snap = trust_snapshot.read().unwrap().clone();
+                        let _ = evaluate_promotion_and_sync_scope(
+                            conn.as_ref(),
+                            &node_pubkey,
+                            &configured_services,
+                            &snap,
+                            &rules,
+                            clock_now(),
+                            &promotion_notice,
+                            &active_synced_services,
+                            &service_scope_epoch,
+                        );
                     }
                 }
                 let _ = reply.send(res);
@@ -1742,12 +2900,24 @@ fn writer_loop(
                     if diff.is_empty() && !pending {
                         // Nothing that results depend on changed, but the snapshot also carries
                         // which appointment is in force and who signed it: keep that current.
-                        *trust_snapshot.write().unwrap() = new_snap;
+                        *trust_snapshot.write().unwrap() = new_snap.clone();
+                        let _ = evaluate_promotion_and_sync_scope(
+                            conn.as_ref(),
+                            &node_pubkey,
+                            &configured_services,
+                            &new_snap,
+                            &rules,
+                            clock_now(),
+                            &promotion_notice,
+                            &active_synced_services,
+                            &service_scope_epoch,
+                        );
                         return Ok(0);
                     }
                     repo::set_view_trust_digest(conn.as_ref(), repo::VIEW_DIGEST_PENDING)?;
                     *trust_snapshot.write().unwrap() = new_snap.clone();
                     stats_epoch.fetch_add(1, Ordering::Relaxed);
+                    segment_epochs.bump_all();
                     let count = if pending {
                         repo::repair_view_fully(conn.as_ref(), &new_snap, &mat)?
                     } else {
@@ -1765,6 +2935,17 @@ fn writer_loop(
                         )?;
                     }
                     repo::set_view_trust_digest(conn.as_ref(), &new_snap.digest())?;
+                    let _ = evaluate_promotion_and_sync_scope(
+                        conn.as_ref(),
+                        &node_pubkey,
+                        &configured_services,
+                        &new_snap,
+                        &rules,
+                        clock_now(),
+                        &promotion_notice,
+                        &active_synced_services,
+                        &service_scope_epoch,
+                    );
                     Ok(count)
                 })();
                 let _ = reply.send(res);
@@ -1778,49 +2959,68 @@ fn writer_loop(
                     let now = clock_now() as i64;
                     let max_entries = max_entries.max(1);
                     let drafts = conn.with_tx(|tx| {
-                        let mut aggregated: BTreeMap<(String, String), u64> = BTreeMap::new();
-                        let mut touched_dates: HashSet<String> = HashSet::new();
+                        let mut seg_svc_cache: HashMap<String, &'static str> = HashMap::new();
+                        let mut aggregated: BTreeMap<(&'static str, String, String), u64> =
+                            BTreeMap::new();
+                        let mut touched_keys: BTreeSet<(&'static str, String)> = BTreeSet::new();
                         for (stat_date, uuid, delta) in &items {
                             if *delta > 0
                                 && !uuid.is_empty()
                                 && uuid.len() <= 128
                                 && parse_cst_date(stat_date).is_some()
                             {
+                                let svc = if let Some(&cached) = seg_svc_cache.get(uuid) {
+                                    cached
+                                } else {
+                                    let found = tx
+                                        .query_opt(
+                                            "SELECT service FROM segments_view WHERE segment_id = ?1",
+                                            sql_params![uuid],
+                                            |r| r.get::<String>(0),
+                                        )?
+                                        .and_then(|s| crate::sites::lookup_site(&s).map(|sp| sp.name))
+                                        .unwrap_or(crate::sites::DEFAULT_SITE);
+                                    seg_svc_cache.insert(uuid.clone(), found);
+                                    found
+                                };
                                 let entry = aggregated
-                                    .entry((stat_date.clone(), uuid.clone()))
+                                    .entry((svc, stat_date.clone(), uuid.clone()))
                                     .or_insert(0);
                                 *entry = entry.saturating_add(*delta);
-                                touched_dates.insert(stat_date.clone());
+                                touched_keys.insert((svc, stat_date.clone()));
                             }
                         }
-                        if touched_dates.is_empty() {
+                        if touched_keys.is_empty() {
                             return Ok(Vec::new());
                         }
-                        let rows: Vec<((String, String), u64)> = aggregated.into_iter().collect();
+                        let rows: Vec<((&'static str, String, String), u64)> =
+                            aggregated.into_iter().collect();
                         for chunk in rows.chunks(400) {
                             let mut sql = String::from(
-                                "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at) VALUES ",
+                                "INSERT INTO local_skip_counters (service, stat_date, segment_id, skip_count, updated_at) VALUES ",
                             );
-                            let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 4);
-                            for (i, ((stat_date, uuid), delta)) in chunk.iter().enumerate() {
+                            let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 5);
+                            for (i, ((svc, stat_date, uuid), delta)) in chunk.iter().enumerate() {
                                 if i > 0 {
                                     sql.push(',');
                                 }
-                                let b = i * 4;
+                                let b = i * 5;
                                 sql.push_str(&format!(
-                                    "(?{},?{},?{},?{})",
+                                    "(?{},?{},?{},?{},?{})",
                                     b + 1,
                                     b + 2,
                                     b + 3,
-                                    b + 4
+                                    b + 4,
+                                    b + 5
                                 ));
+                                params.push(SqlParam::Text(*svc));
                                 params.push(SqlParam::Text(stat_date.as_str()));
                                 params.push(SqlParam::Text(uuid.as_str()));
                                 params.push(SqlParam::Int(*delta as i64));
                                 params.push(SqlParam::Int(now));
                             }
                             sql.push_str(
-                                " ON CONFLICT(stat_date, segment_id) DO UPDATE SET
+                                " ON CONFLICT(service, stat_date, segment_id) DO UPDATE SET
                                     skip_count = local_skip_counters.skip_count + excluded.skip_count,
                                     updated_at = CASE
                                       WHEN local_skip_counters.updated_at >= excluded.updated_at
@@ -1830,13 +3030,12 @@ fn writer_loop(
                             );
                             tx.execute(&sql, &params)?;
                         }
-                        let mut sorted_dates: Vec<String> = touched_dates.into_iter().collect();
-                        sorted_dates.sort();
 
-                        let mut out = Vec::with_capacity(sorted_dates.len());
-                        for stat_date in sorted_dates {
+                        let mut out = Vec::with_capacity(touched_keys.len());
+                        for (svc, stat_date) in touched_keys {
                             let draft = build_local_rollup_draft_tx(
                                 tx,
+                                svc,
                                 &stat_date,
                                 &node_pubkey,
                                 max_entries,
@@ -1857,21 +3056,23 @@ fn writer_loop(
                 let res = (|| -> Result<Vec<LocalRollupDraft>> {
                     let max_entries = max_entries.max(1);
                     conn.with_tx(|tx| {
-                        let dirty_dates: Vec<String> = tx.query_collect(
-                            "SELECT d.stat_date, MAX(d.updated_at), COALESCE(r.updated_at, 0)
+                        let dirty_keys: Vec<(String, String)> = tx.query_collect(
+                            "SELECT d.service, d.stat_date, MAX(d.updated_at), COALESCE(r.updated_at, 0)
                              FROM local_skip_counters d
                              LEFT JOIN stats_rollups r
-                               ON r.stat_date = d.stat_date AND r.node_pubkey = ?1
+                               ON r.service = d.service AND r.stat_date = d.stat_date AND r.node_pubkey = ?1
                              WHERE d.skip_count > 0
-                             GROUP BY d.stat_date, r.updated_at
-                             HAVING r.updated_at IS NULL OR MAX(d.updated_at) > r.updated_at",
+                             GROUP BY d.service, d.stat_date, r.updated_at
+                             HAVING r.updated_at IS NULL OR MAX(d.updated_at) > r.updated_at
+                             ORDER BY d.service ASC, d.stat_date ASC",
                             sql_params![&node_pubkey],
-                            |r| r.get::<String>(0),
+                            |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)),
                         )?;
-                        let mut drafts = Vec::with_capacity(dirty_dates.len());
-                        for stat_date in dirty_dates {
+                        let mut drafts = Vec::with_capacity(dirty_keys.len());
+                        for (service, stat_date) in dirty_keys {
                             let draft = build_local_rollup_draft_tx(
                                 tx,
+                                &service,
                                 &stat_date,
                                 &node_pubkey,
                                 max_entries,
@@ -1894,8 +3095,8 @@ fn writer_loop(
                     let stored = conn.with_tx(|tx| {
                         let existing: Option<(i64, i64, String)> = tx.query_opt(
                             "SELECT rev, updated_at, rollup_hash FROM stats_rollups
-                             WHERE stat_date = ?1 AND node_pubkey = ?2",
-                            sql_params![&rollup.stat_date, &rollup.node_pubkey],
+                             WHERE service = ?1 AND stat_date = ?2 AND node_pubkey = ?3",
+                            sql_params![&rollup.service, &rollup.stat_date, &rollup.node_pubkey],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )?;
                         let incoming_key =
@@ -1914,6 +3115,7 @@ fn writer_loop(
                         tx.execute(
                             UPSERT_ROLLUP_SQL,
                             sql_params![
+                                &rollup.service,
                                 &rollup.stat_date,
                                 &rollup.node_pubkey,
                                 rollup.rev as i64,
@@ -1949,8 +3151,12 @@ fn writer_loop(
                             if rollup.node_pubkey == node_pubkey {
                                 let existing: Option<(i64, i64, String)> = tx.query_opt(
                                     "SELECT rev, updated_at, rollup_hash FROM stats_rollups
-                                     WHERE stat_date = ?1 AND node_pubkey = ?2",
-                                    sql_params![&rollup.stat_date, &rollup.node_pubkey],
+                                     WHERE service = ?1 AND stat_date = ?2 AND node_pubkey = ?3",
+                                    sql_params![
+                                        &rollup.service,
+                                        &rollup.stat_date,
+                                        &rollup.node_pubkey
+                                    ],
                                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                                 )?;
                                 let newer = match &existing {
@@ -1982,6 +3188,7 @@ fn writer_loop(
                                 tx.execute(
                                     UPSERT_ROLLUP_SQL,
                                     sql_params![
+                                        &rollup.service,
                                         &rollup.stat_date,
                                         &rollup.node_pubkey,
                                         rollup.rev as i64,
@@ -1994,29 +3201,31 @@ fn writer_loop(
                                 // Raw counters never fall below what was published (batched).
                                 for chunk in rollup.entries.chunks(400) {
                                     let mut sql = String::from(
-                                        "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at) VALUES ",
+                                        "INSERT INTO local_skip_counters (service, stat_date, segment_id, skip_count, updated_at) VALUES ",
                                     );
                                     let mut params: Vec<SqlParam<'_>> =
-                                        Vec::with_capacity(chunk.len() * 4);
+                                        Vec::with_capacity(chunk.len() * 5);
                                     for (i, e) in chunk.iter().enumerate() {
                                         if i > 0 {
                                             sql.push(',');
                                         }
-                                        let b = i * 4;
+                                        let b = i * 5;
                                         sql.push_str(&format!(
-                                            "(?{},?{},?{},?{})",
+                                            "(?{},?{},?{},?{},?{})",
                                             b + 1,
                                             b + 2,
                                             b + 3,
-                                            b + 4
+                                            b + 4,
+                                            b + 5
                                         ));
+                                        params.push(SqlParam::Text(rollup.service.as_str()));
                                         params.push(SqlParam::Text(rollup.stat_date.as_str()));
                                         params.push(SqlParam::Text(e.segment_id.as_str()));
                                         params.push(SqlParam::Int(e.skips as i64));
                                         params.push(SqlParam::Int(rollup.updated_at as i64));
                                     }
                                     sql.push_str(
-                                        " ON CONFLICT(stat_date, segment_id) DO UPDATE SET
+                                        " ON CONFLICT(service, stat_date, segment_id) DO UPDATE SET
                                             skip_count = CASE
                                               WHEN local_skip_counters.skip_count >= excluded.skip_count
                                               THEN local_skip_counters.skip_count
@@ -2035,8 +3244,8 @@ fn writer_loop(
                             }
                             let existing: Option<(i64, i64, String)> = tx.query_opt(
                                 "SELECT rev, updated_at, rollup_hash FROM stats_rollups
-                                 WHERE stat_date = ?1 AND node_pubkey = ?2",
-                                sql_params![&rollup.stat_date, &rollup.node_pubkey],
+                                 WHERE service = ?1 AND stat_date = ?2 AND node_pubkey = ?3",
+                                sql_params![&rollup.service, &rollup.stat_date, &rollup.node_pubkey],
                                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             )?;
                             let incoming_key = (
@@ -2058,8 +3267,12 @@ fn writer_loop(
                                     let mut prev_map: HashMap<String, u64> = HashMap::new();
                                     tx.query_each(
                                         "SELECT segment_id, skip_count FROM daily_skip_counters
-                                         WHERE stat_date = ?1 AND node_pubkey = ?2",
-                                        sql_params![&rollup.stat_date, &rollup.node_pubkey],
+                                         WHERE service = ?1 AND stat_date = ?2 AND node_pubkey = ?3",
+                                        sql_params![
+                                            &rollup.service,
+                                            &rollup.stat_date,
+                                            &rollup.node_pubkey
+                                        ],
                                         |r| {
                                             prev_map.insert(r.get(0)?, r.get::<i64>(1)? as u64);
                                             Ok(())
@@ -2077,7 +3290,7 @@ fn writer_loop(
                                 }
                             }
 
-                            // Deterministic LWW-CRDT replacement for (stat_date, node_pubkey)
+                            // Deterministic LWW-CRDT replacement for (service, stat_date, node_pubkey)
                             let raw = serde_json::to_string(rollup)?;
                             tx.execute(
                                 "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3)
@@ -2092,6 +3305,7 @@ fn writer_loop(
                             tx.execute(
                                 UPSERT_ROLLUP_SQL,
                                 sql_params![
+                                    &rollup.service,
                                     &rollup.stat_date,
                                     &rollup.node_pubkey,
                                     rollup.rev as i64,
@@ -2235,7 +3449,8 @@ fn writer_loop(
                                  WHERE stat_date < ?1
                                    AND EXISTS (
                                      SELECT 1 FROM stats_rollups r
-                                     WHERE r.stat_date = local_skip_counters.stat_date
+                                     WHERE r.service = local_skip_counters.service
+                                       AND r.stat_date = local_skip_counters.stat_date
                                        AND r.node_pubkey = ?2
                                        AND r.updated_at >= local_skip_counters.updated_at
                                        AND r.updated_at > 0
@@ -2264,7 +3479,9 @@ fn writer_loop(
                         })
                     })?;
                     if conn.dialect() == SqlDialect::Sqlite {
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
+                        let _ = conn.execute_batch(
+                            "PRAGMA wal_checkpoint(PASSIVE); PRAGMA analysis_limit = 1000; PRAGMA optimize;",
+                        );
                     }
                     Ok(report)
                 })();
@@ -2333,35 +3550,37 @@ fn writer_loop(
     }
 }
 
-/// Make `daily_skip_counters` for `(stat_date, node)` hold exactly the entries of a signed rollup.
-/// Uses multi-row batched `VALUES` chunks (400 rows/statement) to eliminate thousands of per-row
-/// round-trips on remote PostgreSQL deployments.
+/// Make `daily_skip_counters` for `(service, stat_date, node)` hold exactly the entries of a
+/// signed rollup. Uses multi-row batched `VALUES` chunks (400 rows/statement) to eliminate
+/// thousands of per-row round-trips on remote PostgreSQL deployments.
 fn publish_rollup_entries<C: DbConn + ?Sized>(
     tx: &C,
     rollup: &SignedStatsRollup,
 ) -> Result<()> {
     tx.execute(
-        "DELETE FROM daily_skip_counters WHERE stat_date = ?1 AND node_pubkey = ?2",
-        sql_params![&rollup.stat_date, &rollup.node_pubkey],
+        "DELETE FROM daily_skip_counters WHERE service = ?1 AND stat_date = ?2 AND node_pubkey = ?3",
+        sql_params![&rollup.service, &rollup.stat_date, &rollup.node_pubkey],
     )?;
     for chunk in rollup.entries.chunks(400) {
         let mut sql = String::from(
-            "INSERT INTO daily_skip_counters (stat_date, node_pubkey, segment_id, skip_count, updated_at) VALUES ",
+            "INSERT INTO daily_skip_counters (service, stat_date, node_pubkey, segment_id, skip_count, updated_at) VALUES ",
         );
-        let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 5);
+        let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 6);
         for (i, e) in chunk.iter().enumerate() {
             if i > 0 {
                 sql.push(',');
             }
-            let b = i * 5;
+            let b = i * 6;
             sql.push_str(&format!(
-                "(?{},?{},?{},?{},?{})",
+                "(?{},?{},?{},?{},?{},?{})",
                 b + 1,
                 b + 2,
                 b + 3,
                 b + 4,
-                b + 5
+                b + 5,
+                b + 6
             ));
+            params.push(SqlParam::Text(rollup.service.as_str()));
             params.push(SqlParam::Text(rollup.stat_date.as_str()));
             params.push(SqlParam::Text(rollup.node_pubkey.as_str()));
             params.push(SqlParam::Text(e.segment_id.as_str()));
@@ -2369,7 +3588,7 @@ fn publish_rollup_entries<C: DbConn + ?Sized>(
             params.push(SqlParam::Int(rollup.updated_at as i64));
         }
         sql.push_str(
-            " ON CONFLICT(stat_date, node_pubkey, segment_id) DO UPDATE SET
+            " ON CONFLICT(service, stat_date, node_pubkey, segment_id) DO UPDATE SET
                 skip_count = excluded.skip_count,
                 updated_at = excluded.updated_at",
         );
@@ -2394,10 +3613,10 @@ fn migrate_local_skip_counters<C: DbConn + ?Sized>(conn: &C, node_pubkey: &str) 
     }
     conn.with_tx(|tx| {
         tx.execute(
-            "INSERT INTO local_skip_counters (stat_date, segment_id, skip_count, updated_at)
-             SELECT stat_date, segment_id, skip_count, updated_at
+            "INSERT INTO local_skip_counters (service, stat_date, segment_id, skip_count, updated_at)
+             SELECT service, stat_date, segment_id, skip_count, updated_at
              FROM daily_skip_counters WHERE node_pubkey = ?1
-             ON CONFLICT(stat_date, segment_id) DO NOTHING",
+             ON CONFLICT(service, stat_date, segment_id) DO NOTHING",
             sql_params![node_pubkey],
         )?;
         tx.execute(
@@ -2424,8 +3643,9 @@ fn migrate_local_skip_counters<C: DbConn + ?Sized>(conn: &C, node_pubkey: &str) 
                 || rollup.entries.len() > crate::network::ROLLUP_MAX_ENTRIES
             {
                 tx.execute(
-                    "UPDATE stats_rollups SET updated_at = 0 WHERE stat_date = ?1 AND node_pubkey = ?2",
-                    sql_params![&rollup.stat_date, &rollup.node_pubkey],
+                    "UPDATE stats_rollups SET updated_at = 0
+                     WHERE service = ?1 AND stat_date = ?2 AND node_pubkey = ?3",
+                    sql_params![&rollup.service, &rollup.stat_date, &rollup.node_pubkey],
                 )?;
                 continue;
             }
@@ -2531,9 +3751,10 @@ fn warn_if_own_statements_do_not_count<C: DbConn + ?Sized>(
     Ok(())
 }
 
-/// Read this node's raw counters for `stat_date` and return the next monotonic draft.
+/// Read this node's raw counters for `(service, stat_date)` and return the next monotonic draft.
 fn build_local_rollup_draft_tx<C: DbConn + ?Sized>(
     tx: &C,
+    service: &str,
     stat_date: &str,
     node_pubkey: &str,
     max_entries: usize,
@@ -2541,8 +3762,8 @@ fn build_local_rollup_draft_tx<C: DbConn + ?Sized>(
 ) -> Result<LocalRollupDraft> {
     let prev_rev: i64 = tx
         .query_opt(
-            "SELECT rev FROM stats_rollups WHERE stat_date = ?1 AND node_pubkey = ?2",
-            sql_params![stat_date, node_pubkey],
+            "SELECT rev FROM stats_rollups WHERE service = ?1 AND stat_date = ?2 AND node_pubkey = ?3",
+            sql_params![service, stat_date, node_pubkey],
             |r| r.get(0),
         )?
         .unwrap_or(0);
@@ -2551,9 +3772,9 @@ fn build_local_rollup_draft_tx<C: DbConn + ?Sized>(
     tx.query_each(
         "SELECT segment_id, skip_count
          FROM local_skip_counters
-         WHERE stat_date = ?1 AND skip_count > 0
+         WHERE service = ?1 AND stat_date = ?2 AND skip_count > 0
          ORDER BY segment_id ASC",
-        sql_params![stat_date],
+        sql_params![service, stat_date],
         |r| {
             entries.push(DailySkipEntry {
                 segment_id: r.get(0)?,
@@ -2569,8 +3790,8 @@ fn build_local_rollup_draft_tx<C: DbConn + ?Sized>(
     let mut published: HashMap<String, u64> = HashMap::new();
     tx.query_each(
         "SELECT segment_id, skip_count FROM daily_skip_counters
-         WHERE stat_date = ?1 AND node_pubkey = ?2",
-        sql_params![stat_date, node_pubkey],
+         WHERE service = ?1 AND stat_date = ?2 AND node_pubkey = ?3",
+        sql_params![service, stat_date, node_pubkey],
         |r| {
             published.insert(r.get(0)?, r.get::<i64>(1)?.max(0) as u64);
             Ok(())
@@ -2592,6 +3813,7 @@ fn build_local_rollup_draft_tx<C: DbConn + ?Sized>(
 
     maybe_lower_collection_started_date(tx, stat_date, stats_collection_started_date)?;
     Ok(LocalRollupDraft {
+        service: service.to_string(),
         stat_date: stat_date.to_string(),
         rev: (prev_rev as u64).saturating_add(1),
         entries,
@@ -2765,9 +3987,12 @@ impl SegmentViewStore for DbHandle {
         trust: TrustSnapshot,
         video_id: String,
         action_types: Vec<String>,
+        service: String,
     ) -> Result<(String, Vec<String>)> {
         self.reader
-            .with_db(move |db| stats::query_lock_categories(db, &trust, &video_id, &action_types))
+            .with_db(move |db| {
+                stats::query_lock_categories(db, &trust, &video_id, &action_types, &service)
+            })
             .await
     }
 
@@ -2776,10 +4001,11 @@ impl SegmentViewStore for DbHandle {
         trust: TrustSnapshot,
         prefix: String,
         action_types: Vec<String>,
+        service: String,
     ) -> Result<Vec<BsbLockCategoriesByHashItem>> {
         self.reader
             .with_db(move |db| {
-                stats::query_lock_categories_by_hash(db, &trust, &prefix, &action_types)
+                stats::query_lock_categories_by_hash(db, &trust, &prefix, &action_types, &service)
             })
             .await
     }

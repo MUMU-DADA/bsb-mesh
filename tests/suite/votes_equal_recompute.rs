@@ -77,6 +77,7 @@ impl Maker {
             EventKind::SegmentVote,
             serde_json::to_value(SegmentVotePayload {
                 target_uuid: target.into(),
+                service: "Bilibili".into(),
                 rev,
                 vote_type: vt,
                 category: cat.map(|c| c.to_string()),
@@ -100,6 +101,7 @@ impl Maker {
                 subject_id: subject.into(),
                 action,
                 category: cat.map(|c| c.to_string()),
+                service: (st == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
                 reason: String::new(),
                 expires_at: None,
             })
@@ -120,6 +122,7 @@ impl Maker {
                 video_id: video.into(),
                 old_cid: old.into(),
                 new_cid: new.into(),
+                service: "Bilibili".into(),
                 reason: String::new(),
             })
             .unwrap(),
@@ -298,6 +301,7 @@ async fn dump(state: &AppState) -> Vec<String> {
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
                 let who: String = r.get(8)?;
+                let auth: String = r.get(10)?;
                 out.push(format!(
                     "{:<8} {:<7} cid={:<4} cat={:<9} votes={:>3} score={:>5} locked={} hidden={} by={:<12} {} {} {} {} {} {}",
                     &id[..id.len().min(8)],
@@ -310,7 +314,7 @@ async fn dump(state: &AppState) -> Vec<String> {
                     r.get::<_, i64>(7)?,
                     &who[..who.len().min(12)],
                     r.get::<_, String>(9)?,
-                    &r.get::<_, String>(10)?[..8],
+                    &auth[..auth.len().min(8)],
                     r.get::<_, i64>(11)?,
                     r.get::<_, i64>(12)?,
                     r.get::<_, i64>(13)?,
@@ -334,7 +338,18 @@ fn members(state: &AppState) -> Vec<String> {
 /// Empty the view and force the node to recompute everything at its next start.
 fn force_from_scratch(db: &Path) {
     let conn = rusqlite::Connection::open(db).unwrap();
-    conn.execute("DELETE FROM segments_view", []).unwrap();
+    conn.execute_batch(
+        "DELETE FROM segments_view WHERE has_genesis_base = 0;
+         UPDATE segments_view
+         SET cid = '__scratch__',
+             category = '__scratch__',
+             votes = -999999,
+             vote_score = -999999.0,
+             locked = -1,
+             hidden = -1
+         WHERE has_genesis_base = 1;",
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",

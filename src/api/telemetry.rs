@@ -2,6 +2,7 @@ use crate::db::node_census as db_census;
 use crate::db::profiles as db_profiles;
 use crate::db::repo::{self, DbNetworkBreakdown};
 use crate::db::stats as db_stats;
+use crate::db::PromotionNoticeStatus;
 use crate::protocol::unix_ms_to_rfc3339_utc;
 use crate::state::{AppState, TrafficMinutePoint, TrafficRouteCategory};
 use axum::{
@@ -12,6 +13,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::sync::atomic::Ordering;
 use tracing::error;
@@ -35,6 +37,7 @@ pub struct StatsFederationTelemetry {
     pub reporting_nodes: usize,
     pub total_rollups: usize,
     pub stats_root_hash: String,
+    pub site_stats_roots: BTreeMap<String, String>,
     pub local_skips: u64,
     pub federated_skips: u64,
     pub total_skips: u64,
@@ -78,6 +81,9 @@ pub struct SelfNodeStats {
     pub genesis_hash: String,
     /// Identifies the network definition this node works under; equal on all nodes of a network.
     pub network_id: String,
+    pub supported_services: Vec<String>,
+    pub enabled_services: Vec<String>,
+    pub configured_services: Vec<String>,
     pub uptime_secs: u64,
     pub latest_seq: u64,
     pub total_events: u64,
@@ -90,6 +96,8 @@ pub struct ReconcileSummaryStats {
     pub total_buckets: u32,
     pub non_empty_buckets: u32,
     pub root_xor_hash: String,
+    pub global_root_xor: String,
+    pub site_roots_xor: BTreeMap<String, String>,
     pub queries_served: u64,
 }
 
@@ -171,6 +179,9 @@ pub struct TrustSummaryStats {
     pub bridge_counts_in_full: bool,
     /// The anchor nodes in force, each with the keys (bridges) that form a unit with it.
     pub anchor_nodes: Vec<AnchorNodeDto>,
+    /// Active promotion notice when this community node is named in an open anchor-promotion resolution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promotion_notice: Option<PromotionNoticeStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -186,6 +197,7 @@ pub struct AnchorNodeDto {
 struct CachedNetworkDbSnapshot {
     data: DbNetworkBreakdown,
     rollup_summary: db_stats::StatsRollupSummary,
+    site_stats_roots: BTreeMap<String, String>,
     total_summary: db_stats::TotalStatsSummary,
     census_summary: db_census::NodeCensusSummary,
     profiles_root_hash: String,
@@ -194,14 +206,30 @@ struct CachedNetworkDbSnapshot {
 }
 
 pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
-    let (total_events, non_empty_buckets, root_xor_hash) =
-        state.db.reconcile_index.read().unwrap().summary();
+    let enabled_services = state.effective_enabled_services();
+    let (total_events, non_empty_buckets, root_xor_hash, global_root_xor, site_roots_xor) = {
+        let idx = state.db.reconcile_index.read().unwrap();
+        let (tot, ne, root) = idx.summary();
+        let (g_root, _) = idx.roots();
+        let mut s_roots = BTreeMap::new();
+        for svc in &enabled_services {
+            s_roots.insert(
+                svc.clone(),
+                idx.scope_summary(svc)
+                    .map(|s| s.2)
+                    .unwrap_or_else(|| "0".repeat(64)),
+            );
+        }
+        (tot, ne, root, g_root, s_roots)
+    };
 
     // Cache heavy DB breakdown via Singleflight + `stats_epoch` so /fed/v1/network and /metrics
     // never starve the SQLite read pool on 480k-row databases!
     let st_clone = state.clone();
+    let enabled_for_cache = enabled_services.clone();
+    let cache_key = format!("internal:network_db_snapshot:{}", enabled_services.join(","));
     let cached_db = state
-        .get_or_compute_cached_json("internal:network_db_snapshot", 10, true, move || async move {
+        .get_or_compute_cached_json(&cache_key, 10, true, move || async move {
             let policy = st_clone.stats_policy();
             let policy2 = policy.clone();
             let policy3 = policy.clone();
@@ -213,6 +241,8 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
                 .with_db(move |conn| {
                     let data = repo::query_network_breakdown_with_baseline(conn, baseline.as_deref())?;
                     let rollup_summary = db_stats::query_stats_rollup_summary(conn, &policy)?;
+                    let site_stats_roots =
+                        db_stats::query_site_stats_roots(conn, &policy, &enabled_for_cache)?;
                     let total_summary =
                         db_stats::query_total_stats_with_baseline(conn, &policy2, baseline.as_deref())?;
                     let census_summary = db_census::query_node_census_summary(conn, &policy3, now_ms)?;
@@ -222,6 +252,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
                     Ok(CachedNetworkDbSnapshot {
                         data,
                         rollup_summary,
+                        site_stats_roots,
                         total_summary,
                         census_summary,
                         profiles_root_hash,
@@ -239,6 +270,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
 
     let mut data = cached_db.data;
     let rollup_summary = cached_db.rollup_summary;
+    let site_stats_roots = cached_db.site_stats_roots;
     let total_summary = cached_db.total_summary;
     let census_summary = cached_db.census_summary;
     let profiles_root_hash = cached_db.profiles_root_hash;
@@ -278,7 +310,10 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
         } else {
             discovered += 1;
         }
-        let genesis_match = p.genesis_hash.as_ref().map(|gh| gh == self_genesis);
+        let genesis_match = p
+            .genesis_hash
+            .as_ref()
+            .map(|gh| state.db.network.accepts_peer_genesis_hash(self_genesis, gh));
         let lag_events = p.remote_latest_seq.saturating_sub(p.local_cursor_seq);
         let bad_score = p.effective_bad_score(now_ms);
         let peer_name = p
@@ -341,6 +376,9 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             public_url: state.config.node.public_url.clone(),
             genesis_hash: self_genesis.clone(),
             network_id: state.db.network.network_id.clone(),
+            supported_services: crate::sites::supported_service_names(),
+            enabled_services,
+            configured_services: state.db.configured_enabled_services(),
             uptime_secs: state.started_at.elapsed().as_secs(),
             latest_seq: state.db.latest_seq.load(Ordering::Relaxed),
             total_events,
@@ -351,6 +389,8 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             total_buckets: 65536,
             non_empty_buckets,
             root_xor_hash,
+            global_root_xor,
+            site_roots_xor,
             queries_served: m.reconcile_queries_served.load(Ordering::Relaxed),
         },
         data,
@@ -361,6 +401,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             reporting_nodes: rollup_summary.reporting_nodes,
             total_rollups: rollup_summary.total_rollups,
             stats_root_hash: rollup_summary.stats_root_hash,
+            site_stats_roots,
             local_skips: rollup_summary.local_skips,
             federated_skips: rollup_summary.federated_skips,
             total_skips: total_summary.skips,
@@ -442,6 +483,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             self_is_anchor: trust_snap.is_anchor(&state.node_kp.pubkey_hex()),
             bridge_counts_in_full: trust_snap.is_trusted(&state.bridge_kp.pubkey_hex()),
             anchor_nodes,
+            promotion_notice: state.db.current_promotion_notice(),
         },
     }
 }

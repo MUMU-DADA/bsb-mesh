@@ -39,10 +39,22 @@ fn json_bytes_response(state: &AppState, serialized: Vec<u8>) -> Response {
 pub struct OverviewQuery {
     #[serde(default = "default_overview_days")]
     pub days: usize,
+    pub service: Option<String>,
 }
 
 fn default_overview_days() -> usize {
     14
+}
+
+fn resolve_optional_stats_service(
+    state: &AppState,
+    raw: Option<&str>,
+) -> Result<Option<&'static str>, Response> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) if s.eq_ignore_ascii_case("all") => Ok(None),
+        Some(s) => crate::api::bsb::resolve_requested_service(state, Some(s)).map(|sp| Some(sp.name)),
+    }
 }
 
 /// Mainline BSB compatible `GET /api/overview` (backs `/stats/overview/`).
@@ -51,8 +63,13 @@ pub async fn get_overview(
     State(state): State<AppState>,
     Query(q): Query<OverviewQuery>,
 ) -> Response {
+    let service_filter = match resolve_optional_stats_service(&state, q.service.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let days = q.days.clamp(1, 90);
-    let cache_key = format!("overview:{days}");
+    let svc_key = service_filter.unwrap_or("all");
+    let cache_key = format!("overview:{svc_key}:{days}");
     let allow_cache = matches!(days, 7 | 14 | 30 | 90);
     let st = state.clone();
 
@@ -61,7 +78,16 @@ pub async fn get_overview(
             let policy = st.stats_policy();
             let enabled = st.config.stats.enabled;
             let now_ms = st.now_ms();
-            let (_, _, events_root_xor) = st.db.reconcile_index.read().unwrap().summary();
+            let events_root_xor = {
+                let idx = st.db.reconcile_index.read().unwrap();
+                match service_filter {
+                    Some(svc) => idx
+                        .scope_summary(svc)
+                        .map(|s| s.2)
+                        .unwrap_or_else(|| "0".repeat(64)),
+                    None => idx.summary().2,
+                }
+            };
 
             let baseline = st.db.genesis_baseline.clone();
             let overview = st
@@ -69,7 +95,7 @@ pub async fn get_overview(
                 .reader
                 .with_db(move |conn| {
                     let started_date = db_stats::collection_started_date(conn, &policy, now_ms)?;
-                    db_stats::query_bsb_overview_with_baseline(
+                    db_stats::query_bsb_overview_for_service(
                         conn,
                         &policy,
                         enabled,
@@ -78,6 +104,7 @@ pub async fn get_overview(
                         days,
                         events_root_xor,
                         baseline.as_deref(),
+                        service_filter,
                     )
                 })
                 .await?;
@@ -98,6 +125,7 @@ pub async fn get_overview(
 pub struct LeaderboardQuery {
     pub sort: Option<String>,
     pub filter: Option<String>,
+    pub service: Option<String>,
     #[serde(default = "default_page")]
     pub page: usize,
     #[serde(default = "default_limit")]
@@ -117,6 +145,10 @@ pub async fn get_leaderboard(
     State(state): State<AppState>,
     Query(q): Query<LeaderboardQuery>,
 ) -> Response {
+    let service_filter = match resolve_optional_stats_service(&state, q.service.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let sort = match LeaderboardSort::parse(q.sort.as_deref()) {
         Ok(s) => s,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -129,8 +161,10 @@ pub async fn get_leaderboard(
     let limit = q.limit.clamp(1, 50);
     // Only cache standard top pages so page-enumeration scans cannot evict hot cache entries
     let allow_cache = page <= 10 && (limit == 20 || limit == 10 || limit == 50);
+    let svc_key = service_filter.unwrap_or("all");
     let cache_key = format!(
-        "leaderboard:{}:{}:{}:{}",
+        "leaderboard:{}:{}:{}:{}:{}",
+        svc_key,
         sort.as_str(),
         filter.as_str(),
         page,
@@ -147,7 +181,7 @@ pub async fn get_leaderboard(
                 .db
                 .reader
                 .with_db(move |conn| {
-                    db_stats::query_bsb_leaderboard_with_baseline(
+                    db_stats::query_bsb_leaderboard_for_service(
                         conn,
                         &policy,
                         sort,
@@ -156,6 +190,7 @@ pub async fn get_leaderboard(
                         limit,
                         now_ms,
                         baseline.as_deref(),
+                        service_filter,
                     )
                 })
                 .await?;
@@ -172,11 +207,25 @@ pub async fn get_leaderboard(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CommunityStatsQuery {
+    pub service: Option<String>,
+}
+
 /// Mainline BSB compatible `GET /api/communityStats` (today's community stats in `Asia/Shanghai`).
-pub async fn get_community_stats(State(state): State<AppState>) -> Response {
+pub async fn get_community_stats(
+    State(state): State<AppState>,
+    Query(q): Query<CommunityStatsQuery>,
+) -> Response {
+    let service_filter = match resolve_optional_stats_service(&state, q.service.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let svc_key = service_filter.unwrap_or("all");
+    let cache_key = format!("communityStats:{svc_key}");
     let st = state.clone();
     let res = state
-        .get_or_compute_cached_json("communityStats", STATS_CACHE_TTL_SECS, true, move || async move {
+        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, true, move || async move {
             let policy = st.stats_policy();
             let enabled = st.config.stats.enabled;
             let now_ms = st.now_ms();
@@ -186,13 +235,14 @@ pub async fn get_community_stats(State(state): State<AppState>) -> Response {
                 .reader
                 .with_db(move |conn| {
                     let started_date = db_stats::collection_started_date(conn, &policy, now_ms)?;
-                    db_stats::query_bsb_community_stats_with_baseline(
+                    db_stats::query_bsb_community_stats_for_service(
                         conn,
                         &policy,
                         enabled,
                         &started_date,
                         now_ms,
                         baseline.as_deref(),
+                        service_filter,
                     )
                 })
                 .await?;

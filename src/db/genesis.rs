@@ -1,17 +1,24 @@
 use crate::config::Config;
 use crate::crypto::video_id_sha256_hex;
-use crate::db::backend::{open_cli_conn, DbConn, DbConnExt, SqlDialect, SqlParam, StorageBackendKind};
-use crate::db::{init_base_tables_sqlite, init_schema, init_secondary_indexes_sqlite};
+use crate::db::backend::{
+    open_cli_conn, run_outside_tokio, DbConn, DbConnExt, SqlDialect, SqlParam, StorageBackendKind,
+};
+use crate::db::{
+    init_base_tables_sqlite, init_schema, init_secondary_indexes_sqlite,
+    init_secondary_indexes_sqlite_with_options,
+};
 use crate::sql_params;
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use tracing::info;
+use std::time::Duration;
+use tracing::{info, warn};
 use zip::ZipArchive;
 
 #[derive(Debug, Default)]
@@ -34,14 +41,37 @@ pub const GENESIS_FINGERPRINT_VERSION: &str = "2";
 
 /// Unary `+` on SQLite `ORDER BY` columns preserves SQLite's exact `BINARY` column collation while
 /// forcing a sequential table scan + merge sort instead of walking the non-clustered `TEXT PRIMARY
-/// KEY` index with 480k random rowid lookups on low-RAM hosts.
-const FINGERPRINT_TABLES_SQLITE: [(&str, &str); 4] = [
+/// KEY` index with random rowid lookups on low-RAM hosts.
+const FINGERPRINT_TABLES_SQLITE_SCOPED: [(&str, &str); 4] = [
     (
         "genesis_segments",
-        "SELECT segment_id, video_id, cid, hash_full, hash_prefix4, start_ms, end_ms,
-                video_duration_ms, category, action_type, description, service, legacy_user_id,
+        "SELECT segment_id, video_id, base_cid, hash_full, hash_prefix4, start_ms, end_ms,
+                video_duration_ms, base_category, action_type, description, base_service, contributor_id,
                 time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
-         FROM genesis_segments ORDER BY +segment_id",
+         FROM segments_view WHERE has_genesis_base = 1 ORDER BY +segment_id",
+    ),
+    (
+        "genesis_vip_users",
+        "SELECT legacy_user_id FROM genesis_vip_users ORDER BY +legacy_user_id, +scope",
+    ),
+    (
+        "genesis_lock_categories",
+        "SELECT video_id, category, action_type, reason, service
+         FROM genesis_lock_categories ORDER BY +video_id, +category, +action_type, +service, +scope",
+    ),
+    (
+        "user_names",
+        "SELECT public_user_id, user_name FROM user_names ORDER BY +public_user_id, +scope",
+    ),
+];
+
+const FINGERPRINT_TABLES_SQLITE_UNSCOPED: [(&str, &str); 4] = [
+    (
+        "genesis_segments",
+        "SELECT segment_id, video_id, base_cid, hash_full, hash_prefix4, start_ms, end_ms,
+                video_duration_ms, base_category, action_type, description, base_service, contributor_id,
+                time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+         FROM segments_view WHERE has_genesis_base = 1 ORDER BY +segment_id",
     ),
     (
         "genesis_vip_users",
@@ -59,13 +89,36 @@ const FINGERPRINT_TABLES_SQLITE: [(&str, &str); 4] = [
 ];
 
 /// PostgreSQL equivalent over `TEXT COLLATE "C"` columns (byte-wise order identical to SQLite).
-const FINGERPRINT_TABLES_POSTGRES: [(&str, &str); 4] = [
+const FINGERPRINT_TABLES_POSTGRES_SCOPED: [(&str, &str); 4] = [
     (
         "genesis_segments",
-        "SELECT segment_id, video_id, cid, hash_full, hash_prefix4, start_ms, end_ms,
-                video_duration_ms, category, action_type, description, service, legacy_user_id,
+        "SELECT segment_id, video_id, base_cid, hash_full, hash_prefix4, start_ms, end_ms,
+                video_duration_ms, base_category, action_type, description, base_service, contributor_id,
                 time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
-         FROM genesis_segments ORDER BY segment_id",
+         FROM segments_view WHERE has_genesis_base = 1 ORDER BY segment_id",
+    ),
+    (
+        "genesis_vip_users",
+        "SELECT legacy_user_id FROM genesis_vip_users ORDER BY legacy_user_id, scope",
+    ),
+    (
+        "genesis_lock_categories",
+        "SELECT video_id, category, action_type, reason, service
+         FROM genesis_lock_categories ORDER BY video_id, category, action_type, service, scope",
+    ),
+    (
+        "user_names",
+        "SELECT public_user_id, user_name FROM user_names ORDER BY public_user_id, scope",
+    ),
+];
+
+const FINGERPRINT_TABLES_POSTGRES_UNSCOPED: [(&str, &str); 4] = [
+    (
+        "genesis_segments",
+        "SELECT segment_id, video_id, base_cid, hash_full, hash_prefix4, start_ms, end_ms,
+                video_duration_ms, base_category, action_type, description, base_service, contributor_id,
+                time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+         FROM segments_view WHERE has_genesis_base = 1 ORDER BY segment_id",
     ),
     (
         "genesis_vip_users",
@@ -82,29 +135,152 @@ const FINGERPRINT_TABLES_POSTGRES: [(&str, &str); 4] = [
     ),
 ];
 
-/// Fingerprint of the genesis data as it sits in the database: SHA-256 over every row of the four
-/// genesis tables in primary-key order (byte-wise). Identical across SQLite and PostgreSQL.
-pub fn compute_genesis_fingerprint<C: DbConn + ?Sized>(conn: &C) -> Result<Option<String>> {
-    if conn.dialect() == SqlDialect::Sqlite {
-        let has_schema = conn
+/// Per-site v2 fingerprint queries (identical wire format to single-site v2 so a single-site DB
+/// produces the exact same 64-hex hash whether computed globally or scoped to its canonical site).
+const SITE_FINGERPRINT_TABLES_SQLITE: [(&str, &str); 4] = [
+    (
+        "genesis_segments",
+        "SELECT segment_id, video_id, base_cid, hash_full, hash_prefix4, start_ms, end_ms,
+                video_duration_ms, base_category, action_type, description, base_service, contributor_id,
+                time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+         FROM segments_view WHERE has_genesis_base = 1 AND service = ?1 ORDER BY +segment_id",
+    ),
+    (
+        "genesis_vip_users",
+        "SELECT legacy_user_id FROM genesis_vip_users WHERE scope = ?1 ORDER BY +legacy_user_id",
+    ),
+    (
+        "genesis_lock_categories",
+        "SELECT video_id, category, action_type, reason, service
+         FROM genesis_lock_categories WHERE scope = ?1
+         ORDER BY +video_id, +category, +action_type, +service",
+    ),
+    (
+        "user_names",
+        "SELECT public_user_id, user_name FROM user_names WHERE scope = ?1 ORDER BY +public_user_id",
+    ),
+];
+
+const SITE_FINGERPRINT_TABLES_POSTGRES: [(&str, &str); 4] = [
+    (
+        "genesis_segments",
+        "SELECT segment_id, video_id, base_cid, hash_full, hash_prefix4, start_ms, end_ms,
+                video_duration_ms, base_category, action_type, description, base_service, contributor_id,
+                time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+         FROM segments_view WHERE has_genesis_base = 1 AND service = ?1 ORDER BY segment_id",
+    ),
+    (
+        "genesis_vip_users",
+        "SELECT legacy_user_id FROM genesis_vip_users WHERE scope = ?1 ORDER BY legacy_user_id",
+    ),
+    (
+        "genesis_lock_categories",
+        "SELECT video_id, category, action_type, reason, service
+         FROM genesis_lock_categories WHERE scope = ?1
+         ORDER BY video_id, category, action_type, service",
+    ),
+    (
+        "user_names",
+        "SELECT public_user_id, user_name FROM user_names WHERE scope = ?1 ORDER BY public_user_id",
+    ),
+];
+
+/// Read-only fallback queries for unmigrated pre-L2 databases that still hold a separate
+/// `genesis_segments` physical table (e.g. `verify-genesis` CLI opened read-only before `serve`).
+const LEGACY_GENESIS_SEGMENTS_SQL_SQLITE: &str =
+    "SELECT segment_id, video_id, cid, hash_full, hash_prefix4, start_ms, end_ms,
+            video_duration_ms, category, action_type, description, service, legacy_user_id,
+            time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+     FROM genesis_segments ORDER BY +segment_id";
+
+const LEGACY_GENESIS_SEGMENTS_SQL_POSTGRES: &str =
+    "SELECT segment_id, video_id, cid, hash_full, hash_prefix4, start_ms, end_ms,
+            video_duration_ms, category, action_type, description, service, legacy_user_id,
+            time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+     FROM genesis_segments ORDER BY segment_id";
+
+fn sqlite_has_table<C: DbConn + ?Sized>(conn: &C, table: &str) -> Result<bool> {
+    Ok(conn
+        .query_opt(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            sql_params![table],
+            |_| Ok(true),
+        )?
+        .unwrap_or(false))
+}
+
+fn has_legacy_genesis_segments_table<C: DbConn + ?Sized>(conn: &C) -> Result<bool> {
+    match conn.dialect() {
+        SqlDialect::Sqlite => sqlite_has_table(conn, "genesis_segments"),
+        SqlDialect::Postgres => Ok(conn
             .query_opt(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'genesis_segments'",
+                "SELECT 1 FROM information_schema.tables
+                 WHERE table_schema = current_schema() AND table_name = 'genesis_segments'",
                 sql_params![],
                 |_| Ok(true),
             )?
-            .unwrap_or(false);
-        if !has_schema {
-            return Ok(None);
-        }
+            .unwrap_or(false)),
     }
-    let tables = match conn.dialect() {
-        SqlDialect::Sqlite => &FINGERPRINT_TABLES_SQLITE,
-        SqlDialect::Postgres => &FINGERPRINT_TABLES_POSTGRES,
+}
+
+fn table_has_scope_column<C: DbConn + ?Sized>(conn: &C, table: &str) -> Result<bool> {
+    match conn.dialect() {
+        SqlDialect::Sqlite => {
+            if !sqlite_has_table(conn, table)? {
+                return Ok(false);
+            }
+            let mut found = false;
+            conn.query_each(&format!("PRAGMA table_info({table})"), sql_params![], |r| {
+                if r.get::<String>(1)? == "scope" {
+                    found = true;
+                }
+                Ok(())
+            })?;
+            Ok(found)
+        }
+        SqlDialect::Postgres => Ok(conn
+            .query_opt(
+                "SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = ?1 AND column_name = 'scope'",
+                sql_params![table],
+                |_| Ok(true),
+            )?
+            .unwrap_or(false)),
+    }
+}
+
+/// Fingerprint of the genesis data as it sits in the database: SHA-256 over every row of the four
+/// logical genesis tables in primary-key order (byte-wise). Identical across SQLite and PostgreSQL
+/// and across pre-L2 two-table vs L2 single-table physical layouts.
+pub fn compute_genesis_fingerprint<C: DbConn + ?Sized>(conn: &C) -> Result<Option<String>> {
+    let legacy_gen_table = has_legacy_genesis_segments_table(conn)?;
+    if conn.dialect() == SqlDialect::Sqlite
+        && !legacy_gen_table
+        && !sqlite_has_table(conn, "segments_view")?
+    {
+        return Ok(None);
+    }
+    let has_scope = table_has_scope_column(conn, "genesis_lock_categories")?
+        && table_has_scope_column(conn, "genesis_vip_users")?
+        && table_has_scope_column(conn, "user_names")?;
+    let tables = match (conn.dialect(), has_scope) {
+        (SqlDialect::Sqlite, true) => &FINGERPRINT_TABLES_SQLITE_SCOPED,
+        (SqlDialect::Sqlite, false) => &FINGERPRINT_TABLES_SQLITE_UNSCOPED,
+        (SqlDialect::Postgres, true) => &FINGERPRINT_TABLES_POSTGRES_SCOPED,
+        (SqlDialect::Postgres, false) => &FINGERPRINT_TABLES_POSTGRES_UNSCOPED,
     };
     let mut hasher = Sha256::new();
     hasher.update(b"bsb-mesh-genesis-fingerprint-v2\n");
     let mut total_rows = 0u64;
-    for (name, sql) in tables {
+    for (idx, (name, default_sql)) in tables.iter().enumerate() {
+        let sql = if idx == 0 && legacy_gen_table {
+            match conn.dialect() {
+                SqlDialect::Sqlite => LEGACY_GENESIS_SEGMENTS_SQL_SQLITE,
+                SqlDialect::Postgres => LEGACY_GENESIS_SEGMENTS_SQL_POSTGRES,
+            }
+        } else {
+            *default_sql
+        };
         hasher.update(b"table:");
         hasher.update(name.as_bytes());
         hasher.update(b"\n");
@@ -129,14 +305,197 @@ pub fn compute_genesis_fingerprint<C: DbConn + ?Sized>(conn: &C) -> Result<Optio
     Ok(Some(hex::encode(hasher.finalize())))
 }
 
-/// Fast O(1) check whether any of the four genesis tables contains at least one row.
+/// Recompute the canonical v2 genesis fingerprint for one specific built-in site (`"Bilibili"`,
+/// `"YouTube"`, etc.). Byte-for-byte identical to [`compute_genesis_fingerprint`] on a single-site
+/// database and completely unaffected by importing additional sites into the same database.
+pub fn compute_site_genesis_fingerprint<C: DbConn + ?Sized>(
+    conn: &C,
+    target_service: &str,
+) -> Result<Option<String>> {
+    let canonical = crate::sites::lookup_site(target_service)
+        .map(|s| s.name)
+        .unwrap_or(target_service);
+    let legacy_gen_table = has_legacy_genesis_segments_table(conn)?;
+    let has_scope = table_has_scope_column(conn, "genesis_lock_categories")?
+        && table_has_scope_column(conn, "genesis_vip_users")?
+        && table_has_scope_column(conn, "user_names")?;
+    if legacy_gen_table || !has_scope {
+        // Read-only fallback on unmigrated pre-v8 single-site databases.
+        let primary = read_genesis_primary_service(conn);
+        if canonical == primary {
+            return compute_genesis_fingerprint(conn);
+        }
+        return Ok(None);
+    }
+    if conn.dialect() == SqlDialect::Sqlite && !sqlite_has_table(conn, "segments_view")? {
+        return Ok(None);
+    }
+    let tables = match conn.dialect() {
+        SqlDialect::Sqlite => &SITE_FINGERPRINT_TABLES_SQLITE,
+        SqlDialect::Postgres => &SITE_FINGERPRINT_TABLES_POSTGRES,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"bsb-mesh-genesis-fingerprint-v2\n");
+    let mut total_rows = 0u64;
+    for (name, sql) in tables {
+        hasher.update(b"table:");
+        hasher.update(name.as_bytes());
+        hasher.update(b"\n");
+        let mut n = 0u64;
+        conn.query_stream(sql, sql_params![canonical], |row| {
+            let cols = row.col_count();
+            for i in 0..cols {
+                let bytes = row.raw_col_for_fingerprint(i)?;
+                hasher.update((bytes.len() as u32).to_le_bytes());
+                hasher.update(bytes.as_ref());
+            }
+            n += 1;
+            Ok(())
+        })?;
+        hasher.update(b"rows:");
+        hasher.update(n.to_le_bytes());
+        total_rows += n;
+    }
+    if total_rows == 0 {
+        return Ok(None);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
+}
+
+/// Fast O(1) check whether a specific site already has any genesis rows in the database.
+fn site_has_any_genesis_rows<C: DbConn + ?Sized>(conn: &C, target_service: &str) -> Result<bool> {
+    if has_legacy_genesis_segments_table(conn)? {
+        if target_service == read_genesis_primary_service(conn) {
+            return genesis_tables_have_any_rows(conn);
+        }
+        return Ok(false);
+    }
+    if conn.dialect() == SqlDialect::Sqlite && !sqlite_has_table(conn, "segments_view")? {
+        return Ok(false);
+    }
+    if conn
+        .query_opt(
+            "SELECT 1 FROM segments_view WHERE has_genesis_base = 1 AND service = ?1 LIMIT 1",
+            sql_params![target_service],
+            |_| Ok(true),
+        )?
+        .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+    let has_scope = table_has_scope_column(conn, "genesis_lock_categories")?;
+    if !has_scope {
+        return Ok(false);
+    }
+    for table in ["genesis_vip_users", "genesis_lock_categories", "user_names"] {
+        if conn
+            .query_opt(
+                &format!("SELECT 1 FROM {table} WHERE scope = ?1 LIMIT 1"),
+                sql_params![target_service],
+                |_| Ok(true),
+            )?
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Discover all canonical built-in sites that have imported genesis data in this database.
+pub fn imported_genesis_services<C: DbConn + ?Sized>(conn: &C) -> Result<Vec<String>> {
+    let mut sites: BTreeSet<String> = BTreeSet::new();
+    if let Ok(Some(raw)) = conn.query_opt(
+        "SELECT value FROM meta WHERE key = 'genesis_imported_services'",
+        sql_params![],
+        |r| r.get::<String>(0),
+    ) {
+        for part in raw.split(',') {
+            if let Some(spec) = crate::sites::lookup_site(part.trim()) {
+                sites.insert(spec.name.to_string());
+            }
+        }
+    }
+    if let Ok(rows) = conn.query_collect(
+        "SELECT key FROM meta WHERE key LIKE 'genesis_hash:%'",
+        sql_params![],
+        |r| r.get::<String>(0),
+    ) {
+        for k in rows {
+            if let Some(svc) = k.strip_prefix("genesis_hash:") {
+                if let Some(spec) = crate::sites::lookup_site(svc) {
+                    sites.insert(spec.name.to_string());
+                }
+            }
+        }
+    }
+    if sites.is_empty() && genesis_tables_have_any_rows(conn)? {
+        if has_legacy_genesis_segments_table(conn)? {
+            sites.insert(read_genesis_primary_service(conn));
+        } else if conn.dialect() != SqlDialect::Sqlite || sqlite_has_table(conn, "segments_view")? {
+            if let Ok(rows) = conn.query_collect(
+                "SELECT DISTINCT service FROM segments_view WHERE has_genesis_base = 1",
+                sql_params![],
+                |r| r.get::<String>(0),
+            ) {
+                for s in rows {
+                    if let Some(spec) = crate::sites::lookup_site(&s) {
+                        sites.insert(spec.name.to_string());
+                    }
+                }
+            }
+            if sites.is_empty() {
+                sites.insert(read_genesis_primary_service(conn));
+            }
+        }
+    }
+    Ok(sites.into_iter().collect())
+}
+
+/// Deterministic combined database genesis fingerprint from per-site fingerprints.
+/// Single-site databases preserve the exact single-site v2 fingerprint unchanged.
+pub(crate) fn combine_site_fingerprints(site_hashes: &BTreeMap<String, String>) -> String {
+    if site_hashes.is_empty() {
+        return "none".to_string();
+    }
+    if site_hashes.len() == 1 {
+        return site_hashes.values().next().unwrap().clone();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"bsb-mesh-multi-genesis-v2\n");
+    for (site, fp) in site_hashes {
+        hasher.update(site.as_bytes());
+        hasher.update(b":");
+        hasher.update(fp.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Fast O(1) check whether any of the four logical genesis tables contains at least one row.
 pub fn genesis_tables_have_any_rows<C: DbConn + ?Sized>(conn: &C) -> Result<bool> {
-    for table in [
-        "genesis_segments",
-        "genesis_vip_users",
-        "genesis_lock_categories",
-        "user_names",
-    ] {
+    if has_legacy_genesis_segments_table(conn)? {
+        if conn
+            .query_opt("SELECT 1 FROM genesis_segments LIMIT 1", sql_params![], |_| Ok(true))?
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+    } else if (conn.dialect() != SqlDialect::Sqlite || sqlite_has_table(conn, "segments_view")?)
+        && conn
+            .query_opt(
+                "SELECT 1 FROM segments_view WHERE has_genesis_base = 1 LIMIT 1",
+                sql_params![],
+                |_| Ok(true),
+            )?
+            .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+    for table in ["genesis_vip_users", "genesis_lock_categories", "user_names"] {
+        if conn.dialect() == SqlDialect::Sqlite && !sqlite_has_table(conn, table)? {
+            continue;
+        }
         let has = conn
             .query_opt(&format!("SELECT 1 FROM {table} LIMIT 1"), sql_params![], |_| Ok(true))?
             .unwrap_or(false);
@@ -226,6 +585,20 @@ pub fn refresh_genesis_fingerprint<C: DbConn + ?Sized>(conn: &C) -> Result<Strin
     Ok(fp)
 }
 
+/// Read the canonical site name associated with the imported genesis baseline (defaults to
+/// `"Bilibili"` for pre-v8 databases that predate multi-site scoping).
+pub fn read_genesis_primary_service<C: DbConn + ?Sized>(conn: &C) -> String {
+    conn.query_opt(
+        "SELECT value FROM meta WHERE key = 'genesis_primary_service'",
+        sql_params![],
+        |r| r.get::<String>(0),
+    )
+    .ok()
+    .flatten()
+    .and_then(|s| crate::sites::lookup_site(&s).map(|spec| spec.name.to_string()))
+    .unwrap_or_else(|| crate::sites::DEFAULT_SITE.to_string())
+}
+
 fn store_genesis_fingerprint<C: DbConn + ?Sized>(conn: &C, fp: &str) -> Result<()> {
     for (k, v) in [
         ("genesis_hash", fp),
@@ -240,23 +613,216 @@ fn store_genesis_fingerprint<C: DbConn + ?Sized>(conn: &C, fp: &str) -> Result<(
     Ok(())
 }
 
+/// Persist per-site and aggregate genesis metadata in `meta`, returning the updated whole-DB
+/// `genesis_hash` (identical to `site_fp` for single-site DBs, or a deterministic aggregate hash
+/// across all imported sites for multi-site DBs).
+fn store_genesis_metadata<C: DbConn + ?Sized>(
+    conn: &C,
+    site_fp: &str,
+    target_service: &str,
+) -> Result<String> {
+    let existing_primary: Option<String> = conn
+        .query_opt(
+            "SELECT value FROM meta WHERE key = 'genesis_primary_service'",
+            sql_params![],
+            |r| r.get::<String>(0),
+        )?
+        .and_then(|s| crate::sites::lookup_site(&s).map(|sp| sp.name.to_string()));
+    let primary_service = existing_primary
+        .clone()
+        .unwrap_or_else(|| target_service.to_string());
+
+    let mut sites: BTreeSet<String> = imported_genesis_services(conn)?.into_iter().collect();
+    sites.insert(target_service.to_string());
+    let per_site_key = format!("genesis_hash:{target_service}");
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        sql_params![&per_site_key, site_fp],
+    )?;
+
+    let mut site_hashes: BTreeMap<String, String> = BTreeMap::new();
+    for s in &sites {
+        if s == target_service {
+            site_hashes.insert(s.clone(), site_fp.to_string());
+            continue;
+        }
+        let k = format!("genesis_hash:{s}");
+        let stored_site: Option<String> = conn.query_opt(
+            "SELECT value FROM meta WHERE key = ?1",
+            sql_params![&k],
+            |r| r.get(0),
+        )?;
+        let fp = match stored_site {
+            Some(v) if v.len() == 64 && v != "none" => v,
+            _ => {
+                // Upgrade path: a pre-multi-site DB held only `genesis_hash` without `genesis_hash:<primary>`.
+                let fallback = if s == &primary_service {
+                    conn.query_opt(
+                        "SELECT value FROM meta WHERE key = 'genesis_hash'",
+                        sql_params![],
+                        |r| r.get::<String>(0),
+                    )?
+                    .filter(|v| v.len() == 64 && v != "none")
+                } else {
+                    None
+                };
+                let resolved = match fallback {
+                    Some(v) => v,
+                    None => compute_site_genesis_fingerprint(conn, s)?
+                        .unwrap_or_else(|| "none".to_string()),
+                };
+                if resolved != "none" {
+                    conn.execute(
+                        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        sql_params![&k, &resolved],
+                    )?;
+                }
+                resolved
+            }
+        };
+        if fp != "none" {
+            site_hashes.insert(s.clone(), fp);
+        }
+    }
+
+    let whole_db_fp = combine_site_fingerprints(&site_hashes);
+    store_genesis_fingerprint(conn, &whole_db_fp)?;
+    let imported_csv = site_hashes.keys().cloned().collect::<Vec<_>>().join(",");
+    for (k, v) in [
+        ("genesis_primary_service", primary_service.as_str()),
+        ("genesis_imported_services", imported_csv.as_str()),
+        ("multisite_genesis_service_v1", "1"),
+    ] {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            sql_params![k, v],
+        )?;
+    }
+    Ok(whole_db_fp)
+}
+
 /// Backend-agnostic `import-genesis` entry point respecting `[storage] backend`.
 pub fn import_genesis_for_config(
     cfg: &Config,
     zip_path: &Path,
     expected: Option<&str>,
 ) -> Result<GenesisImportReport> {
+    import_genesis_for_config_service(cfg, zip_path, expected, crate::sites::DEFAULT_SITE)
+}
+
+/// Backend-agnostic `import-genesis` entry point for an explicit built-in site (`--service`).
+pub fn import_genesis_for_config_service(
+    cfg: &Config,
+    zip_path: &Path,
+    expected: Option<&str>,
+    target_service: &str,
+) -> Result<GenesisImportReport> {
+    let canonical_service = crate::sites::lookup_site(target_service)
+        .with_context(|| {
+            format!(
+                "unsupported --service '{}' (supported: {})",
+                target_service,
+                crate::sites::supported_service_names().join(", ")
+            )
+        })?
+        .name;
     match cfg.storage_backend_kind()? {
-        StorageBackendKind::Sqlite => import_database_zip(&cfg.node.db_path, zip_path, expected),
+        StorageBackendKind::Sqlite => {
+            import_database_zip_for_service(&cfg.node.db_path, zip_path, expected, canonical_service)
+        }
         #[cfg(feature = "postgres")]
         StorageBackendKind::Postgres => crate::db::backend::run_outside_tokio(|| {
             let conn = crate::db::backend::pg::PgConn::connect(&cfg.storage.url)?;
             crate::db::backend::pg::init_postgres_schema(&conn)?;
-            import_database_zip_into_conn(&conn, zip_path, expected)
+            import_database_zip_into_conn(&conn, zip_path, expected, canonical_service)
         }),
         #[cfg(not(feature = "postgres"))]
         StorageBackendKind::Postgres => unreachable!(),
     }
+}
+
+/// Backend-agnostic per-site `verify-genesis --service <Site>` entry point.
+pub fn verify_genesis_for_config_service(
+    cfg: &Config,
+    target_service: &str,
+) -> Result<GenesisVerifyReport> {
+    let canonical = crate::sites::lookup_site(target_service)
+        .with_context(|| {
+            format!(
+                "unsupported --service '{}' (supported: {})",
+                target_service,
+                crate::sites::supported_service_names().join(", ")
+            )
+        })?
+        .name;
+    crate::db::backend::run_outside_tokio(|| {
+        let conn = open_cli_conn(cfg)?.with_context(|| match cfg.storage_backend_kind() {
+            Ok(StorageBackendKind::Postgres) => "failed to open PostgreSQL storage".to_string(),
+            _ => format!("database {} does not exist yet", cfg.node.db_path.display()),
+        })?;
+        verify_one_site_conn(conn.as_ref(), canonical)
+    })
+}
+
+/// Backend-agnostic multi-site verification over all sites actually imported in this database.
+pub fn verify_all_sites_genesis_for_config(
+    cfg: &Config,
+) -> Result<Vec<(String, GenesisVerifyReport)>> {
+    crate::db::backend::run_outside_tokio(|| {
+        let conn = open_cli_conn(cfg)?.with_context(|| match cfg.storage_backend_kind() {
+            Ok(StorageBackendKind::Postgres) => "failed to open PostgreSQL storage".to_string(),
+            _ => format!("database {} does not exist yet", cfg.node.db_path.display()),
+        })?;
+        let sites = imported_genesis_services(conn.as_ref())?;
+        let mut out = Vec::with_capacity(sites.len());
+        for s in sites {
+            out.push((s.clone(), verify_one_site_conn(conn.as_ref(), &s)?));
+        }
+        Ok(out)
+    })
+}
+
+fn verify_one_site_conn<C: DbConn + ?Sized>(
+    conn: &C,
+    canonical_site: &str,
+) -> Result<GenesisVerifyReport> {
+    let actual = compute_site_genesis_fingerprint(conn, canonical_site)?
+        .unwrap_or_else(|| "none".to_string());
+    let per_site_key = format!("genesis_hash:{canonical_site}");
+    let primary = read_genesis_primary_service(conn);
+    let stored = conn
+        .query_opt(
+            "SELECT value FROM meta WHERE key = ?1",
+            sql_params![&per_site_key],
+            |r| r.get::<String>(0),
+        )?
+        .or_else(|| {
+            if canonical_site == primary {
+                conn.query_opt(
+                    "SELECT value FROM meta WHERE key = 'genesis_hash'",
+                    sql_params![],
+                    |r| r.get::<String>(0),
+                )
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let stored_v = conn.query_opt(
+        "SELECT value FROM meta WHERE key = 'genesis_hash_v'",
+        sql_params![],
+        |r| r.get::<String>(0),
+    )?;
+    Ok(GenesisVerifyReport {
+        actual,
+        stored,
+        stored_is_current_format: stored_v.as_deref() == Some(GENESIS_FINGERPRINT_VERSION),
+    })
 }
 
 /// Backend-agnostic `verify-genesis` entry point respecting `[storage] backend`.
@@ -266,8 +832,18 @@ pub fn verify_genesis_for_config(cfg: &Config) -> Result<GenesisVerifyReport> {
             Ok(StorageBackendKind::Postgres) => "failed to open PostgreSQL storage".to_string(),
             _ => format!("database {} does not exist yet", cfg.node.db_path.display()),
         })?;
-        let actual =
-            compute_genesis_fingerprint(conn.as_ref())?.unwrap_or_else(|| "none".to_string());
+        let sites = imported_genesis_services(conn.as_ref())?;
+        let actual = if sites.len() > 1 {
+            let mut map = BTreeMap::new();
+            for s in &sites {
+                if let Some(fp) = compute_site_genesis_fingerprint(conn.as_ref(), s)? {
+                    map.insert(s.clone(), fp);
+                }
+            }
+            combine_site_fingerprints(&map)
+        } else {
+            compute_genesis_fingerprint(conn.as_ref())?.unwrap_or_else(|| "none".to_string())
+        };
         let stored = conn
             .query_opt(
                 "SELECT value FROM meta WHERE key = 'genesis_hash'",
@@ -332,18 +908,75 @@ impl Drop for StagingCleanupGuard {
     }
 }
 
-/// Stream-import an official BilibiliSponsorBlock `database.zip` into the SQLite genesis baseline
-/// and initialize `segments_view` directly.
+/// RAM-scaled SQLite page cache size (in KiB, negative value per SQLite `PRAGMA cache_size`)
+/// used exclusively during bulk genesis import so 22M+ primary-key B-trees stay memory-resident on
+/// larger hosts while constrained <=2 GiB VPSes remain well below OOM limits.
+fn import_cache_kb() -> i64 {
+    match crate::config::host_total_ram_mib() {
+        Some(mb) if mb >= 6144 => -1_572_864, // 1.5 GiB
+        Some(mb) if mb >= 2048 => -262_144,   // 256 MiB
+        Some(_) => -32_768,                   // 32 MiB
+        None => -262_144,                     // macOS / non-Linux dev default: 256 MiB
+    }
+}
+
+/// Drop secondary indexes on bulk-loaded tables so multi-million SQLite imports avoid random
+/// secondary B-tree splits, then recreate them sequentially via [`init_secondary_indexes_sqlite`].
+fn drop_bulk_secondary_indexes_sqlite(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_seg_hash4;
+         DROP INDEX IF EXISTS idx_seg_prefix_cover;
+         DROP INDEX IF EXISTS idx_seg_vid_cid;
+         DROP INDEX IF EXISTS idx_seg_non_genesis;
+         DROP INDEX IF EXISTS idx_seg_category;
+         DROP INDEX IF EXISTS idx_seg_submitted;
+         DROP INDEX IF EXISTS idx_seg_service_vis;
+         DROP INDEX IF EXISTS idx_seg_contributor_all;
+         DROP INDEX IF EXISTS idx_seg_author_all;
+         DROP INDEX IF EXISTS idx_seg_video_all;
+         DROP INDEX IF EXISTS idx_glc_video;
+         DROP INDEX IF EXISTS idx_gvip_uid;
+         DROP INDEX IF EXISTS idx_unames_uid;
+         DROP INDEX IF EXISTS idx_lock_hash4;
+         DROP INDEX IF EXISTS idx_gsc_subs;
+         DROP INDEX IF EXISTS idx_gsc_saved;
+         DROP INDEX IF EXISTS idx_gsc_skips;",
+    )?;
+    Ok(())
+}
+
+/// Stream-import an official SponsorBlock/BSB `database.zip` or unpacked CSV directory into the
+/// SQLite genesis baseline and initialize `segments_view` directly.
 ///
-/// When `db_path` does not exist yet (fresh initial node setup), builds into an atomic sibling
-/// staging file with `journal_mode = OFF` and deferred secondary indexes to eliminate the 2x WAL
-/// disk peak and 5M+ random B-tree splits on low-RAM hosts, then switches to `WAL` and renames
-/// atomically into place. When `db_path` already exists, imports in-place inside one transaction.
+/// For offline databases (either fresh or existing with no live concurrent writer), builds into an
+/// atomic sibling staging file with `journal_mode = OFF`, deferred secondary indexes, RAM-scaled
+/// page cache, and persisted `GenesisStatsBaseline` summary tables to eliminate 2x WAL disk peaks
+/// and random B-tree thrashing across 20M+ rows, then switches to `WAL` and renames atomically into
+/// place. If an existing database is currently held open by a live process, falls back safely to
+/// transactional in-place import.
 pub fn import_database_zip(
     db_path: &Path,
     zip_path: &Path,
     expected: Option<&str>,
 ) -> Result<GenesisImportReport> {
+    import_database_zip_for_service(db_path, zip_path, expected, crate::sites::DEFAULT_SITE)
+}
+
+pub fn import_database_zip_for_service(
+    db_path: &Path,
+    zip_path: &Path,
+    expected: Option<&str>,
+    target_service: &str,
+) -> Result<GenesisImportReport> {
+    let canonical_service = crate::sites::lookup_site(target_service)
+        .with_context(|| {
+            format!(
+                "unsupported genesis target service '{}' (supported: {})",
+                target_service,
+                crate::sites::supported_service_names().join(", ")
+            )
+        })?
+        .name;
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -355,35 +988,75 @@ pub fn import_database_zip(
         .filter(|e| !e.is_empty());
 
     // Fresh DB fast path (missing or empty 0-byte stub): zero 2x WAL disk peak, sorted sequential
-    // index builds, atomic rename.
+    // index builds, persisted stats baseline, atomic rename.
     let is_fresh = match std::fs::metadata(db_path) {
         Ok(m) => m.len() == 0,
         Err(_) => true,
     };
     if is_fresh {
-        return import_database_zip_fresh_sqlite(db_path, zip_path, expected_norm.as_deref());
+        return import_database_sqlite_staged(
+            db_path,
+            zip_path,
+            expected_norm.as_deref(),
+            canonical_service,
+            false,
+        );
     }
 
-    // Existing DB in-place path: safe even for re-import under a running node or mismatch rollback.
+    // Existing offline DB fast path (e.g. additive `--service YouTube` onto a Bilibili DB):
+    // briefly probe for exclusive access so we never break an in-process live DbHandle, then
+    // stage into a sibling file with journal_mode = OFF and deferred secondary index rebuild.
+    if try_checkpoint_offline_sqlite(db_path)? {
+        return import_database_sqlite_staged(
+            db_path,
+            zip_path,
+            expected_norm.as_deref(),
+            canonical_service,
+            true,
+        );
+    }
+
+    // Existing live DB in-place fallback: safe even for re-import under a running node.
     let conn = Connection::open(db_path)
         .with_context(|| format!("failed to open db {}", db_path.display()))?;
     init_schema(&conn)?;
-    let cache_kb = if crate::config::is_low_memory_host() {
-        -32768
-    } else {
-        -65536
-    };
+    let cache_kb = import_cache_kb();
     let _ = conn.execute_batch(&format!("PRAGMA cache_size = {cache_kb};"));
 
-    let result = import_database_zip_into_conn(&conn, zip_path, expected_norm.as_deref());
+    let result = import_database_zip_into_conn(
+        &conn,
+        zip_path,
+        expected_norm.as_deref(),
+        canonical_service,
+    );
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     result
 }
 
-fn import_database_zip_fresh_sqlite(
+/// Returns `Ok(true)` if `db_path` has no active external writer/readers and was cleanly
+/// checkpointed to its main file, or `Ok(false)` if another connection holds it open (`SQLITE_BUSY`).
+fn try_checkpoint_offline_sqlite(db_path: &Path) -> Result<bool> {
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("failed to open db {}", db_path.display()))?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 100;");
+    if conn
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;")
+        .is_err()
+    {
+        return Ok(false);
+    }
+    let ckpt_ok = conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA locking_mode = NORMAL;")
+        .is_ok();
+    Ok(ckpt_ok)
+}
+
+fn import_database_sqlite_staged(
     db_path: &Path,
     zip_path: &Path,
     expected: Option<&str>,
+    target_service: &str,
+    copy_existing: bool,
 ) -> Result<GenesisImportReport> {
     let mut tmp_os = OsString::from(db_path.as_os_str());
     tmp_os.push(format!(".importing.{}", std::process::id()));
@@ -392,14 +1065,20 @@ fn import_database_zip_fresh_sqlite(
     StagingCleanupGuard::cleanup_sidecars(&tmp_path);
     let mut guard = StagingCleanupGuard::new(tmp_path.clone());
 
+    if copy_existing {
+        std::fs::copy(db_path, &tmp_path).with_context(|| {
+            format!(
+                "failed to stage existing db {} -> {}",
+                db_path.display(),
+                tmp_path.display()
+            )
+        })?;
+    }
+
     let report = {
         let conn = Connection::open(&tmp_path)
             .with_context(|| format!("failed to open staging db {}", tmp_path.display()))?;
-        let cache_kb = if crate::config::is_low_memory_host() {
-            -32768
-        } else {
-            -65536
-        };
+        let cache_kb = import_cache_kb();
         conn.execute_batch(&format!(
             "PRAGMA journal_mode = OFF;
              PRAGMA synchronous = OFF;
@@ -410,15 +1089,48 @@ fn import_database_zip_fresh_sqlite(
              PRAGMA foreign_keys = OFF;"
         ))?;
 
-        // 1. Base tables + PKs only (defer the 11 secondary indexes on genesis_segments/segments_view).
-        init_base_tables_sqlite(&conn)?;
+        // 1. Ensure schema exists (fresh: base tables + PKs only; existing: upgrade schema if needed).
+        let already_for_site = if copy_existing {
+            init_schema(&conn)?;
+            // Re-apply fast staging pragmas since `init_schema` calls `apply_pragmas`.
+            conn.execute_batch(&format!(
+                "PRAGMA journal_mode = OFF;
+                 PRAGMA synchronous = OFF;
+                 PRAGMA locking_mode = EXCLUSIVE;
+                 PRAGMA temp_store = FILE;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA cache_size = {cache_kb};
+                 PRAGMA foreign_keys = OFF;"
+            ))?;
+            if site_has_any_genesis_rows(&conn, target_service)? {
+                compute_site_genesis_fingerprint(&conn, target_service)?
+            } else {
+                None
+            }
+        } else {
+            init_base_tables_sqlite(&conn)?;
+            None
+        };
+
+        // Drop secondary indexes during bulk insert so 22M+ rows avoid random index page thrashing.
+        drop_bulk_secondary_indexes_sqlite(&conn)?;
 
         // 2. Bulk stream-import all CSVs inside a transaction.
-        let mut report = conn.with_tx(|tx| import_tables(tx, zip_path))?;
+        let mut report = conn.with_tx(|tx| import_tables(tx, zip_path, target_service))?;
 
-        // 3. Compute & validate genesis fingerprint on contiguous unindexed pages before indexing.
-        let fingerprint = compute_genesis_fingerprint(&conn)?
-            .context("the file contained no usable genesis rows")?;
+        // 3. Compute & validate per-site genesis fingerprint on contiguous pages before indexing.
+        let fingerprint = compute_site_genesis_fingerprint(&conn, target_service)?
+            .context("the snapshot contained no usable genesis rows")?;
+        if let Some(cur) = &already_for_site {
+            if *cur != fingerprint {
+                bail!(
+                    "the database already holds different genesis data for site '{target_service}'\n  \
+                     in the database:\n    {cur}\n  with {} added it would be:\n    {fingerprint}\n\
+                     Two snapshots for the same site cannot be mixed. Nothing was imported.",
+                    zip_path.display()
+                );
+            }
+        }
         if let Some(exp) = expected {
             if exp != fingerprint {
                 bail!(
@@ -431,21 +1143,27 @@ fn import_database_zip_fresh_sqlite(
         }
         report.genesis_hash = fingerprint;
 
-        // 4. Build all secondary indexes sequentially via sorted B-tree construction.
-        init_secondary_indexes_sqlite(&conn)?;
-
-        // 5. Persist genesis fingerprint + startup rematerialize marker.
-        conn.with_tx(|tx| {
-            store_genesis_fingerprint(tx, &report.genesis_hash)?;
+        // 4. Persist per-site & aggregate genesis fingerprints and startup rematerialize marker.
+        let whole_db_fp = conn.with_tx(|tx| {
+            let agg = store_genesis_metadata(tx, &report.genesis_hash, target_service)?;
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 sql_params![],
             )?;
-            Ok(())
+            Ok(agg)
         })?;
 
-        // 6. Switch staging database cleanly into WAL mode and release exclusive lock.
+        // 5. Precompute and persist per-site + global GenesisStatsBaseline summary tables before
+        //    secondary index construction so scans stay contiguous and contributor rows write fast.
+        info!("Persisting GenesisStatsBaseline summary tables...");
+        crate::db::stats::GenesisStatsBaseline::rebuild_and_persist(&conn, &whole_db_fp)?;
+
+        // 6. Build all secondary indexes sequentially via sorted B-tree construction.
+        info!("Building secondary indexes sequentially for {target_service} genesis...");
+        init_secondary_indexes_sqlite(&conn)?;
+
+        // 7. Switch staging database cleanly into WAL mode and release exclusive lock.
         conn.execute_batch(
             "PRAGMA locking_mode = NORMAL;
              PRAGMA journal_mode = WAL;
@@ -455,8 +1173,11 @@ fn import_database_zip_fresh_sqlite(
         report
     };
 
-    // Remove empty WAL/SHM sidecars of the closed staging file before atomic rename.
+    // Remove empty WAL/SHM sidecars of the closed staging file and target before atomic rename.
     StagingCleanupGuard::cleanup_sidecars(&tmp_path);
+    if copy_existing {
+        StagingCleanupGuard::cleanup_sidecars(db_path);
+    }
     std::fs::rename(&tmp_path, db_path).with_context(|| {
         format!(
             "failed to move staged genesis db {} -> {}",
@@ -467,8 +1188,12 @@ fn import_database_zip_fresh_sqlite(
     guard.disarm();
 
     info!(
-        "Genesis import finished (atomic fast path): {} segments, {} locks, {} vips, hash={}",
-        report.segments_imported, report.locks_imported, report.vips_imported, report.genesis_hash
+        "Genesis import finished (atomic fast path, service={}): {} segments, {} locks, {} vips, hash={}",
+        target_service,
+        report.segments_imported,
+        report.locks_imported,
+        report.vips_imported,
+        report.genesis_hash
     );
     Ok(report)
 }
@@ -477,22 +1202,27 @@ fn import_database_zip_into_conn<C: DbConn + ?Sized>(
     conn: &C,
     zip_path: &Path,
     expected: Option<&str>,
+    target_service: &str,
 ) -> Result<GenesisImportReport> {
     let expected = expected
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty());
-    let already_there = compute_genesis_fingerprint(conn)?;
+    let already_there = if site_has_any_genesis_rows(conn, target_service)? {
+        compute_site_genesis_fingerprint(conn, target_service)?
+    } else {
+        None
+    };
 
-    let report = conn.with_tx(|tx| {
-        let mut report = import_tables(tx, zip_path)?;
-        let fingerprint = compute_genesis_fingerprint(tx)?
-            .context("the file contained no usable genesis rows")?;
+    let (report, whole_db_fp) = conn.with_tx(|tx| {
+        let mut report = import_tables(tx, zip_path, target_service)?;
+        let fingerprint = compute_site_genesis_fingerprint(tx, target_service)?
+            .context("the snapshot contained no usable genesis rows")?;
         if let Some(cur) = &already_there {
             if *cur != fingerprint {
                 bail!(
-                    "the database already holds different genesis data\n  \
+                    "the database already holds different genesis data for site '{target_service}'\n  \
                      in the database:\n    {cur}\n  with {} added it would be:\n    {fingerprint}\n\
-                     Two snapshots cannot be mixed. Nothing was imported; start from an empty \
+                     Two snapshots for the same site cannot be mixed. Nothing was imported; start from an empty \
                      database to use this file.",
                     zip_path.display()
                 );
@@ -509,60 +1239,113 @@ fn import_database_zip_into_conn<C: DbConn + ?Sized>(
             }
         }
         report.genesis_hash = fingerprint;
-        store_genesis_fingerprint(tx, &report.genesis_hash)?;
+        let whole_db_fp = store_genesis_metadata(tx, &report.genesis_hash, target_service)?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             sql_params![],
         )?;
-        Ok(report)
+        Ok((report, whole_db_fp))
     })?;
+
+    crate::db::stats::GenesisStatsBaseline::rebuild_and_persist(conn, &whole_db_fp)?;
 
     if already_there.is_some() {
         info!(
-            "The database already held this genesis data; the file changed nothing in it (fingerprint {})",
+            "The database already held this genesis data for {target_service}; the file changed nothing in it (fingerprint {})",
             report.genesis_hash
         );
     } else {
         info!(
-            "Genesis import finished: {} segments, {} locks, {} vips, hash={}",
-            report.segments_imported, report.locks_imported, report.vips_imported, report.genesis_hash
+            "Genesis import finished (service={}): {} segments, {} locks, {} vips, hash={}",
+            target_service,
+            report.segments_imported,
+            report.locks_imported,
+            report.vips_imported,
+            report.genesis_hash
         );
     }
     Ok(report)
 }
 
-/// Read the CSV files of a `database.zip` into the genesis tables and `segments_view`, inside the
-/// caller's transaction.
-fn import_tables<C: DbConn + ?Sized>(conn: &C, zip_path: &Path) -> Result<GenesisImportReport> {
-    let file = File::open(zip_path)
-        .with_context(|| format!("failed to open zip {}", zip_path.display()))?;
-    let mut archive = ZipArchive::new(BufReader::new(file))?;
+enum GenesisInputSource {
+    Zip(ZipArchive<BufReader<File>>),
+    Dir(PathBuf),
+}
 
+impl GenesisInputSource {
+    fn open(path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            Ok(Self::Dir(path.to_path_buf()))
+        } else {
+            let file = File::open(path)
+                .with_context(|| format!("failed to open genesis archive {}", path.display()))?;
+            let archive = ZipArchive::new(BufReader::with_capacity(1 << 20, file))
+                .with_context(|| format!("failed to read zip archive {}", path.display()))?;
+            Ok(Self::Zip(archive))
+        }
+    }
+
+    fn with_optional_entry<F>(&mut self, name: &str, f: F) -> Result<bool>
+    where
+        F: FnOnce(&mut dyn Read) -> Result<()>,
+    {
+        match self {
+            Self::Zip(archive) => match archive.by_name(name) {
+                Ok(mut entry) => {
+                    f(&mut entry)?;
+                    Ok(true)
+                }
+                Err(_) => Ok(false),
+            },
+            Self::Dir(dir) => {
+                let p = dir.join(name);
+                if !p.is_file() {
+                    return Ok(false);
+                }
+                let file = File::open(&p)
+                    .with_context(|| format!("failed to open {}", p.display()))?;
+                let mut reader = BufReader::with_capacity(1 << 20, file);
+                f(&mut reader)?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// Read the CSV files of a `database.zip` or CSV directory into the genesis tables and
+/// `segments_view`, inside the caller's transaction.
+fn import_tables<C: DbConn + ?Sized>(
+    conn: &C,
+    source_path: &Path,
+    target_service: &str,
+) -> Result<GenesisImportReport> {
+    let mut source = GenesisInputSource::open(source_path)?;
     let mut report = GenesisImportReport::default();
 
     // 1. Optional vipUsers.csv
-    if let Ok(entry) = archive.by_name("vipUsers.csv") {
-        let mut rdr = csv::ReaderBuilder::new().from_reader(entry);
+    source.with_optional_entry("vipUsers.csv", |reader| {
+        let mut rdr = csv::ReaderBuilder::new().from_reader(reader);
         let headers = header_map(rdr.headers()?);
         for rec in rdr.records() {
             let rec = rec?;
             if let Some(uid) = get_col(&rec, &headers, "userID") {
                 if !uid.is_empty() {
                     conn.execute(
-                        "INSERT INTO genesis_vip_users (legacy_user_id) VALUES (?1)
+                        "INSERT INTO genesis_vip_users (scope, legacy_user_id) VALUES (?1, ?2)
                          ON CONFLICT DO NOTHING",
-                        sql_params![uid],
+                        sql_params![target_service, uid],
                     )?;
                     report.vips_imported += 1;
                 }
             }
         }
-    }
+        Ok(())
+    })?;
 
     // 2. Optional lockCategories.csv
-    if let Ok(entry) = archive.by_name("lockCategories.csv") {
-        let mut rdr = csv::ReaderBuilder::new().from_reader(entry);
+    source.with_optional_entry("lockCategories.csv", |reader| {
+        let mut rdr = csv::ReaderBuilder::new().from_reader(reader);
         let headers = header_map(rdr.headers()?);
         for rec in rdr.records() {
             let rec = rec?;
@@ -575,11 +1358,11 @@ fn import_tables<C: DbConn + ?Sized>(conn: &C, zip_path: &Path) -> Result<Genesi
             let reason = get_col(&rec, &headers, "reason").unwrap_or("");
             let svc = get_col(&rec, &headers, "service").unwrap_or("Bilibili");
             conn.execute(
-                "INSERT INTO genesis_lock_categories (video_id, category, action_type, reason, service)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(video_id, category, action_type, service) DO UPDATE SET
+                "INSERT INTO genesis_lock_categories (scope, video_id, category, action_type, reason, service)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(scope, video_id, category, action_type, service) DO UPDATE SET
                    reason = excluded.reason",
-                sql_params![vid, cat, act, reason, svc],
+                sql_params![target_service, vid, cat, act, reason, svc],
             )?;
             let h = video_id_sha256_hex(vid);
             conn.execute(
@@ -590,11 +1373,12 @@ fn import_tables<C: DbConn + ?Sized>(conn: &C, zip_path: &Path) -> Result<Genesi
             )?;
             report.locks_imported += 1;
         }
-    }
+        Ok(())
+    })?;
 
     // 2b. Optional userNames.csv (contributor display names for /api/leaderboard)
-    if let Ok(entry) = archive.by_name("userNames.csv") {
-        let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(entry);
+    source.with_optional_entry("userNames.csv", |reader| {
+        let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
         let headers = header_map(rdr.headers()?);
         let mut batch: Vec<(String, String)> = Vec::with_capacity(500);
         for rec in rdr.records() {
@@ -605,33 +1389,40 @@ fn import_tables<C: DbConn + ?Sized>(conn: &C, zip_path: &Path) -> Result<Genesi
                 if conn.dialect() == SqlDialect::Postgres {
                     batch.push((uid.to_string(), uname.to_string()));
                     if batch.len() >= 500 {
-                        flush_user_names_batch(conn, &mut batch)?;
+                        flush_user_names_batch(conn, target_service, &mut batch)?;
                     }
                 } else {
                     conn.execute(
-                        "INSERT INTO user_names (public_user_id, user_name) VALUES (?1, ?2)
-                         ON CONFLICT(public_user_id) DO UPDATE SET user_name = excluded.user_name",
-                        sql_params![uid, uname],
+                        "INSERT INTO user_names (scope, public_user_id, user_name) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(scope, public_user_id) DO UPDATE SET user_name = excluded.user_name",
+                        sql_params![target_service, uid, uname],
                     )?;
                 }
             }
         }
         if !batch.is_empty() {
-            flush_user_names_batch(conn, &mut batch)?;
+            flush_user_names_batch(conn, target_service, &mut batch)?;
         }
-    }
+        Ok(())
+    })?;
 
     // 3. Required sponsorTimes.csv
-    let entry = archive
-        .by_name("sponsorTimes.csv")
-        .context("database.zip missing sponsorTimes.csv")?;
-    import_sponsor_times_stream(conn, entry, &mut report)?;
+    let found_segments = source.with_optional_entry("sponsorTimes.csv", |reader| {
+        import_sponsor_times_stream(conn, reader, target_service, &mut report)
+    })?;
+    if !found_segments {
+        bail!(
+            "{} is missing sponsorTimes.csv",
+            source_path.display()
+        );
+    }
 
     Ok(report)
 }
 
 fn flush_user_names_batch<C: DbConn + ?Sized>(
     conn: &C,
+    target_service: &str,
     batch: &mut Vec<(String, String)>,
 ) -> Result<()> {
     // Deduplicate by PK within one multi-row VALUES statement (PostgreSQL forbids modifying the
@@ -649,19 +1440,21 @@ fn flush_user_names_batch<C: DbConn + ?Sized>(
     if rows.is_empty() {
         return Ok(());
     }
-    let mut sql = String::from("INSERT INTO user_names (public_user_id, user_name) VALUES ");
-    let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(rows.len() * 2);
+    let mut sql = String::from("INSERT INTO user_names (scope, public_user_id, user_name) VALUES ");
+    let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(rows.len() * 3);
     for (i, (uid, uname)) in rows.iter().enumerate() {
         if i > 0 {
             sql.push(',');
         }
-        let p1 = i * 2 + 1;
-        let p2 = i * 2 + 2;
-        sql.push_str(&format!("(?{p1},?{p2})"));
+        let p1 = i * 3 + 1;
+        let p2 = i * 3 + 2;
+        let p3 = i * 3 + 3;
+        sql.push_str(&format!("(?{p1},?{p2},?{p3})"));
+        params.push(SqlParam::Text(target_service));
         params.push(SqlParam::Text(uid.as_str()));
         params.push(SqlParam::Text(uname.as_str()));
     }
-    sql.push_str(" ON CONFLICT(public_user_id) DO UPDATE SET user_name = excluded.user_name");
+    sql.push_str(" ON CONFLICT(scope, public_user_id) DO UPDATE SET user_name = excluded.user_name");
     conn.execute(&sql, &params)?;
     Ok(())
 }
@@ -678,7 +1471,8 @@ struct ParsedGenesisRow {
     category: String,
     action_type: String,
     description: String,
-    service: String,
+    live_service: String,
+    base_service: String,
     legacy_uid: String,
     time_submitted: i64,
     votes: i64,
@@ -686,8 +1480,8 @@ struct ParsedGenesisRow {
     hidden: i64,
     shadow_hidden: i64,
     views: i64,
+    eff_locked: i64,
     eff_hidden: i64,
-    virtual_author: String,
 }
 
 fn flush_pg_segment_batch<C: DbConn + ?Sized>(
@@ -710,90 +1504,30 @@ fn flush_pg_segment_batch<C: DbConn + ?Sized>(
         return Ok(());
     }
 
-    // 1. Multi-row upsert into `genesis_segments` (19 cols/row * 300 rows = 5,700 params << 65,535)
-    let mut sql_gen = String::from(
-        "INSERT INTO genesis_segments (
-            segment_id, video_id, cid, hash_full, hash_prefix4,
-            start_ms, end_ms, video_duration_ms, category, action_type,
-            description, service, legacy_user_id, time_submitted_ms,
-            base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
-         ) VALUES ",
-    );
-    let mut params_gen: Vec<SqlParam<'_>> = Vec::with_capacity(rows.len() * 19);
-    for (i, r) in rows.iter().enumerate() {
-        if i > 0 {
-            sql_gen.push(',');
-        }
-        let b = i * 19;
-        sql_gen.push_str(&format!(
-            "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
-            b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8, b + 9, b + 10,
-            b + 11, b + 12, b + 13, b + 14, b + 15, b + 16, b + 17, b + 18, b + 19
-        ));
-        params_gen.extend_from_slice(&[
-            SqlParam::Text(&r.uuid),
-            SqlParam::Text(&r.video_id),
-            SqlParam::Text(&r.cid),
-            SqlParam::Text(&r.hash_full),
-            SqlParam::Text(&r.hash_prefix4),
-            SqlParam::Int(r.start_ms),
-            SqlParam::Int(r.end_ms),
-            SqlParam::Int(r.dur_ms),
-            SqlParam::Text(&r.category),
-            SqlParam::Text(&r.action_type),
-            SqlParam::Text(&r.description),
-            SqlParam::Text(&r.service),
-            SqlParam::Text(&r.legacy_uid),
-            SqlParam::Int(r.time_submitted),
-            SqlParam::Int(r.votes),
-            SqlParam::Int(r.locked),
-            SqlParam::Int(r.hidden),
-            SqlParam::Int(r.shadow_hidden),
-            SqlParam::Int(r.views),
-        ]);
-    }
-    sql_gen.push_str(
-        " ON CONFLICT(segment_id) DO UPDATE SET
-            video_id = excluded.video_id,
-            cid = excluded.cid,
-            hash_full = excluded.hash_full,
-            hash_prefix4 = excluded.hash_prefix4,
-            start_ms = excluded.start_ms,
-            end_ms = excluded.end_ms,
-            video_duration_ms = excluded.video_duration_ms,
-            category = excluded.category,
-            action_type = excluded.action_type,
-            description = excluded.description,
-            service = excluded.service,
-            legacy_user_id = excluded.legacy_user_id,
-            time_submitted_ms = excluded.time_submitted_ms,
-            base_votes = excluded.base_votes,
-            base_locked = excluded.base_locked,
-            base_hidden = excluded.base_hidden,
-            base_shadow_hidden = excluded.base_shadow_hidden,
-            base_views = excluded.base_views",
-    );
-    conn.execute(&sql_gen, &params_gen)?;
-
-    // 2. Multi-row upsert into `segments_view` (20 params/row * 300 rows = 6,000 params)
+    // Single-table L2 multi-row upsert into `segments_view` (23 params/row * 300 rows = 6,900 << 65,535).
+    // `service` receives the canonical target site (isolating legacy Bilibili rows labeled "YouTube"),
+    // while `base_service` retains the exact CSV value so `genesis_hash` v2 remains byte-identical.
     let mut sql_view = String::from(
         "INSERT INTO segments_view (
             segment_id, video_id, cid, hash_full, hash_prefix4,
             start_ms, end_ms, video_duration_ms, category, action_type,
             description, service, author, contributor_id, origin, votes, vote_score,
-            locked, hidden, views, time_submitted_ms
+            locked, hidden, views, time_submitted_ms,
+            has_genesis_base, base_cid, base_category, base_service,
+            base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
          ) VALUES ",
     );
-    let mut params_view: Vec<SqlParam<'_>> = Vec::with_capacity(rows.len() * 20);
+    let mut params_view: Vec<SqlParam<'_>> = Vec::with_capacity(rows.len() * 23);
     for (i, r) in rows.iter().enumerate() {
         if i > 0 {
             sql_view.push(',');
         }
-        let b = i * 20;
+        let b = i * 23;
         sql_view.push_str(&format!(
-            "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},'genesis',?{},?{},?{},?{},?{},?{})",
+            "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},'',?{},'genesis',?{},?{},?{},?{},?{},?{},1,?{},?{},?{},?{},?{},?{},?{},?{})",
             b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8, b + 9, b + 10,
-            b + 11, b + 12, b + 13, b + 14, b + 15, b + 16, b + 17, b + 18, b + 19, b + 20
+            b + 11, b + 12, b + 13, b + 14, b + 15, b + 16, b + 17, b + 18, b + 19,
+            b + 3, b + 9, b + 23, b + 14, b + 20, b + 21, b + 22, b + 18
         ));
         params_view.extend_from_slice(&[
             SqlParam::Text(&r.uuid),
@@ -807,15 +1541,18 @@ fn flush_pg_segment_batch<C: DbConn + ?Sized>(
             SqlParam::Text(&r.category),
             SqlParam::Text(&r.action_type),
             SqlParam::Text(&r.description),
-            SqlParam::Text(&r.service),
-            SqlParam::Text(&r.virtual_author),
+            SqlParam::Text(&r.live_service),
             SqlParam::Text(&r.legacy_uid),
             SqlParam::Int(r.votes),
             SqlParam::Float(r.votes as f64),
-            SqlParam::Int(r.locked),
+            SqlParam::Int(r.eff_locked),
             SqlParam::Int(r.eff_hidden),
             SqlParam::Int(r.views),
             SqlParam::Int(r.time_submitted),
+            SqlParam::Int(r.locked),
+            SqlParam::Int(r.hidden),
+            SqlParam::Int(r.shadow_hidden),
+            SqlParam::Text(&r.base_service),
         ]);
     }
     sql_view.push_str(
@@ -839,7 +1576,16 @@ fn flush_pg_segment_batch<C: DbConn + ?Sized>(
             locked = excluded.locked,
             hidden = excluded.hidden,
             views = excluded.views,
-            time_submitted_ms = excluded.time_submitted_ms",
+            time_submitted_ms = excluded.time_submitted_ms,
+            has_genesis_base = 1,
+            base_cid = excluded.base_cid,
+            base_category = excluded.base_category,
+            base_service = excluded.base_service,
+            base_votes = excluded.base_votes,
+            base_locked = excluded.base_locked,
+            base_hidden = excluded.base_hidden,
+            base_shadow_hidden = excluded.base_shadow_hidden,
+            base_views = excluded.base_views",
     );
     conn.execute(&sql_view, &params_view)?;
     Ok(())
@@ -848,40 +1594,17 @@ fn flush_pg_segment_batch<C: DbConn + ?Sized>(
 fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
     conn: &C,
     reader: R,
+    target_service: &str,
     report: &mut GenesisImportReport,
 ) -> Result<()> {
-    const INS_GEN_SQL: &str = "INSERT INTO genesis_segments (
-            segment_id, video_id, cid, hash_full, hash_prefix4,
-            start_ms, end_ms, video_duration_ms, category, action_type,
-            description, service, legacy_user_id, time_submitted_ms,
-            base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
-        ON CONFLICT(segment_id) DO UPDATE SET
-            video_id = excluded.video_id,
-            cid = excluded.cid,
-            hash_full = excluded.hash_full,
-            hash_prefix4 = excluded.hash_prefix4,
-            start_ms = excluded.start_ms,
-            end_ms = excluded.end_ms,
-            video_duration_ms = excluded.video_duration_ms,
-            category = excluded.category,
-            action_type = excluded.action_type,
-            description = excluded.description,
-            service = excluded.service,
-            legacy_user_id = excluded.legacy_user_id,
-            time_submitted_ms = excluded.time_submitted_ms,
-            base_votes = excluded.base_votes,
-            base_locked = excluded.base_locked,
-            base_hidden = excluded.base_hidden,
-            base_shadow_hidden = excluded.base_shadow_hidden,
-            base_views = excluded.base_views";
-
     const INS_VIEW_SQL: &str = "INSERT INTO segments_view (
             segment_id, video_id, cid, hash_full, hash_prefix4,
             start_ms, end_ms, video_duration_ms, category, action_type,
             description, service, author, contributor_id, origin, votes, vote_score,
-            locked, hidden, views, time_submitted_ms
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'genesis',?15,?16,?17,?18,?19,?20)
+            locked, hidden, views, time_submitted_ms,
+            has_genesis_base, base_cid, base_category, base_service,
+            base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'',?13,'genesis',?14,?15,?16,?17,?18,?19,1,?3,?9,?23,?14,?20,?21,?22,?18)
         ON CONFLICT(segment_id) DO UPDATE SET
             video_id = excluded.video_id,
             cid = excluded.cid,
@@ -902,7 +1625,16 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
             locked = excluded.locked,
             hidden = excluded.hidden,
             views = excluded.views,
-            time_submitted_ms = excluded.time_submitted_ms";
+            time_submitted_ms = excluded.time_submitted_ms,
+            has_genesis_base = 1,
+            base_cid = excluded.base_cid,
+            base_category = excluded.base_category,
+            base_service = excluded.base_service,
+            base_votes = excluded.base_votes,
+            base_locked = excluded.base_locked,
+            base_hidden = excluded.base_hidden,
+            base_shadow_hidden = excluded.base_shadow_hidden,
+            base_views = excluded.base_views";
 
     const PG_BATCH_ROWS: usize = 300;
     let is_pg = conn.dialect() == SqlDialect::Postgres;
@@ -948,7 +1680,7 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
         let category = get_col(&rec, &headers, "category").unwrap_or("sponsor");
         let action_type = get_col(&rec, &headers, "actionType").unwrap_or("skip");
         let description = get_col(&rec, &headers, "description").unwrap_or("");
-        let service = get_col(&rec, &headers, "service").unwrap_or("Bilibili");
+        let raw_service = get_col(&rec, &headers, "service").unwrap_or(target_service);
         let legacy_uid = get_col(&rec, &headers, "userID").unwrap_or("");
         let time_submitted: i64 = get_col(&rec, &headers, "timeSubmitted")
             .and_then(|s| s.parse().ok())
@@ -976,12 +1708,12 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
             .unwrap_or_else(|| video_id_sha256_hex(video_id));
         let hash_prefix4 = hash_full[..4].to_string();
 
+        let eff_locked = if locked != 0 { 1 } else { 0 };
         let eff_hidden = if hidden != 0 || shadow_hidden != 0 {
             1
         } else {
             0
         };
-        let virtual_author = format!("genesis:{legacy_uid}");
 
         if is_pg {
             pg_batch.push(ParsedGenesisRow {
@@ -996,7 +1728,8 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
                 category: category.to_string(),
                 action_type: action_type.to_string(),
                 description: description.to_string(),
-                service: service.to_string(),
+                live_service: target_service.to_string(),
+                base_service: raw_service.to_string(),
                 legacy_uid: legacy_uid.to_string(),
                 time_submitted,
                 votes,
@@ -1004,37 +1737,13 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
                 hidden,
                 shadow_hidden,
                 views,
+                eff_locked,
                 eff_hidden,
-                virtual_author,
             });
             if pg_batch.len() >= PG_BATCH_ROWS {
                 flush_pg_segment_batch(conn, &mut pg_batch)?;
             }
         } else {
-            conn.execute(
-                INS_GEN_SQL,
-                sql_params![
-                    uuid,
-                    video_id,
-                    cid,
-                    hash_full,
-                    hash_prefix4,
-                    start_ms,
-                    end_ms,
-                    dur_ms,
-                    category,
-                    action_type,
-                    description,
-                    service,
-                    legacy_uid,
-                    time_submitted,
-                    votes,
-                    locked,
-                    hidden,
-                    shadow_hidden,
-                    views,
-                ],
-            )?;
             conn.execute(
                 INS_VIEW_SQL,
                 sql_params![
@@ -1049,20 +1758,29 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
                     category,
                     action_type,
                     description,
-                    service,
-                    virtual_author,
+                    target_service,
                     legacy_uid,
                     votes,
                     votes as f64,
-                    locked,
+                    eff_locked,
                     eff_hidden,
                     views,
                     time_submitted,
+                    locked,
+                    hidden,
+                    shadow_hidden,
+                    raw_service,
                 ],
             )?;
         }
 
         report.segments_imported += 1;
+        if report.segments_imported % 1_000_000 == 0 {
+            info!(
+                "  ... imported {}M genesis segments for {target_service}",
+                report.segments_imported / 1_000_000
+            );
+        }
     }
 
     if !pg_batch.is_empty() {
@@ -1086,6 +1804,1457 @@ fn get_col<'a>(
     name: &str,
 ) -> Option<&'a str> {
     headers.get(name).and_then(|&i| rec.get(i))
+}
+
+// ===========================================================================
+// Zero-Touch P2P Genesis Bootstrap (`/fed/v1/genesis/manifest` & `/chunk`)
+// ===========================================================================
+
+const GENESIS_CHUNK_MAGIC: &[u8; 8] = b"BSBGEN01";
+const MAX_WIRE_STRING_BYTES: usize = 16 * 1024 * 1024;
+const SQLITE_SEGMENT_SCAN_STEP: i64 = 50_000;
+const SQLITE_SEGMENT_MAX_SCAN_PER_CHUNK: usize = 2_000_000;
+pub const DEFAULT_BOOTSTRAP_CHUNK_LIMIT: usize = 100_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedGenesisManifestResponse {
+    pub protocol: String,
+    pub network_id: String,
+    pub genesis_hash: String,
+    pub site_hashes: BTreeMap<String, String>,
+}
+
+fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<()> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
+}
+
+fn write_i64<W: Write>(w: &mut W, v: i64) -> Result<()> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
+}
+
+fn write_str<W: Write>(w: &mut W, s: &str) -> Result<()> {
+    let bytes = s.as_bytes();
+    write_u32(w, u32::try_from(bytes.len()).context("genesis wire string too long")?)?;
+    w.write_all(bytes)?;
+    Ok(())
+}
+
+fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_i64<R: Read>(r: &mut R) -> Result<i64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(i64::from_le_bytes(b))
+}
+
+fn read_str<R: Read>(r: &mut R) -> Result<String> {
+    let len = read_u32(r)? as usize;
+    if len > MAX_WIRE_STRING_BYTES {
+        bail!("genesis wire string exceeds safety cap ({len} bytes)");
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    String::from_utf8(buf).context("invalid UTF-8 in genesis wire chunk")
+}
+
+/// Build the peer-advertised genesis manifest (`GET /fed/v1/genesis/manifest`) in O(1).
+pub fn build_genesis_manifest<C: DbConn + ?Sized>(
+    conn: &C,
+    network_id: &str,
+    whole_db_genesis_hash: &str,
+    primary_service: &str,
+    enabled_services: &BTreeSet<String>,
+) -> Result<FedGenesisManifestResponse> {
+    let mut site_hashes = BTreeMap::new();
+    for svc in imported_genesis_services(conn)? {
+        if !enabled_services.contains(&svc) {
+            continue;
+        }
+        let per_site_key = format!("genesis_hash:{svc}");
+        let stored: Option<String> = conn.query_opt(
+            "SELECT value FROM meta WHERE key = ?1",
+            sql_params![&per_site_key],
+            |r| r.get(0),
+        )?;
+        let fp = match stored {
+            Some(v) if !v.is_empty() && v != "none" => v,
+            _ if whole_db_genesis_hash != "none" && svc == primary_service => {
+                whole_db_genesis_hash.to_string()
+            }
+            _ => continue,
+        };
+        site_hashes.insert(svc, fp);
+    }
+    Ok(FedGenesisManifestResponse {
+        protocol: "bsb-mesh/v1".to_string(),
+        network_id: network_id.to_string(),
+        genesis_hash: whole_db_genesis_hash.to_string(),
+        site_hashes,
+    })
+}
+
+/// Export one compressed binary cursor chunk (`BSBGEN01`, gzipped) of immutable genesis data for
+/// `canonical_site` and `table` (`vips`, `locks`, `usernames`, `segments`).
+pub fn export_genesis_chunk_compressed<C: DbConn + ?Sized>(
+    conn: &C,
+    canonical_site: &str,
+    table: &str,
+    cursor: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let limit = limit.clamp(1, DEFAULT_BOOTSTRAP_CHUNK_LIMIT);
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(GENESIS_CHUNK_MAGIC)?;
+
+    match table {
+        "vips" => {
+            let fetch_limit = (limit + 1) as i64;
+            let mut rows: Vec<String> = Vec::with_capacity(limit.min(4096));
+            conn.query_each(
+                "SELECT legacy_user_id FROM genesis_vip_users
+                 WHERE scope = ?1 AND legacy_user_id > ?2
+                 ORDER BY legacy_user_id ASC
+                 LIMIT ?3",
+                sql_params![canonical_site, cursor, fetch_limit],
+                |r| {
+                    rows.push(r.get(0)?);
+                    Ok(())
+                },
+            )?;
+            let has_more = rows.len() > limit;
+            if has_more {
+                rows.truncate(limit);
+            }
+            let next_cursor = rows.last().cloned().unwrap_or_default();
+            enc.write_all(&[if has_more { 1 } else { 0 }])?;
+            write_u32(&mut enc, rows.len() as u32)?;
+            write_str(&mut enc, &next_cursor)?;
+            for uid in &rows {
+                write_str(&mut enc, uid)?;
+            }
+        }
+        "locks" => {
+            let fetch_limit = (limit + 1) as i64;
+            let mut rows: Vec<(String, String, String, String, String)> =
+                Vec::with_capacity(limit.min(8192));
+            if cursor.is_empty() {
+                conn.query_each(
+                    "SELECT video_id, category, action_type, reason, service
+                     FROM genesis_lock_categories
+                     WHERE scope = ?1
+                     ORDER BY video_id ASC, category ASC, action_type ASC, service ASC
+                     LIMIT ?2",
+                    sql_params![canonical_site, fetch_limit],
+                    |r| {
+                        rows.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
+                        Ok(())
+                    },
+                )?;
+            } else {
+                let (cv, cc, ca, cs): (String, String, String, String) =
+                    serde_json::from_str(cursor).context("invalid locks cursor JSON")?;
+                conn.query_each(
+                    "SELECT video_id, category, action_type, reason, service
+                     FROM genesis_lock_categories
+                     WHERE scope = ?1
+                       AND (video_id, category, action_type, service) > (?2, ?3, ?4, ?5)
+                     ORDER BY video_id ASC, category ASC, action_type ASC, service ASC
+                     LIMIT ?6",
+                    sql_params![canonical_site, cv, cc, ca, cs, fetch_limit],
+                    |r| {
+                        rows.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
+                        Ok(())
+                    },
+                )?;
+            }
+            let has_more = rows.len() > limit;
+            if has_more {
+                rows.truncate(limit);
+            }
+            let next_cursor = rows
+                .last()
+                .map(|(v, c, a, _, s)| serde_json::to_string(&(v, c, a, s)).unwrap_or_default())
+                .unwrap_or_default();
+            enc.write_all(&[if has_more { 1 } else { 0 }])?;
+            write_u32(&mut enc, rows.len() as u32)?;
+            write_str(&mut enc, &next_cursor)?;
+            for (v, c, a, rsn, s) in &rows {
+                write_str(&mut enc, v)?;
+                write_str(&mut enc, c)?;
+                write_str(&mut enc, a)?;
+                write_str(&mut enc, rsn)?;
+                write_str(&mut enc, s)?;
+            }
+        }
+        "usernames" => {
+            let fetch_limit = (limit + 1) as i64;
+            let mut rows: Vec<(String, String)> = Vec::with_capacity(limit.min(8192));
+            conn.query_each(
+                "SELECT public_user_id, user_name FROM user_names
+                 WHERE scope = ?1 AND public_user_id > ?2
+                 ORDER BY public_user_id ASC
+                 LIMIT ?3",
+                sql_params![canonical_site, cursor, fetch_limit],
+                |r| {
+                    rows.push((r.get(0)?, r.get(1)?));
+                    Ok(())
+                },
+            )?;
+            let has_more = rows.len() > limit;
+            if has_more {
+                rows.truncate(limit);
+            }
+            let next_cursor = rows.last().map(|(u, _)| u.clone()).unwrap_or_default();
+            enc.write_all(&[if has_more { 1 } else { 0 }])?;
+            write_u32(&mut enc, rows.len() as u32)?;
+            write_str(&mut enc, &next_cursor)?;
+            for (uid, uname) in &rows {
+                write_str(&mut enc, uid)?;
+                write_str(&mut enc, uname)?;
+            }
+        }
+        "segments" => {
+            #[allow(clippy::type_complexity)]
+            struct ExportSeg {
+                segment_id: String,
+                video_id: String,
+                base_cid: String,
+                custom_hash_full: String,
+                start_ms: i64,
+                end_ms: i64,
+                dur_ms: i64,
+                base_category: String,
+                action_type: String,
+                description: String,
+                base_service: String,
+                contributor_id: String,
+                time_submitted_ms: i64,
+                base_votes: i64,
+                base_locked: i64,
+                base_hidden: i64,
+                base_shadow_hidden: i64,
+                base_views: i64,
+            }
+
+            let mut rows: Vec<ExportSeg> = Vec::with_capacity(limit.min(16_384));
+            let (has_more, next_cursor) = if conn.dialect() == SqlDialect::Sqlite {
+                // Walk SQLite's clustered `rowid` B-tree sequentially (100% contiguous page reads,
+                // ~180x faster than non-clustered `ORDER BY segment_id`, and fast even on 119 IOPS HDD).
+                let mut cur_rowid: i64 = cursor
+                    .strip_prefix("r:")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let mut total_scanned = 0usize;
+                let mut hit_eof = false;
+                let mut filled = false;
+
+                while !filled && !hit_eof && total_scanned < SQLITE_SEGMENT_MAX_SCAN_PER_CHUNK {
+                    let mut batch_count = 0usize;
+                    let mut last_seen_rowid = cur_rowid;
+                    let step = if limit < 10_000 {
+                        (limit as i64 * 4).clamp(1, SQLITE_SEGMENT_SCAN_STEP)
+                    } else {
+                        SQLITE_SEGMENT_SCAN_STEP
+                    };
+                    conn.query_each(
+                        "SELECT rowid, has_genesis_base, service,
+                                segment_id, video_id, base_cid, hash_full,
+                                start_ms, end_ms, video_duration_ms,
+                                base_category, action_type, description, base_service,
+                                contributor_id, time_submitted_ms,
+                                base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+                         FROM segments_view
+                         WHERE rowid > ?1
+                         ORDER BY rowid ASC
+                         LIMIT ?2",
+                        sql_params![cur_rowid, step],
+                        |r| {
+                            batch_count += 1;
+                            if filled {
+                                return Ok(());
+                            }
+                            let rid: i64 = r.get(0)?;
+                            last_seen_rowid = rid;
+                            total_scanned += 1;
+                            let has_gen: i64 = r.get(1)?;
+                            if has_gen != 1 {
+                                return Ok(());
+                            }
+                            let svc: String = r.get(2)?;
+                            if svc != canonical_site {
+                                return Ok(());
+                            }
+                            let video_id: String = r.get(4)?;
+                            let hash_full: String = r.get(6)?;
+                            let custom_hash_full = if hash_full == video_id_sha256_hex(&video_id) {
+                                String::new()
+                            } else {
+                                hash_full
+                            };
+                            rows.push(ExportSeg {
+                                segment_id: r.get(3)?,
+                                video_id,
+                                base_cid: r.get(5)?,
+                                custom_hash_full,
+                                start_ms: r.get(7)?,
+                                end_ms: r.get(8)?,
+                                dur_ms: r.get(9)?,
+                                base_category: r.get(10)?,
+                                action_type: r.get(11)?,
+                                description: r.get(12)?,
+                                base_service: r.get(13)?,
+                                contributor_id: r.get(14)?,
+                                time_submitted_ms: r.get(15)?,
+                                base_votes: r.get(16)?,
+                                base_locked: r.get(17)?,
+                                base_hidden: r.get(18)?,
+                                base_shadow_hidden: r.get(19)?,
+                                base_views: r.get(20)?,
+                            });
+                            if rows.len() >= limit {
+                                filled = true;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    cur_rowid = last_seen_rowid;
+                    if (batch_count as i64) < step && !filled {
+                        hit_eof = true;
+                    }
+                }
+                (!hit_eof, format!("r:{cur_rowid}"))
+            } else {
+                let fetch_limit = (limit + 1) as i64;
+                conn.query_each(
+                    "SELECT segment_id, video_id, base_cid, hash_full,
+                            start_ms, end_ms, video_duration_ms,
+                            base_category, action_type, description, base_service,
+                            contributor_id, time_submitted_ms,
+                            base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+                     FROM segments_view
+                     WHERE segment_id > ?1 AND has_genesis_base = 1 AND service = ?2
+                     ORDER BY segment_id ASC
+                     LIMIT ?3",
+                    sql_params![cursor, canonical_site, fetch_limit],
+                    |r| {
+                        let video_id: String = r.get(1)?;
+                        let hash_full: String = r.get(3)?;
+                        let custom_hash_full = if hash_full == video_id_sha256_hex(&video_id) {
+                            String::new()
+                        } else {
+                            hash_full
+                        };
+                        rows.push(ExportSeg {
+                            segment_id: r.get(0)?,
+                            video_id,
+                            base_cid: r.get(2)?,
+                            custom_hash_full,
+                            start_ms: r.get(4)?,
+                            end_ms: r.get(5)?,
+                            dur_ms: r.get(6)?,
+                            base_category: r.get(7)?,
+                            action_type: r.get(8)?,
+                            description: r.get(9)?,
+                            base_service: r.get(10)?,
+                            contributor_id: r.get(11)?,
+                            time_submitted_ms: r.get(12)?,
+                            base_votes: r.get(13)?,
+                            base_locked: r.get(14)?,
+                            base_hidden: r.get(15)?,
+                            base_shadow_hidden: r.get(16)?,
+                            base_views: r.get(17)?,
+                        });
+                        Ok(())
+                    },
+                )?;
+                let has_more = rows.len() > limit;
+                if has_more {
+                    rows.truncate(limit);
+                }
+                let next_c = rows
+                    .last()
+                    .map(|s| s.segment_id.clone())
+                    .unwrap_or_default();
+                (has_more, next_c)
+            };
+
+            enc.write_all(&[if has_more { 1 } else { 0 }])?;
+            write_u32(&mut enc, rows.len() as u32)?;
+            write_str(&mut enc, &next_cursor)?;
+            for s in &rows {
+                write_str(&mut enc, &s.segment_id)?;
+                write_str(&mut enc, &s.video_id)?;
+                write_str(&mut enc, &s.base_cid)?;
+                write_str(&mut enc, &s.custom_hash_full)?;
+                write_i64(&mut enc, s.start_ms)?;
+                write_i64(&mut enc, s.end_ms)?;
+                write_i64(&mut enc, s.dur_ms)?;
+                write_str(&mut enc, &s.base_category)?;
+                write_str(&mut enc, &s.action_type)?;
+                write_str(&mut enc, &s.description)?;
+                write_str(&mut enc, &s.base_service)?;
+                write_str(&mut enc, &s.contributor_id)?;
+                write_i64(&mut enc, s.time_submitted_ms)?;
+                write_i64(&mut enc, s.base_votes)?;
+                write_i64(&mut enc, s.base_locked)?;
+                write_i64(&mut enc, s.base_hidden)?;
+                write_i64(&mut enc, s.base_shadow_hidden)?;
+                write_i64(&mut enc, s.base_views)?;
+            }
+        }
+        other => bail!("unsupported genesis export table '{other}'"),
+    }
+
+    Ok(enc.finish()?)
+}
+
+/// Identify required pinned genesis sites that are currently completely absent (`"none"`) from `conn`.
+/// Never marks mismatched existing genesis data for overwrite (existing mismatch errors still apply).
+pub(crate) fn required_missing_genesis_sites<C: DbConn + ?Sized>(
+    cfg: &Config,
+    conn: &C,
+    node_pubkey: &str,
+    configured_services: &BTreeSet<String>,
+) -> Result<Vec<(String, String)>> {
+    let mut missing = Vec::new();
+    let stored_whole = load_or_refresh_genesis_fingerprint(conn)?;
+    let primary = read_genesis_primary_service(conn);
+
+    if !cfg.network.genesis_hashes.is_empty() {
+        // Normalize pinned map keys and check if this node is a founding seed anchor.
+        let mut pinned_map: BTreeMap<String, String> = BTreeMap::new();
+        for (raw_site, raw_hash) in &cfg.network.genesis_hashes {
+            if let Some(site) = crate::sites::lookup_site(raw_site) {
+                let h = raw_hash.trim().to_ascii_lowercase();
+                if h.len() == 64 {
+                    pinned_map.insert(site.name.to_string(), h);
+                }
+            }
+        }
+        let is_seed = cfg
+            .network
+            .seed_keys
+            .iter()
+            .any(|k| k.trim().eq_ignore_ascii_case(node_pubkey));
+        let mut required: BTreeSet<String> = configured_services.clone();
+        if is_seed {
+            for k in pinned_map.keys() {
+                required.insert(k.clone());
+            }
+        }
+        for svc in required {
+            let Some(expected) = pinned_map.get(&svc) else {
+                continue;
+            };
+            let per_site_key = format!("genesis_hash:{svc}");
+            let stored_site: Option<String> = conn.query_opt(
+                "SELECT value FROM meta WHERE key = ?1",
+                sql_params![&per_site_key],
+                |r| r.get(0),
+            )?;
+            let effective_actual = match stored_site {
+                Some(v) if !v.is_empty() => v,
+                _ if stored_whole != "none" && primary == svc => stored_whole.clone(),
+                _ => "none".to_string(),
+            };
+            if effective_actual == "none" {
+                missing.push((svc, expected.clone()));
+            }
+        }
+    } else {
+        let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
+        if pinned.len() == 64 && stored_whole == "none" {
+            missing.push((crate::sites::DEFAULT_SITE.to_string(), pinned));
+        }
+    }
+    Ok(missing)
+}
+
+async fn discover_genesis_peers(
+    client: &reqwest::Client,
+    cfg: &Config,
+    missing_sites: &[(String, String)],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut normalized_peers = Vec::new();
+    let self_url = crate::state::normalize_peer_url(&cfg.node.public_url).unwrap_or_default();
+    for raw in &cfg.federation.pinned_peers {
+        let Some(u) = crate::state::normalize_peer_url(raw) else {
+            continue;
+        };
+        if u == self_url {
+            continue;
+        }
+        if !crate::state::is_allowed_peer_url(&u, cfg.federation.reject_private_peers) {
+            warn!("P2P genesis bootstrap skipping disallowed peer URL {u}");
+            continue;
+        }
+        if !normalized_peers.contains(&u) {
+            normalized_peers.push(u);
+        }
+    }
+    if normalized_peers.is_empty() {
+        bail!("no eligible [federation] pinned_peers available for automatic P2P genesis bootstrap");
+    }
+
+    // Compute expected network_id when single-site or multi-site hashes are pinned.
+    let expected_net_id = if cfg.federation.require_same_network {
+        let probe_genesis = if !cfg.network.genesis_hash.trim().is_empty() {
+            cfg.network.genesis_hash.trim().to_ascii_lowercase()
+        } else {
+            "none".to_string()
+        };
+        crate::network::NetworkParams::resolve(&cfg.network, &probe_genesis)
+            .ok()
+            .map(|p| p.network_id)
+    } else {
+        None
+    };
+
+    let mut per_site_peers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (svc, _) in missing_sites {
+        per_site_peers.insert(svc.clone(), Vec::new());
+    }
+
+    for peer in &normalized_peers {
+        let url = format!("{peer}/fed/v1/genesis/manifest");
+        let resp = match client.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                warn!("P2P genesis manifest {url} returned HTTP {}", r.status());
+                continue;
+            }
+            Err(e) => {
+                warn!("P2P genesis manifest {url} failed: {e}");
+                continue;
+            }
+        };
+        let manifest: FedGenesisManifestResponse = match resp.json().await {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("P2P genesis manifest {url} invalid JSON: {e}");
+                continue;
+            }
+        };
+        if manifest.protocol != "bsb-mesh/v1" {
+            continue;
+        }
+        if let Some(ref exp_net) = expected_net_id {
+            if manifest.network_id != *exp_net {
+                warn!(
+                    "P2P genesis bootstrap skipping peer {peer}: network_id mismatch ({} vs {exp_net})",
+                    manifest.network_id
+                );
+                continue;
+            }
+        }
+        for (svc, exp_hash) in missing_sites {
+            let matches_site = manifest
+                .site_hashes
+                .get(svc)
+                .map(|h| h == exp_hash)
+                .unwrap_or(false)
+                || (cfg.network.genesis_hashes.is_empty() && manifest.genesis_hash == *exp_hash);
+            if matches_site {
+                if let Some(list) = per_site_peers.get_mut(svc) {
+                    list.push(peer.clone());
+                }
+            }
+        }
+    }
+
+    for (svc, exp_hash) in missing_sites {
+        if per_site_peers.get(svc).map(|v| v.is_empty()).unwrap_or(true) {
+            bail!(
+                "automatic P2P genesis bootstrap could not find any pinned peer serving [{svc}] with \
+                 fingerprint {exp_hash} (queried: {})",
+                normalized_peers.join(", ")
+            );
+        }
+    }
+    Ok(per_site_peers)
+}
+
+async fn fetch_genesis_chunk_single_peer(
+    client: &reqwest::Client,
+    peer: &str,
+    service: &str,
+    table: &str,
+    cursor: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut last_err = anyhow::anyhow!("peer {peer} unreachable");
+    for attempt in 0..4usize {
+        let mut url = reqwest::Url::parse(&format!("{peer}/fed/v1/genesis/chunk"))?;
+        url.query_pairs_mut()
+            .append_pair("service", service)
+            .append_pair("table", table)
+            .append_pair("cursor", cursor)
+            .append_pair("limit", &limit.to_string());
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(b) => return Ok(b.to_vec()),
+                Err(e) => last_err = anyhow::anyhow!("peer {peer} body read failed: {e}"),
+            },
+            Ok(resp) => {
+                let st = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                last_err = anyhow::anyhow!("peer {peer} returned HTTP {st}: {txt}");
+            }
+            Err(e) => {
+                last_err = anyhow::anyhow!("peer {peer} request failed: {e}");
+            }
+        }
+        if attempt + 1 < 4 {
+            let backoff_ms = 500u64 << attempt.min(3);
+            warn!(
+                "P2P genesis chunk retry {}/4 on {peer} for [{service}/{table}] ({last_err}); sleeping {backoff_ms}ms",
+                attempt + 1
+            );
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+    }
+    Err(last_err)
+}
+
+async fn fetch_genesis_chunk_with_retry(
+    client: &reqwest::Client,
+    peers: &[String],
+    start_idx: usize,
+    service: &str,
+    table: &str,
+    cursor: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut last_err = anyhow::anyhow!("no peers available");
+    for attempt in 0..4usize {
+        let peer = &peers[(start_idx + attempt) % peers.len()];
+        let mut url = reqwest::Url::parse(&format!("{peer}/fed/v1/genesis/chunk"))?;
+        url.query_pairs_mut()
+            .append_pair("service", service)
+            .append_pair("table", table)
+            .append_pair("cursor", cursor)
+            .append_pair("limit", &limit.to_string());
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(b) => return Ok(b.to_vec()),
+                Err(e) => last_err = anyhow::anyhow!("peer {peer} body read failed: {e}"),
+            },
+            Ok(resp) => {
+                let st = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                last_err = anyhow::anyhow!("peer {peer} returned HTTP {st}: {txt}");
+            }
+            Err(e) => {
+                last_err = anyhow::anyhow!("peer {peer} request failed: {e}");
+            }
+        }
+        let backoff_ms = 500u64 << attempt.min(3);
+        warn!(
+            "P2P genesis chunk retry {}/4 for [{service}/{table}] ({last_err}); sleeping {backoff_ms}ms",
+            attempt + 1
+        );
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+    }
+    Err(last_err)
+}
+
+fn decode_chunk_header<R: Read>(r: &mut R) -> Result<(bool, u32, String)> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != GENESIS_CHUNK_MAGIC {
+        bail!("invalid genesis chunk magic header");
+    }
+    let has_more = read_u8(r)? != 0;
+    let row_count = read_u32(r)?;
+    let next_cursor = read_str(r)?;
+    Ok((has_more, row_count, next_cursor))
+}
+
+/// Automatically download, cryptographically verify, index, and atomically activate missing pinned
+/// genesis snapshots into SQLite from `[federation] pinned_peers`.
+pub fn bootstrap_genesis_from_peers_sqlite(
+    cfg: &Config,
+    missing_sites: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
+        cfg,
+        missing_sites,
+        DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
+    )
+}
+
+pub fn bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
+    cfg: &Config,
+    missing_sites: &[(String, String)],
+    chunk_limit: usize,
+) -> Result<Vec<(String, String)>> {
+    if missing_sites.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cfg_owned = cfg.clone();
+    let missing_owned = missing_sites.to_vec();
+    let chunk_limit = chunk_limit.clamp(1, DEFAULT_BOOTSTRAP_CHUNK_LIMIT);
+
+    run_outside_tokio(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(format!("bsb-mesh/{}", env!("CARGO_PKG_VERSION")))
+            .build()?;
+
+        let per_site_peers = rt.block_on(discover_genesis_peers(
+            &client,
+            &cfg_owned,
+            &missing_owned,
+        ))?;
+
+        let db_path = &cfg_owned.node.db_path;
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        // Preserve existing DB contents only if the file already carries genesis rows, events, or keys.
+        let copy_existing = if db_path.exists()
+            && std::fs::metadata(db_path).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            let probe = Connection::open(db_path)?;
+            let has_gen = genesis_tables_have_any_rows(&probe).unwrap_or(false);
+            let has_ev = probe
+                .query_opt("SELECT 1 FROM events LIMIT 1", sql_params![], |_| Ok(true))
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            let has_keys = probe
+                .query_opt("SELECT 1 FROM keys LIMIT 1", sql_params![], |_| Ok(true))
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            has_gen || has_ev || has_keys
+        } else {
+            false
+        };
+
+        let pid = std::process::id();
+        let mut tmp_os = OsString::from(db_path.as_os_str());
+        tmp_os.push(format!(".importing.{pid}"));
+        let tmp_path = PathBuf::from(tmp_os);
+        let mut stage_os = OsString::from(tmp_path.as_os_str());
+        stage_os.push(".stage");
+        let stage_path = PathBuf::from(stage_os);
+
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(&stage_path);
+        StagingCleanupGuard::cleanup_sidecars(&tmp_path);
+        StagingCleanupGuard::cleanup_sidecars(&stage_path);
+        let mut guard_tmp = StagingCleanupGuard::new(tmp_path.clone());
+        let mut guard_stage = StagingCleanupGuard::new(stage_path.clone());
+
+        if copy_existing {
+            let _ = try_checkpoint_offline_sqlite(db_path);
+            std::fs::copy(db_path, &tmp_path).with_context(|| {
+                format!(
+                    "failed to copy existing db {} -> {}",
+                    db_path.display(),
+                    tmp_path.display()
+                )
+            })?;
+        }
+
+        let mut verified_out = Vec::with_capacity(missing_owned.len());
+        let t_all = std::time::Instant::now();
+        {
+            let conn = Connection::open(&tmp_path)
+                .with_context(|| format!("failed to open bootstrap staging db {}", tmp_path.display()))?;
+            let cache_kb = import_cache_kb();
+            let fast_pragmas = format!(
+                "PRAGMA journal_mode = OFF;
+                 PRAGMA synchronous = OFF;
+                 PRAGMA locking_mode = EXCLUSIVE;
+                 PRAGMA temp_store = FILE;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA cache_size = {cache_kb};
+                 PRAGMA foreign_keys = OFF;"
+            );
+            conn.execute_batch(&fast_pragmas)?;
+            if copy_existing {
+                init_schema(&conn)?;
+                conn.execute_batch(&fast_pragmas)?;
+            } else {
+                init_base_tables_sqlite(&conn)?;
+            }
+            drop_bulk_secondary_indexes_sqlite(&conn)?;
+
+            // Attach a separate unindexed staging file so 22M+ segments append sequentially without
+            // random PK B-tree thrashing on low-RAM / mechanical HDD nodes, then merge-sort cleanly
+            // into `main.segments_view` leaving 0 freelist pages in `main`.
+            let stage_path_str = stage_path.to_string_lossy().to_string();
+            conn.execute("ATTACH DATABASE ?1 AS stg", [stage_path_str.as_str()])?;
+            conn.execute_batch(
+                "PRAGMA stg.journal_mode = OFF;
+                 PRAGMA stg.synchronous = OFF;
+                 CREATE TABLE stg.segments_stage (
+                     segment_id TEXT NOT NULL,
+                     video_id TEXT NOT NULL,
+                     cid TEXT NOT NULL,
+                     hash_full TEXT NOT NULL,
+                     hash_prefix4 TEXT NOT NULL,
+                     start_ms INTEGER NOT NULL,
+                     end_ms INTEGER NOT NULL,
+                     video_duration_ms INTEGER NOT NULL,
+                     category TEXT NOT NULL,
+                     action_type TEXT NOT NULL,
+                     description TEXT NOT NULL,
+                     service TEXT NOT NULL,
+                     base_service TEXT NOT NULL,
+                     contributor_id TEXT NOT NULL,
+                     time_submitted_ms INTEGER NOT NULL,
+                     base_votes INTEGER NOT NULL,
+                     base_locked INTEGER NOT NULL,
+                     base_hidden INTEGER NOT NULL,
+                     base_shadow_hidden INTEGER NOT NULL,
+                     base_views INTEGER NOT NULL,
+                     eff_locked INTEGER NOT NULL,
+                     eff_hidden INTEGER NOT NULL
+                 );",
+            )?;
+
+            let mut whole_db_fp = String::new();
+            for (svc, expected_hash) in &missing_owned {
+                let peers = &per_site_peers[svc];
+                let t_site = std::time::Instant::now();
+                info!(
+                    "P2P genesis bootstrap [{svc}]: starting from {} peer(s) ({}), expected={expected_hash}",
+                    peers.len(),
+                    peers.join(", ")
+                );
+
+                // 1. VIPs
+                let mut cursor = String::new();
+                let mut chunk_no = 0usize;
+                let mut vips_n = 0usize;
+                loop {
+                    let raw = rt.block_on(fetch_genesis_chunk_with_retry(
+                        &client, peers, chunk_no, svc, "vips", &cursor, chunk_limit,
+                    ))?;
+                    chunk_no += 1;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    if count > 0 {
+                        conn.with_tx(|tx| {
+                            for _ in 0..count {
+                                let uid = read_str(&mut dec)?;
+                                tx.execute(
+                                    "INSERT INTO genesis_vip_users (scope, legacy_user_id) VALUES (?1, ?2)
+                                     ON CONFLICT DO NOTHING",
+                                    sql_params![svc.as_str(), uid],
+                                )?;
+                            }
+                            Ok(())
+                        })?;
+                        vips_n += count as usize;
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    if next_cursor == cursor {
+                        bail!("P2P genesis bootstrap [{svc}/vips]: stalled cursor");
+                    }
+                    cursor = next_cursor;
+                }
+
+                // 2. Lock categories (+ derived lock_category_hashes)
+                cursor.clear();
+                let mut locks_n = 0usize;
+                loop {
+                    let raw = rt.block_on(fetch_genesis_chunk_with_retry(
+                        &client, peers, chunk_no, svc, "locks", &cursor, chunk_limit,
+                    ))?;
+                    chunk_no += 1;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    if count > 0 {
+                        conn.with_tx(|tx| {
+                            for _ in 0..count {
+                                let vid = read_str(&mut dec)?;
+                                let cat = read_str(&mut dec)?;
+                                let act = read_str(&mut dec)?;
+                                let reason = read_str(&mut dec)?;
+                                let raw_svc = read_str(&mut dec)?;
+                                tx.execute(
+                                    "INSERT INTO genesis_lock_categories (scope, video_id, category, action_type, reason, service)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                                     ON CONFLICT(scope, video_id, category, action_type, service) DO UPDATE SET reason = excluded.reason",
+                                    sql_params![svc.as_str(), vid.as_str(), cat, act, reason, raw_svc],
+                                )?;
+                                let h = video_id_sha256_hex(&vid);
+                                tx.execute(
+                                    "INSERT INTO lock_category_hashes (video_id, hash_full, hash_prefix4)
+                                     VALUES (?1, ?2, ?3)
+                                     ON CONFLICT DO NOTHING",
+                                    sql_params![vid.as_str(), h.as_str(), &h[..4]],
+                                )?;
+                            }
+                            Ok(())
+                        })?;
+                        locks_n += count as usize;
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    if next_cursor == cursor {
+                        bail!("P2P genesis bootstrap [{svc}/locks]: stalled cursor");
+                    }
+                    cursor = next_cursor;
+                }
+
+                // 3. User names
+                cursor.clear();
+                let mut unames_n = 0usize;
+                loop {
+                    let raw = rt.block_on(fetch_genesis_chunk_with_retry(
+                        &client, peers, chunk_no, svc, "usernames", &cursor, chunk_limit,
+                    ))?;
+                    chunk_no += 1;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    if count > 0 {
+                        conn.with_tx(|tx| {
+                            for _ in 0..count {
+                                let uid = read_str(&mut dec)?;
+                                let uname = read_str(&mut dec)?;
+                                tx.execute(
+                                    "INSERT INTO user_names (scope, public_user_id, user_name)
+                                     VALUES (?1, ?2, ?3)
+                                     ON CONFLICT(scope, public_user_id) DO UPDATE SET user_name = excluded.user_name",
+                                    sql_params![svc.as_str(), uid, uname],
+                                )?;
+                            }
+                            Ok(())
+                        })?;
+                        unames_n += count as usize;
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    if next_cursor == cursor {
+                        bail!("P2P genesis bootstrap [{svc}/usernames]: stalled cursor");
+                    }
+                    cursor = next_cursor;
+                }
+
+                // 4. Segments -> unindexed `stg.segments_stage` (100% sequential writes!).
+                // Stick to a single peer for the entire `segments` stream because SQLite peers emit
+                // peer-local `r:<rowid>` cursors; on hard failure, clear stage and fail over cleanly
+                // to the next eligible peer from cursor `""`.
+                let mut segs_n = 0usize;
+                let mut wire_bytes_total = 0u64;
+                let mut seg_err: Option<anyhow::Error> = None;
+                for (peer_attempt, seg_peer) in peers.iter().enumerate() {
+                    if peer_attempt > 0 {
+                        warn!(
+                            "P2P genesis bootstrap [{svc}/segments]: failing over to peer {seg_peer} from start"
+                        );
+                        conn.execute_batch("DELETE FROM stg.segments_stage;")?;
+                    }
+                    cursor.clear();
+                    segs_n = 0;
+                    wire_bytes_total = 0;
+                    let mut next_log_milestone = 1_000_000usize;
+                    let peer_res: Result<()> = (|| {
+                        loop {
+                            let raw = rt.block_on(fetch_genesis_chunk_single_peer(
+                                &client, seg_peer, svc, "segments", &cursor, chunk_limit,
+                            ))?;
+                            wire_bytes_total += raw.len() as u64;
+                            let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                            let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                            if count > 0 {
+                                let tx_sql = "INSERT INTO stg.segments_stage (
+                                    segment_id, video_id, cid, hash_full, hash_prefix4,
+                                    start_ms, end_ms, video_duration_ms, category, action_type,
+                                    description, service, base_service, contributor_id, time_submitted_ms,
+                                    base_votes, base_locked, base_hidden, base_shadow_hidden, base_views,
+                                    eff_locked, eff_hidden
+                                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)";
+                                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                                let insert_res: Result<()> = (|| {
+                                    let mut stmt = conn.prepare_cached(tx_sql)?;
+                                    for _ in 0..count {
+                                        let segment_id = read_str(&mut dec)?;
+                                        let video_id = read_str(&mut dec)?;
+                                        let cid = read_str(&mut dec)?;
+                                        let custom_hash = read_str(&mut dec)?;
+                                        let hash_full = if custom_hash.is_empty() {
+                                            video_id_sha256_hex(&video_id)
+                                        } else {
+                                            custom_hash
+                                        };
+                                        let hash_prefix4 = hash_full[..4].to_string();
+                                        let start_ms = read_i64(&mut dec)?;
+                                        let end_ms = read_i64(&mut dec)?;
+                                        let dur_ms = read_i64(&mut dec)?;
+                                        let category = read_str(&mut dec)?;
+                                        let action_type = read_str(&mut dec)?;
+                                        let description = read_str(&mut dec)?;
+                                        let base_service = read_str(&mut dec)?;
+                                        let contributor_id = read_str(&mut dec)?;
+                                        let time_submitted_ms = read_i64(&mut dec)?;
+                                        let base_votes = read_i64(&mut dec)?;
+                                        let base_locked = read_i64(&mut dec)?;
+                                        let base_hidden = read_i64(&mut dec)?;
+                                        let base_shadow_hidden = read_i64(&mut dec)?;
+                                        let base_views = read_i64(&mut dec)?;
+                                        let eff_locked: i64 = if base_locked != 0 { 1 } else { 0 };
+                                        let eff_hidden: i64 =
+                                            if base_hidden != 0 || base_shadow_hidden != 0 { 1 } else { 0 };
+                                        stmt.execute(rusqlite::params![
+                                            segment_id,
+                                            video_id,
+                                            cid,
+                                            hash_full,
+                                            hash_prefix4,
+                                            start_ms,
+                                            end_ms,
+                                            dur_ms,
+                                            category,
+                                            action_type,
+                                            description,
+                                            svc.as_str(),
+                                            base_service,
+                                            contributor_id,
+                                            time_submitted_ms,
+                                            base_votes,
+                                            base_locked,
+                                            base_hidden,
+                                            base_shadow_hidden,
+                                            base_views,
+                                            eff_locked,
+                                            eff_hidden,
+                                        ])?;
+                                    }
+                                    Ok(())
+                                })();
+                                if let Err(e) = insert_res {
+                                    let _ = conn.execute_batch("ROLLBACK;");
+                                    return Err(e);
+                                }
+                                conn.execute_batch("COMMIT;")?;
+                                segs_n += count as usize;
+                                if segs_n >= next_log_milestone {
+                                    info!(
+                                        "P2P genesis bootstrap [{svc}]: downloaded {segs_n} segments ({:.1} MiB compressed, {:.1}s)...",
+                                        wire_bytes_total as f64 / (1024.0 * 1024.0),
+                                        t_site.elapsed().as_secs_f64()
+                                    );
+                                    next_log_milestone += 1_000_000;
+                                }
+                            }
+                            if !has_more {
+                                break;
+                            }
+                            if next_cursor == cursor {
+                                bail!("P2P genesis bootstrap [{svc}/segments]: stalled cursor");
+                            }
+                            cursor = next_cursor;
+                        }
+                        Ok(())
+                    })();
+                    match peer_res {
+                        Ok(()) => {
+                            seg_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "P2P genesis bootstrap [{svc}/segments] failed on peer {seg_peer}: {e:#}"
+                            );
+                            seg_err = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = seg_err {
+                    return Err(e);
+                }
+
+                info!(
+                    "P2P genesis bootstrap [{svc}]: transfer complete ({segs_n} segments, {locks_n} locks, {vips_n} vips, {unames_n} usernames, {:.1} MiB wire in {:.1}s); sorting into segments_view...",
+                    wire_bytes_total as f64 / (1024.0 * 1024.0),
+                    t_site.elapsed().as_secs_f64()
+                );
+
+                // Merge-sort `stg.segments_stage` into `main.segments_view` in strictly ascending
+                // `segment_id` order (0 random PK B-tree page splits!).
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT OR REPLACE INTO main.segments_view (
+                         segment_id, video_id, cid, hash_full, hash_prefix4,
+                         start_ms, end_ms, video_duration_ms, category, action_type,
+                         description, service, author, contributor_id, origin, votes, vote_score,
+                         locked, hidden, views, time_submitted_ms,
+                         has_genesis_base, base_cid, base_category, base_service,
+                         base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+                     )
+                     SELECT
+                         segment_id, video_id, cid, hash_full, hash_prefix4,
+                         start_ms, end_ms, video_duration_ms, category, action_type,
+                         description, service, '', contributor_id, 'genesis', base_votes, CAST(base_votes AS REAL),
+                         eff_locked, eff_hidden, base_views, time_submitted_ms,
+                         1, cid, category, base_service,
+                         base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+                     FROM stg.segments_stage
+                     ORDER BY +segment_id;
+                     DELETE FROM stg.segments_stage;
+                     COMMIT;",
+                )?;
+
+                // Cryptographically verify exact SHA-256 parity BEFORE indexing or committing!
+                let actual_fp = compute_site_genesis_fingerprint(&conn, svc)?
+                    .with_context(|| format!("bootstrapped [{svc}] genesis contained no rows"))?;
+                if actual_fp != *expected_hash {
+                    bail!(
+                        "P2P genesis bootstrap [{svc}] fingerprint mismatch!\n  \
+                         computed: {actual_fp}\n  expected: {expected_hash}\n\
+                         Staging database discarded; nothing was modified."
+                    );
+                }
+                whole_db_fp = conn.with_tx(|tx| {
+                    let agg = store_genesis_metadata(tx, &actual_fp, svc)?;
+                    tx.execute(
+                        "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        sql_params![],
+                    )?;
+                    Ok(agg)
+                })?;
+                info!(
+                    "P2P genesis bootstrap [{svc}]: SHA-256 verified OK ({actual_fp}) in {:.1}s",
+                    t_site.elapsed().as_secs_f64()
+                );
+                verified_out.push((svc.clone(), actual_fp));
+            }
+
+            // Detach and delete the temporary stage file before building secondary indexes.
+            conn.execute_batch("DETACH DATABASE stg;")?;
+            let _ = std::fs::remove_file(&stage_path);
+            StagingCleanupGuard::cleanup_sidecars(&stage_path);
+            guard_stage.disarm();
+
+            info!("P2P genesis bootstrap: persisting GenesisStatsBaseline summary tables...");
+            crate::db::stats::GenesisStatsBaseline::rebuild_and_persist(&conn, &whole_db_fp)?;
+
+            info!(
+                "P2P genesis bootstrap: building secondary indexes sequentially (hdd_covering_index={})...",
+                cfg_owned.storage.hdd_covering_index
+            );
+            init_secondary_indexes_sqlite_with_options(
+                &conn,
+                cfg_owned.storage.hdd_covering_index,
+            )?;
+
+            conn.execute_batch(
+                "PRAGMA locking_mode = NORMAL;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+        }
+
+        StagingCleanupGuard::cleanup_sidecars(&tmp_path);
+        StagingCleanupGuard::cleanup_sidecars(db_path);
+        std::fs::rename(&tmp_path, db_path).with_context(|| {
+            format!(
+                "failed to promote bootstrapped genesis db {} -> {}",
+                tmp_path.display(),
+                db_path.display()
+            )
+        })?;
+        guard_tmp.disarm();
+
+        info!(
+            "P2P genesis bootstrap finished atomically ({} site(s)) in {:.1}s",
+            verified_out.len(),
+            t_all.elapsed().as_secs_f64()
+        );
+        Ok(verified_out)
+    })
+}
+
+/// PostgreSQL backend P2P genesis bootstrap (runs inside a per-site transaction so any mismatch
+/// rolls back cleanly without modifying committed tables).
+#[cfg(feature = "postgres")]
+pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
+    conn: &C,
+    cfg: &Config,
+    missing_sites: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    if missing_sites.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("bsb-mesh/{}", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let per_site_peers = rt.block_on(discover_genesis_peers(&client, cfg, missing_sites))?;
+    let mut verified_out = Vec::with_capacity(missing_sites.len());
+
+    for (svc, expected_hash) in missing_sites {
+        let peers = &per_site_peers[svc];
+        let mut whole_db_fp = String::new();
+        let mut site_err: Option<anyhow::Error> = None;
+        for seg_peer in peers {
+            let tx_res = conn.with_tx(|tx| {
+                let mut chunk_no = 0usize;
+                let mut cursor = String::new();
+                loop {
+                    let raw = rt.block_on(fetch_genesis_chunk_with_retry(
+                        &client, peers, chunk_no, svc, "vips", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
+                    ))?;
+                    chunk_no += 1;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    for _ in 0..count {
+                        let uid = read_str(&mut dec)?;
+                        tx.execute(
+                            "INSERT INTO genesis_vip_users (scope, legacy_user_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                            sql_params![svc.as_str(), uid],
+                        )?;
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+                cursor.clear();
+                loop {
+                    let raw = rt.block_on(fetch_genesis_chunk_with_retry(
+                        &client, peers, chunk_no, svc, "locks", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
+                    ))?;
+                    chunk_no += 1;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    for _ in 0..count {
+                        let vid = read_str(&mut dec)?;
+                        let cat = read_str(&mut dec)?;
+                        let act = read_str(&mut dec)?;
+                        let reason = read_str(&mut dec)?;
+                        let raw_svc = read_str(&mut dec)?;
+                        tx.execute(
+                            "INSERT INTO genesis_lock_categories (scope, video_id, category, action_type, reason, service)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(scope, video_id, category, action_type, service) DO UPDATE SET reason = excluded.reason",
+                            sql_params![svc.as_str(), vid.as_str(), cat, act, reason, raw_svc],
+                        )?;
+                        let h = video_id_sha256_hex(&vid);
+                        tx.execute(
+                            "INSERT INTO lock_category_hashes (video_id, hash_full, hash_prefix4)
+                             VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                            sql_params![vid.as_str(), h.as_str(), &h[..4]],
+                        )?;
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+                cursor.clear();
+                let mut ubatch = Vec::with_capacity(500);
+                loop {
+                    let raw = rt.block_on(fetch_genesis_chunk_with_retry(
+                        &client, peers, chunk_no, svc, "usernames", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
+                    ))?;
+                    chunk_no += 1;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    for _ in 0..count {
+                        let uid = read_str(&mut dec)?;
+                        let uname = read_str(&mut dec)?;
+                        ubatch.push((uid, uname));
+                        if ubatch.len() >= 500 {
+                            flush_user_names_batch(tx, svc, &mut ubatch)?;
+                        }
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+                if !ubatch.is_empty() {
+                    flush_user_names_batch(tx, svc, &mut ubatch)?;
+                }
+                cursor.clear();
+                let mut sbatch = Vec::with_capacity(300);
+                loop {
+                    let raw = rt.block_on(fetch_genesis_chunk_single_peer(
+                        &client, seg_peer, svc, "segments", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
+                    ))?;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    for _ in 0..count {
+                        let uuid = read_str(&mut dec)?;
+                        let video_id = read_str(&mut dec)?;
+                        let cid = read_str(&mut dec)?;
+                        let custom_hash = read_str(&mut dec)?;
+                        let hash_full = if custom_hash.is_empty() {
+                            video_id_sha256_hex(&video_id)
+                        } else {
+                            custom_hash
+                        };
+                        let hash_prefix4 = hash_full[..4].to_string();
+                        let start_ms = read_i64(&mut dec)?;
+                        let end_ms = read_i64(&mut dec)?;
+                        let dur_ms = read_i64(&mut dec)?;
+                        let category = read_str(&mut dec)?;
+                        let action_type = read_str(&mut dec)?;
+                        let description = read_str(&mut dec)?;
+                        let base_service = read_str(&mut dec)?;
+                        let legacy_uid = read_str(&mut dec)?;
+                        let time_submitted = read_i64(&mut dec)?;
+                        let votes = read_i64(&mut dec)?;
+                        let locked = read_i64(&mut dec)?;
+                        let hidden = read_i64(&mut dec)?;
+                        let shadow_hidden = read_i64(&mut dec)?;
+                        let views = read_i64(&mut dec)?;
+                        let eff_locked = if locked != 0 { 1 } else { 0 };
+                        let eff_hidden = if hidden != 0 || shadow_hidden != 0 { 1 } else { 0 };
+                        sbatch.push(ParsedGenesisRow {
+                            uuid,
+                            video_id,
+                            cid,
+                            hash_full,
+                            hash_prefix4,
+                            start_ms,
+                            end_ms,
+                            dur_ms,
+                            category,
+                            action_type,
+                            description,
+                            live_service: svc.clone(),
+                            base_service,
+                            legacy_uid,
+                            time_submitted,
+                            votes,
+                            locked,
+                            hidden,
+                            shadow_hidden,
+                            views,
+                            eff_locked,
+                            eff_hidden,
+                        });
+                        if sbatch.len() >= 300 {
+                            flush_pg_segment_batch(tx, &mut sbatch)?;
+                        }
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    if next_cursor == cursor {
+                        bail!("P2P genesis bootstrap [{svc}/segments]: stalled cursor");
+                    }
+                    cursor = next_cursor;
+                }
+                if !sbatch.is_empty() {
+                    flush_pg_segment_batch(tx, &mut sbatch)?;
+                }
+
+                let actual_fp = compute_site_genesis_fingerprint(tx, svc)?
+                    .with_context(|| format!("bootstrapped [{svc}] genesis contained no rows"))?;
+                if actual_fp != *expected_hash {
+                    bail!("P2P genesis bootstrap [{svc}] fingerprint mismatch ({actual_fp} != {expected_hash})");
+                }
+                whole_db_fp = store_genesis_metadata(tx, &actual_fp, svc)?;
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    sql_params![],
+                )?;
+                verified_out.push((svc.clone(), actual_fp));
+                Ok(())
+            });
+            match tx_res {
+                Ok(()) => {
+                    site_err = None;
+                    break;
+                }
+                Err(e) => {
+                    warn!("P2P genesis PG bootstrap [{svc}] failed on peer {seg_peer}: {e:#}");
+                    site_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = site_err {
+            return Err(e);
+        }
+        crate::db::stats::GenesisStatsBaseline::rebuild_and_persist(conn, &whole_db_fp)?;
+    }
+    Ok(verified_out)
+}
+
+/// Standalone CLI entry point for `bsb-mesh bootstrap-genesis --config config.toml`.
+pub fn bootstrap_genesis_for_config(cfg: &Config) -> Result<Vec<(String, String)>> {
+    let configured = cfg.node.validated_enabled_services()?;
+    let node_pk = crate::crypto::NodeKeyPair::load(&cfg.node.node_key_path)
+        .map(|kp| kp.pubkey_hex())
+        .unwrap_or_default();
+    match cfg.storage_backend_kind()? {
+        StorageBackendKind::Sqlite => {
+            if let Some(parent) = cfg.node.db_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let missing = {
+                let conn = Connection::open(&cfg.node.db_path)?;
+                init_schema(&conn)?;
+                required_missing_genesis_sites(cfg, &conn, &node_pk, &configured)?
+            };
+            if missing.is_empty() {
+                return Ok(Vec::new());
+            }
+            bootstrap_genesis_from_peers_sqlite(cfg, &missing)
+        }
+        #[cfg(feature = "postgres")]
+        StorageBackendKind::Postgres => run_outside_tokio({
+            let cfg = cfg.clone();
+            move || {
+                let conn = crate::db::backend::pg::PgConn::connect(&cfg.storage.url)?;
+                crate::db::backend::pg::init_postgres_schema(&conn)?;
+                let missing = required_missing_genesis_sites(&cfg, &conn, &node_pk, &configured)?;
+                if missing.is_empty() {
+                    return Ok(Vec::new());
+                }
+                bootstrap_genesis_from_peers_pg(&conn, &cfg, &missing)
+            }
+        }),
+        #[cfg(not(feature = "postgres"))]
+        StorageBackendKind::Postgres => unreachable!(),
+    }
 }
 
 #[cfg(test)]

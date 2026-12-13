@@ -6,6 +6,7 @@ use crate::crypto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -49,6 +50,7 @@ pub const VALID_CATEGORIES: &[&str] = &[
     "intro",
     "outro",
     "preview",
+    "hook",
     "filler",
     "padding",
     "jumpscare",
@@ -173,6 +175,8 @@ pub struct SegmentVotePayload {
     pub vote_type: VoteType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    #[serde(default = "default_service")]
+    pub service: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_user_hash: Option<String>,
 }
@@ -183,6 +187,8 @@ pub struct CidMigratePayload {
     pub video_id: String,
     pub old_cid: String,
     pub new_cid: String,
+    #[serde(default = "default_service")]
+    pub service: String,
     #[serde(default)]
     pub reason: String,
 }
@@ -214,6 +220,10 @@ pub struct TrustAttestPayload {
     pub action: TrustAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// Site scope (`None` for global `Pubkey`/`LegacyUser`; canonical built-in site for `VideoCategory`
+    /// defaulting to `"Bilibili"` when omitted; optional canonical site for `Segment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     #[serde(default)]
     pub reason: String,
     /// Optional expiration unix ms (0 or None = no expiry)
@@ -523,6 +533,47 @@ impl SignedEvent {
         validate_payload(self.kind, self.origin, &self.payload)
     }
 
+    /// Deterministic logical scope (`"global"` or canonical built-in site name) derived purely
+    /// from this event's validated payload with zero database lookups.
+    pub fn logical_scope_from_parsed(parsed: &ParsedPayload) -> &'static str {
+        match parsed {
+            ParsedPayload::CouncilAppoint(_)
+            | ParsedPayload::CouncilPropose(_)
+            | ParsedPayload::CouncilVote(_) => crate::sites::GLOBAL_SCOPE,
+            ParsedPayload::SegmentSubmit(p) => crate::sites::lookup_site_exact(&p.service)
+                .map(|s| s.name)
+                .unwrap_or(crate::sites::DEFAULT_SITE),
+            ParsedPayload::SegmentVote(p) => crate::sites::lookup_site_exact(&p.service)
+                .map(|s| s.name)
+                .unwrap_or(crate::sites::DEFAULT_SITE),
+            ParsedPayload::SegmentCidMigrate(p) => crate::sites::lookup_site_exact(&p.service)
+                .map(|s| s.name)
+                .unwrap_or(crate::sites::DEFAULT_SITE),
+            ParsedPayload::TrustAttest(t) => match t.subject_type {
+                TrustSubjectType::Pubkey | TrustSubjectType::LegacyUser => {
+                    crate::sites::GLOBAL_SCOPE
+                }
+                TrustSubjectType::Segment => t
+                    .service
+                    .as_deref()
+                    .and_then(crate::sites::lookup_site_exact)
+                    .map(|s| s.name)
+                    .unwrap_or(crate::sites::GLOBAL_SCOPE),
+                TrustSubjectType::VideoCategory => {
+                    let svc = t.service.as_deref().unwrap_or(crate::sites::DEFAULT_SITE);
+                    crate::sites::lookup_site_exact(svc)
+                        .map(|s| s.name)
+                        .unwrap_or(crate::sites::DEFAULT_SITE)
+                }
+            },
+        }
+    }
+
+    pub fn logical_scope(&self) -> Result<&'static str, ProtocolError> {
+        let parsed = self.parse_and_validate_payload()?;
+        Ok(Self::logical_scope_from_parsed(&parsed))
+    }
+
     pub fn target_uuid_for_index(&self, parsed: &ParsedPayload) -> Option<String> {
         match parsed {
             ParsedPayload::SegmentSubmit(_) => Some(self.event_id.clone()),
@@ -548,8 +599,20 @@ pub fn validate_payload(
         EventKind::SegmentSubmit => {
             let p: SegmentSubmitPayload = serde_json::from_value(payload.clone())
                 .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
-            if p.video_id.is_empty() || p.video_id.len() > 64 {
+            let Some(site) = crate::sites::lookup_site_exact(&p.service) else {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("unsupported service '{}'", p.service),
+                ));
+            };
+            if !site.is_valid_video_id(&p.video_id) {
                 return Err(ProtocolError::InvalidPayload(kind_str, "invalid video_id".into()));
+            }
+            if !site.uses_cid && !p.cid.is_empty() {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("service '{}' does not use cid", site.name),
+                ));
             }
             if p.cid.len() > 64 {
                 return Err(ProtocolError::InvalidPayload(kind_str, "cid too long".into()));
@@ -557,16 +620,25 @@ pub fn validate_payload(
             if p.end_ms < p.start_ms {
                 return Err(ProtocolError::InvalidPayload(kind_str, "end_ms < start_ms".into()));
             }
-            if !VALID_CATEGORIES.contains(&p.category.as_str()) {
+            if !site.allows_category(&p.category) {
                 return Err(ProtocolError::InvalidPayload(
                     kind_str,
-                    format!("unknown category '{}'", p.category),
+                    format!("unknown category '{}' for service '{}'", p.category, site.name),
                 ));
             }
-            if !VALID_ACTION_TYPES.contains(&p.action_type.as_str()) {
+            if !site.allows_action_type(&p.action_type) {
                 return Err(ProtocolError::InvalidPayload(
                     kind_str,
                     format!("unknown action_type '{}'", p.action_type),
+                ));
+            }
+            if !site.allows_category_action(&p.category, &p.action_type) {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!(
+                        "action_type '{}' not allowed for category '{}' on service '{}'",
+                        p.action_type, p.category, site.name
+                    ),
                 ));
             }
             if p.action_type != "full" && p.action_type != "poi" && p.end_ms == p.start_ms {
@@ -577,9 +649,6 @@ pub fn validate_payload(
             }
             if p.description.len() > MAX_DESCRIPTION_LEN {
                 return Err(ProtocolError::InvalidPayload(kind_str, "description too long".into()));
-            }
-            if !is_valid_service(&p.service) {
-                return Err(ProtocolError::InvalidPayload(kind_str, "invalid service".into()));
             }
             if origin == EventOrigin::Native && p.legacy_user_hash.is_some() {
                 return Err(ProtocolError::InvalidPayload(
@@ -600,6 +669,12 @@ pub fn validate_payload(
         EventKind::SegmentVote => {
             let p: SegmentVotePayload = serde_json::from_value(payload.clone())
                 .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
+            let Some(site) = crate::sites::lookup_site_exact(&p.service) else {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("unsupported service '{}'", p.service),
+                ));
+            };
             if p.target_uuid.is_empty() || p.target_uuid.len() > 128 {
                 return Err(ProtocolError::InvalidPayload(kind_str, "invalid target_uuid".into()));
             }
@@ -611,11 +686,14 @@ pub fn validate_payload(
             }
             if p.vote_type == VoteType::Category {
                 match &p.category {
-                    Some(cat) if VALID_CATEGORIES.contains(&cat.as_str()) => {}
+                    Some(cat) if site.allows_category(cat) => {}
                     _ => {
                         return Err(ProtocolError::InvalidPayload(
                             kind_str,
-                            "category vote requires valid category".into(),
+                            format!(
+                                "category vote requires valid category for service '{}'",
+                                site.name
+                            ),
                         ))
                     }
                 }
@@ -644,7 +722,23 @@ pub fn validate_payload(
         EventKind::SegmentCidMigrate => {
             let p: CidMigratePayload = serde_json::from_value(payload.clone())
                 .map_err(|e| ProtocolError::InvalidPayload(kind_str.clone(), e.to_string()))?;
-            if p.video_id.is_empty() || p.old_cid.is_empty() || p.new_cid.is_empty() || p.old_cid == p.new_cid {
+            let Some(site) = crate::sites::lookup_site_exact(&p.service) else {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("unsupported service '{}'", p.service),
+                ));
+            };
+            if !site.uses_cid {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    format!("service '{}' does not support cid_migrate", site.name),
+                ));
+            }
+            if !site.is_valid_video_id(&p.video_id)
+                || p.old_cid.is_empty()
+                || p.new_cid.is_empty()
+                || p.old_cid == p.new_cid
+            {
                 return Err(ProtocolError::InvalidPayload(kind_str, "invalid cid_migrate fields".into()));
             }
             if p.video_id.len() > MAX_ID_FIELD_LEN
@@ -808,24 +902,63 @@ impl TrustAttestPayload {
         if self.subject_type == TrustSubjectType::Pubkey {
             let _ = parse_hex_32(&self.subject_id)?;
         }
-        if self.subject_type == TrustSubjectType::VideoCategory {
-            match &self.category {
-                Some(cat) if VALID_CATEGORIES.contains(&cat.as_str()) => {}
-                _ => {
+        match self.subject_type {
+            TrustSubjectType::Pubkey | TrustSubjectType::LegacyUser => {
+                if self.service.is_some() {
                     return Err(ProtocolError::InvalidPayload(
                         ctx.into(),
-                        "video_category trust rule requires valid category".into(),
-                    ))
+                        "global trust rule (pubkey/legacy_user) must not specify service".into(),
+                    ));
                 }
             }
-        } else if let Some(cat) = &self.category {
-            // Not interpreted for these rule types; only bounded, so a list written for a newer
-            // category set is not rejected as a whole by older nodes.
-            if cat.len() > MAX_ID_FIELD_LEN {
-                return Err(ProtocolError::InvalidPayload(
-                    ctx.into(),
-                    "category too long in trust rule".into(),
-                ));
+            TrustSubjectType::Segment => {
+                if let Some(ref svc) = self.service {
+                    if crate::sites::lookup_site_exact(svc).is_none() {
+                        return Err(ProtocolError::InvalidPayload(
+                            ctx.into(),
+                            format!("unsupported service '{svc}' in segment trust rule"),
+                        ));
+                    }
+                }
+            }
+            TrustSubjectType::VideoCategory => {
+                let svc = self.service.as_deref().unwrap_or(crate::sites::DEFAULT_SITE);
+                let Some(site) = crate::sites::lookup_site_exact(svc) else {
+                    return Err(ProtocolError::InvalidPayload(
+                        ctx.into(),
+                        format!("unsupported service '{svc}' in video_category trust rule"),
+                    ));
+                };
+                if !site.is_valid_video_id(&self.subject_id) {
+                    return Err(ProtocolError::InvalidPayload(
+                        ctx.into(),
+                        format!("invalid video_id for service '{}'", site.name),
+                    ));
+                }
+                match &self.category {
+                    Some(cat) if site.allows_category(cat) => {}
+                    _ => {
+                        return Err(ProtocolError::InvalidPayload(
+                            ctx.into(),
+                            format!(
+                                "video_category trust rule requires valid category for service '{}'",
+                                site.name
+                            ),
+                        ))
+                    }
+                }
+            }
+        }
+        if self.subject_type != TrustSubjectType::VideoCategory {
+            if let Some(cat) = &self.category {
+                // Not interpreted for these rule types; only bounded, so a list written for a newer
+                // category set is not rejected as a whole by older nodes.
+                if cat.len() > MAX_ID_FIELD_LEN {
+                    return Err(ProtocolError::InvalidPayload(
+                        ctx.into(),
+                        "category too long in trust rule".into(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -850,9 +983,12 @@ pub struct DailySkipEntry {
 pub struct SignedStatsRollup {
     pub v: u32,
     pub node_pubkey: String,
+    /// Canonical built-in site name (`"Bilibili"`, `"YouTube"`, ...).
+    #[serde(default = "default_service")]
+    pub service: String,
     /// Calendar date in `Asia/Shanghai` (`UTC+08:00`), format `YYYY-MM-DD`
     pub stat_date: String,
-    /// Strictly monotonic revision counter per `(node_pubkey, stat_date)` (>= 1)
+    /// Strictly monotonic revision counter per `(service, node_pubkey, stat_date)` (>= 1)
     pub rev: u64,
     pub updated_at: u64,
     /// Strictly sorted by `segment_id` ascending, unique, `skips > 0`
@@ -869,15 +1005,44 @@ pub struct SignedStatsRollup {
 }
 
 impl SignedStatsRollup {
-    /// Canonicalize entries (sort by `segment_id`), mine optional PoW, and sign with `DOMAIN_STATS_ROLLUP_V3`.
+    /// Canonicalize entries (sort by `segment_id`), mine optional PoW, and sign with `DOMAIN_STATS_ROLLUP_V3`
+    /// for the default `"Bilibili"` site.
     pub fn build_and_sign(
         kp: &NodeKeyPair,
+        stat_date: String,
+        rev: u64,
+        updated_at: u64,
+        entries: Vec<DailySkipEntry>,
+        min_pow_bits: u32,
+    ) -> Result<Self, ProtocolError> {
+        Self::build_and_sign_for_service(
+            kp,
+            crate::sites::DEFAULT_SITE.to_string(),
+            stat_date,
+            rev,
+            updated_at,
+            entries,
+            min_pow_bits,
+        )
+    }
+
+    /// Canonicalize entries, mine optional PoW, and sign a per-site stats rollup.
+    pub fn build_and_sign_for_service(
+        kp: &NodeKeyPair,
+        service: String,
         stat_date: String,
         rev: u64,
         updated_at: u64,
         mut entries: Vec<DailySkipEntry>,
         min_pow_bits: u32,
     ) -> Result<Self, ProtocolError> {
+        let Some(site) = crate::sites::lookup_site_exact(&service) else {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                format!("unsupported service '{service}'"),
+            ));
+        };
+        let service = site.name.to_string();
         if rev == 0 {
             return Err(ProtocolError::InvalidPayload(
                 "stats_rollup".into(),
@@ -910,6 +1075,7 @@ impl SignedStatsRollup {
             let canon = rollup_header_canon(
                 ROLLUP_FORMAT_VERSION,
                 &node_pubkey,
+                &service,
                 &stat_date,
                 rev,
                 updated_at,
@@ -928,6 +1094,7 @@ impl SignedStatsRollup {
         let rollup = Self {
             v: ROLLUP_FORMAT_VERSION,
             node_pubkey,
+            service,
             stat_date,
             rev,
             updated_at,
@@ -940,7 +1107,7 @@ impl SignedStatsRollup {
         Ok(rollup)
     }
 
-    /// Validate version, hex/base64url shapes, date format, strict sorted uniqueness of entries, caps, and canonical SHA-256.
+    /// Validate version, hex/base64url shapes, service, date format, strict sorted uniqueness of entries, caps, and canonical SHA-256.
     /// Does NOT verify hybrid signature (call `verify_signature` or batch verify separately).
     pub fn verify_hash_and_structure(
         &self,
@@ -952,6 +1119,12 @@ impl SignedStatsRollup {
         let _ = parse_hex_32(&self.node_pubkey)?;
         let _ = parse_hex_32(&self.rollup_hash)?;
         let _ = decode_sig_b64(&self.sig)?;
+        if crate::sites::lookup_site_exact(&self.service).is_none() {
+            return Err(ProtocolError::InvalidPayload(
+                "stats_rollup".into(),
+                format!("unsupported service '{}'", self.service),
+            ));
+        }
         if self.rev == 0 {
             return Err(ProtocolError::InvalidPayload(
                 "stats_rollup".into(),
@@ -999,6 +1172,7 @@ impl SignedStatsRollup {
         let canon = rollup_header_canon(
             self.v,
             &self.node_pubkey,
+            &self.service,
             &self.stat_date,
             self.rev,
             self.updated_at,
@@ -1111,11 +1285,16 @@ fn rollup_entries_hash(entries: &[DailySkipEntry]) -> Result<String, ProtocolErr
 }
 
 /// Canonical signed header of a stats rollup:
-/// `rollup_hash = SHA-256(JCS({v, node_pubkey, stat_date, rev, updated_at, entries_count, entries_hash, pow_nonce}))`.
+/// - Default site (`"Bilibili"`): `SHA-256(JCS({v, node_pubkey, stat_date, rev, updated_at, entries_count, entries_hash, pow_nonce}))`
+///   (preserving byte-for-byte compatibility with v3 vectors and pre-v8 upgraded DB rows).
+/// - Non-default sites (e.g. `"YouTube"`): includes `"service": service` in the JCS header object.
+/// Because `service` is strictly validated against `BUILTIN_SITES`, the 8-key and 9-key preimages
+/// are strictly disjoint and collision-free across sites.
 #[allow(clippy::too_many_arguments)]
 fn rollup_header_canon(
     v: u32,
     node_pubkey: &str,
+    service: &str,
     stat_date: &str,
     rev: u64,
     updated_at: u64,
@@ -1123,17 +1302,19 @@ fn rollup_header_canon(
     entries_hash: &str,
     pow_nonce: u64,
 ) -> Result<String, ProtocolError> {
-    let unsigned = json!({
-        "v": v,
-        "node_pubkey": node_pubkey,
-        "stat_date": stat_date,
-        "rev": rev,
-        "updated_at": updated_at,
-        "entries_count": entries_count as u64,
-        "entries_hash": entries_hash,
-        "pow_nonce": pow_nonce,
-    });
-    Ok(canonical_json(&unsigned)?)
+    let mut obj = serde_json::Map::with_capacity(9);
+    obj.insert("v".into(), json!(v));
+    obj.insert("node_pubkey".into(), json!(node_pubkey));
+    if service != crate::sites::DEFAULT_SITE {
+        obj.insert("service".into(), json!(service));
+    }
+    obj.insert("stat_date".into(), json!(stat_date));
+    obj.insert("rev".into(), json!(rev));
+    obj.insert("updated_at".into(), json!(updated_at));
+    obj.insert("entries_count".into(), json!(entries_count as u64));
+    obj.insert("entries_hash".into(), json!(entries_hash));
+    obj.insert("pow_nonce".into(), json!(pow_nonce));
+    Ok(canonical_json(&Value::Object(obj))?)
 }
 
 /// Verified reachability tier of a running node witnessed on a given `Asia/Shanghai` date.
@@ -2416,6 +2597,103 @@ impl ReconcileIndex {
     }
 }
 
+/// Multi-site logical-scoped reconcile index maintaining the aggregate index (`all`),
+/// the shared `global` index, and one per-site index for each built-in site (`Bilibili`, `YouTube`, ...).
+#[derive(Debug, Clone)]
+pub struct ScopedReconcileIndex {
+    pub all: ReconcileIndex,
+    pub global: ReconcileIndex,
+    pub sites: BTreeMap<String, ReconcileIndex>,
+}
+
+impl Default for ScopedReconcileIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScopedReconcileIndex {
+    pub fn new() -> Self {
+        let mut sites = BTreeMap::new();
+        for spec in crate::sites::BUILTIN_SITES {
+            sites.insert(spec.name.to_string(), ReconcileIndex::new());
+        }
+        Self {
+            all: ReconcileIndex::new(),
+            global: ReconcileIndex::new(),
+            sites,
+        }
+    }
+
+    pub fn insert(&mut self, scope: &str, event_id: &[u8; 32]) {
+        self.all.insert(event_id);
+        if scope == crate::sites::GLOBAL_SCOPE {
+            self.global.insert(event_id);
+        } else {
+            let key = crate::sites::lookup_site(scope)
+                .map(|s| s.name.to_string())
+                .unwrap_or_else(|| scope.to_string());
+            self.sites
+                .entry(key)
+                .or_insert_with(ReconcileIndex::new)
+                .insert(event_id);
+        }
+    }
+
+    pub fn total_count(&self) -> u64 {
+        self.all.total_count()
+    }
+
+    /// Aggregate `(total_events, non_empty_buckets, root_xor_hex)` across all stored scopes.
+    pub fn summary(&self) -> (u64, u32, String) {
+        self.all.summary()
+    }
+
+    pub fn index_for_scope(&self, scope: Option<&str>) -> Option<&ReconcileIndex> {
+        match scope.map(str::trim) {
+            None | Some("") | Some("all") => Some(&self.all),
+            Some(s) if s.eq_ignore_ascii_case(crate::sites::GLOBAL_SCOPE) => Some(&self.global),
+            Some(s) => {
+                let canon = crate::sites::lookup_site(s).map(|sp| sp.name).unwrap_or(s);
+                self.sites.get(canon)
+            }
+        }
+    }
+
+    pub fn scope_summary(&self, scope: &str) -> Option<(u64, u32, String)> {
+        self.index_for_scope(Some(scope)).map(ReconcileIndex::summary)
+    }
+
+    /// Returns `(global_root_xor, site_roots_xor)` for all built-in sites (and any tracked site key).
+    pub fn roots(&self) -> (String, BTreeMap<String, String>) {
+        let (_, _, global_root) = self.global.summary();
+        let mut site_roots = BTreeMap::new();
+        for (site, idx) in &self.sites {
+            let (_, _, root) = idx.summary();
+            site_roots.insert(site.clone(), root);
+        }
+        (global_root, site_roots)
+    }
+
+    pub fn query_children(&self, prefix: &str) -> Result<Vec<ReconcileBucket>, ProtocolError> {
+        self.all.query_children(prefix)
+    }
+
+    pub fn query_children_scoped(
+        &self,
+        scope: Option<&str>,
+        prefix: &str,
+    ) -> Result<Vec<ReconcileBucket>, ProtocolError> {
+        let Some(idx) = self.index_for_scope(scope) else {
+            return Err(ProtocolError::InvalidPayload(
+                "reconcile".into(),
+                format!("unknown scope '{}'", scope.unwrap_or_default()),
+            ));
+        };
+        idx.query_children(prefix)
+    }
+}
+
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2675,6 +2953,35 @@ mod tests {
         let mut tampered = rollup.clone();
         tampered.entries[0].skips = 999999;
         assert!(tampered.verify_hash_and_structure(100).is_err());
+
+        // Tamper service between Bilibili and YouTube -> must fail EventIdMismatch in both directions
+        let mut bilibili_as_yt = rollup.clone();
+        bilibili_as_yt.service = "YouTube".into();
+        assert!(matches!(
+            bilibili_as_yt.verify_hash_and_structure(100),
+            Err(ProtocolError::EventIdMismatch { .. })
+        ));
+        let yt_rollup = SignedStatsRollup::build_and_sign_for_service(
+            &kp,
+            "YouTube".into(),
+            "2026-12-10".into(),
+            1,
+            now,
+            vec![DailySkipEntry {
+                segment_id: "yt-seg-1".into(),
+                skips: 4,
+            }],
+            0,
+        )
+        .unwrap();
+        let yt_h = yt_rollup.verify_hash_and_structure(100).unwrap();
+        yt_rollup.verify_signature(&yt_h).unwrap();
+        let mut yt_as_bilibili = yt_rollup.clone();
+        yt_as_bilibili.service = "Bilibili".into();
+        assert!(matches!(
+            yt_as_bilibili.verify_hash_and_structure(100),
+            Err(ProtocolError::EventIdMismatch { .. })
+        ));
 
         // Unsorted entries -> rejected
         let mut unsorted = rollup.clone();

@@ -6,7 +6,7 @@ use crate::protocol::{
     SegmentVotePayload, SignedDisplayProfile, SignedEvent, VoteType, MAX_LEGACY_NAME_REV,
     VALID_ACTION_TYPES, VALID_CATEGORIES,
 };
-use crate::state::{AppState, MAX_BAD_SIGS_PER_IP_PER_MIN};
+use crate::state::{AppState, CachedSegmentResponse, MAX_BAD_SIGS_PER_IP_PER_MIN};
 use axum::{
     extract::{ConnectInfo, Path, Query, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -20,17 +20,29 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use tracing::error;
 
-async fn cached_total_stats_summary(state: &AppState) -> db_stats::TotalStatsSummary {
+async fn cached_total_stats_summary(
+    state: &AppState,
+    service_filter: Option<&'static str>,
+) -> db_stats::TotalStatsSummary {
     let st = state.clone();
+    let cache_key = match service_filter {
+        Some(svc) => format!("internal:total_stats_summary:{svc}"),
+        None => "internal:total_stats_summary".to_string(),
+    };
     let res = state
-        .get_or_compute_cached_json("internal:total_stats_summary", 30, true, move || async move {
+        .get_or_compute_cached_json(&cache_key, 30, true, move || async move {
             let policy = st.stats_policy();
             let baseline = st.db.genesis_baseline.clone();
             let s = st
                 .db
                 .reader
                 .with_db(move |conn| {
-                    db_stats::query_total_stats_with_baseline(conn, &policy, baseline.as_deref())
+                    db_stats::query_total_stats_for_service(
+                        conn,
+                        &policy,
+                        baseline.as_deref(),
+                        service_filter,
+                    )
                 })
                 .await?;
             Ok(serde_json::to_vec(&s)?)
@@ -40,6 +52,67 @@ async fn cached_total_stats_summary(state: &AppState) -> db_stats::TotalStatsSum
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(_) => db_stats::TotalStatsSummary::default(),
     }
+}
+
+/// Resolve and authorize a requested `service` parameter against the built-in site registry and
+/// this node's effectively hosted sites (`enabled_services` for community nodes; all built-in
+/// sites for anchors and promoting nodes).
+///
+/// Missing/empty `service` defaults to `"Bilibili"` (for legacy BSB client compatibility) and is
+/// still checked against this node's enabled sites so a YouTube-only community node returns a
+/// structured `400 service_not_enabled` error instead of silent empty results.
+pub(crate) fn resolve_requested_service(
+    state: &AppState,
+    raw: Option<&str>,
+) -> Result<&'static crate::sites::SiteSpec, Response> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    let requested = trimmed.unwrap_or(crate::sites::DEFAULT_SITE);
+    let supported = crate::sites::supported_service_names();
+    let enabled = state.effective_enabled_services();
+
+    let Some(site) = crate::sites::lookup_site(requested) else {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            headers,
+            Json(json!({
+                "error": "unsupported_service",
+                "service": requested,
+                "supportedServices": supported,
+                "enabledServices": enabled,
+                "message": format!(
+                    "Service '{}' is not supported by this node (supported: {}).",
+                    requested,
+                    supported.join(", ")
+                )
+            })),
+        )
+            .into_response());
+    };
+
+    if !state.is_service_enabled(site.name) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            headers,
+            Json(json!({
+                "error": "service_not_enabled",
+                "service": site.name,
+                "supportedServices": supported,
+                "enabledServices": enabled,
+                "message": format!(
+                    "Service '{}' is not enabled on this node (enabled: {}).",
+                    site.name,
+                    enabled.join(", ")
+                )
+            })),
+        )
+            .into_response());
+    }
+
+    Ok(site)
 }
 
 pub async fn get_ready(State(state): State<AppState>) -> impl IntoResponse {
@@ -79,7 +152,7 @@ async fn build_status_value(state: &AppState) -> Value {
         .filter(|p| p.fail_count == 0 && p.effective_bad_score(now_ms) < 5)
         .count();
 
-    let summary = cached_total_stats_summary(state).await;
+    let summary = cached_total_stats_summary(state, None).await;
 
     json!({
         "uptime": uptime,
@@ -88,6 +161,8 @@ async fn build_status_value(state: &AppState) -> Value {
         "nodePubkey": state.node_kp.pubkey_hex(),
         "genesisHash": state.db.genesis_hash.as_ref(),
         "networkId": state.db.network.network_id,
+        "supportedServices": crate::sites::supported_service_names(),
+        "enabledServices": state.effective_enabled_services(),
         "totalSegments": summary.segments,
         "totalEvents": summary.total_events,
         "totalViews": summary.skips,
@@ -117,15 +192,38 @@ pub async fn get_status_value(
     }
 }
 
-/// Mainline-compatible `GET /api/capabilities` advertising node read/write and feature capabilities.
+/// Mainline-compatible `GET /api/capabilities` advertising node read/write and multi-site capabilities.
 pub async fn get_capabilities(State(state): State<AppState>) -> Response {
     let read_only = !state.config.legacy_bridge.enabled;
+    let supported = crate::sites::supported_service_names();
+    let enabled = state.effective_enabled_services();
+    let configured = state.db.configured_enabled_services();
+    let is_anchor = state.db.is_anchor();
+    let promotion_notice = state.db.current_promotion_notice();
+    let services: Vec<Value> = crate::sites::BUILTIN_SITES
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "enabled": enabled.iter().any(|e| e == s.name),
+                "usesCid": s.uses_cid,
+                "categories": s.categories,
+                "actionTypes": s.action_types,
+            })
+        })
+        .collect();
     let payload = json!({
         "apiVersion": 1,
         "role": "primary",
+        "isAnchor": is_anchor,
         "readOnly": read_only,
         "writePolicy": if read_only { "disabled" } else { "local" },
         "dataSource": "authoritative",
+        "supportedServices": supported,
+        "enabledServices": enabled,
+        "configuredServices": configured,
+        "services": services,
+        "promotionNotice": promotion_notice,
         "cidReplacement": {
             "reporting": false,
             "endpoint": "/api/cidReplacement",
@@ -191,8 +289,19 @@ pub async fn get_ota(State(state): State<AppState>) -> Response {
     }
 }
 
-pub async fn get_total_stats(State(state): State<AppState>) -> impl IntoResponse {
-    let summary = cached_total_stats_summary(&state).await;
+pub async fn get_total_stats(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let service_filter = match q.get("service").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) if s.eq_ignore_ascii_case("all") => None,
+        Some(s) => match resolve_requested_service(&state, Some(s)) {
+            Ok(spec) => Some(spec.name),
+            Err(resp) => return resp,
+        },
+    };
+    let summary = cached_total_stats_summary(&state, service_filter).await;
 
     Json(json!({
         "userCount": summary.contributors,
@@ -204,6 +313,7 @@ pub async fn get_total_stats(State(state): State<AppState>) -> impl IntoResponse
         "minutesSaved": (summary.saved_ms as f64) / 60_000.0,
         "savedMs": summary.saved_ms
     }))
+    .into_response()
 }
 
 #[derive(Debug, Default)]
@@ -271,8 +381,102 @@ struct HashVideoGroup {
     segments: Vec<repo::BsbSegmentDto>,
 }
 
+fn canonical_filter_key(items: &[String]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.join(",")
+}
+
+fn client_accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    for part in raw.split(',') {
+        let mut segs = part.split(';');
+        let enc = segs.next().unwrap_or("").trim();
+        if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+            let mut zero_q = false;
+            for param in segs {
+                let mut kv = param.splitn(2, '=');
+                if kv.next().unwrap_or("").trim().eq_ignore_ascii_case("q") {
+                    if let Some(qv) = kv.next() {
+                        if let Ok(q) = qv.trim().parse::<f32>() {
+                            if q <= 0.0 {
+                                zero_q = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !zero_q {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|part| {
+        let trimmed = part.trim();
+        let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+        trimmed == "*" || unweak == etag
+    })
+}
+
+fn serve_cached_segments_response(
+    state: &AppState,
+    req_headers: &HeaderMap,
+    entry: CachedSegmentResponse,
+) -> Response {
+    if entry.is_empty {
+        return empty_segments_response(state);
+    }
+    let cc = format!(
+        "public, max-age={}, stale-while-revalidate={}",
+        state.config.bsb_api.cache_max_age_secs,
+        state.config.bsb_api.stale_while_revalidate_secs
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Ok(v) = HeaderValue::from_str(&cc) {
+        headers.insert(header::CACHE_CONTROL, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&entry.etag) {
+        headers.insert(header::ETAG, v);
+    }
+    if if_none_match_matches(req_headers, &entry.etag) {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    if client_accepts_gzip(req_headers) {
+        if let Some(gz) = entry.gzip_json {
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            return (StatusCode::OK, headers, gz).into_response();
+        }
+    }
+    (StatusCode::OK, headers, entry.raw_json).into_response()
+}
+
 pub async fn get_skip_segments_by_hash(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(prefix): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
@@ -296,11 +500,34 @@ pub async fn get_skip_segments_by_hash(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+
+    let use_cache = state.segment_cache.is_enabled();
+    let prefix4_u16 = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
+    let (cache_key, cur_epoch) = if use_cache {
+        let ep = state.db.segment_epochs.version_for(prefix4_u16);
+        let key = format!(
+            "h:{}:{}:{}:{}",
+            site.name,
+            prefix,
+            canonical_filter_key(&filters.categories),
+            canonical_filter_key(&filters.action_types)
+        );
+        if let Some(hit) = state.segment_cache.get(&key, ep) {
+            return serve_cached_segments_response(&state, &headers, hit);
+        }
+        (Some(key), ep)
+    } else {
+        (None, (0, 0))
+    };
 
     let p_clone = prefix.clone();
     let cats = filters.categories;
     let acts = filters.action_types;
-    let svc = filters.service;
+    let svc = site.name.to_string();
     let res = state
         .db
         .reader
@@ -310,6 +537,13 @@ pub async fn get_skip_segments_by_hash(
     match res {
         Ok(groups) => {
             if groups.is_empty() {
+                if let Some(key) = cache_key {
+                    if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                        state
+                            .segment_cache
+                            .insert(key, CachedSegmentResponse::empty(cur_epoch));
+                    }
+                }
                 return empty_segments_response(&state);
             }
             let payload: Vec<HashVideoGroup> = groups
@@ -320,7 +554,16 @@ pub async fn get_skip_segments_by_hash(
                     segments,
                 })
                 .collect();
-            json_with_short_cache(&state, &payload)
+            if let Some(key) = cache_key {
+                let serialized = serde_json::to_vec(&payload).unwrap_or_else(|_| b"[]".to_vec());
+                let entry = CachedSegmentResponse::from_json_bytes(cur_epoch, serialized);
+                if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                    state.segment_cache.insert(key, entry.clone());
+                }
+                serve_cached_segments_response(&state, &headers, entry)
+            } else {
+                json_with_short_cache(&state, &payload)
+            }
         }
         Err(e) => {
             error!("get_skip_segments_by_hash db error: {e}");
@@ -331,6 +574,7 @@ pub async fn get_skip_segments_by_hash(
 
 pub async fn get_skip_segments(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     state
@@ -341,13 +585,43 @@ pub async fn get_skip_segments(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "videoID not specified").into_response();
     };
-    let cid = filters.cid;
+    let cid = if site.uses_cid { filters.cid } else { None };
+
+    let use_cache = state.segment_cache.is_enabled();
+    let prefix4_u16 = if use_cache {
+        let h = crate::crypto::video_id_sha256_hex(&video_id);
+        u16::from_str_radix(&h[..4], 16).unwrap_or(0)
+    } else {
+        0
+    };
+    let (cache_key, cur_epoch) = if use_cache {
+        let ep = state.db.segment_epochs.version_for(prefix4_u16);
+        let key = format!(
+            "v:{}:{}:{}:{}:{}",
+            site.name,
+            video_id,
+            cid.as_deref().unwrap_or(""),
+            canonical_filter_key(&filters.categories),
+            canonical_filter_key(&filters.action_types)
+        );
+        if let Some(hit) = state.segment_cache.get(&key, ep) {
+            return serve_cached_segments_response(&state, &headers, hit);
+        }
+        (Some(key), ep)
+    } else {
+        (None, (0, 0))
+    };
+
     let cats = filters.categories;
     let acts = filters.action_types;
-    let svc = filters.service;
+    let svc = site.name.to_string();
 
     let res = state
         .db
@@ -360,9 +634,25 @@ pub async fn get_skip_segments(
     match res {
         Ok(segs) => {
             if segs.is_empty() {
+                if let Some(key) = cache_key {
+                    if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                        state
+                            .segment_cache
+                            .insert(key, CachedSegmentResponse::empty(cur_epoch));
+                    }
+                }
                 return empty_segments_response(&state);
             }
-            json_with_short_cache(&state, &segs)
+            if let Some(key) = cache_key {
+                let serialized = serde_json::to_vec(&segs).unwrap_or_else(|_| b"[]".to_vec());
+                let entry = CachedSegmentResponse::from_json_bytes(cur_epoch, serialized);
+                if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                    state.segment_cache.insert(key, entry.clone());
+                }
+                serve_cached_segments_response(&state, &headers, entry)
+            } else {
+                json_with_short_cache(&state, &segs)
+            }
         }
         Err(e) => {
             error!("get_skip_segments db error: {e}");
@@ -438,34 +728,20 @@ struct PostSkipBody {
     signed_event: Option<SignedEvent>,
 }
 
-/// Which actions mainline BilibiliSponsorBlock allows for each category
-/// (`server/src/config/categoryDefinitions.ts`), plus this project's `chapter`.
+/// Validate `(category, action_type)` against Bilibili's site matrix (used in unit tests).
+#[cfg(test)]
 fn action_allowed_for_category(category: &str, action: &str) -> bool {
-    match category {
-        "sponsor" | "selfpromo" => matches!(action, "skip" | "mute" | "full"),
-        "exclusive_access" | "aigc_voiceover" | "aigc_script" | "aigc_video" | "aigc_overall" => {
-            action == "full"
-        }
-        "interaction" | "intro" | "outro" | "preview" | "filler" => {
-            matches!(action, "skip" | "mute")
-        }
-        "music_offtopic" | "padding" => action == "skip",
-        "poi_highlight" => action == "poi",
-        "jumpscare" => action == "mute",
-        "chapter" => action == "chapter",
-        _ => false,
-    }
+    crate::sites::lookup_site_exact(crate::sites::DEFAULT_SITE)
+        .map(|s| s.allows_category_action(category, action))
+        .unwrap_or(false)
 }
 
-/// The legacy extension only ever talks about Bilibili videos; the historical database labels some
-/// rows "YouTube". Anything else is refused instead of being stored as free text.
+/// Resolve a site name against the built-in site registry (empty/`None` defaults to `"Bilibili"`).
+#[cfg(test)]
 fn normalize_bridge_service(raw: Option<&str>) -> Option<&'static str> {
-    match raw.map(|s| s.trim()) {
-        None | Some("") => Some("Bilibili"),
-        Some(s) if s.eq_ignore_ascii_case("bilibili") || s.eq_ignore_ascii_case("youtube") => {
-            Some("Bilibili")
-        }
-        _ => None,
+    match raw.map(str::trim) {
+        None | Some("") => Some(crate::sites::DEFAULT_SITE),
+        Some(s) => crate::sites::lookup_site(s).map(|spec| spec.name),
     }
 }
 
@@ -558,6 +834,13 @@ pub async fn post_skip_segments(
             .into_response();
     }
 
+    let raw_service = body.service.or_else(|| q.get("service").cloned());
+    let site = match resolve_requested_service(&state, raw_service.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let service = site.name;
+
     let video_id = body
         .video_id
         .or_else(|| q.get("videoID").cloned())
@@ -565,13 +848,20 @@ pub async fn post_skip_segments(
     if video_id.is_empty() {
         return (StatusCode::BAD_REQUEST, "videoID is required").into_response();
     }
-    if !is_plain_id(&video_id, 64) {
+    if !site.is_valid_video_id(&video_id) {
         return (StatusCode::BAD_REQUEST, "invalid videoID").into_response();
     }
     let cid = body
         .cid
         .or_else(|| q.get("cid").cloned())
         .unwrap_or_default();
+    if !site.uses_cid && !cid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("service '{}' does not use cid", site.name),
+        )
+            .into_response();
+    }
     if !is_plain_id(&cid, 64) {
         return (StatusCode::BAD_REQUEST, "invalid cid").into_response();
     }
@@ -582,10 +872,6 @@ pub async fn post_skip_segments(
     if user_id.len() < 8 || user_id.len() > 256 {
         return (StatusCode::BAD_REQUEST, "userID must be 8..=256 characters").into_response();
     }
-    let raw_service = body.service.or_else(|| q.get("service").cloned());
-    let Some(service) = normalize_bridge_service(raw_service.as_deref()) else {
-        return (StatusCode::BAD_REQUEST, "unsupported service").into_response();
-    };
     let video_duration_s = body
         .video_duration
         .or_else(|| q.get("videoDuration").and_then(|v| v.parse().ok()))
@@ -643,10 +929,7 @@ pub async fn post_skip_segments(
         if !s.is_finite() || !e.is_finite() || s < 0.0 || e < s || e > 86_400.0 * 7.0 {
             return (StatusCode::BAD_REQUEST, "invalid segment start/end times").into_response();
         }
-        if !VALID_CATEGORIES.contains(&item.category.as_str())
-            || !VALID_ACTION_TYPES.contains(&item.action_type.as_str())
-            || !action_allowed_for_category(&item.category, &item.action_type)
-        {
+        if !site.allows_category_action(&item.category, &item.action_type) {
             return (StatusCode::BAD_REQUEST, "invalid category or actionType").into_response();
         }
         if item.description.len() > crate::protocol::MAX_DESCRIPTION_LEN {
@@ -703,11 +986,11 @@ pub async fn post_skip_segments(
             let mut out = Vec::with_capacity(probe.len());
             for (start_ms, end_ms, category, action_type) in &probe {
                 if let Some(reason) =
-                    repo::category_lock_reason(conn, &trust, &vid_q, category, action_type)?
+                    repo::category_lock_reason(conn, &trust, service, &vid_q, category, action_type)?
                 {
                     out.push(SubmitCheck::Locked(reason));
                 } else if let Some(uuid) = repo::find_duplicate_segment(
-                    conn, &vid_q, &cid_q, *start_ms, *end_ms, category, action_type,
+                    conn, service, &vid_q, &cid_q, *start_ms, *end_ms, category, action_type,
                 )? {
                     out.push(SubmitCheck::Duplicate(uuid));
                 } else {
@@ -852,6 +1135,7 @@ struct VoteBody {
 
 /// What the bridge needs to know before turning a legacy vote into a signed event.
 struct VoteContext {
+    service: String,
     voter: repo::VoterState,
     is_own_segment: bool,
     has_submission_in_category: bool,
@@ -953,6 +1237,7 @@ pub async fn post_vote_on_sponsor_time(
             // through a bridge no anchor node answers for are filed under.
             let namespaced = repo::bridge_namespaced_id(&bridge_pk, &lh_clone);
             Ok(Some(VoteContext {
+                service: brief.service,
                 voter,
                 is_own_segment: brief.contributor_id == lh_clone
                     || brief.contributor_id == namespaced,
@@ -973,6 +1258,18 @@ pub async fn post_vote_on_sponsor_time(
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
         }
     };
+
+    let site = match resolve_requested_service(&state, Some(&ctx.service)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if vote_type == VoteType::Category {
+        if let Some(ref cat) = category {
+            if !site.allows_category(cat) {
+                return (StatusCode::BAD_REQUEST, "invalid category for service").into_response();
+            }
+        }
+    }
 
     if state.config.legacy_bridge.enforce_mainline_vote_rules
         && !ctx.is_own_segment
@@ -1005,6 +1302,7 @@ pub async fn post_vote_on_sponsor_time(
 
     let payload = SegmentVotePayload {
         target_uuid,
+        service: site.name.to_string(),
         rev: ctx.voter.next_rev,
         vote_type,
         category,
@@ -1337,7 +1635,8 @@ pub async fn post_set_username(
                 &puid_q,
             )?;
             let gen: Option<String> = conn.query_opt(
-                "SELECT user_name FROM user_names WHERE public_user_id = ?1",
+                "SELECT user_name FROM user_names WHERE public_user_id = ?1
+                 ORDER BY CASE WHEN scope = 'Bilibili' THEN 0 ELSE 1 END, scope ASC LIMIT 1",
                 crate::sql_params![&puid_q],
                 |r| r.get(0),
             )?;
@@ -1537,17 +1836,22 @@ pub async fn post_node_submit_segments(
         return err.into_response();
     }
 
+    let site = match resolve_requested_service(&state, body.service.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let service = site.name;
     let video_id = body.video_id.unwrap_or_default();
-    if video_id.is_empty() || !is_plain_id(&video_id, 64) {
+    if !site.is_valid_video_id(&video_id) {
         return (StatusCode::BAD_REQUEST, "valid videoID is required").into_response();
     }
     let cid = body.cid.unwrap_or_default();
     if !is_plain_id(&cid, 64) {
         return (StatusCode::BAD_REQUEST, "invalid cid").into_response();
     }
-    let Some(service) = normalize_bridge_service(body.service.as_deref()) else {
-        return (StatusCode::BAD_REQUEST, "unsupported service").into_response();
-    };
+    if !site.uses_cid && !cid.is_empty() {
+        return (StatusCode::BAD_REQUEST, "cid is not supported for this service").into_response();
+    }
     let video_duration_s = body.video_duration.unwrap_or(0.0);
     let video_duration_ms = if video_duration_s.is_finite() && video_duration_s >= 0.0 {
         (video_duration_s * 1000.0).round() as u64
@@ -1586,10 +1890,7 @@ pub async fn post_node_submit_segments(
         if !s.is_finite() || !e.is_finite() || s < 0.0 || e < s || e > 86_400.0 * 7.0 {
             return (StatusCode::BAD_REQUEST, "invalid segment start/end times").into_response();
         }
-        if !VALID_CATEGORIES.contains(&item.category.as_str())
-            || !VALID_ACTION_TYPES.contains(&item.action_type.as_str())
-            || !action_allowed_for_category(&item.category, &item.action_type)
-        {
+        if !site.allows_category_action(&item.category, &item.action_type) {
             return (StatusCode::BAD_REQUEST, "invalid category or actionType").into_response();
         }
         if item.description.len() > crate::protocol::MAX_DESCRIPTION_LEN {
@@ -1634,15 +1935,27 @@ pub async fn post_node_submit_segments(
             let mut out = Vec::with_capacity(probe.len());
             for (start_ms, end_ms, category, action_type) in &probe {
                 if !single_anchor_exempt {
-                    if let Some(reason) =
-                        repo::category_lock_reason(conn, &trust, &vid_q, category, action_type)?
-                    {
+                    if let Some(reason) = repo::category_lock_reason(
+                        conn,
+                        &trust,
+                        service,
+                        &vid_q,
+                        category,
+                        action_type,
+                    )? {
                         out.push(SubmitCheck::Locked(reason));
                         continue;
                     }
                 }
                 if let Some(uuid) = repo::find_duplicate_segment(
-                    conn, &vid_q, &cid_q, *start_ms, *end_ms, category, action_type,
+                    conn,
+                    service,
+                    &vid_q,
+                    &cid_q,
+                    *start_ms,
+                    *end_ms,
+                    category,
+                    action_type,
                 )? {
                     out.push(SubmitCheck::Duplicate(uuid));
                 } else {
@@ -1863,7 +2176,17 @@ pub async fn post_node_vote(
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
         }
     };
-    let _ = brief;
+    let site = match resolve_requested_service(&state, Some(&brief.service)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if vote_type == VoteType::Category {
+        if let Some(ref cat) = category {
+            if !site.allows_category(cat) {
+                return (StatusCode::BAD_REQUEST, "invalid category for service").into_response();
+            }
+        }
+    }
 
     if voter.current.as_ref() == Some(&(vote_type, category.clone())) {
         return (
@@ -1880,6 +2203,7 @@ pub async fn post_node_vote(
 
     let payload = SegmentVotePayload {
         target_uuid,
+        service: site.name.to_string(),
         rev: voter.next_rev,
         vote_type,
         category,
@@ -1986,6 +2310,10 @@ pub async fn get_lock_categories(
     let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "videoID required").into_response();
     };
+    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let action_types = if filters.action_types.is_empty() {
         vec!["skip".to_string(), "mute".to_string()]
     } else {
@@ -1993,10 +2321,13 @@ pub async fn get_lock_categories(
     };
     let trust = state.db.current_trust();
     let acts_clone = action_types.clone();
+    let svc = site.name;
     match state
         .db
         .reader
-        .with_db(move |conn| db_stats::query_lock_categories(conn, &trust, &video_id, &acts_clone))
+        .with_db(move |conn| {
+            db_stats::query_lock_categories(conn, &trust, &video_id, &acts_clone, svc)
+        })
         .await
     {
         Ok((reason, categories)) => {
@@ -2040,17 +2371,22 @@ pub async fn get_lock_categories_by_hash(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let action_types = if filters.action_types.is_empty() {
         vec!["skip".to_string(), "mute".to_string()]
     } else {
         filters.action_types
     };
     let trust = state.db.current_trust();
+    let svc = site.name;
     match state
         .db
         .reader
         .with_db(move |conn| {
-            db_stats::query_lock_categories_by_hash(conn, &trust, &prefix, &action_types)
+            db_stats::query_lock_categories_by_hash(conn, &trust, &prefix, &action_types, svc)
         })
         .await
     {
@@ -2201,17 +2537,16 @@ pub async fn get_video_labels(
     if video_id.len() > 64 {
         return (StatusCode::BAD_REQUEST, "invalid videoID").into_response();
     }
-    let service = q
-        .get("service")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Bilibili")
-        .to_string();
+    let site = match resolve_requested_service(&state, q.get("service").map(String::as_str)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let service = site.name;
     let vid = video_id.to_string();
     match state
         .db
         .reader
-        .with_db(move |conn| repo::query_video_labels_by_video_id(conn, &vid, &service))
+        .with_db(move |conn| repo::query_video_labels_by_video_id(conn, &vid, service))
         .await
     {
         Ok(labels) => json_with_short_cache(&state, &labels),
@@ -2243,17 +2578,16 @@ pub async fn get_video_labels_by_hash(
         )
             .into_response();
     }
-    let service = q
-        .get("service")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Bilibili")
-        .to_string();
+    let site = match resolve_requested_service(&state, q.get("service").map(String::as_str)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let service = site.name;
     let p_clone = prefix.clone();
     match state
         .db
         .reader
-        .with_db(move |conn| repo::query_video_labels_by_hash(conn, &p_clone, &service))
+        .with_db(move |conn| repo::query_video_labels_by_hash(conn, &p_clone, service))
         .await
     {
         Ok(groups) => json_with_short_cache(&state, &groups),
@@ -2400,6 +2734,10 @@ pub async fn get_lock_reason(
     let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "No videoID provided").into_response();
     };
+    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let action_types = if filters.action_types.is_empty() {
         vec!["skip".to_string(), "mute".to_string()]
     } else {
@@ -2412,18 +2750,19 @@ pub async fn get_lock_reason(
         .filter(|cat| {
             action_types
                 .iter()
-                .any(|act| action_allowed_for_category(cat, act))
+                .any(|act| site.allows_category_action(cat, act))
         })
         .collect();
     if !requested_cats_empty && categories.is_empty() {
         return json_with_short_cache(&state, &Vec::<db_stats::BsbLockReasonItem>::new());
     }
     let trust = state.db.current_trust();
+    let svc = site.name;
     match state
         .db
         .reader
         .with_db(move |conn| {
-            db_stats::query_lock_reasons(conn, &trust, &video_id, &categories, &action_types)
+            db_stats::query_lock_reasons(conn, &trust, &video_id, &categories, &action_types, svc)
         })
         .await
     {
@@ -2483,6 +2822,10 @@ pub async fn get_search_segments(
     let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "videoID not specified").into_response();
     };
+    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     for c in &filters.categories {
         if !VALID_CATEGORIES.contains(&c.as_str()) {
             return (StatusCode::BAD_REQUEST, "Unknown category provided.").into_response();
@@ -2541,7 +2884,7 @@ pub async fn get_search_segments(
 
     let spec = db_stats::BsbSearchSegmentsSpec {
         video_id,
-        service: filters.service,
+        service: site.name.to_string(),
         categories: filters.categories,
         action_types,
         page,
@@ -2675,9 +3018,10 @@ pub fn client_ip_key(state: &AppState, headers: &HeaderMap, addr: SocketAddr) ->
 }
 
 /// Mitigate Drive-by Localhost CSRF: requests without an `Origin` header (curl, CLI, peers) are allowed;
-/// browser requests carrying an `Origin` header on write routes must originate from Bilibili, browser
-/// extensions, localhost, or a configured `node.allowed_origins` entry. Hosts are compared exactly
-/// after parsing (a prefix test would also accept `http://localhost.evil.example`).
+/// browser requests carrying an `Origin` header on write routes must originate from an enabled site's
+/// HTTPS origin (e.g. `bilibili.com` / `youtube.com`), browser extensions, localhost, or a configured
+/// `node.allowed_origins` entry. Hosts are compared exactly after parsing (a prefix test would also
+/// accept `http://localhost.evil.example`).
 pub fn check_write_origin(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
@@ -2690,7 +3034,14 @@ pub fn check_write_origin(state: &AppState, headers: &HeaderMap) -> bool {
         let host = u.host_str().unwrap_or("");
         let allowed = match u.scheme() {
             "moz-extension" | "chrome-extension" | "safari-web-extension" => true,
-            "https" if host == "bilibili.com" || host.ends_with(".bilibili.com") => true,
+            "https"
+                if state.effective_enabled_services().iter().any(|svc| {
+                    crate::sites::lookup_site_exact(svc)
+                        .is_some_and(|site| crate::sites::host_matches_site_origin(host, site))
+                }) =>
+            {
+                true
+            }
             "http" | "https" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
             _ => false,
         };
@@ -2729,7 +3080,13 @@ mod tests {
         assert!(!action_allowed_for_category("aigc_video", "skip"));
         assert!(action_allowed_for_category("poi_highlight", "poi"));
         assert!(!action_allowed_for_category("music_offtopic", "mute"));
-        assert_eq!(normalize_bridge_service(Some("youtube")), Some("Bilibili"));
+        assert!(!action_allowed_for_category("hook", "skip"));
+        let yt = crate::sites::lookup_site_exact("YouTube").unwrap();
+        assert!(yt.allows_category_action("hook", "skip"));
+        assert!(yt.allows_category_action("hook", "mute"));
+        assert!(!yt.allows_category_action("aigc_video", "full"));
+        assert_eq!(normalize_bridge_service(Some("youtube")), Some("YouTube"));
+        assert_eq!(normalize_bridge_service(Some("bilibili")), Some("Bilibili"));
         assert_eq!(normalize_bridge_service(Some("anything else")), None);
     }
 }

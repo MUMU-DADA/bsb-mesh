@@ -1,8 +1,8 @@
 mod council_cli;
 
 use anyhow::Result;
-use bsb_mesh::{api, config, crypto, db, federation, protocol, state};
-use clap::{Parser, Subcommand};
+use bsb_mesh::{api, config, crypto, db, federation, onboarding, protocol, state};
+use clap::{Args, Parser, Subcommand};
 use config::Config;
 use crypto::NodeKeyPair;
 use protocol::{
@@ -25,18 +25,123 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Clone, Debug, Default)]
+struct CliNodeSetupArgs {
+    /// Optional human-readable display name for this node (`[node] name`, 1..=64 chars)
+    #[arg(long)]
+    name: Option<String>,
+    /// Video sites hosted by this community node (comma-separated: Bilibili, YouTube, or `all`)
+    #[arg(long, value_delimiter = ',')]
+    services: Option<Vec<String>>,
+    /// Optional public HTTPS base URL advertised to federation peers (`[node] public_url`)
+    #[arg(long)]
+    public_url: Option<String>,
+    /// Extra pinned bootstrap peer URL(s) to append to `[federation] pinned_peers`
+    #[arg(long = "peer", value_delimiter = ',')]
+    extra_peers: Vec<String>,
+    /// Optional in-process LRU response cache size in MiB (`[bsb_api] segment_cache_mb`)
+    #[arg(long)]
+    cache_mb: Option<usize>,
+    /// Enable/disable covering partial index for mechanical HDD storage (`[storage] hdd_covering_index`)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    hdd_index: Option<bool>,
+}
+
+impl CliNodeSetupArgs {
+    fn into_overrides(self, listen: Option<String>) -> onboarding::NodeOverrides {
+        onboarding::NodeOverrides {
+            listen,
+            name: self.name,
+            public_url: self.public_url,
+            services: self.services,
+            extra_peers: self.extra_peers,
+            cache_mb: self.cache_mb,
+            hdd_index: self.hdd_index,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// One-command join the main network (or `--network-file`) and enable/start the node.
+    /// On Linux with systemd, installs `/usr/local/bin/bsb-mesh`, `/etc/bsb-mesh/config.toml`,
+    /// `/var/lib/bsb-mesh`, and enables `bsb-mesh.service` in the background (so you can close
+    /// the terminal immediately). Pass `--foreground` to run directly in this terminal instead.
+    #[command(visible_aliases = ["up", "install-service"])]
+    Join {
+        /// Explicitly join the compiled-in main network (`networks/mainnet.toml`)
+        #[arg(long, visible_alias = "join-mainnet", conflicts_with = "network_file")]
+        mainnet: bool,
+        /// Join the network described by this TOML file instead of the compiled-in main network
+        #[arg(long)]
+        network_file: Option<PathBuf>,
+        /// Config file path (default: `/etc/bsb-mesh/config.toml` for systemd, `config.toml` with `--foreground`)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Data directory for database and keys (default: `/var/lib/bsb-mesh` for systemd, `./data` with `--foreground`)
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// HTTP listen address (e.g. `127.0.0.1:9876`, `0.0.0.0:9876`, `[::]:9876`)
+        #[arg(long)]
+        listen: Option<String>,
+        /// Overwrite `[network]` if an existing config file belongs to another network
+        #[arg(long, default_value_t = false)]
+        force_config: bool,
+        /// Run in the foreground in this terminal instead of installing a systemd background service
+        #[arg(long, default_value_t = false, conflicts_with = "print_unit")]
+        foreground: bool,
+        /// Validate flags and print the generated systemd `.service` unit without requiring root or modifying disk
+        #[arg(long, visible_alias = "dry-run", default_value_t = false)]
+        print_unit: bool,
+        /// systemd service name (default: `bsb-mesh`)
+        #[arg(long, default_value = onboarding::DEFAULT_SERVICE_NAME)]
+        service_name: String,
+        /// Linux system user running the systemd service (default: `bsb-mesh`)
+        #[arg(long, default_value = onboarding::DEFAULT_SERVICE_USER)]
+        service_user: String,
+        /// Destination binary path referenced by the systemd unit (default: `/usr/local/bin/bsb-mesh`)
+        #[arg(long, default_value = onboarding::DEFAULT_SYSTEMD_BIN)]
+        install_bin: PathBuf,
+        #[command(flatten)]
+        setup: CliNodeSetupArgs,
+    },
+    /// Stop, disable, and remove the installed Linux systemd service unit (preserves keys & database by default)
+    UninstallService {
+        /// systemd service name (default: `bsb-mesh`)
+        #[arg(long, default_value = onboarding::DEFAULT_SERVICE_NAME)]
+        service_name: String,
+        /// Installed binary path to remove when `--remove-bin` is set
+        #[arg(long, default_value = onboarding::DEFAULT_SYSTEMD_BIN)]
+        install_bin: PathBuf,
+        /// Also remove the installed binary (`--install-bin`)
+        #[arg(long, default_value_t = false)]
+        remove_bin: bool,
+        /// Also delete `--config` and `--data-dir` (WARNING: deletes node keys and database)
+        #[arg(long, default_value_t = false)]
+        purge_data: bool,
+        /// Config path to delete when `--purge-data` is set
+        #[arg(short, long, default_value = onboarding::DEFAULT_SYSTEMD_CONFIG)]
+        config: PathBuf,
+        /// Data directory to delete when `--purge-data` is set
+        #[arg(long, default_value = onboarding::DEFAULT_SYSTEMD_DATA_DIR)]
+        data_dir: PathBuf,
+    },
     /// Initialize config.toml and hybrid Ed25519 + ML-DSA node/bridge keys. The node joins the main network
     /// (the one this program was built with, `networks/mainnet.toml`) unless `--network-file` or
-    /// `--new-network` says otherwise.
+    /// `--new-network` says otherwise. Pass `--enable` on Linux to also install & start the systemd service.
     Init {
-        #[arg(short, long, default_value = "config.toml")]
-        config: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:9876")]
-        listen: String,
-        #[arg(long, default_value = "./data")]
-        data_dir: PathBuf,
+        /// Config file path (default: `config.toml`, or `/etc/bsb-mesh/config.toml` with `--enable`)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// HTTP listen address (default: `127.0.0.1:9876`)
+        #[arg(long)]
+        listen: Option<String>,
+        /// Data directory for database and keys (default: `./data`, or `/var/lib/bsb-mesh` with `--enable`)
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Explicitly require joining the compiled-in main network (`networks/mainnet.toml`)
+        #[arg(long, visible_alias = "join-mainnet", conflicts_with_all = ["new_network", "network_file"])]
+        mainnet: bool,
         /// Join the network this file describes instead of the main network (same format as
         /// `networks/mainnet.toml`; `bsb-mesh network --export` prints one).
         #[arg(long, conflicts_with = "new_network")]
@@ -53,21 +158,49 @@ enum Commands {
         /// With several `--genesis-key`: how many of them have to sign an appointment.
         #[arg(long, requires = "genesis_key")]
         genesis_keys_required: Option<u32>,
+        /// Also install and enable the Linux systemd background service (`systemctl enable --now`)
+        #[arg(long, visible_alias = "install-service", default_value_t = false, conflicts_with = "new_network")]
+        enable: bool,
+        /// Overwrite `[network]` if an existing config file belongs to another network
+        #[arg(long, default_value_t = false)]
+        force_config: bool,
+        /// systemd service name when `--enable` is set (default: `bsb-mesh`)
+        #[arg(long, default_value = onboarding::DEFAULT_SERVICE_NAME)]
+        service_name: String,
+        /// Linux system user when `--enable` is set (default: `bsb-mesh`)
+        #[arg(long, default_value = onboarding::DEFAULT_SERVICE_USER)]
+        service_user: String,
+        /// Destination binary path when `--enable` is set (default: `/usr/local/bin/bsb-mesh`)
+        #[arg(long, default_value = onboarding::DEFAULT_SYSTEMD_BIN)]
+        install_bin: PathBuf,
+        #[command(flatten)]
+        setup: CliNodeSetupArgs,
     },
-    /// Import the genesis data (an official BilibiliSponsorBlock database.zip) this network
-    /// continues from. Refuses a file whose fingerprint differs from the pinned one.
+    /// Import the genesis data (an official SponsorBlock/BSB database.zip or unpacked CSV directory)
+    /// this network continues from. Refuses a snapshot whose fingerprint differs from the pinned one.
     ImportGenesis {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
-        /// Path to database.zip
+        /// Path to database.zip or a directory containing sponsorTimes.csv (+ optional lockCategories.csv, vipUsers.csv, userNames.csv)
         zip_path: PathBuf,
-        /// Fingerprint the file must have (default: `[network] genesis_hash` of the config)
+        /// Fingerprint the snapshot must have (default: `[network.genesis_hashes].<service>` or `[network] genesis_hash`)
         #[arg(long)]
         expect: Option<String>,
+        /// Target canonical site scope for this genesis import (default: Bilibili)
+        #[arg(long, default_value = "Bilibili")]
+        service: String,
     },
     /// Recompute the fingerprint of the genesis data in the database and compare it with the
     /// stored one and with the one the config pins
     VerifyGenesis {
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        /// Optional canonical site scope to verify (e.g. Bilibili or YouTube)
+        #[arg(long)]
+        service: Option<String>,
+    },
+    /// Automatically download, verify, and import missing pinned genesis data from `[federation] pinned_peers`
+    BootstrapGenesis {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
     },
@@ -80,10 +213,33 @@ enum Commands {
         #[arg(long)]
         export: bool,
     },
-    /// Run the BSB-Mesh federated node (BSB compatible /api/* + /fed/v1/*)
+    /// Run the BSB-Mesh federated node (BSB compatible /api/* + /fed/v1/*).
+    /// When `--config` does not exist yet (and `--no-auto-init` is not set), automatically
+    /// initializes config + keys for the compiled-in main network (or `--network-file`) and
+    /// P2P-bootstraps missing pinned genesis data before serving.
     Serve {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
+        /// Explicitly target the compiled-in main network (`networks/mainnet.toml`)
+        #[arg(long, visible_alias = "join-mainnet", conflicts_with = "network_file")]
+        mainnet: bool,
+        /// Network file used when auto-initializing a missing config (or verified against an existing config)
+        #[arg(long)]
+        network_file: Option<PathBuf>,
+        /// Data directory used when auto-initializing a missing config (default: `./data`, or `/data` for `/data/config.toml`)
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Override HTTP listen address (`[node] listen`)
+        #[arg(long)]
+        listen: Option<String>,
+        /// Refuse to auto-create `--config` if it does not exist yet
+        #[arg(long, default_value_t = false)]
+        no_auto_init: bool,
+        /// Persist explicit CLI overrides back into an existing `--config` file
+        #[arg(long, default_value_t = false)]
+        save: bool,
+        #[command(flatten)]
+        setup: CliNodeSetupArgs,
     },
     /// Query and display distributed network topology, convergence hash, and security stats from a running node
     Status {
@@ -122,6 +278,9 @@ enum Commands {
         action_type: String,
         #[arg(long, default_value = "")]
         description: String,
+        /// Built-in target site (Bilibili | YouTube)
+        #[arg(long, default_value = "Bilibili")]
+        service: String,
         #[arg(long, default_value_t = 18)]
         pow_bits: u32,
     },
@@ -138,6 +297,9 @@ enum Commands {
         vote_type: String,
         #[arg(long)]
         category: Option<String>,
+        /// Built-in target site (Bilibili | YouTube)
+        #[arg(long, default_value = "Bilibili")]
+        service: String,
         #[arg(long, default_value_t = 14)]
         pow_bits: u32,
     },
@@ -157,6 +319,9 @@ enum Commands {
         action: String,
         #[arg(long)]
         category: Option<String>,
+        /// Target site for `video_category` (defaults to Bilibili) or optional site for `segment`
+        #[arg(long)]
+        service: Option<String>,
         #[arg(long, default_value = "")]
         reason: String,
         /// Stop applying after this many days (default: until revoked)
@@ -255,6 +420,9 @@ enum NodeCliCommand {
         action_type: String,
         #[arg(long, default_value = "")]
         description: String,
+        /// Built-in target site (Bilibili | YouTube)
+        #[arg(long, default_value = "Bilibili")]
+        service: String,
     },
     /// Vote on a segment directly as this node (`POST /api/node/vote`)
     Vote {
@@ -298,207 +466,465 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
+        Commands::Join {
+            mainnet: _,
+            network_file,
+            config,
+            data_dir,
+            listen,
+            force_config,
+            foreground,
+            print_unit,
+            service_name,
+            service_user,
+            install_bin,
+            setup,
+        } => {
+            let target = match network_file {
+                Some(path) => onboarding::JoinTarget::NetworkFile(path),
+                None => onboarding::JoinTarget::BuiltinMainnet,
+            };
+            let overrides = setup.into_overrides(listen);
+            let builtin = bsb_mesh::network::main_network()?;
+
+            if print_unit {
+                let config_path = config.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_CONFIG));
+                let data_path = data_dir.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_DATA_DIR));
+                let (unit, file, net_id) = onboarding::preview_systemd_unit(
+                    &config_path,
+                    &data_path,
+                    &target,
+                    builtin,
+                    &overrides,
+                    &service_name,
+                    &service_user,
+                    &install_bin,
+                )?;
+                let net_label = if file.name.is_empty() {
+                    net_id.as_deref().unwrap_or("(unpinned)")
+                } else {
+                    file.name.as_str()
+                };
+                eprintln!("# Preview systemd unit for network {net_label} (no files modified):");
+                print!("{unit}");
+            } else if foreground {
+                let config_path = config.unwrap_or_else(|| PathBuf::from("config.toml"));
+                let data_path = data_dir.unwrap_or_else(|| PathBuf::from("./data"));
+                let outcome = onboarding::prepare_join_config(
+                    &config_path,
+                    &data_path,
+                    &target,
+                    builtin,
+                    &overrides,
+                    None,
+                    force_config,
+                    false,
+                )?;
+                info!(
+                    "Joined {} ({}) config={} pubkey={} enabled_services={:?}",
+                    outcome.network_desc,
+                    outcome.network_id.as_deref().unwrap_or("unpinned"),
+                    outcome.config_path.display(),
+                    outcome.node_pubkey,
+                    outcome.cfg.node.enabled_services,
+                );
+                run_server(outcome.cfg).await?;
+            } else {
+                let config_path = config.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_CONFIG));
+                let data_path = data_dir.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_DATA_DIR));
+                let req = onboarding::SystemdInstallRequest {
+                    config_path,
+                    data_dir: data_path,
+                    target,
+                    overrides,
+                    force_config,
+                    service_name,
+                    service_user,
+                    install_bin,
+                    unit_dir: PathBuf::from(onboarding::DEFAULT_SYSTEMD_UNIT_DIR),
+                    source_exe: std::env::current_exe()?,
+                };
+                let outcome = onboarding::install_and_enable_systemd(&req, builtin)?;
+                print_systemd_install_summary(&outcome);
+            }
+        }
+        Commands::UninstallService {
+            service_name,
+            install_bin,
+            remove_bin,
+            purge_data,
+            config,
+            data_dir,
+        } => {
+            let actions = onboarding::uninstall_systemd_service(&onboarding::SystemdUninstallRequest {
+                service_name: service_name.clone(),
+                unit_dir: PathBuf::from(onboarding::DEFAULT_SYSTEMD_UNIT_DIR),
+                install_bin,
+                config_path: config.clone(),
+                data_dir: data_dir.clone(),
+                remove_bin,
+                purge_data,
+                skip_systemctl: false,
+            })?;
+            for act in &actions {
+                println!("  - {act}");
+            }
+            if !purge_data {
+                println!(
+                    "Preserved config ({}) and data/keys ({}). Pass --purge-data to delete them.",
+                    config.display(),
+                    data_dir.display()
+                );
+            }
+        }
         Commands::Init {
             config,
             listen,
             data_dir,
+            mainnet,
             network_file,
             new_network,
             genesis_key,
             genesis_keys_required,
+            enable,
+            force_config,
+            service_name,
+            service_user,
+            install_bin,
+            setup,
         } => {
-            use bsb_mesh::network::{main_network, NetworkFile};
-            let mut cfg = Config::default();
-            cfg.node.listen = listen;
-            cfg.node.db_path = data_dir.join("bsb-mesh.db");
-            cfg.node.node_key_path = data_dir.join("node.key");
-            cfg.node.bridge_key_path = data_dir.join("bridge.key");
+            let overrides = setup.into_overrides(listen.clone());
+            let builtin = bsb_mesh::network::main_network()?;
 
-            // Which network: the one a file describes, the main network, or a new one.
-            let join: Option<(NetworkFile, String)> = if new_network {
-                None
-            } else if let Some(path) = network_file {
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
-                let file = NetworkFile::parse(&text)
-                    .map_err(|e| anyhow::anyhow!("{} is not a network file: {e}", path.display()))?;
-                if file.network.genesis_keys.is_empty() && file.network.seed_keys.is_empty() {
-                    anyhow::bail!(
-                        "{} names neither a genesis key nor an anchor node: there is nothing to join",
-                        path.display()
-                    );
-                }
-                Some((file, format!("the network described in {}", path.display())))
+            if enable {
+                let target = match network_file {
+                    Some(path) => onboarding::JoinTarget::NetworkFile(path),
+                    None => onboarding::JoinTarget::BuiltinMainnet,
+                };
+                let config_path = config.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_CONFIG));
+                let data_path = data_dir.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_DATA_DIR));
+                let req = onboarding::SystemdInstallRequest {
+                    config_path,
+                    data_dir: data_path,
+                    target,
+                    overrides,
+                    force_config,
+                    service_name,
+                    service_user,
+                    install_bin,
+                    unit_dir: PathBuf::from(onboarding::DEFAULT_SYSTEMD_UNIT_DIR),
+                    source_exe: std::env::current_exe()?,
+                };
+                let outcome = onboarding::install_and_enable_systemd(&req, builtin)?;
+                print_systemd_install_summary(&outcome);
             } else {
-                main_network()?.map(|m| (m, "the main network".to_string()))
-            };
+                let config = config.unwrap_or_else(|| PathBuf::from("config.toml"));
+                let data_dir = data_dir.unwrap_or_else(|| PathBuf::from("./data"));
 
-            let node_existed = cfg.node.node_key_path.exists();
-            let node_kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path)?;
-            let bridge_kp = NodeKeyPair::load_or_create(&cfg.node.bridge_key_path)?;
-            if let Some((file, what)) = join {
-                cfg.network = file.network.clone();
-                cfg.federation.pinned_peers = file.bootstrap_peers.clone();
-                cfg.save(&config)?;
-                // A creator's chain file left in this data directory by an earlier `init` is not
-                // for a node that joins somebody's network: there it was not there.
-                let chain_path = bsb_mesh::council::ChainStore::path_for(&cfg.node.db_path);
-                if matches!(bsb_mesh::council::ChainStore::read_file(&chain_path), Ok(Some(c)) if c.network_id.is_empty()) {
-                    std::fs::remove_file(&chain_path)?;
-                }
-                println!("Initialized config: {}", config.display());
-                println!("  node_pubkey    = {}", node_kp.pubkey_hex());
-                println!("  bridge_pubkey  = {}", bridge_kp.pubkey_hex());
-                let name = if file.name.is_empty() { String::new() } else { format!(" \"{}\"", file.name) };
-                println!("\nThis node joins {what}{name}.");
-                if file.network.genesis_hash.trim().is_empty() {
-                    println!(
-                        "The network file does not pin its genesis data; the network id follows from\n\
-                         what you import (`bsb-mesh network` prints it)."
-                    );
+                // Which network: explicit file / `--mainnet`, compiled-in main network, or a new one.
+                let join_target: Option<onboarding::JoinTarget> = if new_network {
+                    None
+                } else if let Some(path) = network_file {
+                    Some(onboarding::JoinTarget::NetworkFile(path))
+                } else if mainnet || builtin.is_some() {
+                    Some(onboarding::JoinTarget::BuiltinMainnet)
                 } else {
-                    println!("  network id     = {}", file.network_id()?);
-                    println!(
-                        "Next, import the network's genesis data; a file with another fingerprint is refused:\n  \
-                         bsb-mesh import-genesis --config {} /path/to/database.zip",
-                        config.display()
-                    );
-                    if !file.genesis_data.is_empty() {
-                        println!("  (where to get it: {})", file.genesis_data);
-                    }
-                }
-                if file.bootstrap_peers.is_empty() {
-                    println!("The file names no node to connect to: add one under [federation] pinned_peers.");
-                }
-                println!(
-                    "To start a network of your own instead, run `bsb-mesh init --new-network`."
-                );
-            } else {
-                if !new_network {
-                    println!(
-                        "This build of the program names no main network (networks/mainnet.toml is a\n\
-                         blank form), so this node starts a network of its own, as with --new-network.\n"
-                    );
-                }
-                // A network of its own: this node as the only anchor node, and a genesis key:
-                // the operator's own (public half given), or one made here and now.
-                cfg.network.seed_keys = vec![node_kp.pubkey_hex()];
-                let genesis_key_path = data_dir.join("genesis.key");
-                let made_here = genesis_key.is_empty();
-                let genesis_existed = genesis_key_path.exists();
-                if made_here {
-                    let genesis_kp = NodeKeyPair::load_or_create_genesis(&genesis_key_path)?;
-                    cfg.network.genesis_keys = vec![genesis_kp.pubkey_hex()];
+                    None
+                };
+
+                if let Some(target) = join_target {
+                    let outcome = onboarding::prepare_join_config(
+                        &config,
+                        &data_dir,
+                        &target,
+                        builtin,
+                        &overrides,
+                        None,
+                        force_config,
+                        false,
+                    )?;
+                    print_join_init_summary(&outcome);
                 } else {
-                    cfg.network.genesis_keys = genesis_key.iter().map(|k| k.trim().to_ascii_lowercase()).collect();
-                    if let Some(k) = genesis_keys_required {
-                        cfg.network.genesis_keys_required = k;
-                    }
-                }
-                // (Checks key shapes and that the required number fits.)
-                bsb_mesh::network::NetworkParams::resolve(&cfg.network, "none")?;
-                cfg.save(&config)?;
-                // The creator of a network knows that nothing has happened to its anchor list yet:
-                // its record of the list starts out established, for this definition and no other
-                // (council.rs). A real record (one that is bound to a network) is never replaced.
-                let chain_path = bsb_mesh::council::ChainStore::path_for(&cfg.node.db_path);
-                let definition = bsb_mesh::network::NetworkParams::definition_id_of(&cfg.network)?;
-                match bsb_mesh::council::ChainStore::read_file(&chain_path) {
-                    Ok(Some(c)) if !c.network_id.is_empty() => {}
-                    Ok(_) => {
-                        bsb_mesh::council::ChainStore::write_file(
-                            &chain_path,
-                            &bsb_mesh::council::ChainState::of_a_creator(&definition),
-                        )?;
-                    }
-                    Err(e) => eprintln!("WARNING: {e:#}"),
-                }
-                println!("Initialized config: {}", config.display());
-                println!("  node_pubkey    = {}", node_kp.pubkey_hex());
-                println!("  bridge_pubkey  = {}", bridge_kp.pubkey_hex());
-                for k in &cfg.network.genesis_keys {
-                    println!("  genesis_pubkey = {k}");
-                }
-                if made_here {
-                    println!(
-                        "\nThis is a network of its own. Its genesis key is {}.\n\
-                         Whoever holds that file can name the anchor nodes of this network\n\
-                         (`bsb-mesh appoint`): move it off this machine and keep it safe. The node does not\n\
-                         need it to run.",
-                        genesis_key_path.display()
-                    );
-                    if node_existed && !genesis_existed {
+                    if !new_network {
                         println!(
-                            "\nNOTE: this data directory already held a node key but no genesis key, so a NEW\n\
-                             genesis key was made and the config written now describes a NEW network. If this\n\
-                             node belongs to an existing network, put that network's [network] section back\n\
-                             and delete the genesis key made here."
+                            "This build of the program names no main network (networks/mainnet.toml is a\n\
+                             blank form), so this node starts a network of its own, as with --new-network.\n"
                         );
                     }
-                } else {
+                    let mut cfg = Config::default();
+                    cfg.node.db_path = data_dir.join("bsb-mesh.db");
+                    cfg.node.node_key_path = data_dir.join("node.key");
+                    cfg.node.bridge_key_path = data_dir.join("bridge.key");
+                    onboarding::apply_node_overrides(&mut cfg, &overrides)?;
+
+                    let node_existed = cfg.node.node_key_path.exists();
+                    let node_kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path)?;
+                    let bridge_kp = NodeKeyPair::load_or_create(&cfg.node.bridge_key_path)?;
+
+                    // A network of its own: this node as the only anchor node, and a genesis key:
+                    // the operator's own (public half given), or one made here and now.
+                    cfg.network.seed_keys = vec![node_kp.pubkey_hex()];
+                    let genesis_key_path = data_dir.join("genesis.key");
+                    let made_here = genesis_key.is_empty();
+                    let genesis_existed = genesis_key_path.exists();
+                    if made_here {
+                        let genesis_kp = NodeKeyPair::load_or_create_genesis(&genesis_key_path)?;
+                        cfg.network.genesis_keys = vec![genesis_kp.pubkey_hex()];
+                    } else {
+                        cfg.network.genesis_keys = genesis_key.iter().map(|k| k.trim().to_ascii_lowercase()).collect();
+                        if let Some(k) = genesis_keys_required {
+                            cfg.network.genesis_keys_required = k;
+                        }
+                    }
+                    // (Checks key shapes and that the required number fits.)
+                    bsb_mesh::network::NetworkParams::resolve(&cfg.network, "none")?;
+                    cfg.save(&config)?;
+                    // The creator of a network knows that nothing has happened to its anchor list yet:
+                    // its record of the list starts out established, for this definition and no other
+                    // (council.rs). A real record (one that is bound to a network) is never replaced.
+                    let chain_path = bsb_mesh::council::ChainStore::path_for(&cfg.node.db_path);
+                    let definition = bsb_mesh::network::NetworkParams::definition_id_of(&cfg.network)?;
+                    match bsb_mesh::council::ChainStore::read_file(&chain_path) {
+                        Ok(Some(c)) if !c.network_id.is_empty() => {}
+                        Ok(_) => {
+                            bsb_mesh::council::ChainStore::write_file(
+                                &chain_path,
+                                &bsb_mesh::council::ChainState::of_a_creator(&definition),
+                            )?;
+                        }
+                        Err(e) => eprintln!("WARNING: {e:#}"),
+                    }
+                    println!("Initialized config: {}", config.display());
+                    println!("  node_pubkey    = {}", node_kp.pubkey_hex());
+                    println!("  bridge_pubkey  = {}", bridge_kp.pubkey_hex());
+                    for k in &cfg.network.genesis_keys {
+                        println!("  genesis_pubkey = {k}");
+                    }
+                    if made_here {
+                        println!(
+                            "\nThis is a network of its own. Its genesis key is {}.\n\
+                             Whoever holds that file can name the anchor nodes of this network\n\
+                             (`bsb-mesh appoint`): move it off this machine and keep it safe. The node does not\n\
+                             need it to run.",
+                            genesis_key_path.display()
+                        );
+                        if node_existed && !genesis_existed {
+                            println!(
+                                "\nNOTE: this data directory already held a node key but no genesis key, so a NEW\n\
+                                 genesis key was made and the config written now describes a NEW network. If this\n\
+                                 node belongs to an existing network, put that network's [network] section back\n\
+                                 and delete the genesis key made here."
+                            );
+                        }
+                    } else {
+                        println!(
+                            "\nThis is a network of its own, under the genesis key(s) you named. No genesis key\n\
+                             was made on this machine."
+                        );
+                    }
                     println!(
-                        "\nThis is a network of its own, under the genesis key(s) you named. No genesis key\n\
-                         was made on this machine."
+                        "Others join it with a network file: once the genesis data is imported, run\n  \
+                         bsb-mesh network --config {} --export > my-network.toml\n\
+                         and hand that file out (`bsb-mesh join --network-file my-network.toml`).",
+                        config.display()
                     );
                 }
-                println!(
-                    "Others join it with a network file: once the genesis data is imported, run\n  \
-                     bsb-mesh network --config {} --export > my-network.toml\n\
-                     and hand that file out (`bsb-mesh init --network-file my-network.toml`).",
-                    config.display()
-                );
             }
         }
         Commands::ImportGenesis {
             config,
             zip_path,
             expect,
+            service,
         } => {
             let cfg = Config::load(&config)?;
-            let pinned = expect.unwrap_or_else(|| cfg.network.genesis_hash.clone());
+            let Some(site) = bsb_mesh::sites::lookup_site(&service) else {
+                anyhow::bail!(
+                    "unsupported --service '{}' (supported: {})",
+                    service,
+                    bsb_mesh::sites::supported_service_names().join(", ")
+                );
+            };
+            let pinned = expect.unwrap_or_else(|| {
+                if !cfg.network.genesis_hashes.is_empty() {
+                    cfg.network
+                        .genesis_hashes
+                        .get(site.name)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    cfg.network.genesis_hash.clone()
+                }
+            });
             let expected = Some(pinned.as_str()).filter(|p| !p.trim().is_empty());
-            let report = db::genesis::import_genesis_for_config(&cfg, &zip_path, expected)?;
+            let report = db::genesis::import_genesis_for_config_service(
+                &cfg,
+                &zip_path,
+                expected,
+                site.name,
+            )?;
             println!(
-                "Imported genesis data:\n  segments    = {}\n  locks       = {}\n  vips        = {}\n  fingerprint = {}",
+                "Imported genesis data (service={}):\n  segments    = {}\n  locks       = {}\n  vips        = {}\n  fingerprint = {}",
+                site.name,
                 report.segments_imported,
                 report.locks_imported,
                 report.vips_imported,
                 report.genesis_hash
             );
             if expected.is_none() {
-                println!(
-                    "\nThe fingerprint was not checked against anything. To pin this data as the root of your\n\
-                     network, put it into the config of every node:\n\n  [network]\n  genesis_hash = \"{}\"",
-                    report.genesis_hash
-                );
+                if site.name != bsb_mesh::sites::DEFAULT_SITE || !cfg.network.genesis_hashes.is_empty() {
+                    println!(
+                        "\nThe fingerprint was not checked against anything. To pin per-site genesis data\n\
+                         across anchors and selective community nodes, put into the config of every node:\n\n  \
+                         [network]\n  genesis_hash = \"\"\n\n  [network.genesis_hashes]\n  {} = \"{}\"",
+                        site.name, report.genesis_hash
+                    );
+                } else {
+                    println!(
+                        "\nThe fingerprint was not checked against anything. To pin this data as the root of your\n\
+                         network, put it into the config of every node:\n\n  [network]\n  genesis_hash = \"{}\"",
+                        report.genesis_hash
+                    );
+                }
             }
         }
-        Commands::VerifyGenesis { config } => {
+        Commands::VerifyGenesis { config, service } => {
             let cfg = Config::load(&config)?;
-            let report = db::genesis::verify_genesis_for_config(&cfg)?;
-            let actual = report.actual;
-            let stored = report.stored;
-            let stored_is_current_format = report.stored_is_current_format;
-            let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
-            println!("recomputed from the tables : {actual}");
-            println!(
-                "stored                     : {stored}{}",
-                if stored_is_current_format { "" } else { "   (written by an older version, in another format)" }
-            );
-            println!(
-                "pinned in the config       : {}",
-                if pinned.is_empty() { "(not pinned)" } else { pinned.as_str() }
-            );
-            if stored_is_current_format && actual != stored {
-                anyhow::bail!("the genesis tables do not match the stored fingerprint: they were changed after the import");
+            if let Some(svc_raw) = service {
+                let Some(site) = bsb_mesh::sites::lookup_site(&svc_raw) else {
+                    anyhow::bail!(
+                        "unsupported --service '{}' (supported: {})",
+                        svc_raw,
+                        bsb_mesh::sites::supported_service_names().join(", ")
+                    );
+                };
+                let report = db::genesis::verify_genesis_for_config_service(&cfg, site.name)?;
+                let pinned = cfg
+                    .network
+                    .genesis_hashes
+                    .get(site.name)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let p = cfg.network.genesis_hash.trim().to_ascii_lowercase();
+                        (!p.is_empty() && cfg.network.genesis_hashes.is_empty()).then_some(p)
+                    })
+                    .unwrap_or_default();
+                println!("service                    : {}", site.name);
+                println!("recomputed from the tables : {}", report.actual);
+                println!(
+                    "stored                     : {}{}",
+                    report.stored,
+                    if report.stored_is_current_format {
+                        ""
+                    } else {
+                        "   (written by an older version, in another format)"
+                    }
+                );
+                println!(
+                    "pinned in the config       : {}",
+                    if pinned.is_empty() { "(not pinned)" } else { pinned.as_str() }
+                );
+                if report.stored_is_current_format && report.actual != report.stored {
+                    anyhow::bail!(
+                        "the genesis tables for '{}' do not match the stored fingerprint: they were changed after the import",
+                        site.name
+                    );
+                }
+                if !pinned.is_empty() && pinned != report.actual {
+                    anyhow::bail!(
+                        "the genesis data for '{}' in this database is not the one the config pins",
+                        site.name
+                    );
+                }
+                if report.actual == "none" {
+                    anyhow::bail!("this database holds no genesis data for '{}'", site.name);
+                }
+                println!("OK");
+            } else {
+                let multi_reports = db::genesis::verify_all_sites_genesis_for_config(&cfg)?;
+                if multi_reports.len() > 1 || !cfg.network.genesis_hashes.is_empty() {
+                    if multi_reports.is_empty() {
+                        anyhow::bail!("this database holds no genesis data");
+                    }
+                    for (site_name, report) in &multi_reports {
+                        let pinned = cfg
+                            .network
+                            .genesis_hashes
+                            .get(site_name)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        println!("[{site_name}]");
+                        println!("  recomputed from the tables : {}", report.actual);
+                        println!(
+                            "  stored                     : {}{}",
+                            report.stored,
+                            if report.stored_is_current_format {
+                                ""
+                            } else {
+                                "   (written by an older version, in another format)"
+                            }
+                        );
+                        println!(
+                            "  pinned in the config       : {}",
+                            if pinned.is_empty() { "(not pinned)" } else { pinned.as_str() }
+                        );
+                        if report.stored_is_current_format
+                            && report.stored != "none"
+                            && report.actual != report.stored
+                        {
+                            anyhow::bail!(
+                                "the genesis tables for '{site_name}' do not match the stored fingerprint"
+                            );
+                        }
+                        if !pinned.is_empty() && pinned != report.actual {
+                            anyhow::bail!(
+                                "the genesis data for '{site_name}' in this database does not match [network.genesis_hashes]"
+                            );
+                        }
+                        if report.actual == "none" {
+                            anyhow::bail!("this database holds no genesis data for '{site_name}'");
+                        }
+                    }
+                    println!("OK");
+                } else {
+                    let report = db::genesis::verify_genesis_for_config(&cfg)?;
+                    let actual = report.actual;
+                    let stored = report.stored;
+                    let stored_is_current_format = report.stored_is_current_format;
+                    let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
+                    println!("recomputed from the tables : {actual}");
+                    println!(
+                        "stored                     : {stored}{}",
+                        if stored_is_current_format { "" } else { "   (written by an older version, in another format)" }
+                    );
+                    println!(
+                        "pinned in the config       : {}",
+                        if pinned.is_empty() { "(not pinned)" } else { pinned.as_str() }
+                    );
+                    if stored_is_current_format && actual != stored {
+                        anyhow::bail!("the genesis tables do not match the stored fingerprint: they were changed after the import");
+                    }
+                    if !pinned.is_empty() && pinned != actual {
+                        anyhow::bail!("the genesis data in this database is not the one the config pins");
+                    }
+                    if actual == "none" {
+                        anyhow::bail!("this database holds no genesis data");
+                    }
+                    println!("OK");
+                }
             }
-            if !pinned.is_empty() && pinned != actual {
-                anyhow::bail!("the genesis data in this database is not the one the config pins");
+        }
+        Commands::BootstrapGenesis { config } => {
+            let cfg = Config::load(&config)?;
+            let bootstrapped = db::genesis::bootstrap_genesis_for_config(&cfg)?;
+            if bootstrapped.is_empty() {
+                println!("All required pinned genesis snapshots are already present locally.");
+            } else {
+                for (site, fp) in bootstrapped {
+                    println!("Bootstrapped [{site}] genesis verified: {fp}");
+                }
             }
-            if actual == "none" {
-                anyhow::bail!("this database holds no genesis data");
-            }
-            println!("OK");
         }
         Commands::Network { config, export } => {
             use bsb_mesh::network::{main_network, NetworkFile};
@@ -523,7 +949,11 @@ async fn main() -> Result<()> {
             if export {
                 // The definition as this node works under it, with the genesis data pinned.
                 let mut network = cfg.network.clone();
-                network.genesis_hash = if genesis == "none" { String::new() } else { genesis.clone() };
+                if cfg.network.genesis_hash.trim().is_empty() && !cfg.network.genesis_hashes.is_empty() {
+                    network.genesis_hash = String::new();
+                } else {
+                    network.genesis_hash = if genesis == "none" { String::new() } else { genesis.clone() };
+                }
                 network.genesis_keys = net.genesis_keys.clone();
                 network.seed_keys = net.seed_keys.clone();
                 let file = NetworkFile {
@@ -559,29 +989,43 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Serve { config } => {
-            let cfg = Config::load(&config)?;
-            let addr: SocketAddr = cfg.node.listen.parse()?;
-            let state = AppState::build(cfg)?;
-            info!(
-                "Starting bsb-mesh node pubkey={} bridge={} on http://{}",
-                state.node_kp.pubkey_hex(),
-                state.bridge_kp.pubkey_hex(),
-                addr
-            );
-            federation::spawn_background_loops(state.clone());
-
-            let router = api::build_router(state.clone());
-            let listener = bsb_mesh::state::bind_tcp_listener(addr)?;
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
-
-            state.flush_view_buffer().await;
-            info!("bsb-mesh stopped cleanly");
+        Commands::Serve {
+            config,
+            mainnet,
+            network_file,
+            data_dir,
+            listen,
+            no_auto_init,
+            save,
+            setup,
+        } => {
+            let explicit_target = if let Some(path) = network_file {
+                Some(onboarding::JoinTarget::NetworkFile(path))
+            } else if mainnet {
+                Some(onboarding::JoinTarget::BuiltinMainnet)
+            } else {
+                None
+            };
+            let overrides = setup.into_overrides(listen);
+            let builtin = bsb_mesh::network::main_network()?;
+            let (cfg, auto_inited) = onboarding::resolve_or_init_serve_config(
+                &config,
+                data_dir.as_deref(),
+                explicit_target.as_ref(),
+                builtin,
+                &overrides,
+                no_auto_init,
+                save,
+            )?;
+            if auto_inited {
+                info!(
+                    "Auto-initialized {} (enabled_services={:?}, pinned_peers={})",
+                    config.display(),
+                    cfg.node.enabled_services,
+                    cfg.federation.pinned_peers.len()
+                );
+            }
+            run_server(cfg).await?;
         }
         Commands::Status { url, json } => {
             let base = url.trim_end_matches('/');
@@ -636,8 +1080,16 @@ async fn main() -> Result<()> {
             category,
             action_type,
             description,
+            service,
             pow_bits,
         } => {
+            let Some(site) = bsb_mesh::sites::lookup_site(&service) else {
+                anyhow::bail!(
+                    "unsupported --service '{}' (supported: {})",
+                    service,
+                    bsb_mesh::sites::supported_service_names().join(", ")
+                );
+            };
             let kp = NodeKeyPair::load(&key)?;
             let payload = serde_json::to_value(SegmentSubmitPayload {
                 video_id,
@@ -648,7 +1100,7 @@ async fn main() -> Result<()> {
                 category,
                 action_type,
                 description,
-                service: "Bilibili".into(),
+                service: site.name.to_string(),
                 legacy_user_hash: None,
             })?;
             let ev = SignedEvent::build_and_sign(
@@ -667,8 +1119,16 @@ async fn main() -> Result<()> {
             rev,
             vote_type,
             category,
+            service,
             pow_bits,
         } => {
+            let Some(site) = bsb_mesh::sites::lookup_site(&service) else {
+                anyhow::bail!(
+                    "unsupported --service '{}' (supported: {})",
+                    service,
+                    bsb_mesh::sites::supported_service_names().join(", ")
+                );
+            };
             let kp = NodeKeyPair::load(&key)?;
             let vt = match vote_type.as_str() {
                 "up" => VoteType::Up,
@@ -682,6 +1142,7 @@ async fn main() -> Result<()> {
                 rev,
                 vote_type: vt,
                 category,
+                service: site.name.to_string(),
                 legacy_user_hash: None,
             })?;
             let ev = SignedEvent::build_and_sign(
@@ -700,6 +1161,7 @@ async fn main() -> Result<()> {
             subject_id,
             action,
             category,
+            service,
             reason,
             expires_in_days,
             pow_bits,
@@ -721,12 +1183,39 @@ async fn main() -> Result<()> {
                 "revoke" => TrustAction::Revoke,
                 other => anyhow::bail!("invalid action '{other}'"),
             };
+            let resolved_service = match (st, service.as_deref()) {
+                (TrustSubjectType::Pubkey | TrustSubjectType::LegacyUser, Some(s)) if !s.trim().is_empty() => {
+                    anyhow::bail!("--service is not allowed for global subject_type '{subject_type}'");
+                }
+                (TrustSubjectType::Pubkey | TrustSubjectType::LegacyUser, _) => None,
+                (TrustSubjectType::VideoCategory, raw) => {
+                    let s = raw.filter(|x| !x.trim().is_empty()).unwrap_or(bsb_mesh::sites::DEFAULT_SITE);
+                    let Some(site) = bsb_mesh::sites::lookup_site(s) else {
+                        anyhow::bail!(
+                            "unsupported --service '{s}' (supported: {})",
+                            bsb_mesh::sites::supported_service_names().join(", ")
+                        );
+                    };
+                    Some(site.name.to_string())
+                }
+                (TrustSubjectType::Segment, Some(raw)) if !raw.trim().is_empty() => {
+                    let Some(site) = bsb_mesh::sites::lookup_site(raw) else {
+                        anyhow::bail!(
+                            "unsupported --service '{raw}' (supported: {})",
+                            bsb_mesh::sites::supported_service_names().join(", ")
+                        );
+                    };
+                    Some(site.name.to_string())
+                }
+                (TrustSubjectType::Segment, _) => None,
+            };
             let now = now_unix_ms();
             let payload = serde_json::to_value(TrustAttestPayload {
                 subject_type: st,
                 subject_id,
                 action: act,
                 category,
+                service: resolved_service,
                 reason,
                 expires_at: expires_in_days.map(|d| now.saturating_add(d.saturating_mul(86_400_000))),
             })?;
@@ -808,6 +1297,7 @@ async fn main() -> Result<()> {
                 let genesis = match from_db {
                     Some(found) => found.unwrap_or_else(|| "none".to_string()),
                     None if !pinned.is_empty() => pinned,
+                    None if !cfg.network.genesis_hashes.is_empty() => "none".to_string(),
                     None => {
                         eprintln!(
                             "WARNING: no database at {} and `[network] genesis_hash` is not set, so the \
@@ -953,6 +1443,7 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
             category,
             action_type,
             description,
+            service,
         } => {
             let (base, tok) = resolve_endpoint(&config, url, token)?;
             let body: serde_json::Value = if let Some(path) = batch_json {
@@ -968,6 +1459,7 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
                 serde_json::json!({
                     "videoID": vid,
                     "cid": cid,
+                    "service": service,
                     "videoDuration": video_duration_sec,
                     "segments": [{
                         "segment": [s, e],
@@ -1066,10 +1558,47 @@ fn print_pretty_network_status(v: &serde_json::Value) {
     }
     println!("Genesis Hash : {}", sn["genesis_hash"].as_str().unwrap_or("?"));
     println!("Network ID   : {}", sn["network_id"].as_str().unwrap_or("?"));
+    if let Some(enabled) = sn["enabled_services"].as_array() {
+        let en: Vec<&str> = enabled.iter().filter_map(|x| x.as_str()).collect();
+        let sup: Vec<&str> = sn["supported_services"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        println!(
+            "Sites        : enabled=[{}] | supported=[{}]",
+            en.join(", "),
+            sup.join(", ")
+        );
+    }
     println!("Events XOR   : {}", rec["root_xor_hash"].as_str().unwrap_or("?"));
+    if let Some(g) = rec["global_root_xor"].as_str().filter(|s| !s.is_empty()) {
+        println!("Global XOR   : {g}");
+    }
+    if let Some(map) = rec["site_roots_xor"].as_object() {
+        for (site, root) in map {
+            println!("Site XOR [{site}]: {}", root.as_str().unwrap_or("?"));
+        }
+    }
     println!("Stats Root   : {}", sf["stats_root_hash"].as_str().unwrap_or("?"));
+    if let Some(map) = sf["site_stats_roots"].as_object() {
+        for (site, root) in map {
+            println!("Stats [{site}]   : {}", root.as_str().unwrap_or("?"));
+        }
+    }
     println!("Nodes Root   : {}", sf["nodes_root_hash"].as_str().unwrap_or("?"));
     println!("Profiles Root: {}", sf["profiles_root_hash"].as_str().unwrap_or("?"));
+    if let Some(pn) = trust.get("promotion_notice").filter(|x| !x.is_null()) {
+        let missing: Vec<&str> = pn["missing_configured_services"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        println!(
+            "PROMOTION    : WARNING proposed as anchor (resolution={} status={}) -> auto-backfilling missing site(s): [{}]",
+            pn["resolution_id"].as_str().unwrap_or("?"),
+            pn["status"].as_str().unwrap_or("?"),
+            missing.join(", "),
+        );
+    }
     println!(
         "Uptime       : {}s | latest_seq={} | buckets={}/{}",
         sn["uptime_secs"].as_u64().unwrap_or(0),
@@ -1167,6 +1696,167 @@ fn print_pretty_network_status(v: &serde_json::Value) {
             );
         }
     }
+}
+
+async fn run_server(cfg: Config) -> Result<()> {
+    let addr: SocketAddr = cfg.node.listen.parse()?;
+    let state = AppState::build(cfg)?;
+    info!(
+        "Starting bsb-mesh node pubkey={} bridge={} on http://{}",
+        state.node_kp.pubkey_hex(),
+        state.bridge_kp.pubkey_hex(),
+        addr
+    );
+    federation::spawn_background_loops(state.clone());
+
+    let router = api::build_router(state.clone());
+    let listener = bsb_mesh::state::bind_tcp_listener(addr)?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+
+    state.flush_view_buffer().await;
+    info!("bsb-mesh stopped cleanly");
+    Ok(())
+}
+
+fn print_join_init_summary(outcome: &onboarding::JoinOutcome) {
+    let verb = if outcome.created_config {
+        "Initialized"
+    } else if outcome.updated_config {
+        "Updated"
+    } else {
+        "Verified existing"
+    };
+    println!("{verb} config: {}", outcome.config_path.display());
+    println!("  node_pubkey      = {}", outcome.node_pubkey);
+    println!("  bridge_pubkey    = {}", outcome.bridge_pubkey);
+    if !outcome.cfg.node.name.is_empty() {
+        println!("  node_name        = {}", outcome.cfg.node.name);
+    }
+    println!(
+        "  enabled_services = [{}]",
+        outcome.cfg.node.enabled_services.join(", ")
+    );
+    let name_tag = if outcome.network_file.name.is_empty() {
+        String::new()
+    } else {
+        format!(" \"{}\"", outcome.network_file.name)
+    };
+    println!("\nThis node joins {}{name_tag}.", outcome.network_desc);
+    if let Some(net_id) = &outcome.network_id {
+        println!("  network id       = {net_id}");
+    } else {
+        println!(
+            "The network file does not pin its genesis data; the network id follows from\n\
+             what you import (`bsb-mesh network` prints it)."
+        );
+    }
+
+    let has_pinned_genesis = !outcome.network_file.network.genesis_hash.trim().is_empty()
+        || !outcome.network_file.network.genesis_hashes.is_empty();
+    let has_peers = !outcome.cfg.federation.pinned_peers.is_empty();
+
+    if has_pinned_genesis && has_peers {
+        println!(
+            "\nZero-touch P2P genesis bootstrap is ready! Simply start the node and missing\n\
+             pinned genesis data for [{}] will download and SHA-256 verify automatically:\n  \
+             bsb-mesh serve --config {}\n  \
+             (or install & enable a background Linux systemd service: sudo bsb-mesh join)",
+            outcome.cfg.node.enabled_services.join(", "),
+            outcome.config_path.display()
+        );
+        if !outcome.network_file.genesis_data.is_empty() {
+            println!(
+                "  (optional offline snapshot: {})",
+                outcome.network_file.genesis_data
+            );
+        }
+    } else if has_pinned_genesis {
+        if !outcome.network_file.network.genesis_hashes.is_empty() {
+            println!("Next, import the genesis snapshot(s) for each site this node hosts:");
+            for site in &outcome.cfg.node.enabled_services {
+                if outcome.network_file.network.genesis_hashes.contains_key(site) {
+                    println!(
+                        "  bsb-mesh import-genesis --config {} --service {} /path/to/{}-genesis",
+                        outcome.config_path.display(),
+                        site,
+                        site.to_ascii_lowercase()
+                    );
+                }
+            }
+        } else {
+            println!(
+                "Next, import the network's genesis data; a file with another fingerprint is refused:\n  \
+                 bsb-mesh import-genesis --config {} /path/to/database.zip",
+                outcome.config_path.display()
+            );
+        }
+        if !outcome.network_file.genesis_data.is_empty() {
+            println!("  (where to get it: {})", outcome.network_file.genesis_data);
+        }
+        println!(
+            "The network file names no bootstrap peer: add one under [federation] pinned_peers (or pass --peer URL)."
+        );
+    } else if !has_peers {
+        println!(
+            "The network file names no node to connect to: add one under [federation] pinned_peers (or pass --peer URL)."
+        );
+    }
+
+    println!("To start a network of your own instead, run `bsb-mesh init --new-network`.");
+}
+
+fn print_systemd_install_summary(outcome: &onboarding::SystemdInstallOutcome) {
+    let action = if outcome.restarted_existing {
+        "restarted"
+    } else {
+        "started"
+    };
+    let name_tag = if outcome.join.network_file.name.is_empty() {
+        String::new()
+    } else {
+        format!(" \"{}\"", outcome.join.network_file.name)
+    };
+    println!(
+        "Enabled and {action} systemd service '{}.service' for {}{name_tag}.",
+        outcome.service_name, outcome.join.network_desc
+    );
+    println!("  binary           = {}", outcome.install_bin.display());
+    println!("  config           = {}", outcome.join.config_path.display());
+    println!("  data_dir         = {}", outcome.join.data_dir.display());
+    println!("  unit_file        = {}", outcome.unit_path.display());
+    println!("  service_user     = {}:{}", outcome.service_user, outcome.service_group);
+    println!("  listen           = {}", outcome.join.cfg.node.listen);
+    println!("  node_pubkey      = {}", outcome.join.node_pubkey);
+    println!("  bridge_pubkey    = {}", outcome.join.bridge_pubkey);
+    if !outcome.join.cfg.node.name.is_empty() {
+        println!("  node_name        = {}", outcome.join.cfg.node.name);
+    }
+    if let Some(net_id) = &outcome.join.network_id {
+        println!("  network_id       = {net_id}");
+    }
+    println!(
+        "  enabled_services = [{}]",
+        outcome.join.cfg.node.enabled_services.join(", ")
+    );
+    let local_url = state::local_connect_url_for_listen(&outcome.join.cfg.node.listen);
+    println!(
+        "\nThe node is now running in the background — you may safely close this terminal.\n\
+         Missing pinned genesis data will download, SHA-256 verify, and index automatically over P2P.\n\
+         Useful commands:\n  \
+           journalctl -u {} -f\n  \
+           {} status --url {}\n  \
+           sudo {} uninstall-service --service-name {}",
+        outcome.service_name,
+        outcome.install_bin.display(),
+        local_url,
+        outcome.install_bin.display(),
+        outcome.service_name
+    );
 }
 
 async fn shutdown_signal() {

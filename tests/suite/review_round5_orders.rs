@@ -87,6 +87,7 @@ impl Maker {
             EventKind::SegmentVote,
             serde_json::to_value(SegmentVotePayload {
                 target_uuid: target.into(),
+                service: "Bilibili".into(),
                 rev: 1,
                 vote_type: vt,
                 category: cat.map(|c| c.to_string()),
@@ -110,6 +111,7 @@ impl Maker {
                 subject_id: subject.into(),
                 action,
                 category: cat.map(|c| c.to_string()),
+                service: (st == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
                 reason: String::new(),
                 expires_at: None,
             })
@@ -145,6 +147,7 @@ impl Maker {
                 video_id: video.into(),
                 old_cid: old.into(),
                 new_cid: new.into(),
+                service: "Bilibili".into(),
                 reason: String::new(),
             })
             .unwrap(),
@@ -514,7 +517,18 @@ async fn dump(world: &World, state: &AppState) -> Vec<(String, Vec<String>)> {
 
 fn force_from_scratch(db: &Path) {
     let conn = rusqlite::Connection::open(db).unwrap();
-    conn.execute("DELETE FROM segments_view", []).unwrap();
+    conn.execute_batch(
+        "DELETE FROM segments_view WHERE has_genesis_base = 0;
+         UPDATE segments_view
+         SET cid = '__scratch__',
+             category = '__scratch__',
+             votes = -999999,
+             vote_score = -999999.0,
+             locked = -1,
+             hidden = -1
+         WHERE has_genesis_base = 1;",
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",

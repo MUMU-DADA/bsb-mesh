@@ -112,6 +112,7 @@ fn vote(kp: &NodeKeyPair, origin: EventOrigin, target: &str, vt: VoteType, legac
         EventKind::SegmentVote,
         serde_json::to_value(SegmentVotePayload {
             target_uuid: target.into(),
+            service: "Bilibili".into(),
             rev: 1,
             vote_type: vt,
             category: None,
@@ -141,6 +142,7 @@ fn attest_at(
             subject_id: subject_id.into(),
             action,
             category: category.map(|c| c.to_string()),
+            service: (subject_type == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: String::new(),
             expires_at: None,
         })
@@ -294,6 +296,7 @@ async fn same_records_give_the_same_result_on_every_node() {
             EventKind::SegmentVote,
             serde_json::to_value(SegmentVotePayload {
                 target_uuid: "gen-b".into(),
+                service: "Bilibili".into(),
                 rev: 1,
                 vote_type: VoteType::Category,
                 category: Some("outro".into()),
@@ -313,6 +316,7 @@ async fn same_records_give_the_same_result_on_every_node() {
                 video_id: "BVone".into(),
                 old_cid: "100".into(),
                 new_cid: "200".into(),
+                service: "Bilibili".into(),
                 reason: "re-upload".into(),
             })
             .unwrap(),
@@ -661,6 +665,7 @@ async fn a_bigger_council_recounts_what_fewer_anchor_nodes_decided() {
                 video_id: "BVrecount".into(),
                 old_cid: "100".into(),
                 new_cid: "200".into(),
+                service: "Bilibili".into(),
                 reason: String::new(),
             })
             .unwrap(),
@@ -734,6 +739,7 @@ async fn several_anchor_nodes_decide_together() {
             EventKind::SegmentVote,
             serde_json::to_value(SegmentVotePayload {
                 target_uuid: target.into(),
+                service: "Bilibili".into(),
                 rev: 1,
                 vote_type: VoteType::Category,
                 category: Some(cat.into()),
@@ -926,7 +932,7 @@ fn genesis_fingerprint_covers_the_whole_content() {
     // The stored value is what the tables add up to, and can be recomputed at any time.
     let conn = rusqlite::Connection::open(root.join("base.db")).unwrap();
     assert_eq!(compute_genesis_fingerprint(&conn).unwrap().as_deref(), Some(base.as_str()));
-    conn.execute("UPDATE genesis_segments SET base_votes = 99 WHERE segment_id = 'fp-1'", []).unwrap();
+    conn.execute("UPDATE segments_view SET base_votes = 99 WHERE segment_id = 'fp-1'", []).unwrap();
     assert_ne!(compute_genesis_fingerprint(&conn).unwrap().as_deref(), Some(base.as_str()));
 }
 
@@ -1268,6 +1274,7 @@ async fn expired_rules_are_swept() {
             subject_id: seg.event_id.clone(),
             action: TrustAction::Hide,
             category: None,
+            service: None,
             reason: "for a moment".into(),
             expires_at: Some(now + 1_200),
         })

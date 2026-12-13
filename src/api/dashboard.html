@@ -100,6 +100,7 @@
       <a href="/metrics" target="_blank">/metrics</a>
     </span>
   </div>
+  <div id="promo-banner" class="banner" style="display:none;background:rgba(210,153,34,.14);border-color:rgba(210,153,34,.5);"></div>
 
   <!-- TAB 1: DISTRIBUTED NETWORK & SECURITY (/dashboard) -->
   <div id="view-network" class="view">
@@ -115,11 +116,15 @@
       <h2>本机身份与一致性根指纹（对比根指纹即可数学验证全网 100% 收敛）</h2>
       <div class="kv">
         <div class="k">本机显示名称 (Display Name)</div><div id="s-name">-</div>
+        <div class="k">托管站点 (Enabled Services)</div><div id="s-sites">-</div>
         <div class="k">节点公钥 (Node Pubkey)</div><div class="mono" id="s-pk">-</div>
         <div class="k">桥接公钥 (Bridge Pubkey)</div><div class="mono" id="s-bpk">-</div>
         <div class="k">创世数据指纹 (Genesis Hash)</div><div class="mono" id="s-gen">-</div>
         <div class="k">事件集合根指纹 (Events Root XOR)</div><div class="mono" id="s-xor" style="color:var(--purple)">-</div>
+        <div class="k">全局事件根指纹 (Global Root XOR)</div><div class="mono" id="s-gxor" style="color:var(--purple)">-</div>
+        <div class="k">分站点事件根 (Site Roots XOR)</div><div class="mono" id="s-sxors">-</div>
         <div class="k">跳过统计根指纹 (Stats Root Hash)</div><div class="mono" id="s-sroot" style="color:var(--cyan)">-</div>
+        <div class="k">分站点统计根 (Site Stats Roots)</div><div class="mono" id="s-ssroots">-</div>
         <div class="k">节点普查根指纹 (Nodes Root Hash)</div><div class="mono" id="s-nroot" style="color:var(--green)">-</div>
         <div class="k">显示名称档案根 (Profiles Root)</div><div class="mono" id="s-proot">-</div>
         <div class="k">65,536 桶占用 / 同步</div><div id="s-buckets">-</div>
@@ -148,10 +153,14 @@
 
   <!-- TAB 2: OVERVIEW (/stats/overview) -->
   <div id="view-overview" class="view">
+    <div class="banner" id="ov-site-banner">
+      <span><span class="pill info">多站点筛选</span> 按站点查看片段、视频与跳过统计（支持全站点汇总或单站点隔离视图）</span>
+      <span class="btn-group" id="ov-site-bar"></span>
+    </div>
     <div class="grid">
       <div class="card"><h2>累计贡献者</h2><div class="kpi" id="ov-contrib">-</div><div class="kpi-sub">跨创世 + 联邦独立提交者</div></div>
       <div class="card"><h2>有效空降片段</h2><div class="kpi" id="ov-segs">-</div><div class="kpi-sub">hidden=0 且 votes&gt;-2</div></div>
-      <div class="card"><h2>覆盖视频数</h2><div class="kpi" id="ov-vids">-</div><div class="kpi-sub">独立 BV 号覆盖</div></div>
+      <div class="card"><h2>覆盖视频数</h2><div class="kpi" id="ov-vids">-</div><div class="kpi-sub">独立视频 ID 覆盖</div></div>
       <div class="card"><h2>全网累计跳过</h2><div class="kpi" id="ov-skips">-</div><div class="kpi-sub" id="ov-skips-sub">-</div></div>
       <div class="card"><h2>累计为大家节省</h2><div class="kpi" id="ov-saved">-</div><div class="kpi-sub" id="ov-saved-sub">由本地验证片段时长确定性算出</div></div>
     </div>
@@ -183,6 +192,10 @@
 
   <!-- TAB 3: COMMUNITY STATS & LEADERBOARD (/stats) -->
   <div id="view-community" class="view">
+    <div class="banner" id="cm-site-banner">
+      <span><span class="pill info">多站点筛选</span> 当前社区动态与排行榜站点范围</span>
+      <span class="btn-group" id="cm-site-bar"></span>
+    </div>
     <div class="grid">
       <div class="card"><h2>今日全网跳过 (<span id="cm-today">-</span>)</h2><div class="kpi" id="cm-skips">-</div><div class="kpi-sub">Asia/Shanghai 时区 · 多节点 CRDT 汇总</div></div>
       <div class="card"><h2>今日为大家节省</h2><div class="kpi" id="cm-saved">-</div><div class="kpi-sub">防伪造本地确定性计算</div></div>
@@ -366,7 +379,7 @@
     </div>
 
     <div class="card section scroll-x">
-      <h2>锚点名单独立决议记录（Rule Set 7 · 含各锚点节点逐票明细与理由）</h2>
+      <h2>锚点名单独立决议记录（Rule Set 8 · 含各锚点节点逐票明细与理由）</h2>
       <div class="kpi-sub" id="council-gov-sum" style="margin-bottom:10px">-</div>
       <table>
         <thead><tr><th>决议 ID / 发起者</th><th>变更内容 (+增 / -删)</th><th>理由与逐票明细</th><th>票数 (赞/门槛 · 反/弃/缺)</th><th>时间 / 窗口</th><th>状态</th></tr></thead>
@@ -428,6 +441,42 @@ let nodeLbTotalPages = 1;
 
 let lastNetworkData = null;
 let prevMonitorSnap = null;
+let selectedService = 'all';
+let knownEnabledServices = [];
+
+function serviceQuery(prefix) {
+  return selectedService && selectedService !== 'all'
+    ? `${prefix}service=${encodeURIComponent(selectedService)}`
+    : '';
+}
+
+function setServiceFilter(svc) {
+  selectedService = svc || 'all';
+  lbPage = 1;
+  renderSiteSelectors(knownEnabledServices);
+  if (currentTab === 'overview') refreshOverview();
+  else if (currentTab === 'community') refreshCommunity();
+}
+
+function renderSiteSelectors(enabledList) {
+  const list = Array.isArray(enabledList) && enabledList.length ? enabledList : ['Bilibili'];
+  knownEnabledServices = list;
+  if (selectedService !== 'all' && !list.includes(selectedService)) {
+    selectedService = 'all';
+  }
+  const buttons = [
+    `<button class="btn ${selectedService === 'all' ? 'active' : ''}" onclick="setServiceFilter('all')">全部已启用 (${list.length})</button>`,
+    ...list.map(svc => `<button class="btn ${selectedService === svc ? 'active' : ''}" onclick="setServiceFilter('${esc(svc)}')">${esc(svc)}</button>`)
+  ].join('');
+  if ($('ov-site-bar')) $('ov-site-bar').innerHTML = buttons;
+  if ($('cm-site-bar')) $('cm-site-bar').innerHTML = buttons;
+}
+
+function fmtRootMap(obj) {
+  const entries = Object.entries(obj || {});
+  if (!entries.length) return '-';
+  return entries.map(([k, v]) => `${k}: ${shortId(v)}`).join(' · ');
+}
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -572,7 +621,24 @@ async function refreshNetwork() {
   const d = await r.json();
   lastNetworkData = d;
   const sf = d.stats_federation || {};
-  $('meta').textContent = `版本 v${d.self_node.version} · 运行时长 ${fmtUptime(d.self_node.uptime_secs)} · seq=${d.self_node.latest_seq} · 活跃节点 ${sf.today_active_nodes || 0}/${sf.lifetime_verified_nodes || 0} · 上报锚点节点 ${sf.reporting_nodes || 0} · 更新于 ${new Date().toLocaleTimeString()}`;
+  const enabledServices = d.self_node.enabled_services || ['Bilibili'];
+  const configuredServices = d.self_node.configured_services || enabledServices;
+  renderSiteSelectors(enabledServices);
+
+  const promo = d.trust && d.trust.promotion_notice;
+  const promoEl = $('promo-banner');
+  if (promoEl) {
+    if (promo) {
+      const bf = (promo.backfilling_services || []).join(', ') || enabledServices.join(', ');
+      promoEl.style.display = 'flex';
+      promoEl.innerHTML = `<span><span class="pill warn">锚点晋升预同步 (${esc(promo.status || 'notice')})</span> <strong>${esc(promo.message || '')}</strong></span><span class="mono" style="color:var(--muted)">决议 ${esc(shortId(promo.resolution_id || ''))} · 补齐站点: ${esc(bf)}</span>`;
+    } else {
+      promoEl.style.display = 'none';
+      promoEl.innerHTML = '';
+    }
+  }
+
+  $('meta').textContent = `版本 v${d.self_node.version} · 站点 [${enabledServices.join(', ')}] · 运行时长 ${fmtUptime(d.self_node.uptime_secs)} · seq=${d.self_node.latest_seq} · 活跃节点 ${sf.today_active_nodes || 0}/${sf.lifetime_verified_nodes || 0} · 上报锚点节点 ${sf.reporting_nodes || 0} · 更新于 ${new Date().toLocaleTimeString()}`;
 
   $('k-seg').textContent = d.data.visible_segments.toLocaleString();
   $('k-seg-sub').textContent = `创世数据 ${d.data.genesis_segments} / 联邦新增 ${d.data.federated_segments} / 已隐藏 ${d.data.hidden_segments} · 覆盖视频 ${d.data.unique_videos}`;
@@ -589,11 +655,20 @@ async function refreshNetwork() {
   $('s-name').innerHTML = d.self_node.node_name
     ? `<strong>${esc(d.self_node.node_name)}</strong> <span class="kpi-sub">（纯展示别名，底层身份仍为节点公钥）</span>`
     : '<span style="color:var(--muted)">未设置（可在 config.toml 配置 [node] name 或执行 bsb-mesh node set-name）</span>';
+  const siteNote = d.trust && d.trust.self_is_anchor
+    ? '锚点节点自动全站点托管'
+    : (promo ? `晋升公示期自动扩展补齐（原配置: ${configuredServices.join(', ')}）` : `社区节点按配置托管`);
+  $('s-sites').innerHTML = enabledServices.map(s => `<span class="pill ok">${esc(s)}</span>`).join(' ') + ` <span class="kpi-sub">（${esc(siteNote)}）</span>`;
   $('s-pk').textContent = d.self_node.node_pubkey;
   $('s-bpk').textContent = d.self_node.bridge_pubkey;
   $('s-gen').textContent = d.self_node.genesis_hash;
   $('s-xor').textContent = d.reconcile.root_xor_hash;
+  $('s-gxor').textContent = d.reconcile.global_root_xor || '-';
+  $('s-sxors').textContent = fmtRootMap(d.reconcile.site_roots_xor);
+  $('s-sxors').title = JSON.stringify(d.reconcile.site_roots_xor || {});
   $('s-sroot').textContent = sf.stats_root_hash || '-';
+  $('s-ssroots').textContent = fmtRootMap(sf.site_stats_roots);
+  $('s-ssroots').title = JSON.stringify(sf.site_stats_roots || {});
   $('s-nroot').textContent = `${sf.nodes_root_hash || '-'} (今日活跃 ${sf.today_active_nodes || 0} · 累计验证 ${sf.lifetime_verified_nodes || 0} · 节点普查汇总 ${sf.census_total_rollups || 0} 份 / ${sf.census_reporting_anchors || 0} 个锚点节点)`;
   $('s-proot').textContent = `${sf.profiles_root_hash || '-'} (${sf.total_profiles || 0} 条签名显示名称档案)`;
   $('s-buckets').textContent = `${d.reconcile.non_empty_buckets} / ${d.reconcile.total_buckets} 非空桶 · 对账 ${d.reconcile.queries_served} 次 · 跳过统计汇总 ${sf.total_rollups || 0} 份 (${sf.reporting_nodes || 0} 个锚点节点)`;
@@ -639,7 +714,7 @@ async function refreshNetwork() {
 }
 
 async function refreshOverview() {
-  const r = await fetch('/api/overview?days=14');
+  const r = await fetch(`/api/overview?days=14${serviceQuery('&')}`);
   if (!r.ok) return;
   const d = await r.json();
   lastOverview = d;
@@ -666,17 +741,23 @@ async function refreshOverview() {
     </div>`;
   }).join('') : '<div style="color:var(--muted)">暂无片段</div>';
 
+  const netRec = (lastNetworkData && lastNetworkData.reconcile) || {};
+  const netSf = (lastNetworkData && lastNetworkData.stats_federation) || {};
   $('ov-fed-kv').innerHTML = [
+    ['当前统计站点范围', d.service || (selectedService === 'all' ? '全部已启用站点' : selectedService)],
     ['参与上报锚点节点数', d.federation.reportingNodes],
     ['统计口径', '仅采信锚点节点的上报（全网同一规则）'],
+    ['全局事件根指纹 (Global Root XOR)', netRec.global_root_xor || '-'],
     ['事件集合根指纹 (Events Root XOR)', d.federation.eventsRootXor || '-'],
+    ['分站点事件根 (Site Roots XOR)', fmtRootMap(netRec.site_roots_xor)],
     ['跳过统计根指纹 (Stats Root Hash)', d.federation.statsRootHash],
+    ['分站点统计根 (Site Stats Roots)', fmtRootMap(netSf.site_stats_roots)],
     ['节点普查根指纹 (Nodes Root Hash)', d.federation.nodesRootHash || '-'],
   ].map(([k, v]) => `<div class="k">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join('');
 }
 
 async function refreshCommunity() {
-  const r = await fetch('/api/communityStats');
+  const r = await fetch(`/api/communityStats${serviceQuery('?')}`);
   if (!r.ok) return;
   const d = await r.json();
   $('cm-today').textContent = d.today;
@@ -730,7 +811,7 @@ function changeLbPage(delta) {
   }
 }
 async function refreshLeaderboard() {
-  const r = await fetch(`/api/leaderboard?sort=${encodeURIComponent(lbSort)}&filter=${encodeURIComponent(lbFilter)}&page=${lbPage}&limit=20`);
+  const r = await fetch(`/api/leaderboard?sort=${encodeURIComponent(lbSort)}&filter=${encodeURIComponent(lbFilter)}&page=${lbPage}&limit=20${serviceQuery('&')}`);
   if (!r.ok) return;
   const d = await r.json();
   lbTotalPages = d.pagination.totalPages || 1;

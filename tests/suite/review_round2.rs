@@ -108,6 +108,7 @@ fn attest_full(
             subject_id: subject_id.into(),
             action,
             category: None,
+            service: (subject_type == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: String::new(),
             expires_at,
         })
@@ -127,6 +128,7 @@ fn cid_migrate(kp: &NodeKeyPair, video: &str, old: &str, new: &str, created_at: 
             video_id: video.into(),
             old_cid: old.into(),
             new_cid: new.into(),
+            service: "Bilibili".into(),
             reason: String::new(),
         })
         .unwrap(),
@@ -642,6 +644,7 @@ fn bridge_vote(bridge: &NodeKeyPair, target: &str, vt: VoteType, category: Optio
         EventKind::SegmentVote,
         serde_json::to_value(SegmentVotePayload {
             target_uuid: target.into(),
+            service: "Bilibili".into(),
             rev: 1,
             vote_type: vt,
             category: category.map(|c| c.to_string()),

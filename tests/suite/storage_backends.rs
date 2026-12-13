@@ -168,12 +168,12 @@ fn fresh_sqlite_import_is_atomic_leaves_no_wal_bloat_and_rolls_back_cleanly() {
         .map(|r| r.unwrap())
         .collect();
     for expected_idx in [
-        "idx_gen_vid",
-        "idx_gen_legacy_user",
         "idx_lock_hash4",
         "idx_seg_hash4",
         "idx_seg_vid_cid",
-        "idx_seg_contributor",
+        "idx_seg_contributor_all",
+        "idx_seg_author_all",
+        "idx_seg_video_all",
         "idx_ev_council",
         "idx_node_census_rollups_seq",
     ] {
@@ -182,6 +182,34 @@ fn fresh_sqlite_import_is_atomic_leaves_no_wal_bloat_and_rolls_back_cleanly() {
             "missing expected secondary index {expected_idx} after fresh import"
         );
     }
+    for retired_idx in ["idx_gen_vid", "idx_gen_legacy_user", "idx_seg_contributor"] {
+        assert!(
+            !indexes.iter().any(|n| n == retired_idx),
+            "retired L1/L2 index {retired_idx} must not exist after fresh import"
+        );
+    }
+    let has_gen_table: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'genesis_segments'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert!(
+        has_gen_table.is_none(),
+        "L2 single-table import must not create separate physical table genesis_segments"
+    );
+    let author_idx_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_seg_author_all'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        author_idx_sql.contains("WHERE origin != 'genesis'"),
+        "idx_seg_author_all must be partial (WHERE origin != 'genesis'), got: {author_idx_sql}"
+    );
 
     // 2. Mismatched `--expect` fails cleanly without creating target DB or leaving staging files.
     let mut bad_cfg = Config::default();
@@ -755,6 +783,7 @@ async fn sqlite_and_postgres_cross_backend_parity() {
                 .expect("clean postgres test database");
             });
 
+            let check_pg_url = pg_url.clone();
             let mut pg_cfg = Config::default();
             let pg_dir = tmp.as_path().join("pg_node");
             pg_cfg.node.db_path = pg_dir.join("bsb-mesh.db");
@@ -783,6 +812,50 @@ async fn sqlite_and_postgres_cross_backend_parity() {
                 pg.local_monitor["resources"]["wal_file_bytes"].is_null(),
                 "postgres localMonitor wal_file_bytes should be null"
             );
+            run_outside_tokio(move || {
+                use bsb_mesh::db::backend::DbConnExt;
+                let conn = PgConn::connect(&check_pg_url).expect("reconnect for pg_indexes check");
+                let pg_indexes: Vec<(String, String)> = conn
+                    .query_collect(
+                        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema()",
+                        &[],
+                        |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)),
+                    )
+                    .expect("query pg_indexes");
+                assert!(
+                    !pg_indexes.iter().any(|(n, _)| n == "idx_gen_vid"),
+                    "postgres must not keep retired idx_gen_vid"
+                );
+                assert!(
+                    !pg_indexes.iter().any(|(n, _)| n == "idx_gen_legacy_user"),
+                    "postgres must not keep retired idx_gen_legacy_user"
+                );
+                assert!(
+                    !pg_indexes.iter().any(|(n, _)| n == "idx_seg_contributor"),
+                    "postgres must not keep retired idx_seg_contributor"
+                );
+                let has_pg_gen_tbl: Option<i64> = conn
+                    .query_opt(
+                        "SELECT 1 FROM information_schema.tables
+                         WHERE table_schema = current_schema() AND table_name = 'genesis_segments'",
+                        &[],
+                        |_| Ok(1),
+                    )
+                    .expect("query information_schema.tables");
+                assert!(
+                    has_pg_gen_tbl.is_none(),
+                    "postgres L2 schema must not keep separate physical table genesis_segments"
+                );
+                let author_def = pg_indexes
+                    .iter()
+                    .find(|(n, _)| n == "idx_seg_author_all")
+                    .map(|(_, d)| d.as_str())
+                    .expect("postgres missing idx_seg_author_all");
+                assert!(
+                    author_def.contains(" WHERE "),
+                    "postgres idx_seg_author_all must be partial, got: {author_def}"
+                );
+            });
             println!(
                 "POSTGRES_PARITY_OK genesis={} events={} stats={} nodes={}",
                 &pg.genesis_hash[..16],
@@ -792,4 +865,961 @@ async fn sqlite_and_postgres_cross_backend_parity() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn l1_index_slimming_migration_query_plans_and_space_savings() {
+    use bsb_mesh::db::repo::bridge_namespaced_id;
+    use bsb_mesh::db::stats::{
+        query_bsb_contribution_stats, query_bsb_user_info, query_bsb_user_stats,
+        query_bsb_user_views_and_saved,
+    };
+    use bsb_mesh::protocol::{
+        SegmentSubmitPayload, TrustAction, TrustAttestPayload, TrustSubjectType,
+    };
+
+    let tmp = crate::common::temp_dir("l1_index_slimming");
+
+    // 1. Existing-DB upgrade migration + genesis_hash invariance + EXPLAIN QUERY PLAN checks.
+    let u_gen = "1".repeat(64);
+    let u_vouched = "2".repeat(64);
+    let u_door = "3".repeat(64);
+    let zip_small = tmp.as_path().join("small_genesis.zip");
+    {
+        let f = File::create(&zip_small).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("sponsorTimes.csv", SimpleFileOptions::default())
+            .unwrap();
+        let csv = format!(
+            "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n\
+             BV1L1Test0001,10.0,20.0,2,0,l1-gen-vis,{u_gen},1700000001000,5,sponsor,skip,Bilibili,120.0,0,0,,101,\"\"\n\
+             BV1L1Test0001,30.0,40.0,-2,0,l1-gen-down,{u_gen},1700000002000,4,intro,skip,Bilibili,120.0,0,0,,101,\"\"\n\
+             BV1L1Test0001,50.0,60.0,1,0,l1-gen-hid,{u_gen},1700000003000,3,outro,skip,Bilibili,120.0,1,0,,101,\"\"\n"
+        );
+        zw.write_all(csv.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut cfg = Config::default();
+    let node_dir = tmp.as_path().join("node");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    cfg.node.db_path = node_dir.join("bsb-mesh.db");
+    cfg.node.node_key_path = node_dir.join("node.key");
+    cfg.node.bridge_key_path = node_dir.join("bridge.key");
+    let imported = DbHandle::import_genesis(&cfg, &zip_small, None).unwrap();
+
+    // Simulate pre-L1 indexes (`idx_seg_contributor` and non-partial `idx_seg_author_all`).
+    {
+        let conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+        conn.execute_batch(
+            "CREATE INDEX idx_seg_contributor ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
+             DROP INDEX idx_seg_author_all;
+             CREATE INDEX idx_seg_author_all ON segments_view(author);",
+        )
+        .unwrap();
+        bsb_mesh::db::init_schema(&conn).unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'index'")
+            .unwrap();
+        let idx_map: std::collections::HashMap<String, String> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            !idx_map.contains_key("idx_gen_legacy_user"),
+            "init_schema must drop legacy idx_gen_legacy_user"
+        );
+        assert!(
+            !idx_map.contains_key("idx_seg_contributor"),
+            "init_schema must drop legacy idx_seg_contributor"
+        );
+        let upgraded_author_sql = idx_map
+            .get("idx_seg_author_all")
+            .expect("init_schema must recreate idx_seg_author_all");
+        assert!(
+            upgraded_author_sql.contains("WHERE origin != 'genesis'"),
+            "upgraded idx_seg_author_all must be partial, got: {upgraded_author_sql}"
+        );
+
+        let explain = |sql: &str| -> Vec<String> {
+            let mut s = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            s.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        let p_gen = explain(
+            "SELECT segment_id FROM segments_view WHERE contributor_id = 'u1' AND has_genesis_base = 1",
+        );
+        assert!(
+            p_gen.iter().any(|l| l.contains("USING INDEX idx_seg_contributor_all"))
+                && !p_gen.iter().any(|l| l.contains("SCAN segments_view")),
+            "unexpected plan for genesis legacy lookup: {p_gen:?}"
+        );
+
+        let p_vis = explain(
+            "SELECT 1 FROM segments_view WHERE contributor_id = 'u1' AND category = 'sponsor' AND hidden = 0 AND votes > -2 LIMIT 1",
+        );
+        assert!(
+            p_vis.iter().any(|l| l.contains("USING INDEX idx_seg_contributor_all"))
+                && !p_vis.iter().any(|l| l.contains("SCAN segments_view")),
+            "unexpected plan for user_has_visible_submission: {p_vis:?}"
+        );
+
+        let p_census = explain(
+            "SELECT segment_id FROM segments_view WHERE origin != 'genesis' AND author = 'a1'",
+        );
+        assert!(
+            p_census.iter().any(|l| l.contains("USING INDEX idx_seg_author_all"))
+                && !p_census.iter().any(|l| l.contains("SCAN segments_view")),
+            "unexpected plan for node_census author lookup: {p_census:?}"
+        );
+
+        let p_union = explain(
+            "SELECT segment_id FROM (
+                 SELECT segment_id FROM segments_view WHERE contributor_id = 'u1'
+                 UNION
+                 SELECT segment_id FROM segments_view WHERE author = 'u1' AND origin != 'genesis'
+                 UNION
+                 SELECT segment_id FROM segments_view WHERE contributor_id = 'u2'
+             ) AS u",
+        );
+        assert!(
+            p_union.iter().any(|l| l.contains("USING INDEX idx_seg_contributor_all"))
+                && p_union.iter().any(|l| l.contains("USING INDEX idx_seg_author_all"))
+                && !p_union.iter().any(|l| l.contains("SCAN segments_view")),
+            "unexpected plan for 3-branch per-user UNION: {p_union:?}"
+        );
+    }
+
+    let verified = DbHandle::verify_genesis(&cfg).unwrap();
+    assert_eq!(verified.actual, imported.genesis_hash);
+    assert_eq!(verified.stored, imported.genesis_hash);
+
+    // 2. Functional parity across all 5 identity classes + legacy-user ban rematerialization/delta.
+    let anchor_kp = NodeKeyPair::generate();
+    let own_bridge_kp = NodeKeyPair::generate(); // intentionally unvouched -> namespaced `door_alias`
+    let vouched_bridge_kp = NodeKeyPair::generate();
+    let native_kp = NodeKeyPair::generate();
+    anchor_kp.save_to_file(&cfg.node.node_key_path).unwrap();
+    own_bridge_kp.save_to_file(&cfg.node.bridge_key_path).unwrap();
+    cfg.network.genesis_hash = imported.genesis_hash.clone();
+    cfg.network.seed_keys = vec![anchor_kp.pubkey_hex()];
+    cfg.network.submit_pow_bits = 0;
+    cfg.network.vote_pow_bits = 0;
+    cfg.network.council_notice_secs = 0;
+    cfg.federation.enabled = false;
+    cfg.node.read_pool_size = 2;
+
+    let state = AppState::build(cfg).unwrap();
+    let now = now_unix_ms();
+
+    // Mutually vouch anchor <-> vouched_bridge_kp so `u_vouched` resolves to plain `contributor_id`.
+    let mut events: Vec<(SignedEvent, u8, Vec<u8>)> = Vec::new();
+    for (signer, subj) in [
+        (&anchor_kp, vouched_bridge_kp.pubkey_hex()),
+        (&vouched_bridge_kp, anchor_kp.pubkey_hex()),
+    ] {
+        let ev = SignedEvent::build_and_sign(
+            signer,
+            EventOrigin::Native,
+            EventKind::TrustAttest,
+            serde_json::to_value(TrustAttestPayload {
+                subject_type: TrustSubjectType::Pubkey,
+                subject_id: subj,
+                action: TrustAction::Trust,
+                category: None,
+                service: None,
+                reason: "vouch".into(),
+                expires_at: None,
+            })
+            .unwrap(),
+            now.saturating_sub(5_000),
+            0,
+        )
+        .unwrap();
+        events.push((ev, signer.suite(), signer.public_key_bytes().to_vec()));
+    }
+    events.push((
+        SignedEvent::build_and_sign(
+            &vouched_bridge_kp,
+            EventOrigin::Bridge,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "BV1L1Fed0001".into(),
+                cid: "201".into(),
+                start_ms: 5_000,
+                end_ms: 15_000,
+                video_duration_ms: 100_000,
+                category: "sponsor".into(),
+                action_type: "skip".into(),
+                description: String::new(),
+                service: "Bilibili".into(),
+                legacy_user_hash: Some(u_vouched.clone()),
+            })
+            .unwrap(),
+            now.saturating_sub(4_000),
+            0,
+        )
+        .unwrap(),
+        vouched_bridge_kp.suite(),
+        vouched_bridge_kp.public_key_bytes().to_vec(),
+    ));
+    events.push((
+        SignedEvent::build_and_sign(
+            &own_bridge_kp,
+            EventOrigin::Bridge,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "BV1L1Fed0002".into(),
+                cid: "202".into(),
+                start_ms: 10_000,
+                end_ms: 25_000,
+                video_duration_ms: 100_000,
+                category: "intro".into(),
+                action_type: "skip".into(),
+                description: String::new(),
+                service: "Bilibili".into(),
+                legacy_user_hash: Some(u_door.clone()),
+            })
+            .unwrap(),
+            now.saturating_sub(3_000),
+            0,
+        )
+        .unwrap(),
+        own_bridge_kp.suite(),
+        own_bridge_kp.public_key_bytes().to_vec(),
+    ));
+    events.push((
+        SignedEvent::build_and_sign(
+            &native_kp,
+            EventOrigin::Native,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "BV1L1Fed0003".into(),
+                cid: "203".into(),
+                start_ms: 20_000,
+                end_ms: 35_000,
+                video_duration_ms: 100_000,
+                category: "outro".into(),
+                action_type: "skip".into(),
+                description: String::new(),
+                service: "Bilibili".into(),
+                legacy_user_hash: None,
+            })
+            .unwrap(),
+            now.saturating_sub(2_000),
+            0,
+        )
+        .unwrap(),
+        native_kp.suite(),
+        native_kp.public_key_bytes().to_vec(),
+    ));
+    let rep = state
+        .db
+        .ingest_events(events, IngestSource::Local)
+        .await
+        .unwrap();
+    assert_eq!(rep.inserted, 5);
+
+    let policy = state.stats_policy();
+    let own_bridge_pk = own_bridge_kp.pubkey_hex();
+    let vouched_bridge_pk = vouched_bridge_kp.pubkey_hex();
+    let native_pk = native_kp.pubkey_hex();
+
+    {
+        let p = policy.clone();
+        let u_gen_c = u_gen.clone();
+        let u_vouched_c = u_vouched.clone();
+        let u_door_c = u_door.clone();
+        let own_bpk = own_bridge_pk.clone();
+        let vouched_bpk = vouched_bridge_pk.clone();
+        let nat_pk = native_pk.clone();
+        state
+            .db
+            .reader
+            .with_db(move |conn| {
+                // (a) Genesis legacy user: 1 visible (5 views), 1 downvoted (4 views), 1 hidden (3 views).
+                let da_gen = bridge_namespaced_id(&own_bpk, &u_gen_c);
+                let info_gen = query_bsb_user_info(conn, &p, &u_gen_c, &da_gen)?;
+                assert_eq!(info_gen.segment_count, 1);
+                assert_eq!(info_gen.ignored_segment_count, 2);
+                assert_eq!(info_gen.view_count, 5);
+                assert_eq!(info_gen.ignored_view_count, 7);
+                let cs_gen = query_bsb_contribution_stats(conn, &p, &u_gen_c, &da_gen, now)?;
+                assert_eq!(cs_gen.lifetime.submissions, 1);
+                assert_eq!(cs_gen.lifetime.skips, 5);
+                assert_eq!(cs_gen.recent_submissions.len(), 3);
+                let us_gen = query_bsb_user_stats(conn, &p, &u_gen_c, &da_gen, false, false)?;
+                assert_eq!(us_gen["overallStats"]["segmentCount"].as_u64(), Some(1));
+                let vs_gen = query_bsb_user_views_and_saved(conn, &p, &u_gen_c, &da_gen)?;
+                assert!(vs_gen.has_views_row && vs_gen.has_saved_row);
+                assert_eq!(vs_gen.view_count, 12);
+
+                // (b) Vouched bridge user, (c) Unvouched own-door bridge user, (d) Native author,
+                // (e) Bridge operator's own `bridge_pubkey` (matched via partial `idx_seg_author_all`).
+                for uid in [&u_vouched_c, &u_door_c, &nat_pk, &vouched_bpk] {
+                    let da = bridge_namespaced_id(&own_bpk, uid);
+                    let info = query_bsb_user_info(conn, &p, uid, &da)?;
+                    assert_eq!(info.segment_count, 1, "userInfo failed for {uid}");
+                    let cs = query_bsb_contribution_stats(conn, &p, uid, &da, now)?;
+                    assert_eq!(cs.lifetime.submissions, 1, "contributionStats failed for {uid}");
+                    let us = query_bsb_user_stats(conn, &p, uid, &da, false, false)?;
+                    assert_eq!(
+                        us["overallStats"]["segmentCount"].as_u64(),
+                        Some(1),
+                        "userStats failed for {uid}"
+                    );
+                    let vs = query_bsb_user_views_and_saved(conn, &p, uid, &da)?;
+                    assert!(vs.has_views_row && vs.has_saved_row, "views/saved failed for {uid}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    // Ban genesis legacy user -> exercises `rematerialize_dirty_from_trust_diff` and `collect_view_delta`
+    // via `segments_view WHERE contributor_id = ?1 AND origin = 'genesis'`.
+    let ban_ev = SignedEvent::build_and_sign(
+        &anchor_kp,
+        EventOrigin::Native,
+        EventKind::TrustAttest,
+        serde_json::to_value(TrustAttestPayload {
+            subject_type: TrustSubjectType::LegacyUser,
+            subject_id: u_gen.clone(),
+            action: TrustAction::Ban,
+            category: None,
+            service: None,
+            reason: "l1-ban-check".into(),
+            expires_at: None,
+        })
+        .unwrap(),
+        now.saturating_sub(1_000),
+        0,
+    )
+    .unwrap();
+    let ban_rep = state
+        .db
+        .ingest_events(
+            vec![(ban_ev, anchor_kp.suite(), anchor_kp.public_key_bytes().to_vec())],
+            IngestSource::Local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ban_rep.inserted, 1);
+
+    let policy_after = state.stats_policy();
+    let u_gen_c = u_gen.clone();
+    let own_bpk = own_bridge_pk.clone();
+    state
+        .db
+        .reader
+        .with_db(move |conn| {
+            let da = bridge_namespaced_id(&own_bpk, &u_gen_c);
+            let info = query_bsb_user_info(conn, &policy_after, &u_gen_c, &da)?;
+            assert_eq!(info.segment_count, 0, "banned genesis legacy user must have 0 visible segments");
+            assert_eq!(info.ignored_segment_count, 3);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let tot_after = state
+        .db
+        .store_query_total_stats(state.stats_policy())
+        .await
+        .unwrap();
+    // 3 federated visible segments remain; the 1 visible genesis segment was hidden by the ban.
+    assert_eq!(tot_after.segments, 3);
+    drop(state);
+
+    // 3. Space-savings check on a 5,000-row 64-hex `userID` synthetic genesis database
+    //    (L1 redundant user index savings over L2 single-table base).
+    let zip_5k = tmp.as_path().join("genesis_5k.zip");
+    {
+        let f = File::create(&zip_5k).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("sponsorTimes.csv", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(
+            b"videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n",
+        )
+        .unwrap();
+        for i in 0..5_000u64 {
+            let uuid = format!("{:064x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5);
+            let uid = format!("{:064x}", (i % 1_000).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let vid = format!("BV1{:09}", i / 2);
+            let line = format!(
+                "{vid},10.0,25.0,1,0,{uuid},{uid},1700000000000,5,sponsor,skip,Bilibili,180.0,0,0,,1001,\n"
+            );
+            zw.write_all(line.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let mut bench_cfg = Config::default();
+    bench_cfg.node.db_path = tmp.as_path().join("bench_5k.db");
+    DbHandle::import_genesis(&bench_cfg, &zip_5k, None).unwrap();
+    let l1_l2_bytes = std::fs::metadata(&bench_cfg.node.db_path).unwrap().len();
+    {
+        let conn = rusqlite::Connection::open(&bench_cfg.node.db_path).unwrap();
+        conn.execute_batch(
+            "UPDATE segments_view SET author = 'genesis:' || contributor_id WHERE has_genesis_base = 1;
+             CREATE INDEX idx_seg_contributor ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
+             DROP INDEX idx_seg_author_all;
+             CREATE INDEX idx_seg_author_all ON segments_view(author);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    let with_redundant_indexes_bytes = std::fs::metadata(&bench_cfg.node.db_path).unwrap().len();
+    let saved_pct = ((with_redundant_indexes_bytes.saturating_sub(l1_l2_bytes)) as f64
+        / with_redundant_indexes_bytes as f64)
+        * 100.0;
+    println!(
+        "L1_SPACE_SAVINGS_5K l1_l2_bytes={l1_l2_bytes} with_redundant_indexes_bytes={with_redundant_indexes_bytes} saved_pct={saved_pct:.2}%"
+    );
+    assert!(
+        l1_l2_bytes < with_redundant_indexes_bytes && saved_pct >= 12.0,
+        "expected >=12% space savings from L1 index pruning, got {saved_pct:.2}% ({l1_l2_bytes} vs {with_redundant_indexes_bytes})"
+    );
+}
+
+#[test]
+fn l2_single_table_merge_migration_fingerprint_and_half_disk_size() {
+    let tmp = crate::common::temp_dir("l2_single_table_merge");
+
+    // 1. Construct a genuine pre-L2 two-table SQLite database (with separate `genesis_segments`
+    //    and 21-column `segments_view` lacking `has_genesis_base`/`base_*`), including one genesis
+    //    row whose live `votes`, `category`, and `cid` were already mutated by federated events.
+    let legacy_db = tmp.as_path().join("pre_l2.db");
+    let uid_a = "a".repeat(64);
+    let uid_b = "b".repeat(64);
+    let h1 = video_id_sha256_hex("BV1MigTest001");
+    let h2 = video_id_sha256_hex("BV1MigTest002");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE genesis_segments (
+                segment_id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL,
+                cid TEXT NOT NULL DEFAULT '',
+                hash_full TEXT NOT NULL,
+                hash_prefix4 TEXT NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                video_duration_ms INTEGER NOT NULL DEFAULT 0,
+                category TEXT NOT NULL,
+                action_type TEXT NOT NULL DEFAULT 'skip',
+                description TEXT NOT NULL DEFAULT '',
+                service TEXT NOT NULL DEFAULT 'Bilibili',
+                legacy_user_id TEXT NOT NULL DEFAULT '',
+                time_submitted_ms INTEGER NOT NULL DEFAULT 0,
+                base_votes INTEGER NOT NULL DEFAULT 0,
+                base_locked INTEGER NOT NULL DEFAULT 0,
+                base_hidden INTEGER NOT NULL DEFAULT 0,
+                base_shadow_hidden INTEGER NOT NULL DEFAULT 0,
+                base_views INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX idx_gen_vid ON genesis_segments(video_id);
+            CREATE INDEX idx_gen_legacy_user ON genesis_segments(legacy_user_id);
+            CREATE TABLE genesis_lock_categories (
+                video_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                action_type TEXT NOT NULL DEFAULT 'skip',
+                reason TEXT NOT NULL DEFAULT '',
+                service TEXT NOT NULL DEFAULT 'Bilibili',
+                PRIMARY KEY (video_id, category, action_type, service)
+            );
+            CREATE TABLE genesis_vip_users (legacy_user_id TEXT PRIMARY KEY);
+            CREATE TABLE user_names (public_user_id TEXT PRIMARY KEY, user_name TEXT NOT NULL);
+            CREATE TABLE segments_view (
+                segment_id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL,
+                cid TEXT NOT NULL DEFAULT '',
+                hash_full TEXT NOT NULL,
+                hash_prefix4 TEXT NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                video_duration_ms INTEGER NOT NULL DEFAULT 0,
+                category TEXT NOT NULL,
+                action_type TEXT NOT NULL DEFAULT 'skip',
+                description TEXT NOT NULL DEFAULT '',
+                service TEXT NOT NULL DEFAULT 'Bilibili',
+                author TEXT NOT NULL DEFAULT '',
+                contributor_id TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'genesis',
+                votes INTEGER NOT NULL DEFAULT 0,
+                vote_score REAL NOT NULL DEFAULT 0.0,
+                locked INTEGER NOT NULL DEFAULT 0,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                views INTEGER NOT NULL DEFAULT 0,
+                time_submitted_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX idx_seg_contributor ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
+            CREATE INDEX idx_seg_author_all ON segments_view(author);
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO genesis_segments VALUES
+             ('g-mig-1','BV1MigTest001','1001',?1,?2,10000,30000,120000,'sponsor','skip','desc1','YouTube',?3,1700000001000,2,0,0,0,15),
+             ('g-mig-2','BV1MigTest002','2002',?4,?5,5000,15000,90000,'intro','skip','desc2','Bilibili',?6,1700000002000,0,1,0,1,7)",
+            rusqlite::params![&h1, &h1[..4], &uid_a, &h2, &h2[..4], &uid_b],
+        )
+        .unwrap();
+        // `g-mig-1` already has mutated live `cid='9999'`, `category='selfpromo'`, `votes=5`;
+        // `g-mig-2` is intentionally omitted from `segments_view` to verify missing-row backfill too.
+        conn.execute(
+            "INSERT INTO segments_view VALUES
+             ('g-mig-1','BV1MigTest001','9999',?1,?2,10000,30000,120000,'selfpromo','skip','desc1','YouTube',?3,?4,'genesis',5,5.0,0,0,15,1700000001000)",
+            rusqlite::params![&h1, &h1[..4], format!("genesis:{uid_a}"), &uid_a],
+        )
+        .unwrap();
+    }
+
+    // Read-only CLI compatibility BEFORE migration: `compute_genesis_fingerprint` reads legacy table.
+    let pre_fp = {
+        let ro = rusqlite::Connection::open_with_flags(
+            &legacy_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert!(bsb_mesh::db::genesis::genesis_tables_have_any_rows(&ro).unwrap());
+        bsb_mesh::db::genesis::compute_genesis_fingerprint(&ro)
+            .unwrap()
+            .expect("pre-L2 fingerprint must succeed read-only")
+    };
+
+    // Run `init_schema` -> triggers atomic L2 migration from `genesis_segments` into `segments_view`.
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        bsb_mesh::db::init_schema(&conn).unwrap();
+
+        let legacy_tbl: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'genesis_segments'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        assert!(legacy_tbl.is_none(), "L2 migration must drop genesis_segments");
+
+        // Live mutated columns on `g-mig-1` preserved; `base_*` holds immutable genesis values; `author` cleared.
+        let (cid, cat, votes, author, has_base, base_cid, base_cat, base_svc, base_votes): (
+            String,
+            String,
+            i64,
+            String,
+            i64,
+            String,
+            String,
+            String,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT cid, category, votes, author, has_genesis_base, base_cid, base_category, base_service, base_votes
+                 FROM segments_view WHERE segment_id = 'g-mig-1'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(cid, "9999");
+        assert_eq!(cat, "selfpromo");
+        assert_eq!(votes, 5);
+        assert_eq!(author, "");
+        assert_eq!(has_base, 1);
+        assert_eq!(base_cid, "1001");
+        assert_eq!(base_cat, "sponsor");
+        assert_eq!(base_svc, "YouTube");
+        assert_eq!(base_votes, 2);
+
+        // Backfilled `g-mig-2` has `hidden = 1` (from `base_shadow_hidden = 1`) and `locked = 1`.
+        let (hid2, shid2, lock2): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT hidden, base_shadow_hidden, locked FROM segments_view WHERE segment_id = 'g-mig-2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((hid2, shid2, lock2), (1, 1, 1));
+
+        let post_fp = bsb_mesh::db::genesis::compute_genesis_fingerprint(&conn)
+            .unwrap()
+            .expect("post-L2 fingerprint");
+        assert_eq!(
+            post_fp, pre_fp,
+            "L2 single-table merge must keep genesis_hash v2 byte-for-byte identical!"
+        );
+    }
+
+    // 2. Measure total L1+L2 disk reduction vs pre-L1/L2 two-table layout on 5,000 realistic rows.
+    let zip_5k = tmp.as_path().join("l2_5k.zip");
+    {
+        let f = File::create(&zip_5k).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("sponsorTimes.csv", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(
+            b"videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n",
+        )
+        .unwrap();
+        for i in 0..5_000u64 {
+            let uuid = format!("{:064x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5A5A);
+            let uid = format!("{:064x}", (i % 1_000).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let vid = format!("BV1{:09}", i / 2);
+            let line = format!(
+                "{vid},10.0,25.0,1,0,{uuid},{uid},1700000000000,5,sponsor,skip,Bilibili,180.0,0,0,,1001,sample description\n"
+            );
+            zw.write_all(line.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let mut l2_cfg = Config::default();
+    l2_cfg.node.db_path = tmp.as_path().join("l2_5k.db");
+    DbHandle::import_genesis(&l2_cfg, &zip_5k, None).unwrap();
+    let l1_l2_bytes = std::fs::metadata(&l2_cfg.node.db_path).unwrap().len();
+
+    // Reconstruct the full pre-L1+L2 two-table layout over the exact same 5,000 rows in a fresh DB.
+    let pre_l1_l2_db = tmp.as_path().join("pre_l1_l2_5k.db");
+    std::fs::copy(&l2_cfg.node.db_path, &pre_l1_l2_db).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&pre_l1_l2_db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE genesis_segments (
+                segment_id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL,
+                cid TEXT NOT NULL DEFAULT '',
+                hash_full TEXT NOT NULL,
+                hash_prefix4 TEXT NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                video_duration_ms INTEGER NOT NULL DEFAULT 0,
+                category TEXT NOT NULL,
+                action_type TEXT NOT NULL DEFAULT 'skip',
+                description TEXT NOT NULL DEFAULT '',
+                service TEXT NOT NULL DEFAULT 'Bilibili',
+                legacy_user_id TEXT NOT NULL DEFAULT '',
+                time_submitted_ms INTEGER NOT NULL DEFAULT 0,
+                base_votes INTEGER NOT NULL DEFAULT 0,
+                base_locked INTEGER NOT NULL DEFAULT 0,
+                base_hidden INTEGER NOT NULL DEFAULT 0,
+                base_shadow_hidden INTEGER NOT NULL DEFAULT 0,
+                base_views INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO genesis_segments
+            SELECT segment_id, video_id, base_cid, hash_full, hash_prefix4,
+                   start_ms, end_ms, video_duration_ms, base_category, action_type,
+                   description, base_service, contributor_id, time_submitted_ms,
+                   base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+            FROM segments_view WHERE has_genesis_base = 1;
+            CREATE INDEX idx_gen_vid ON genesis_segments(video_id);
+            CREATE INDEX idx_gen_legacy_user ON genesis_segments(legacy_user_id);
+            UPDATE segments_view SET author = 'genesis:' || contributor_id WHERE has_genesis_base = 1;
+            CREATE INDEX idx_seg_contributor ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
+            DROP INDEX idx_seg_author_all;
+            CREATE INDEX idx_seg_author_all ON segments_view(author);
+            VACUUM;
+            PRAGMA wal_checkpoint(TRUNCATE);
+            "#,
+        )
+        .unwrap();
+    }
+    let pre_l1_l2_bytes = std::fs::metadata(&pre_l1_l2_db).unwrap().len();
+    let total_saved_pct = ((pre_l1_l2_bytes.saturating_sub(l1_l2_bytes)) as f64
+        / pre_l1_l2_bytes as f64)
+        * 100.0;
+    println!(
+        "L1_L2_TOTAL_SPACE_SAVINGS_5K l1_l2_bytes={l1_l2_bytes} pre_l1_l2_bytes={pre_l1_l2_bytes} saved_pct={total_saved_pct:.2}%"
+    );
+    assert!(
+        l1_l2_bytes < pre_l1_l2_bytes && total_saved_pct >= 45.0,
+        "expected >=45% combined L1+L2 space reduction, got {total_saved_pct:.2}% ({l1_l2_bytes} vs {pre_l1_l2_bytes})"
+    );
+}
+
+#[tokio::test]
+async fn optional_hdd_covering_index_uses_index_only_scan_and_toggles_cleanly() {
+    let tmp = crate::common::temp_dir("hdd_covering_idx");
+    let zip_path = tmp.as_path().join("genesis.zip");
+    build_synthetic_genesis_zip(&zip_path);
+
+    let mut cfg = Config::default();
+    cfg.node.db_path = tmp.as_path().join("bsb.db");
+    cfg.node.node_key_path = tmp.as_path().join("node.key");
+    cfg.node.bridge_key_path = tmp.as_path().join("bridge.key");
+    DbHandle::import_genesis(&cfg, &zip_path, None).unwrap();
+
+    let node_kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    let bridge_kp = NodeKeyPair::load_or_create(&cfg.node.bridge_key_path).unwrap();
+
+    let plan_for = |db_path: &Path| -> (bool, bool, Vec<String>) {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let has_hash4: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_seg_hash4'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0;
+        let has_cover: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_seg_prefix_cover'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0;
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
+                        category, action_type, description, votes, vote_score, locked, service
+                 FROM segments_view
+                 WHERE hash_prefix4 = 'abcd' AND hidden = 0 AND votes > -2",
+            )
+            .unwrap();
+        let plans: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        (has_hash4, has_cover, plans)
+    };
+
+    // 1. Default (`hdd_covering_index = false`): lightweight `idx_seg_hash4` only.
+    assert!(!cfg.storage.hdd_covering_index);
+    {
+        let _db = DbHandle::open(&cfg, &node_kp, &bridge_kp).unwrap();
+    }
+    let (h4, cov, _) = plan_for(&cfg.node.db_path);
+    assert!(h4 && !cov, "default config must keep idx_seg_hash4 without idx_seg_prefix_cover");
+
+    // 2. Opt-in (`hdd_covering_index = true`): replaces idx_seg_hash4 with covering index.
+    cfg.storage.hdd_covering_index = true;
+    {
+        let _db = DbHandle::open(&cfg, &node_kp, &bridge_kp).unwrap();
+    }
+    let (h4, cov, plans) = plan_for(&cfg.node.db_path);
+    assert!(!h4 && cov, "enabled hdd_covering_index must drop idx_seg_hash4 and create idx_seg_prefix_cover");
+    assert!(
+        plans
+            .iter()
+            .any(|p| p.contains("COVERING INDEX idx_seg_prefix_cover")),
+        "expected COVERING INDEX idx_seg_prefix_cover in query plan, got {plans:?}"
+    );
+
+    // 3. Toggling back to `false` drops covering index and restores `idx_seg_hash4`.
+    cfg.storage.hdd_covering_index = false;
+    {
+        let _db = DbHandle::open(&cfg, &node_kp, &bridge_kp).unwrap();
+    }
+    let (h4, cov, _) = plan_for(&cfg.node.db_path);
+    assert!(h4 && !cov, "disabling hdd_covering_index must drop idx_seg_prefix_cover and restore idx_seg_hash4");
+}
+
+#[tokio::test]
+async fn optional_segment_response_cache_serves_gzip_and_raw_and_invalidates_per_prefix() {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+
+    // 1. Unit check: strict byte-bounded LRU eviction.
+    let tiny = bsb_mesh::state::SegmentResponseCache::new(600);
+    for i in 0..8usize {
+        let body = format!("[{{\"idx\":{i},\"pad\":\"{}\"}}]", "x".repeat(120)).into_bytes();
+        tiny.insert(
+            format!("k{i}"),
+            bsb_mesh::state::CachedSegmentResponse::from_json_bytes((1, 0), body),
+        );
+        assert!(tiny.used_bytes() <= 600, "cache exceeded byte cap: {}", tiny.used_bytes());
+    }
+    assert!(tiny.len() < 8, "oldest entries must have been evicted");
+
+    // 2. End-to-end HTTP check with `segment_cache_mb = 4`.
+    let tmp = crate::common::temp_dir("seg_cache_http");
+    let zip_path = tmp.as_path().join("genesis.zip");
+    build_synthetic_genesis_zip(&zip_path);
+
+    let mut cfg = Config::default();
+    cfg.node.db_path = tmp.as_path().join("bsb.db");
+    cfg.node.node_key_path = tmp.as_path().join("node.key");
+    cfg.node.bridge_key_path = tmp.as_path().join("bridge.key");
+    cfg.bsb_api.segment_cache_mb = 4;
+    cfg.bsb_api.empty_status = 404;
+    cfg.network.submit_pow_bits = 0;
+    cfg.network.vote_pow_bits = 0;
+    cfg.network.council_notice_secs = 0;
+    let kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    cfg.network.seed_keys = vec![kp.pubkey_hex()];
+    DbHandle::import_genesis(&cfg, &zip_path, None).unwrap();
+
+    let state = AppState::build(cfg).unwrap();
+    assert!(state.segment_cache.is_enabled());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let base = format!("http://{addr}");
+
+    // Disable reqwest auto-decompression so we verify exact Content-Encoding & single-pass gzip!
+    let raw_client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let p_a = &video_id_sha256_hex("BV1ParityA001")[..4];
+    let p_b = &video_id_sha256_hex("BV1LockTest01")[..4];
+    assert_ne!(p_a, p_b);
+
+    // First fetch of prefix A (miss -> populates cache with raw + pre-gzipped bytes).
+    let r1 = raw_client
+        .get(format!("{base}/api/skipSegments/{p_a}"))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(
+        r1.headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let etag_a = r1
+        .headers()
+        .get(reqwest::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let gz_bytes = r1.bytes().await.unwrap();
+    let mut dec = flate2::read::GzDecoder::new(&gz_bytes[..]);
+    let mut plain_str = String::new();
+    dec.read_to_string(&mut plain_str).unwrap();
+    let v1: Value = serde_json::from_str(&plain_str).unwrap();
+    assert_eq!(v1[0]["segments"].as_array().unwrap().len(), 2);
+    assert_eq!(state.segment_cache.misses.load(Ordering::Relaxed), 1);
+
+    // Second fetch of prefix A without Accept-Encoding -> cache HIT serving raw uncompressed JSON.
+    let r2 = raw_client
+        .get(format!("{base}/api/skipSegments/{p_a}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert!(r2.headers().get(reqwest::header::CONTENT_ENCODING).is_none());
+    let v2: Value = r2.json().await.unwrap();
+    assert_eq!(v1, v2);
+    assert_eq!(state.segment_cache.hits.load(Ordering::Relaxed), 1);
+
+    // Conditional If-None-Match -> 304 Not Modified from cache.
+    let r304 = raw_client
+        .get(format!("{base}/api/skipSegments/{p_a}"))
+        .header("If-None-Match", &etag_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r304.status(), 304);
+    assert_eq!(state.segment_cache.hits.load(Ordering::Relaxed), 2);
+
+    // Warm prefix B too (unrelated bucket).
+    let rb1 = raw_client
+        .get(format!("{base}/api/skipSegments/{p_b}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb1.status(), 200);
+
+    // Negative lookup caches 404 without hitting DB twice.
+    let r404_1 = raw_client
+        .get(format!("{base}/api/skipSegments/ffff"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r404_1.status(), 404);
+    let hits_before_404 = state.segment_cache.hits.load(Ordering::Relaxed);
+    let r404_2 = raw_client
+        .get(format!("{base}/api/skipSegments/ffff"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r404_2.status(), 404);
+    assert_eq!(
+        state.segment_cache.hits.load(Ordering::Relaxed),
+        hits_before_404 + 1
+    );
+
+    // Ingest a new segment for BV1ParityA001 -> invalidates ONLY prefix A, leaving prefix B warm!
+    let ev = SignedEvent::build_and_sign(
+        &kp,
+        EventOrigin::Native,
+        EventKind::SegmentSubmit,
+        json!({
+            "video_id": "BV1ParityA001",
+            "cid": "10001",
+            "start_ms": 200_000,
+            "end_ms": 215_000,
+            "video_duration_ms": 360_000,
+            "category": "outro",
+            "action_type": "skip",
+            "description": "new cached seg",
+            "service": "Bilibili"
+        }),
+        now_unix_ms(),
+        0,
+    )
+    .unwrap();
+    let ing = state
+        .verify_and_ingest_batch(vec![ev], IngestSource::Local)
+        .await
+        .unwrap();
+    assert_eq!(ing.accepted, 1);
+
+    // Prefix B must STILL be a cache HIT!
+    let hits_before_b = state.segment_cache.hits.load(Ordering::Relaxed);
+    let rb2 = raw_client
+        .get(format!("{base}/api/skipSegments/{p_b}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb2.status(), 200);
+    assert_eq!(
+        state.segment_cache.hits.load(Ordering::Relaxed),
+        hits_before_b + 1,
+        "unrelated prefix4 must remain cached after write to another prefix4"
+    );
+
+    // Prefix A must immediately reflect the 3rd segment (0ms staleness)!
+    let r_after = raw_client
+        .get(format!("{base}/api/skipSegments/{p_a}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_after.status(), 200);
+    let v_after: Value = r_after.json().await.unwrap();
+    assert_eq!(
+        v_after[0]["segments"].as_array().unwrap().len(),
+        3,
+        "prefix A cache entry must invalidate immediately after ingesting a segment for BV1ParityA001"
+    );
 }

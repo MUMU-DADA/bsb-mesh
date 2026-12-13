@@ -58,6 +58,20 @@ PostgreSQL 默认可能受操作系统 locale（如 `en_US.UTF-8` / `zh_CN.UTF-8
 3. 执行 `bsb-mesh import-genesis --config config.toml /path/to/database.zip` 导入创世数据，并用 `bsb-mesh verify-genesis --config config.toml` 核验指纹。
 4. 启动节点后，快通道游标同步、65,536 桶前缀对账、跳过统计汇总、节点普查汇总与展示名称（`/fed/v1/profiles`）会在数秒内自动从对端追平至五项根指纹完全一致。
 
+### 1.4 多站点单库逻辑分域、按需选站与 L1/L2 无损升级（`RULES_VERSION = 8`）
+
+- **单库逻辑分域**：无论托管 1 个还是全部内置站点（当前内置 `Bilibili`、`YouTube`），节点始终只使用单一物理 SQLite 文件（`bsb-mesh.db`）或单一 PostgreSQL Database；数据库逻辑划分为全网共享的 **`global` 域**与按站隔离的 **`site` 域**。
+- **社区节点按需选站（`[node] enabled_services`）**：
+  ```toml
+  [node]
+  # 社区节点可按硬件与业务按需选择托管站点（至少 1 个，缺省 ["Bilibili"]）
+  # 锚点节点无论此处如何配置，均自动强制托管二进制内置的全部站点（["Bilibili", "YouTube"]）
+  enabled_services = ["Bilibili"]
+  ```
+  - 社区节点仅同步与落盘 `global` + 已选站点的事件与统计汇总；对未启用或不支持站点的 `/api/*` 请求返回 `400` + `Cache-Control: no-store` 结构化 JSON（`service_not_enabled` / `unsupported_service`），不会被 Cloudflare 误缓存。
+  - 当单站社区节点被议会提案增补为锚点并进入表决/3 天公示期时，节点自动在日志、`/fed/v1/network`、`bsb-mesh status`、`/api/capabilities` 与 Web 控制台顶部发出 **`promotion_notice`** 告警，自动扩展有效站点至全站并回卷 peer 游标，在正式生效前后台补齐缺失站点的历史事件与统计汇总。
+- **无损存储瘦身与旧库自动升级**：L1（删除冗余 64-hex 用户索引）+ L2（单表合并 `genesis_segments` 至 `segments_view` 只读 `base_*` 基准列）使磁盘占用下降约 51%，`genesis_hash` v2 逐字节不变；从 pre-v8 升级启动时，SQLite 与 PostgreSQL 均在事务/Savepoint 内自动补全 `events.scope`、规范化 B 站创世行活 `service` 并为统计表迁移前导 `service` 主键，无需手动重建库。
+
 ---
 
 ## 2. 1C1G 低内存主机调优与极速 `import-genesis`
@@ -88,11 +102,28 @@ PostgreSQL 默认可能受操作系统 locale（如 `en_US.UTF-8` / `zh_CN.UTF-8
 - 仅清理早于 **7 个 `Asia/Shanghai` 自然日** 且已在 `stats_rollups` / `node_census_rollups` 完成签名归档的本机草稿行（未签名草稿与全网长期历史统计表 100% 保留）。
 - 在 SQLite 模式下额外执行非阻塞 `PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;`，防止长期运行下 `-wal` 文件持续增长并保持查询规划器统计新鲜。
 
-### 2.4 推荐 `systemd` 服务单元
+### 2.4 一键注册启用 `systemd` 后台服务（推荐）与参考单元
+
+在 Linux 主机上可直接用一条命令完成二进制安装（原子替换，避免运行期 `ETXTBSY`）、系统用户创建、配置与密钥初始化，并自动 `systemctl enable --now`（敲完即可关闭终端，节点在后台自动完成 P2P 创世拉取与上线）：
+
+```bash
+# 一键加入内置主网并后台启用（若使用外部网络文件可附加 --network-file <FILE>）
+sudo ./bsb-mesh join --name "社区志愿节点" --services Bilibili --cache-mb 32
+# 机械盘大存储节点可顺手开启覆盖索引：
+# sudo ./bsb-mesh join --name "存储节点" --services all --hdd-index --cache-mb 64
+
+# 仅预览生成的 systemd 单元文件（无需 root，不修改磁盘）
+./bsb-mesh join --network-file networks/testnet.toml --print-unit
+
+# 停止并卸载 systemd 服务（默认保留 /etc/bsb-mesh/config.toml 与 /var/lib/bsb-mesh 密钥和数据）
+sudo bsb-mesh uninstall-service
+```
+
+参考 `systemd` 服务单元（`bsb-mesh join` 自动生成；务必保留 `SQLITE_TMPDIR=/var/lib/bsb-mesh` 防止小内存 VPS 的 `tmpfs` `/tmp` 在千万行排序时空间耗尽）：
 
 ```ini
 [Unit]
-Description=bsb-mesh decentralized BilibiliSponsorBlock node
+Description=bsb-mesh decentralized SponsorBlock node (bsb-mesh)
 After=network-online.target
 Wants=network-online.target
 
@@ -100,15 +131,17 @@ Wants=network-online.target
 Type=simple
 User=bsb-mesh
 Group=bsb-mesh
-WorkingDirectory=/var/lib/bsb-mesh
-ExecStart=/usr/local/bin/bsb-mesh serve --config /etc/bsb-mesh/config.toml
+WorkingDirectory="/var/lib/bsb-mesh"
+Environment="RUST_LOG=bsb_mesh=info,tower_http=info"
+Environment="SQLITE_TMPDIR=/var/lib/bsb-mesh"
+ExecStart="/usr/local/bin/bsb-mesh" serve --config "/etc/bsb-mesh/config.toml"
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/bsb-mesh
+ReadWritePaths="/var/lib/bsb-mesh"
 
 [Install]
 WantedBy=multi-user.target
@@ -213,17 +246,22 @@ client_ip_header = "cf-connecting-ip"
      curl -sI "https://node1.example.com$p" | grep -iE 'cache-control|cf-cache-status'
    done
    ```
-3. 核验全网五项一致性根指纹在所有节点逐字节一致且无告警：
+3. 核验全网一致性根指纹（含全局事件根与分站点事件/统计根）在同站点节点间逐字节一致且无告警：
    ```bash
    curl -s "https://node1.example.com/fed/v1/network" | jq '{
      node_name: .self_node.node_name,
+     enabled_services: .self_node.enabled_services,
      established: .trust.established,
+     promotion_notice: .trust.promotion_notice,
      appointment_seq: .trust.appointment_seq,
      council_steps: .trust.council_steps,
      alarms: .trust.council_alarms,
      genesis_hash: .self_node.genesis_hash,
+     global_root: .reconcile.global_root_xor,
+     site_roots: .reconcile.site_roots_xor,
      events_root: .reconcile.root_xor_hash,
      stats_root: .stats_federation.stats_root_hash,
+     site_stats_roots: .stats_federation.site_stats_roots,
      nodes_root: .stats_federation.nodes_root_hash,
      profiles_root: .stats_federation.profiles_root_hash
    }'
@@ -288,17 +326,15 @@ client_ip_header = "cf-connecting-ip"
 ### 6.1 Docker Compose 快速部署
 
 ```bash
-# 1. 准备数据目录（入口脚本会自动修正 `/data` 权限并降权至非 root UID/GID 10001 运行 `bsb-mesh`）
+# 方式 A：正式主网发布镜像（一条命令自动初始化 /data/config.toml 与密钥并 P2P 拉取创世数据）
+docker compose up -d
+
+# 方式 B：使用自定义网络文件（或开发版镜像的 networks/mainnet.toml 尚未填入时）
 mkdir -p ./data
-
-# 2. 初始化配置与密钥（容器内需监听 0.0.0.0:9876，宿主机映射仅绑定 127.0.0.1:9876）
-docker compose run --rm bsb-mesh init \
+docker compose run --rm bsb-mesh init --network-file /data/network.toml \
   --config /data/config.toml --listen 0.0.0.0:9876 --data-dir /data
-
-# 3. 将官方 database.zip 放入 ./data 后导入创世快照
-docker compose run --rm bsb-mesh import-genesis --config /data/config.toml /data/database.zip
-
-# 4. 启动默认 SQLite 单容器节点
+# （可选：若有本地离线 database.zip 可手动导入，否则直接 up -d 自动 P2P 引导）
+# docker compose run --rm bsb-mesh import-genesis --config /data/config.toml /data/database.zip
 docker compose up -d
 ```
 

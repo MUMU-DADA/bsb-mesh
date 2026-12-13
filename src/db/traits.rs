@@ -135,6 +135,7 @@ pub trait SegmentViewStore {
         trust: TrustSnapshot,
         video_id: String,
         action_types: Vec<String>,
+        service: String,
     ) -> impl Future<Output = Result<(String, Vec<String>)>> + Send;
 
     fn store_query_lock_categories_by_hash(
@@ -142,6 +143,7 @@ pub trait SegmentViewStore {
         trust: TrustSnapshot,
         prefix: String,
         action_types: Vec<String>,
+        service: String,
     ) -> impl Future<Output = Result<Vec<BsbLockCategoriesByHashItem>>> + Send;
 
     fn store_segment_brief(

@@ -17,10 +17,14 @@ mod e2e_federation;
 mod identities_and_node_submit;
 #[path = "suite/ipv6_and_db_hardening.rs"]
 mod ipv6_and_db_hardening;
+#[path = "suite/multisite_scoping.rs"]
+mod multisite_scoping;
 #[path = "suite/network_rules.rs"]
 mod network_rules;
 #[path = "suite/node_census.rs"]
 mod node_census;
+#[path = "suite/onboarding_cli.rs"]
+mod onboarding_cli;
 #[path = "suite/pq_signatures.rs"]
 mod pq_signatures;
 #[path = "suite/review6_node.rs"]

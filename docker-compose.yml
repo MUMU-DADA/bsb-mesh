@@ -1,13 +1,16 @@
 # bsb-mesh Docker Compose deployment templates
 #
 # Quick start (SQLite, default):
-#   1. Initialize config & keys (listen on 0.0.0.0:9876 inside container; host binds 127.0.0.1 only):
-#        mkdir -p data
-#        docker compose run --rm bsb-mesh init --config /data/config.toml --listen 0.0.0.0:9876 --data-dir /data
-#   2. Import genesis snapshot (place database.zip inside ./data first):
-#        docker compose run --rm bsb-mesh import-genesis --config /data/config.toml /data/database.zip
-#   3. Start node:
+#   - Official mainnet release build (one command: auto-initializes /data/config.toml & keys and
+#     P2P-bootstraps pinned genesis data automatically):
 #        docker compose up -d
+#   - Custom network file (or dev build whose networks/mainnet.toml is blank):
+#        mkdir -p data
+#        docker compose run --rm bsb-mesh init --network-file /data/network.toml \
+#          --config /data/config.toml --listen 0.0.0.0:9876 --data-dir /data
+#        docker compose up -d
+#   - Optional offline snapshot import (instead of automatic P2P genesis bootstrap):
+#        docker compose run --rm bsb-mesh import-genesis --config /data/config.toml /data/database.zip
 #
 # Optional profiles:
 #   - High-traffic PostgreSQL 16 backend:
@@ -33,6 +36,7 @@ services:
       - ./data:/data
     environment:
       RUST_LOG: ${RUST_LOG:-bsb_mesh=info,tower_http=info}
+      SQLITE_TMPDIR: /data
     logging:
       driver: json-file
       options:

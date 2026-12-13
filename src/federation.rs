@@ -12,7 +12,7 @@ use crate::state::{is_allowed_peer_url, normalize_peer_url, AppState};
 use anyhow::Result;
 use rand::{rngs::OsRng, seq::SliceRandom, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -53,6 +53,18 @@ pub struct FedInfoResponse {
     pub event_count: u64,
     pub latest_seq: u64,
     pub known_peers: Vec<String>,
+    /// All sites compiled into this node's binary registry.
+    #[serde(default)]
+    pub supported_services: Vec<String>,
+    /// Sites effectively hosted by this node (all built-in sites for anchors & promoting nodes).
+    #[serde(default)]
+    pub enabled_services: Vec<String>,
+    /// 64-hex XOR root of the `"global"` logical scope (council + trust + governance).
+    #[serde(default)]
+    pub global_root_xor: String,
+    /// Per-site 64-hex XOR roots (`site -> root_xor`) for each hosted site.
+    #[serde(default)]
+    pub site_roots_xor: BTreeMap<String, String>,
 }
 
 /// Wire response for `GET /fed/v1/info` (and `?challenge=<hex>`), extending `FedInfoResponse` with
@@ -148,6 +160,8 @@ pub struct FedIngestResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FedStatsRollupsPage {
     pub stats_root_hash: String,
+    #[serde(default)]
+    pub site_stats_roots: BTreeMap<String, String>,
     pub rollups: Vec<SignedStatsRollup>,
     /// `recv_seq` of the last rollup row covered by this page (cursor for the next request).
     #[serde(default)]
@@ -651,6 +665,7 @@ pub async fn vouch_for_own_bridge(state: &AppState) -> anyhow::Result<bool> {
                 subject_id: subject,
                 action: TrustAction::Trust,
                 category: None,
+                service: None,
                 reason: why.to_string(),
                 expires_at: None,
             })?;
@@ -811,6 +826,29 @@ async fn council_round(state: &AppState, peer_url: &str, caught_up: bool, round_
 /// A pinned peer's answer about the anchor list is small (about 100 bytes per decided step).
 const MAX_COUNCIL_ANSWER_BYTES: usize = 512 * 1024;
 
+/// Compute the ordered intersection of locally hosted sites and a remote peer's advertised
+/// `enabled_services`. When `remote_enabled` is empty (unseen peer or pre-v8 peer), returns
+/// `local_enabled` so syncing remains backward compatible and converges without requiring a
+/// prior handshake.
+pub fn shared_enabled_services(local_enabled: &[String], remote_enabled: &[String]) -> Vec<String> {
+    if remote_enabled.is_empty() {
+        return local_enabled.to_vec();
+    }
+    let remote_set: HashSet<&str> = remote_enabled.iter().map(String::as_str).collect();
+    local_enabled
+        .iter()
+        .filter(|s| remote_set.contains(s.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn build_fast_sync_scopes(local_enabled: &[String], remote_enabled: &[String]) -> String {
+    let mut scopes = Vec::with_capacity(local_enabled.len() + 1);
+    scopes.push(crate::sites::GLOBAL_SCOPE.to_string());
+    scopes.extend(shared_enabled_services(local_enabled, remote_enabled));
+    scopes.join(",")
+}
+
 pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usize> {
     // (For the anchor list's rules: when this round with the peer began.)
     let round_started_ms = state.now_ms();
@@ -832,6 +870,9 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
             state.peers.add_discovered(discovered);
         }
     }
+    state
+        .peers
+        .record_peer_services(peer_url, info.enabled_services.clone());
 
     // 2. Load persisted cursor; reset to 0 if remote rebuilt its DB (`latest_seq < cursor`)
     //    or rotated its `node_pubkey`.
@@ -886,11 +927,19 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         return Ok(0);
     }
 
+    let mut scope_epoch = state.db.service_scope_epoch();
+    let mut scopes_csv = build_fast_sync_scopes(
+        &state.effective_enabled_services(),
+        &info.enabled_services,
+    );
+
     let mut total_accepted = 0usize;
     let mut round_fetched = 0usize;
     let mut round_useful = 0usize;
     for _ in 0..MAX_FAST_SYNC_PAGES {
-        let url = format!("{peer_url}/fed/v1/events?since_seq={cursor}&limit=500");
+        let url = format!(
+            "{peer_url}/fed/v1/events?since_seq={cursor}&limit=500&scopes={scopes_csv}"
+        );
         let resp = state.http.get(&url).send().await?.error_for_status()?;
         let wire: WireEventsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
         let page = decode_wire_events_page(wire)?;
@@ -907,13 +956,39 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
             penalize_if_unknown_key(state, peer_url, res.unknown_key);
         }
 
+        // Critical cursor-rewind guard: if ingesting this page expanded our hosted site scope
+        // (e.g., an open council promotion resolution activated `promotion_notice`),
+        // `evaluate_promotion_and_sync_scope` already reset `peer_cursors.last_seq = 0`.
+        // Rewind local `cursor` to 0 and widen `scopes_csv` immediately instead of overwriting
+        // the DB cursor with `next_cursor`!
+        let cur_epoch = state.db.service_scope_epoch();
+        if cur_epoch != scope_epoch {
+            scope_epoch = cur_epoch;
+            scopes_csv = build_fast_sync_scopes(
+                &state.effective_enabled_services(),
+                &info.enabled_services,
+            );
+            cursor = 0;
+            state
+                .db
+                .update_peer_cursor(
+                    peer_url.to_string(),
+                    info.node_pubkey.clone(),
+                    0,
+                    0,
+                    state.peers.current_bad_score(peer_url),
+                )
+                .await?;
+            continue;
+        }
+
         // The cursor always moves past what was offered, whatever this node decided to keep, and
         // is saved after every page: if this round is cut short (per-peer time limit, shutdown),
         // the next one continues from here instead of downloading the same pages again.
         // Once the final page is reached (`reached_end`), also step over any trailing SQLite
-        // AUTOINCREMENT / set-aside sequence gap up to `info.latest_seq` (which was committed
-        // before this pull started), so `lag_events` converges to 0 and `council_round` sees
-        // `caught_up == true`.
+        // AUTOINCREMENT / set-aside / unenabled-site sequence gap up to `info.latest_seq` (which
+        // was committed before this pull started), so `lag_events` converges to 0 and
+        // `council_round` sees `caught_up == true`.
         let reached_end = !(page.has_more || fetched_len >= 500);
         let next_cursor = if reached_end {
             page.last_seq.max(info.latest_seq)
@@ -988,22 +1063,94 @@ fn is_valid_child_bucket_prefix(parent: &str, child: &str) -> bool {
 /// Uses trailing 2-byte buckets (immune to leading-zero PoW collapse), strict remote bucket validation,
 /// and paginated `after_id` leaf pulls bounded by `MAX_RECONCILE_REQUESTS`.
 ///
-/// Buckets are visited in a different random order every round. Some buckets differ for good
-/// (events one side declines to store); with a fixed order those would use up the request budget
-/// first on every round and the buckets behind them would never be reached.
+/// For v8 multi-site peers advertising `enabled_services` in `/fed/v1/info`, reconciles each
+/// shared logical scope (`"global"` plus every site hosted by both sides) independently and skips
+/// scopes whose root XOR already matches.
 pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usize> {
-    let mut queue: VecDeque<String> = VecDeque::new();
-    queue.push_back(String::new());
     let mut requests_used = 0usize;
     let mut total_accepted = 0usize;
 
+    let info_url = format!("{peer_url}/fed/v1/info");
+    let remote_info = match state.http.get(&info_url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            read_json_bounded::<FedInfoResponse>(resp, MAX_OUTBOUND_JSON_BYTES)
+                .await
+                .ok()
+        }
+        _ => None,
+    };
+
+    if let Some(info) = remote_info {
+        if !info.enabled_services.is_empty() {
+            state
+                .peers
+                .record_peer_services(peer_url, info.enabled_services.clone());
+            let mut scopes: Vec<String> = vec![crate::sites::GLOBAL_SCOPE.to_string()];
+            scopes.extend(shared_enabled_services(
+                &state.effective_enabled_services(),
+                &info.enabled_services,
+            ));
+
+            for scope in scopes {
+                if requests_used >= MAX_RECONCILE_REQUESTS {
+                    break;
+                }
+                let local_root = state
+                    .db
+                    .reconcile_index
+                    .read()
+                    .unwrap()
+                    .scope_summary(&scope)
+                    .map(|s| s.2)
+                    .unwrap_or_else(|| "0".repeat(64));
+                let remote_root = if scope == crate::sites::GLOBAL_SCOPE {
+                    (!info.global_root_xor.is_empty()).then_some(info.global_root_xor.as_str())
+                } else {
+                    info.site_roots_xor.get(&scope).map(String::as_str)
+                };
+                if remote_root == Some(local_root.as_str()) {
+                    continue;
+                }
+                let (accepted, aborted) = reconcile_one_scope(
+                    state,
+                    peer_url,
+                    Some(scope.as_str()),
+                    &mut requests_used,
+                )
+                .await?;
+                total_accepted += accepted;
+                if aborted {
+                    return Ok(total_accepted);
+                }
+            }
+            return Ok(total_accepted);
+        }
+    }
+
+    let (accepted, _) = reconcile_one_scope(state, peer_url, None, &mut requests_used).await?;
+    Ok(total_accepted + accepted)
+}
+
+async fn reconcile_one_scope(
+    state: &AppState,
+    peer_url: &str,
+    scope: Option<&str>,
+    requests_used: &mut usize,
+) -> Result<(usize, bool)> {
+    let mut queue: VecDeque<String> = VecDeque::new();
+    queue.push_back(String::new());
+    let mut total_accepted = 0usize;
+
     while let Some(prefix) = queue.pop_front() {
-        if requests_used >= MAX_RECONCILE_REQUESTS {
+        if *requests_used >= MAX_RECONCILE_REQUESTS {
             break;
         }
-        requests_used += 1;
+        *requests_used += 1;
 
-        let url = format!("{peer_url}/fed/v1/reconcile?prefix={prefix}");
+        let url = match scope {
+            Some(sc) => format!("{peer_url}/fed/v1/reconcile?prefix={prefix}&scope={sc}"),
+            None => format!("{peer_url}/fed/v1/reconcile?prefix={prefix}"),
+        };
         let resp = state.http.get(&url).send().await?.error_for_status()?;
         let mut remote_buckets: Vec<ReconcileBucket> =
             read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
@@ -1016,16 +1163,17 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                 remote_buckets.len(),
                 bs
             );
-            break;
+            return Ok((total_accepted, true));
         }
         remote_buckets.shuffle(&mut rand::thread_rng());
 
-        let local_buckets = state
-            .db
-            .reconcile_index
-            .read()
-            .unwrap()
-            .query_children(&prefix)?;
+        let local_buckets = {
+            let idx = state.db.reconcile_index.read().unwrap();
+            match scope {
+                Some(sc) => idx.query_children_scoped(Some(sc), &prefix)?,
+                None => idx.query_children(&prefix)?,
+            }
+        };
 
         let mut seen_children = HashSet::new();
         for rb in remote_buckets {
@@ -1037,7 +1185,7 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                     "Peer {} returned invalid/duplicate bucket prefix '{}' under '{}' (bad_score={})",
                     peer_url, rb.prefix, prefix, bs
                 );
-                return Ok(total_accepted);
+                return Ok((total_accepted, true));
             }
 
             let lb = local_buckets.iter().find(|b| b.prefix == rb.prefix);
@@ -1050,21 +1198,33 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
             let local_cnt = lb.map(|l| l.count).unwrap_or(0);
             let depth = rb.prefix.len();
 
-            if depth >= MAX_RECONCILE_DEPTH || rb.count.saturating_add(local_cnt) <= LEAF_PULL_THRESHOLD {
+            if depth >= MAX_RECONCILE_DEPTH
+                || rb.count.saturating_add(local_cnt) <= LEAF_PULL_THRESHOLD
+            {
                 // Paginate leaf bucket pulls using `after_id` so large buckets still converge
                 let mut after_id: Option<String> = None;
                 let mut pulled_any_in_leaf = false;
                 loop {
-                    if requests_used >= MAX_RECONCILE_REQUESTS {
+                    if *requests_used >= MAX_RECONCILE_REQUESTS {
                         break;
                     }
-                    requests_used += 1;
-                    let ev_url = match &after_id {
-                        Some(aid) => format!(
+                    *requests_used += 1;
+                    let ev_url = match (scope, &after_id) {
+                        (Some(sc), Some(aid)) => format!(
+                            "{peer_url}/fed/v1/events?prefix={}&scope={sc}&after_id={aid}&limit=500",
+                            rb.prefix
+                        ),
+                        (Some(sc), None) => format!(
+                            "{peer_url}/fed/v1/events?prefix={}&scope={sc}&limit=500",
+                            rb.prefix
+                        ),
+                        (None, Some(aid)) => format!(
                             "{peer_url}/fed/v1/events?prefix={}&after_id={aid}&limit=500",
                             rb.prefix
                         ),
-                        None => format!("{peer_url}/fed/v1/events?prefix={}&limit=500", rb.prefix),
+                        (None, None) => {
+                            format!("{peer_url}/fed/v1/events?prefix={}&limit=500", rb.prefix)
+                        }
                     };
                     let resp = state.http.get(&ev_url).send().await?.error_for_status()?;
                     let wire: WireEventsPage =
@@ -1083,7 +1243,7 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                                 "Peer {} returned fraudulent empty leaf for bucket '{}' (claimed count={}, bad_score={})",
                                 peer_url, rb.prefix, rb.count, bs
                             );
-                            return Ok(total_accepted);
+                            return Ok((total_accepted, true));
                         }
                         break;
                     }
@@ -1099,11 +1259,11 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                         total_accepted += res.accepted;
                         if res.invalid > 0 {
                             penalize_if_invalid(state, peer_url, res.invalid);
-                            return Ok(total_accepted);
+                            return Ok((total_accepted, true));
                         }
                         if res.unknown_key > 0 {
                             penalize_if_unknown_key(state, peer_url, res.unknown_key);
-                            return Ok(total_accepted);
+                            return Ok((total_accepted, true));
                         }
                     }
                     if !has_more {
@@ -1121,7 +1281,7 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
             }
         }
     }
-    Ok(total_accepted)
+    Ok((total_accepted, false))
 }
 
 /// Lightweight announce push: sends at most 64 event_ids so peers fetch only missing IDs.
@@ -1232,6 +1392,19 @@ pub async fn sync_one_peer_stats_rollups(state: &AppState, peer_url: &str) -> Re
 /// One pass over a peer's rollups from this node's cursor. Returns how many were accepted and
 /// whether the cursor was rewound for a full re-read.
 async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(usize, bool)> {
+    // Rewind this peer's rollup cursor immediately if our effective hosted site scope expanded.
+    state
+        .peers
+        .sync_rollup_scope_epoch(peer_url, state.db.service_scope_epoch());
+    let shared_services = shared_enabled_services(
+        &state.effective_enabled_services(),
+        &state.peers.peer_enabled_services(peer_url),
+    );
+    if shared_services.is_empty() {
+        return Ok((0, false));
+    }
+    let services_csv = shared_services.join(",");
+
     // Reports of every day are exchanged: a node that joins late must end up with the same reports
     // (and therefore the same totals) as one that was there from the start.
     let since_date = db_stats::EARLIEST_STAT_DATE;
@@ -1246,8 +1419,9 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
     let mut full_read_pending = cursor == 0;
 
     for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
-        let url =
-            format!("{peer_url}/fed/v1/stats/rollups?since_date={since_date}&since_seq={cursor}");
+        let url = format!(
+            "{peer_url}/fed/v1/stats/rollups?since_date={since_date}&since_seq={cursor}&services={services_csv}"
+        );
         let resp = state.http.get(&url).send().await?.error_for_status()?;
         let wire: WireStatsRollupsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
         let page = decode_wire_rollups_page(wire)?;
@@ -1268,10 +1442,13 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
 
         if page_no == 0 && !page.stats_root_hash.is_empty() {
             let policy = state.stats_policy();
+            let shared_for_db = shared_services.clone();
             let local_root = state
                 .db
                 .reader
-                .with_db(move |conn| db_stats::query_stats_root_hash(conn, &policy))
+                .with_db(move |conn| {
+                    db_stats::query_stats_root_hash_for_services(conn, &policy, Some(&shared_for_db))
+                })
                 .await?;
             if page.stats_root_hash == local_root {
                 return Ok((0, false));
@@ -1329,15 +1506,34 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
 }
 
 pub fn build_fed_info(state: &AppState) -> FedInfoResponse {
+    let enabled_services = state.effective_enabled_services();
+    let (event_count, global_root_xor, site_roots_xor) = {
+        let idx = state.db.reconcile_index.read().unwrap();
+        let (g_root, _) = idx.roots();
+        let mut s_roots = BTreeMap::new();
+        for svc in &enabled_services {
+            s_roots.insert(
+                svc.clone(),
+                idx.scope_summary(svc)
+                    .map(|s| s.2)
+                    .unwrap_or_else(|| "0".repeat(64)),
+            );
+        }
+        (idx.total_count(), g_root, s_roots)
+    };
     FedInfoResponse {
         protocol: "bsb-mesh/v1".to_string(),
         node_pubkey: state.node_kp.pubkey_hex(),
         bridge_pubkey: state.bridge_kp.pubkey_hex(),
         genesis_hash: state.db.genesis_hash.as_ref().clone(),
         network_id: state.db.network.network_id.clone(),
-        event_count: state.db.reconcile_index.read().unwrap().total_count(),
+        event_count,
         latest_seq: state.db.latest_seq.load(Ordering::Relaxed),
         known_peers: state.peers.healthy_urls(16),
+        supported_services: crate::sites::supported_service_names(),
+        enabled_services,
+        global_root_xor,
+        site_roots_xor,
     }
 }
 
@@ -1427,7 +1623,10 @@ pub async fn probe_peer_live_witness(state: &AppState, peer_url: &str) -> ProbeW
 
     if info.info.protocol != "bsb-mesh/v1"
         || info.info.network_id != state.db.network.network_id
-        || info.info.genesis_hash != *state.db.genesis_hash
+        || !state
+            .db
+            .network
+            .accepts_peer_genesis_hash(&state.db.genesis_hash, &info.info.genesis_hash)
     {
         return ProbeWitnessOutcome::NotVerified("network or genesis mismatch".into());
     }

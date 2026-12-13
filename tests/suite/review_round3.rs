@@ -105,6 +105,7 @@ fn attest(kp: &NodeKeyPair, subject_type: TrustSubjectType, subject_id: &str, ac
             subject_id: subject_id.into(),
             action,
             category: None,
+            service: (subject_type == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: String::new(),
             expires_at: None,
         })
@@ -599,8 +600,8 @@ fn import_refuses_other_values_and_more_rows_and_leaves_the_database_as_it_was()
     let state = |db: &Path| -> (i64, i64, i64, String) {
         let conn = rusqlite::Connection::open(db).unwrap();
         (
-            conn.query_row("SELECT COUNT(*) FROM genesis_segments", [], |r| r.get(0)).unwrap(),
-            conn.query_row("SELECT base_votes FROM genesis_segments WHERE segment_id = 'b'", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT COUNT(*) FROM segments_view WHERE has_genesis_base = 1", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT base_votes FROM segments_view WHERE segment_id = 'b' AND has_genesis_base = 1", [], |r| r.get(0)).unwrap(),
             conn.query_row("SELECT votes FROM segments_view WHERE segment_id = 'b'", [], |r| r.get(0)).unwrap(),
             bsb_mesh::db::genesis::compute_genesis_fingerprint(&conn).unwrap().unwrap(),
         )

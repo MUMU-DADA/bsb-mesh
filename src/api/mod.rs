@@ -127,6 +127,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fed/v1/announce", post(fed::post_fed_announce))
         .route("/fed/v1/network-definition", get(fed::get_fed_network_definition))
         .route("/fed/v1/council", get(fed::get_fed_council))
+        .route("/fed/v1/genesis/manifest", get(fed::get_fed_genesis_manifest))
+        .route("/fed/v1/genesis/chunk", get(fed::get_fed_genesis_chunk))
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(512 * 1024)) // Hard 512 KB Ingress cap (docs/SIGNATURES.md §6)
         .layer(axum::middleware::from_fn_with_state(

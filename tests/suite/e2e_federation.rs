@@ -95,6 +95,7 @@ fn attest(
             subject_id: subject_id.into(),
             action,
             category: None,
+            service: (subject_type == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: reason.into(),
             expires_at: None,
         })
@@ -317,6 +318,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         EventKind::SegmentVote,
         serde_json::to_value(SegmentVotePayload {
             target_uuid: "legacy-genesis-uuid-01".into(),
+            service: "Bilibili".into(),
             rev: 2,
             vote_type: VoteType::Down,
             category: None,
@@ -333,6 +335,7 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
         EventKind::SegmentVote,
         serde_json::to_value(SegmentVotePayload {
             target_uuid: "legacy-genesis-uuid-01".into(),
+            service: "Bilibili".into(),
             rev: 1,
             vote_type: VoteType::Up,
             category: None,
@@ -1404,6 +1407,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
                 EventKind::SegmentVote,
                 serde_json::to_value(SegmentVotePayload {
                     target_uuid: "gen-yt-uuid-01".into(),
+                    service: "Bilibili".into(),
                     rev: 1,
                     vote_type: VoteType::Up,
                     category: None,
@@ -1452,6 +1456,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
                 subject_id: "gen-yt-uuid-01".into(),
                 action,
                 category: None,
+                service: None,
                 reason: "temp hide".into(),
                 expires_at: None,
             })

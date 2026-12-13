@@ -88,7 +88,8 @@ pub struct TrustSnapshot {
     pub trusted_pubkeys: HashSet<String>,
     pub banned_legacy_users: HashSet<String>,
     pub hidden_segments: HashSet<String>,
-    pub locked_video_categories: HashMap<(String, String), bool>,
+    /// Keyed by `(service, video_id, category)`.
+    pub locked_video_categories: HashMap<(String, String, String), bool>,
     /// How the list of anchor nodes came about: the appointment in force and who signed it.
     pub council: Arc<Council>,
     /// The keys anchor nodes signed `trust` for that are among an anchor node's first
@@ -104,7 +105,7 @@ struct AuthorRules {
     pubkey: BTreeMap<String, TrustAction>,
     legacy: BTreeMap<String, TrustAction>,
     segment: BTreeMap<String, TrustAction>,
-    lock: BTreeMap<(String, String), TrustAction>,
+    lock: BTreeMap<(String, String, String), TrustAction>,
 }
 
 fn reduce_author_rules(mut list: Vec<Attestation>, now_ms: u64) -> AuthorRules {
@@ -141,7 +142,13 @@ fn reduce_author_rules(mut list: Vec<Attestation>, now_ms: u64) -> AuthorRules {
                 }
             }
             TrustSubjectType::VideoCategory => {
-                let key = (r.subject_id, r.category.unwrap_or_default());
+                let svc = r
+                    .service
+                    .as_deref()
+                    .and_then(crate::sites::lookup_site)
+                    .map(|s| s.name.to_string())
+                    .unwrap_or_else(|| crate::sites::DEFAULT_SITE.to_string());
+                let key = (svc, r.subject_id, r.category.unwrap_or_default());
                 if live {
                     out.lock.insert(key, r.action);
                 } else {
@@ -200,7 +207,7 @@ impl TrustSnapshot {
         let mut ban_key: BTreeMap<String, usize> = BTreeMap::new();
         let mut ban_legacy: BTreeMap<String, usize> = BTreeMap::new();
         let mut hide: BTreeMap<String, usize> = BTreeMap::new();
-        let mut lock: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut lock: BTreeMap<(String, String, String), usize> = BTreeMap::new();
         // Anchors in key order, so "the smallest anchor key that trusts it" is the first one seen.
         for a in &anchors {
             let r = reduce_author_rules(load(a)?, now_ms);
@@ -395,7 +402,7 @@ impl TrustSnapshot {
             self.locked_video_categories
                 .iter()
                 .filter(|(_, on)| **on)
-                .map(|((v, c), _)| format!("{}\u{0}{}", v, c))
+                .map(|((svc, v, c), _)| format!("{}\u{0}{}\u{0}{}", svc, v, c))
                 .collect(),
         );
         hex::encode(h.finalize())
@@ -447,9 +454,12 @@ impl TrustSnapshot {
             || self.banned_legacy_users.contains(legacy_user_id)
     }
 
-    pub fn is_category_locked(&self, video_id: &str, category: &str) -> bool {
+    pub fn is_category_locked(&self, service: &str, video_id: &str, category: &str) -> bool {
+        let svc = crate::sites::lookup_site(service)
+            .map(|s| s.name)
+            .unwrap_or(service);
         self.locked_video_categories
-            .get(&(video_id.to_string(), category.to_string()))
+            .get(&(svc.to_string(), video_id.to_string(), category.to_string()))
             .copied()
             .unwrap_or(false)
     }
@@ -472,14 +482,14 @@ impl TrustSnapshot {
             .symmetric_difference(&other.hidden_segments)
             .cloned()
             .collect();
-        let mut changed_videos = HashSet::new();
+        let mut changed_videos: HashSet<(String, String)> = HashSet::new();
         for k in self
             .locked_video_categories
             .keys()
             .chain(other.locked_video_categories.keys())
         {
             if self.locked_video_categories.get(k) != other.locked_video_categories.get(k) {
-                changed_videos.insert(k.0.clone());
+                changed_videos.insert((k.0.clone(), k.1.clone()));
             }
         }
         // "Trusted" covers two things: an anchor node, and a key in an anchor node's unit. A key
@@ -526,7 +536,8 @@ pub struct TrustDiff {
     pub changed_pubkeys: HashSet<String>,
     pub changed_legacy: HashSet<String>,
     pub changed_segments: HashSet<String>,
-    pub changed_videos: HashSet<String>,
+    /// `(service, video_id)` pairs whose category lock state changed.
+    pub changed_videos: HashSet<(String, String)>,
     /// The vote caps changed: every segment that has votes must be recomputed.
     pub weights_changed: bool,
     /// "More than half of the anchor nodes" became another number: every video somebody signed a
@@ -601,6 +612,7 @@ mod tests {
                         subject_id: subject.to_string(),
                         action,
                         category: (st == TrustSubjectType::VideoCategory).then(|| "sponsor".to_string()),
+                        service: (st == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
                         reason: String::new(),
                         expires_at,
                     },
@@ -646,7 +658,8 @@ mod tests {
         let snap = log.compile(&rules(&['a']));
         assert!(snap.is_segment_hidden("seg"));
         assert!(snap.is_legacy_user_banned("user"));
-        assert!(snap.is_category_locked("BV1", "sponsor"));
+        assert!(snap.is_category_locked("Bilibili", "BV1", "sponsor"));
+        assert!(!snap.is_category_locked("YouTube", "BV1", "sponsor"));
         assert!(snap.is_banned(&key('x')));
         assert_eq!(snap.unit_cap_milli(), NO_CAP_MILLI);
         assert_eq!(snap.crowd_cap_milli(1000), 1000);
@@ -663,7 +676,7 @@ mod tests {
         let one = log.compile(&r);
         assert!(!one.is_segment_hidden("seg"), "one of three is not enough");
         assert!(!one.is_legacy_user_banned("user"));
-        assert!(!one.is_category_locked("BV1", "sponsor"));
+        assert!(!one.is_category_locked("Bilibili", "BV1", "sponsor"));
         assert!(!one.is_banned(&key('x')));
 
         log.add(&key('b'), 2, Segment, "seg", Hide);
@@ -673,7 +686,7 @@ mod tests {
         let two = log.compile(&r);
         assert!(two.is_segment_hidden("seg"));
         assert!(two.is_legacy_user_banned("user"));
-        assert!(two.is_category_locked("BV1", "sponsor"));
+        assert!(two.is_category_locked("Bilibili", "BV1", "sponsor"));
         assert!(two.is_banned(&key('x')));
 
         // One of the two takes it back: no majority any more.

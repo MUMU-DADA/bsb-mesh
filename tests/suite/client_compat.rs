@@ -316,6 +316,7 @@ async fn own_numbers_survive_the_bridge_gaining_standing() {
             subject_id: state.bridge_kp.pubkey_hex(),
             action: TrustAction::Trust,
             category: None,
+            service: None,
             reason: String::new(),
             expires_at: None,
         })
@@ -339,6 +340,7 @@ async fn own_numbers_survive_the_bridge_gaining_standing() {
             subject_id: founder.pubkey_hex(),
             action: TrustAction::Trust,
             category: None,
+            service: None,
             reason: String::new(),
             expires_at: None,
         })
@@ -435,6 +437,7 @@ async fn hash_prefix_lock_categories_segment_info_and_forward_compat_sync() {
             subject_id: dyn_vid.to_string(),
             action: TrustAction::Lock,
             category: Some("outro".to_string()),
+            service: Some("Bilibili".to_string()),
             reason: "anchor locked outro".to_string(),
             expires_at: None,
         })
@@ -516,6 +519,10 @@ async fn hash_prefix_lock_categories_segment_info_and_forward_compat_sync() {
         event_count: 3,
         latest_seq: 10,
         known_peers: vec![],
+        supported_services: bsb_mesh::sites::supported_service_names(),
+        enabled_services: vec!["Bilibili".to_string()],
+        global_root_xor: String::new(),
+        site_roots_xor: Default::default(),
     };
     let page_json = json!({
         "events": [

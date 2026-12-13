@@ -1341,6 +1341,29 @@ pub mod pg {
             }
         }
 
+        pub fn with_db_sync<F, R>(&self, f: F) -> Result<R>
+        where
+            F: FnOnce(&dyn DbConn) -> Result<R> + Send + 'static,
+            R: Send + 'static,
+        {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let job: PgJob = Box::new(move |conn: &dyn DbConn| {
+                let _ = tx.send(f(conn));
+            });
+            {
+                let mut g = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                if g.1 {
+                    bail!("postgres read pool is closed");
+                }
+                g.0.push_back(job);
+            }
+            self.queue.cv.notify_one();
+            match rx.recv() {
+                Ok(out) => out,
+                Err(_) => Err(anyhow::anyhow!("postgres read worker panicked or shut down")),
+            }
+        }
+
         pub fn idle_count(&self) -> usize {
             self.idle.load(Ordering::Relaxed)
         }
@@ -1357,38 +1380,19 @@ pub mod pg {
                 value TEXT COLLATE "C" NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS genesis_segments (
-                segment_id TEXT COLLATE "C" PRIMARY KEY,
-                video_id TEXT COLLATE "C" NOT NULL,
-                cid TEXT COLLATE "C" NOT NULL DEFAULT '',
-                hash_full TEXT COLLATE "C" NOT NULL,
-                hash_prefix4 TEXT COLLATE "C" NOT NULL,
-                start_ms BIGINT NOT NULL,
-                end_ms BIGINT NOT NULL,
-                video_duration_ms BIGINT NOT NULL DEFAULT 0,
-                category TEXT COLLATE "C" NOT NULL,
-                action_type TEXT COLLATE "C" NOT NULL DEFAULT 'skip',
-                description TEXT COLLATE "C" NOT NULL DEFAULT '',
-                service TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili',
-                legacy_user_id TEXT COLLATE "C" NOT NULL DEFAULT '',
-                time_submitted_ms BIGINT NOT NULL DEFAULT 0,
-                base_votes BIGINT NOT NULL DEFAULT 0,
-                base_locked BIGINT NOT NULL DEFAULT 0,
-                base_hidden BIGINT NOT NULL DEFAULT 0,
-                base_shadow_hidden BIGINT NOT NULL DEFAULT 0,
-                base_views BIGINT NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_gen_vid ON genesis_segments(video_id);
-            CREATE INDEX IF NOT EXISTS idx_gen_legacy_user ON genesis_segments(legacy_user_id);
+            DROP INDEX IF EXISTS idx_gen_vid;
+            DROP INDEX IF EXISTS idx_gen_legacy_user;
 
             CREATE TABLE IF NOT EXISTS genesis_lock_categories (
+                scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili',
                 video_id TEXT COLLATE "C" NOT NULL,
                 category TEXT COLLATE "C" NOT NULL,
                 action_type TEXT COLLATE "C" NOT NULL DEFAULT 'skip',
                 reason TEXT COLLATE "C" NOT NULL DEFAULT '',
                 service TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili',
-                PRIMARY KEY (video_id, category, action_type, service)
+                PRIMARY KEY (scope, video_id, category, action_type, service)
             );
+            CREATE INDEX IF NOT EXISTS idx_glc_video ON genesis_lock_categories(video_id);
 
             CREATE TABLE IF NOT EXISTS lock_category_hashes (
                 video_id TEXT COLLATE "C" PRIMARY KEY,
@@ -1398,8 +1402,11 @@ pub mod pg {
             CREATE INDEX IF NOT EXISTS idx_lock_hash4 ON lock_category_hashes(hash_prefix4);
 
             CREATE TABLE IF NOT EXISTS genesis_vip_users (
-                legacy_user_id TEXT COLLATE "C" PRIMARY KEY
+                scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili',
+                legacy_user_id TEXT COLLATE "C" NOT NULL,
+                PRIMARY KEY (scope, legacy_user_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_gvip_uid ON genesis_vip_users(legacy_user_id);
 
             CREATE TABLE IF NOT EXISTS keys (
                 key_id TEXT COLLATE "C" PRIMARY KEY,
@@ -1422,7 +1429,8 @@ pub mod pg {
                 sig TEXT COLLATE "C" NOT NULL,
                 target_uuid TEXT COLLATE "C",
                 video_id TEXT COLLATE "C",
-                legacy_user_hash TEXT COLLATE "C"
+                legacy_user_hash TEXT COLLATE "C",
+                scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili'
             );
 
             CREATE TABLE IF NOT EXISTS events_set_aside (
@@ -1439,14 +1447,19 @@ pub mod pg {
                 sig TEXT COLLATE "C" NOT NULL,
                 target_uuid TEXT COLLATE "C",
                 video_id TEXT COLLATE "C",
-                legacy_user_hash TEXT COLLATE "C"
+                legacy_user_hash TEXT COLLATE "C",
+                scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili'
             );
+            ALTER TABLE events ADD COLUMN IF NOT EXISTS scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili';
+            ALTER TABLE events_set_aside ADD COLUMN IF NOT EXISTS scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili';
             CREATE INDEX IF NOT EXISTS idx_ev_author ON events(author);
             CREATE INDEX IF NOT EXISTS idx_ev_target ON events(target_uuid);
             CREATE INDEX IF NOT EXISTS idx_ev_kind_author ON events(kind, author);
             CREATE INDEX IF NOT EXISTS idx_ev_video ON events(video_id);
             CREATE INDEX IF NOT EXISTS idx_ev_author_kind_recv ON events(author, kind, received_at);
             CREATE INDEX IF NOT EXISTS idx_ev_bucket_eid ON events(bucket4, event_id);
+            CREATE INDEX IF NOT EXISTS idx_ev_scope_seq ON events(scope, ingest_seq);
+            CREATE INDEX IF NOT EXISTS idx_ev_scope_bucket_eid ON events(scope, bucket4, event_id);
             CREATE INDEX IF NOT EXISTS idx_ev_target_author ON events(target_uuid, author);
             CREATE INDEX IF NOT EXISTS idx_ev_legacy_user
                 ON events(legacy_user_hash) WHERE legacy_user_hash IS NOT NULL;
@@ -1481,38 +1494,111 @@ pub mod pg {
                 locked BIGINT NOT NULL DEFAULT 0,
                 hidden BIGINT NOT NULL DEFAULT 0,
                 views BIGINT NOT NULL DEFAULT 0,
-                time_submitted_ms BIGINT NOT NULL DEFAULT 0
+                time_submitted_ms BIGINT NOT NULL DEFAULT 0,
+                has_genesis_base BIGINT NOT NULL DEFAULT 0,
+                base_cid TEXT COLLATE "C" NOT NULL DEFAULT '',
+                base_category TEXT COLLATE "C" NOT NULL DEFAULT '',
+                base_service TEXT COLLATE "C" NOT NULL DEFAULT '',
+                base_votes BIGINT NOT NULL DEFAULT 0,
+                base_locked BIGINT NOT NULL DEFAULT 0,
+                base_hidden BIGINT NOT NULL DEFAULT 0,
+                base_shadow_hidden BIGINT NOT NULL DEFAULT 0,
+                base_views BIGINT NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_seg_hash4
-                ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS has_genesis_base BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS base_cid TEXT COLLATE "C" NOT NULL DEFAULT '';
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS base_category TEXT COLLATE "C" NOT NULL DEFAULT '';
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS base_service TEXT COLLATE "C" NOT NULL DEFAULT '';
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS base_votes BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS base_locked BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS base_hidden BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS base_shadow_hidden BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE segments_view ADD COLUMN IF NOT EXISTS base_views BIGINT NOT NULL DEFAULT 0;
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_indexes
+                    WHERE schemaname = current_schema() AND indexname = 'idx_seg_prefix_cover'
+                ) THEN
+                    CREATE INDEX IF NOT EXISTS idx_seg_hash4
+                        ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;
+                END IF;
+            END $$;
             CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
                 ON segments_view(video_id, cid) WHERE hidden = 0 AND votes > -2;
             CREATE INDEX IF NOT EXISTS idx_seg_non_genesis
                 ON segments_view(segment_id) WHERE origin != 'genesis';
-            CREATE INDEX IF NOT EXISTS idx_seg_contributor
-                ON segments_view(contributor_id) WHERE hidden = 0 AND votes > -2;
+            DROP INDEX IF EXISTS idx_seg_contributor;
             CREATE INDEX IF NOT EXISTS idx_seg_category
                 ON segments_view(category) WHERE hidden = 0 AND votes > -2;
             CREATE INDEX IF NOT EXISTS idx_seg_submitted
                 ON segments_view(time_submitted_ms) WHERE hidden = 0 AND votes > -2;
+            CREATE INDEX IF NOT EXISTS idx_seg_service_vis
+                ON segments_view(service) WHERE hidden = 0 AND votes > -2;
             CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id);
-            CREATE INDEX IF NOT EXISTS idx_seg_author_all ON segments_view(author);
             CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid);
 
             CREATE TABLE IF NOT EXISTS user_names (
-                public_user_id TEXT COLLATE "C" PRIMARY KEY,
-                user_name TEXT COLLATE "C" NOT NULL
+                scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili',
+                public_user_id TEXT COLLATE "C" NOT NULL,
+                user_name TEXT COLLATE "C" NOT NULL,
+                PRIMARY KEY (scope, public_user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_unames_uid ON user_names(public_user_id);
+
+            CREATE TABLE IF NOT EXISTS genesis_stats_scalars (
+                scope TEXT COLLATE "C" PRIMARY KEY,
+                all_segments BIGINT NOT NULL,
+                not_hidden_segments BIGINT NOT NULL,
+                all_base_views TEXT COLLATE "C" NOT NULL,
+                visible_segments BIGINT NOT NULL,
+                visible_base_skips BIGINT NOT NULL,
+                visible_base_saved_ms BIGINT NOT NULL,
+                all_videos_count BIGINT NOT NULL,
+                visible_videos_count BIGINT NOT NULL,
+                visible_contributors_count BIGINT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS genesis_stats_categories (
+                scope TEXT COLLATE "C" NOT NULL,
+                category TEXT COLLATE "C" NOT NULL,
+                visible_segments BIGINT NOT NULL,
+                PRIMARY KEY (scope, category)
+            );
+
+            CREATE TABLE IF NOT EXISTS genesis_stats_daily (
+                scope TEXT COLLATE "C" NOT NULL,
+                stat_date TEXT COLLATE "C" NOT NULL,
+                visible_submissions BIGINT NOT NULL,
+                PRIMARY KEY (scope, stat_date)
+            );
+
+            CREATE TABLE IF NOT EXISTS genesis_stats_contributors (
+                scope TEXT COLLATE "C" NOT NULL,
+                contributor_id TEXT COLLATE "C" NOT NULL,
+                visible_submissions BIGINT NOT NULL,
+                base_skips BIGINT NOT NULL,
+                base_saved_ms BIGINT NOT NULL,
+                PRIMARY KEY (scope, contributor_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_gsc_subs
+                ON genesis_stats_contributors(scope, visible_submissions DESC, base_saved_ms DESC, base_skips DESC, contributor_id ASC);
+            CREATE INDEX IF NOT EXISTS idx_gsc_saved
+                ON genesis_stats_contributors(scope, base_saved_ms DESC, base_skips DESC, visible_submissions DESC, contributor_id ASC);
+            CREATE INDEX IF NOT EXISTS idx_gsc_skips
+                ON genesis_stats_contributors(scope, base_skips DESC, base_saved_ms DESC, visible_submissions DESC, contributor_id ASC);
+
             CREATE TABLE IF NOT EXISTS local_skip_counters (
+                service TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili',
                 stat_date TEXT COLLATE "C" NOT NULL,
                 segment_id TEXT COLLATE "C" NOT NULL,
                 skip_count BIGINT NOT NULL DEFAULT 0,
                 updated_at BIGINT NOT NULL DEFAULT 0,
-                PRIMARY KEY (stat_date, segment_id)
+                PRIMARY KEY (service, stat_date, segment_id)
             );
 
             CREATE TABLE IF NOT EXISTS stats_rollups (
+                service TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili',
                 stat_date TEXT COLLATE "C" NOT NULL,
                 node_pubkey TEXT COLLATE "C" NOT NULL,
                 rev BIGINT NOT NULL,
@@ -1520,18 +1606,19 @@ pub mod pg {
                 rollup_hash TEXT COLLATE "C" NOT NULL,
                 raw_json TEXT COLLATE "C" NOT NULL,
                 recv_seq BIGINT NOT NULL DEFAULT 0,
-                PRIMARY KEY (stat_date, node_pubkey)
+                PRIMARY KEY (service, stat_date, node_pubkey)
             );
             CREATE INDEX IF NOT EXISTS idx_rollups_date ON stats_rollups(stat_date);
             CREATE INDEX IF NOT EXISTS idx_rollups_recv_seq ON stats_rollups(recv_seq);
 
             CREATE TABLE IF NOT EXISTS daily_skip_counters (
+                service TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili',
                 stat_date TEXT COLLATE "C" NOT NULL,
                 node_pubkey TEXT COLLATE "C" NOT NULL,
                 segment_id TEXT COLLATE "C" NOT NULL,
                 skip_count BIGINT NOT NULL,
                 updated_at BIGINT NOT NULL,
-                PRIMARY KEY (stat_date, node_pubkey, segment_id)
+                PRIMARY KEY (service, stat_date, node_pubkey, segment_id)
             );
             CREATE INDEX IF NOT EXISTS idx_daily_skips_date ON daily_skip_counters(stat_date);
             CREATE INDEX IF NOT EXISTS idx_daily_skips_seg ON daily_skip_counters(segment_id);
@@ -1601,6 +1688,150 @@ pub mod pg {
             );
             "#,
         )?;
+        let has_legacy_gen_table: bool = conn
+            .query_opt(
+                "SELECT 1 FROM information_schema.tables
+                 WHERE table_schema = current_schema() AND table_name = 'genesis_segments'",
+                sql_params![],
+                |_| Ok(true),
+            )?
+            .unwrap_or(false);
+        if has_legacy_gen_table {
+            conn.with_tx(|tx| {
+                tx.execute_batch(
+                    r#"
+                    INSERT INTO segments_view (
+                        segment_id, video_id, cid, hash_full, hash_prefix4,
+                        start_ms, end_ms, video_duration_ms, category, action_type,
+                        description, service, author, contributor_id, origin,
+                        votes, vote_score, locked, hidden, views, time_submitted_ms,
+                        has_genesis_base, base_cid, base_category, base_service,
+                        base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+                    )
+                    SELECT
+                        g.segment_id, g.video_id, g.cid, g.hash_full, g.hash_prefix4,
+                        g.start_ms, g.end_ms, g.video_duration_ms, g.category, g.action_type,
+                        g.description, g.service, '', g.legacy_user_id, 'genesis',
+                        g.base_votes, CAST(g.base_votes AS DOUBLE PRECISION),
+                        CASE WHEN g.base_locked != 0 THEN 1 ELSE 0 END,
+                        CASE WHEN g.base_hidden != 0 OR g.base_shadow_hidden != 0 THEN 1 ELSE 0 END,
+                        g.base_views, g.time_submitted_ms,
+                        1, g.cid, g.category, g.service,
+                        g.base_votes, g.base_locked, g.base_hidden, g.base_shadow_hidden, g.base_views
+                    FROM genesis_segments g
+                    WHERE true
+                    ON CONFLICT(segment_id) DO UPDATE SET
+                        author = '',
+                        contributor_id = excluded.contributor_id,
+                        origin = 'genesis',
+                        has_genesis_base = 1,
+                        base_cid = excluded.base_cid,
+                        base_category = excluded.base_category,
+                        base_service = excluded.base_service,
+                        base_votes = excluded.base_votes,
+                        base_locked = excluded.base_locked,
+                        base_hidden = excluded.base_hidden,
+                        base_shadow_hidden = excluded.base_shadow_hidden,
+                        base_views = excluded.base_views;
+                    DROP TABLE genesis_segments CASCADE;
+                    "#,
+                )?;
+                Ok(())
+            })?;
+        }
+        let old_author_idx: Option<String> = conn.query_opt(
+            "SELECT indexdef FROM pg_indexes
+             WHERE schemaname = current_schema() AND indexname = 'idx_seg_author_all'",
+            sql_params![],
+            |r| r.get::<String>(0),
+        )?;
+        if matches!(old_author_idx, Some(ref def) if !def.contains(" WHERE ")) {
+            conn.execute_batch("DROP INDEX IF EXISTS idx_seg_author_all;")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_seg_author_all
+                ON segments_view(author) WHERE origin != 'genesis';",
+        )?;
+        // Upgrade pre-scope genesis tables to include leading `scope` PK column (idempotent).
+        let primary_scope = crate::db::genesis::read_genesis_primary_service(conn);
+        for (table, pk_cols) in [
+            (
+                "genesis_lock_categories",
+                "scope, video_id, category, action_type, service",
+            ),
+            ("genesis_vip_users", "scope, legacy_user_id"),
+            ("user_names", "scope, public_user_id"),
+        ] {
+            let has_scope: bool = conn
+                .query_opt(
+                    "SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = current_schema() AND table_name = ?1 AND column_name = 'scope'",
+                    sql_params![table],
+                    |_| Ok(true),
+                )?
+                .unwrap_or(false);
+            if !has_scope {
+                conn.with_tx(|tx| {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN scope TEXT COLLATE \"C\" NOT NULL DEFAULT 'Bilibili';"
+                    ))?;
+                    if primary_scope != crate::sites::DEFAULT_SITE {
+                        tx.execute(
+                            &format!("UPDATE {table} SET scope = ?1"),
+                            sql_params![&primary_scope],
+                        )?;
+                    }
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_pkey;
+                         ALTER TABLE {table} ADD PRIMARY KEY ({pk_cols});"
+                    ))
+                })?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_glc_video ON genesis_lock_categories(video_id);
+             CREATE INDEX IF NOT EXISTS idx_gvip_uid ON genesis_vip_users(legacy_user_id);
+             CREATE INDEX IF NOT EXISTS idx_unames_uid ON user_names(public_user_id);",
+        )?;
+        // Upgrade pre-v8 stats tables to include leading `service` PK column (idempotent).
+        for (table, pk_cols) in [
+            ("local_skip_counters", "service, stat_date, segment_id"),
+            ("stats_rollups", "service, stat_date, node_pubkey"),
+            ("daily_skip_counters", "service, stat_date, node_pubkey, segment_id"),
+        ] {
+            let has_svc: bool = conn
+                .query_opt(
+                    "SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = current_schema() AND table_name = ?1 AND column_name = 'service'",
+                    sql_params![table],
+                    |_| Ok(true),
+                )?
+                .unwrap_or(false);
+            if !has_svc {
+                conn.with_tx(|tx| {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN service TEXT COLLATE \"C\" NOT NULL DEFAULT 'Bilibili';
+                         ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_pkey;
+                         ALTER TABLE {table} ADD PRIMARY KEY ({pk_cols});"
+                    ))
+                })?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_rollups_service_date ON stats_rollups(service, stat_date);
+             CREATE INDEX IF NOT EXISTS idx_daily_skips_service_date ON daily_skip_counters(service, stat_date);",
+        )?;
+        conn.execute(
+            &format!(
+                "UPDATE stats_rollups SET updated_at = 0
+                 WHERE updated_at != 0
+                   AND (((raw_json::jsonb ->> 'v')::bigint) != {} OR (raw_json::jsonb ->> 'service') IS NULL)",
+                crate::protocol::ROLLUP_FORMAT_VERSION
+            ),
+            sql_params![],
+        )?;
+        crate::db::backfill_event_scopes_if_needed(conn)?;
+        crate::db::normalize_legacy_genesis_service_if_needed(conn)?;
         // Backfill derived hash-prefix lookup index if lock categories exist without hashes.
         let missing_vids: Vec<String> = conn.query_collect(
             "SELECT DISTINCT video_id FROM genesis_lock_categories

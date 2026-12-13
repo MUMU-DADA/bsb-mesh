@@ -264,6 +264,8 @@ fn local_rules(config: &Path) -> Result<CouncilRules> {
         found
     } else if !cfg.network.genesis_hash.trim().is_empty() {
         cfg.network.genesis_hash.trim().to_ascii_lowercase()
+    } else if !cfg.network.genesis_hashes.is_empty() {
+        "none".to_string()
     } else {
         bail!(
             "database {} does not exist yet: start the node once first, or pin [network] genesis_hash",

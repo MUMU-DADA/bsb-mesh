@@ -14,11 +14,12 @@ use crate::protocol::EventKind;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 /// Version of the rules that turn records into results (vote weighting, who carries authority,
-/// independent council resolutions, statistics, hybrid signatures).
+/// independent council resolutions, statistics, hybrid signatures, multi-site logical scoping).
 /// Changing any of those rules means raising this number, which changes every network id.
-pub const RULES_VERSION: u32 = 7;
+pub const RULES_VERSION: u32 = 8;
 
 /// Statistics rules shared by the whole network (part of `RULES_VERSION`).
 pub const ROLLUP_MAX_ENTRIES: usize = 2_000;
@@ -38,6 +39,10 @@ pub struct NetworkConfig {
     /// Empty: not pinned, the node uses whatever was imported (fine for a private test network).
     #[serde(default)]
     pub genesis_hash: String,
+    /// Optional per-site genesis fingerprints (`site_name -> 64-hex SHA-256`).
+    /// Empty by default (mainnet starts from Bilibili genesis and grows new sites incrementally).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub genesis_hashes: BTreeMap<String, String>,
     /// The genesis keys of the network (public keys, hex): the keys that can appoint the anchor
     /// nodes (`bsb-mesh appoint`). Their private halves belong offline. Empty: the anchor nodes
     /// are `seed_keys` for good.
@@ -78,6 +83,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             genesis_hash: String::new(),
+            genesis_hashes: BTreeMap::new(),
             genesis_keys: Vec::new(),
             genesis_keys_required: default_genesis_keys_required(),
             seed_keys: Vec::new(),
@@ -119,6 +125,8 @@ pub const MAX_GENESIS_KEYS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkParams {
     pub genesis_hash: String,
+    /// Optional normalized per-site genesis hashes (`canonical_site -> 64-hex lowercase`).
+    pub genesis_hashes: BTreeMap<String, String>,
     /// Sorted, de-duplicated, lowercase hex.
     pub genesis_keys: Vec<String>,
     pub genesis_keys_required: u32,
@@ -135,6 +143,37 @@ pub struct NetworkParams {
     /// with. Not an id nodes compare; the chain file of a network's creator carries it
     /// (`council.rs`).
     pub definition_id: String,
+}
+
+fn normalized_genesis_hashes(raw: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (raw_site, raw_hash) in raw {
+        let Some(site) = crate::sites::lookup_site(raw_site) else {
+            bail!(
+                "[network] genesis_hashes: unsupported site '{raw_site}' (supported: {})",
+                crate::sites::supported_service_names().join(", ")
+            );
+        };
+        let hash = raw_hash.trim().to_ascii_lowercase();
+        if hash.is_empty() {
+            continue;
+        }
+        if hash.len() != 64 || parse_hex_32(&hash).is_err() {
+            bail!(
+                "[network] genesis_hashes.{}: '{raw_hash}' is not a 64-character hex fingerprint",
+                site.name
+            );
+        }
+        if let Some(prev) = out.insert(site.name.to_string(), hash.clone()) {
+            if prev != hash {
+                bail!(
+                    "[network] genesis_hashes specifies conflicting fingerprints for site '{}'",
+                    site.name
+                );
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn normalized_keys(what: &str, raw: &[String]) -> Result<Vec<String>> {
@@ -193,7 +232,8 @@ impl NetworkFile {
     pub fn is_filled_in(&self) -> bool {
         !self.network.genesis_keys.is_empty()
             && !self.network.seed_keys.is_empty()
-            && !self.network.genesis_hash.trim().is_empty()
+            && (!self.network.genesis_hash.trim().is_empty()
+                || !self.network.genesis_hashes.is_empty())
     }
 
     /// The network id, for a file that pins its genesis data.
@@ -226,6 +266,7 @@ impl NetworkParams {
                  or correct `[network] genesis_hash`."
             );
         }
+        let genesis_hashes = normalized_genesis_hashes(&cfg.genesis_hashes)?;
         let genesis_keys = normalized_keys("genesis_keys", &cfg.genesis_keys)?;
         let seed_keys = normalized_keys("seed_keys", &cfg.seed_keys)?;
         if genesis_keys.len() > MAX_GENESIS_KEYS {
@@ -254,8 +295,19 @@ impl NetworkParams {
         if cfg.council_notice_secs > MAX_COUNCIL_NOTICE_SECS {
             bail!("[network] council_notice_secs cannot exceed {MAX_COUNCIL_NOTICE_SECS} (90 days)");
         }
+        // When a multi-site network pins per-site hashes under `[network.genesis_hashes]` while
+        // leaving top-level `[network] genesis_hash` empty, pin top-level `genesis=` to `"none"`
+        // so full-genesis anchors and selective single-site community nodes derive the exact same
+        // `network_id` (matching `NetworkFile::network_id()`). Single-site networks without
+        // `[network.genesis_hashes]` continue embedding `db_genesis_hash` unchanged.
+        let effective_genesis_hash = if pinned.is_empty() && !genesis_hashes.is_empty() {
+            "none".to_string()
+        } else {
+            db_genesis_hash.to_string()
+        };
         let mut p = Self {
-            genesis_hash: db_genesis_hash.to_string(),
+            genesis_hash: effective_genesis_hash,
+            genesis_hashes,
             genesis_keys,
             genesis_keys_required: cfg.genesis_keys_required,
             seed_keys,
@@ -291,7 +343,7 @@ impl NetworkParams {
 
     /// The exact text the network id is the SHA-256 of. One `key=value` per line, fixed order.
     pub fn canonical_text(&self) -> String {
-        format!(
+        let mut text = format!(
             "bsb-mesh-network-v2\n\
              rules={}\n\
              genesis={}\n\
@@ -313,7 +365,16 @@ impl NetworkParams {
             self.bridge_crowd_vote_milli,
             self.crowd_cap_milli,
             self.council_notice_secs,
-        )
+        );
+        if !self.genesis_hashes.is_empty() {
+            let pairs: Vec<String> = self
+                .genesis_hashes
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect();
+            text.push_str(&format!("genesis_hashes={}\n", pairs.join(",")));
+        }
+        text
     }
 
     /// Proof-of-work every event of this kind must carry, whoever signed it and however it arrived.
@@ -326,6 +387,46 @@ impl NetworkParams {
             | EventKind::CouncilPropose => self.submit_pow_bits,
             EventKind::SegmentVote | EventKind::CouncilVote => self.vote_pow_bits,
         }
+    }
+
+    /// Returns true when `peer_genesis_hash` is valid for a peer sharing `self.network_id`:
+    /// - Always true if `peer_genesis_hash == local_db_genesis_hash`.
+    /// - On single-hash networks (`self.genesis_hashes.is_empty()` or top-level `self.genesis_hash != "none"`),
+    ///   peers must match `local_db_genesis_hash` exactly.
+    /// - On multi-site `[network.genesis_hashes]` networks with empty top-level `genesis_hash`
+    ///   (`self.genesis_hash == "none"`), selective nodes may hold any valid non-empty subset combination
+    ///   of `self.genesis_hashes` (computed via `db::genesis::combine_site_fingerprints`), or `"none"`
+    ///   only when `self.genesis_hashes.len() < crate::sites::SUPPORTED_SITES.len()`.
+    pub fn accepts_peer_genesis_hash(
+        &self,
+        local_db_genesis_hash: &str,
+        peer_genesis_hash: &str,
+    ) -> bool {
+        if peer_genesis_hash == local_db_genesis_hash {
+            return true;
+        }
+        if self.genesis_hashes.is_empty() || self.genesis_hash != "none" {
+            return false;
+        }
+        if peer_genesis_hash == "none" {
+            return self.genesis_hashes.len() < crate::sites::BUILTIN_SITES.len();
+        }
+        let entries: Vec<(&String, &String)> = self.genesis_hashes.iter().collect();
+        if entries.len() > 8 {
+            return false;
+        }
+        for mask in 1usize..(1usize << entries.len()) {
+            let subset: BTreeMap<String, String> = entries
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (mask & (1usize << i)) != 0)
+                .map(|(_, (s, h))| ((*s).clone(), (*h).clone()))
+                .collect();
+            if crate::db::genesis::combine_site_fingerprints(&subset) == peer_genesis_hash {
+                return true;
+            }
+        }
+        false
     }
 
     /// For tools and tests that have no config file: the default rules, no anchor nodes.
@@ -482,5 +583,25 @@ mod tests {
             genesis_keys_required: 2,
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn rules_version_8_and_per_site_genesis_hashes_validation() {
+        assert_eq!(RULES_VERSION, 8);
+        let mut cfg = NetworkConfig::default();
+        let base_id = NetworkParams::resolve(&cfg, "none").unwrap().network_id;
+
+        cfg.genesis_hashes.insert("youtube".into(), "AB".repeat(32));
+        let p = NetworkParams::resolve(&cfg, "none").unwrap();
+        assert_eq!(p.genesis_hashes.get("YouTube").map(String::as_str), Some("ab".repeat(32).as_str()));
+        assert_ne!(p.network_id, base_id);
+
+        let mut bad_site = NetworkConfig::default();
+        bad_site.genesis_hashes.insert("Twitch".into(), "11".repeat(32));
+        assert!(NetworkParams::resolve(&bad_site, "none").is_err());
+
+        let mut bad_hex = NetworkConfig::default();
+        bad_hex.genesis_hashes.insert("Bilibili".into(), "not-hex".into());
+        assert!(NetworkParams::resolve(&bad_hex, "none").is_err());
     }
 }

@@ -8,16 +8,17 @@
    - **抗量子混合公私钥身份 + 域分离签名（[docs/SIGNATURES.md](docs/SIGNATURES.md)）**：默认采用 `Ed25519 + ML-DSA-44`（Suite 1），创世密钥采用 `Ed25519 + ML-DSA-87`（Suite 2，`keygen --genesis`），全网统一以 64-hex `key_id = SHA-256("bsb-mesh:key-id:v2:" || pk)` 标识身份，批次内自携带公钥、双半段全过才有效，彻底摆脱单站 `globalSalt` 锁定。
    - **零浮点规范事件信封（JCS + 整数毫秒 `u64`）**：`event_id = SHA-256(JCS(...))` 直接兼作 64-hex 全局 `UUID`，天然跨语言哈希确定、全网写幂等。
    - **防时钟锁死 LWW-CRDT 投票**：每对 `(author, target_uuid)` 引入显式单调版本号 `rev`（`1..=32`），乱序到达严格按 `max(rev) > max(created_at) > lex_max(event_id)` 收敛，并拒收未来偏移超 5 分钟的事件。
-2. **千万级可扩展双通道 HTTP 联邦同步（`/fed/v1/*`）**
-   - **快通道**：`GET /fed/v1/events?since_seq=...` 游标追平 + 轻量 `POST /fed/v1/announce`（仅推最多 64 个 ID 触发按需拉取，杜绝广播风暴）。
-   - **慢通道对账**：内存中维护 **65,536 桶 2-byte XOR 索引（仅 2.3 MB RAM）**，通过 `GET /fed/v1/reconcile?prefix=...` 做 16 叉自适应前缀分裂对账（深度 `<= 4`、单轮 `<= 64` 请求、每轮随机顺序），离线数周重连几秒自动愈合。
+2. **多站点单库逻辑分域 + 千万级可扩展双通道 HTTP 联邦同步（`RULES_VERSION = 8`，`/fed/v1/*`）**
+   - **内置站点注册表（`Bilibili` / `YouTube`）与角色边界**：物理上始终保持单库（唯一 `bsb-mesh.db` / 唯一 PostgreSQL Database），逻辑上拆分为全网共享的 **`global` 域**（议会、信任/封禁、展示名、节点普查）与按站隔离的 **`site` 域**（事件、统计汇总与 65,536 桶 XOR 索引，拆出 `global_root_xor`、`site_roots_xor[service]`、`site_stats_roots[service]`）。**锚点节点**自动强制托管全部内置站点；**社区节点**通过 `[node] enabled_services` 按需选择至少 1 个站点（默认 `["Bilibili"]`），仅同步与落盘所选站点；当社区节点被议会提案晋升为锚点时，自动触发 `promotion_notice` 并在公示期内回卷游标预拉齐缺失站点历史数据。
+   - **快通道**：`GET /fed/v1/events?since_seq=...&scopes=...` 按双方站点交集游标追平 + 轻量 `POST /fed/v1/announce`（仅推最多 64 个 ID 触发按需拉取，杜绝广播风暴）。
+   - **慢通道对账**：内存中维护按域拆分的 **65,536 桶 2-byte XOR 索引（`ScopedReconcileIndex`）**，通过 `GET /fed/v1/reconcile?prefix=...&scope=...` 做 16 叉自适应前缀分裂对账（深度 `<= 4`、单轮 `<= 64` 请求、每轮随机顺序），离线数周重连几秒自动愈合。
 3. **全网统一一个结果（网络定义）+ 5 层防 DoS 漏斗**
    - 创世数据、创世公钥、起始锚点节点、全部计票与统计规则合起来是一份“网络定义”，算出一个 `network_id`；只有 `network_id` 相同的节点才互相同步。同一个网络里，任何节点拿到同样的记录，算出的结果逐字节相同：结果不取决于节点自己的密钥、本地配置或记录到达的先后。详见下文“[全网统一一个结果](#全网统一一个结果)”。
    - 谁的话算数：**锚点节点**。起始的锚点节点写在网络定义里；之后**锚点节点通过独立决议事件（`council.propose` / `council.vote`）自己改名单**（可并行表决、支持自定义 3–30 天默认 7 天投票窗口，达到全体现任锚点超过三分之二赞成即进入 3 天公示期，并自动统计每个锚点的历史履职率与超时缺席次数），该网络的**创世密钥**只在出事时出面重新指定名单（没有任何节点能自己指定自己）。程序本身不带任何私钥：每个人都可以用自己的创世密钥部署自己的网络，不同创世密钥的网络互不相干。变更时仅对受影响脏集合增量微批重算，读写零阻塞。图文说明见 [docs/GOVERNANCE.md](docs/GOVERNANCE.md)，完整规则见 [docs/ANCHORS.md](docs/ANCHORS.md)。
    - 多层入站漏斗（[docs/SIGNATURES.md](docs/SIGNATURES.md) §5）：512 KB / 25 条硬截断 + 单 IP 错签限流 → 形状校验（`v = 2`）→ 内存去重 → 信封哈希 → 时间窗与载荷 → PoW（提交 18 bits / 投票 14 bits，对所有人一视同仁）→ 公钥查表与绑定 → 先验 Ed25519（严格 RFC 8032）再验 ML-DSA（独立线程池 + `catch_unwind` + 1024 槽 LRU 缓存）。
 4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板 + 节点直投）**
-   - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；全新 SQLite 启用原子暂存极速导入，1C1G 实测 17 秒、零双倍 WAL 峰值；整个导入要么全部提交要么原子回滚），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`。创世数据（4 张只读创世表）是整个网络唯一不可变的根：导入后得到覆盖全部内容的指纹 `genesis_hash`，写进配置后，指纹不同的文件会被拒绝导入。
-   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/videoLabels/:prefix`、`/api/videoLabels`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/lockReason`、`/api/segmentInfo`、`/api/searchSegments`、`/api/userInfo`、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/getUsername`、`/api/setUsername`、`/api/capabilities`、`/api/ota`（可选 `[bsb_api] ota_file`）、`/api/ready`、`/api/status`、`/api/status/:value`，以及完整主线兼容的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`（支持 `filter=all|users|nodes`）、`/api/contributionStats`、`/api/getTotalStats`。
+   - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；采用 L1 索引瘦身 + L2 单表只读 `base_*` 合并存储，压缩约 51% 磁盘占用且 `genesis_hash` v2 逐字节不变；全新 SQLite 启用原子暂存极速导入，1C1G 实测 17 秒、零双倍 WAL 峰值；整个导入要么全部提交要么原子回滚），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`，并将 B 站创世中历史遗留的 `service="YouTube"` 别名行严格收口在 `Bilibili` 作用域内。创世数据是整个网络唯一不可变的根：导入后得到覆盖全部内容的指纹 `genesis_hash`，写进配置后，指纹不同的文件会被拒绝导入。
+   - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/videoLabels/:prefix`、`/api/videoLabels`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/lockReason`、`/api/segmentInfo`、`/api/searchSegments`、`/api/userInfo`、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/getUsername`、`/api/setUsername`、`/api/capabilities`（通告 `supportedServices`/`enabledServices`/`promotionNotice`）、`/api/ota`（可选 `[bsb_api] ota_file`）、`/api/ready`、`/api/status`、`/api/status/:value`，以及支持 `?service=all|Bilibili|YouTube` 筛选的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`（支持 `filter=all|users|nodes`）、`/api/contributionStats`、`/api/getTotalStats`。请求未启用或不支持的站点返回 `400` + `Cache-Control: no-store` 结构化 JSON 错误（`service_not_enabled` / `unsupported_service`）。
    - **可变展示名称叠加层（`display_profiles`，`profiles_root_hash`）**：节点与原生公钥可通过 `[node] name` / `POST /api/node/profile` / `bsb-mesh sign-profile` 随时设置或清空展示名称；主线插件老用户可通过 `POST /api/setUsername` 改名，由 **Lamport 哈希链零信任证明**（`SHA256^(5000 - rev)(privateUserID)`，单账号最多 256 次改名，不向联邦泄露原始 `userID`）防冒改并通过 `/fed/v1/profiles` 全网同步。名称仅作界面展示，**绝不修改不可变创世表 `user_names` 与 `genesis_hash`，核心识别与权限仍严格以 `pubkey` / `publicUserID` 为准**。
    - **节点本机自动化直投（`/api/node/*` + `bsb-mesh node` CLI）**：面向无人值守/自动化视频打标场景，节点可使用自身 `node.key` 原生身份（`origin = "native"`）通过 `POST /api/node/submitSegments`、`POST /api/node/vote`、`POST /api/node/profile` 直接签名入库并广播（批内与库内自动幂等去重，返回 `duplicate: true/false`）。默认仅放行**直连且无反代转发头**的本机回环连接，配置 `[node] local_api_token` 后启用常量时间 Bearer 鉴权。
 5. **去中心化防作弊全网统计与五项一致性根指纹**
@@ -44,19 +45,28 @@
 # 1. 编译发布版单二进制
 cargo build --release
 
-# 2. 初始化配置文件与节点/桥接混合密钥（Ed25519 + ML-DSA-44）。加入哪个网络，三选一：
-#    a) 加入主网（程序内置了主网定义时的默认行为；内置定义还是空白表格时，init 会改为自建网络并说明）：
-./target/release/bsb-mesh init --config config.toml --listen 127.0.0.1:9876 --data-dir ./data
-#    b) 加入别人的网络（或用仓库内置的测试网 networks/testnet.toml 做本地实验）：
+# 2. 一键加入主网并启用节点（内置主网定义已填入 networks/mainnet.toml 时适用；当前开发构建可通过 --network-file 指定网络文件）：
+#    a) Linux 一键加入并注册启用 systemd 后台服务（敲完即可直接关闭终端，缺省自动 P2P 拉取并校验创世数据）：
+sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilibili
+#       （也支持等价参数写法：sudo bsb-mesh init --mainnet --enable --name "社区志愿节点"）
+#       （查看生成的单元而不改盘：bsb-mesh join --network-file 某网络.toml --print-unit）
+#       （卸载 systemd 服务但默认保留密钥与数据库：sudo bsb-mesh uninstall-service）
+#
+#    b) 前台 / Docker 一键自动初始化并直跑（缺少 config.toml 时 serve 自动按内置主网或 --network-file 初始化）：
+./target/release/bsb-mesh serve --name "社区志愿节点" --services Bilibili
+#       （指定外部网络文件，如仓库测试网：bsb-mesh serve --network-file networks/testnet.toml --name "测试节点"）
+#       （或：bsb-mesh join --foreground --network-file 某网络.toml）
+#
+#    c) 手动分步初始化（或自建独立网络）：
+#       - 加入主网或指定网络文件：
 ./target/release/bsb-mesh init --network-file 某网络.toml --config config.toml --data-dir ./data
-#    c) 自建一个网络：本节点是它的第一个锚点节点。创世密钥请在另一台可靠的机器上生成
-#       （bsb-mesh keygen --genesis --out genesis.key），这里只给 key_id；节点运行不需要创世私钥。
+#       - 自建一个网络（本节点是首个锚点节点；创世密钥请在离线可信机器用 bsb-mesh keygen --genesis 生成）：
 ./target/release/bsb-mesh init --new-network --genesis-key <创世 key_id> --config config.toml --data-dir ./data
 
-# 3. 导入创世数据（原版 2026-12-04 database.zip）。
-#    加入已有网络时，指纹和网络定义对不上的文件会被拒绝，什么都不会写入。
-#    [network] 段或创世数据有任何不同，network_id 就不同，节点之间不会同步。
-#    导入前请先停掉节点（对运行中的节点导入，要等下一次每分钟清扫后结果才恢复正确）。
+# 3. 创世数据同步（两种方式任选其一）：
+#    - 自动 P2P 创世引导（推荐）：加入已有网络后直接启动节点（join / serve），会自动从 pinned_peers
+#      拉取所托管站点的创世快照并逐行 SHA-256 校验，无需手动找 database.zip（也可单独跑 bootstrap-genesis）。
+#    - 离线导入（自建网络或本地已有快照时）：指纹和网络定义对不上的文件会被拒绝，什么都不会写入。
 ./target/release/bsb-mesh import-genesis --config config.toml /path/to/database.zip
 #    查看本节点的网络定义和 network_id（两台节点的 network_id 相同才会互相同步）：
 ./target/release/bsb-mesh network --config config.toml
@@ -94,7 +104,7 @@ bsb-mesh sign-attest --key ./data/node.key --subject-type segment \
 curl -X POST http://127.0.0.1:9876/fed/v1/events \
   -H 'Content-Type: application/json' -d @attest.json
 
-# 锚点节点改自己的名单（Rule Set 7 独立决议机制，日常人事变动不需要创世密钥）
+# 锚点节点改自己的名单（Rule Set 8 独立决议机制，日常人事变动不需要创世密钥）
 bsb-mesh council status                                # 当前名单、进行中的决议、投票规则、告警与置顶节点一致性
 bsb-mesh council propose --add <节点公钥> --voting-days 7 --reason "接纳新锚点"
                                                        # 发起独立决议（默认 7 天，主网 3–30 天；也可 --remove）
@@ -104,9 +114,9 @@ bsb-mesh council list --all                            # 查看全部独立决�
 bsb-mesh council show <决议编号>                        # 查看单条决议详情与逐人投票/缺席明细
 bsb-mesh council stats                                 # 查看各锚点节点治理参与率（赞成/反对/弃权/超时缺席）
 
-# 节点展示名称与本机自动化直投（使用节点 node.key 原生身份，支持回环直连或 local_api_token）
+# 节点展示名称与本机自动化直投（使用节点 node.key 原生身份，支持回环直连或 local_api_token；--service 可选 Bilibili/YouTube）
 bsb-mesh node set-name --config config.toml --name "社区志愿节点"        # 运行期修改节点可读名称（--clear 可清空）
-bsb-mesh node submit --config config.toml --video-id BV14741127BN \
+bsb-mesh node submit --config config.toml --service Bilibili --video-id BV14741127BN \
   --cid 168885122 --start-sec 177.0 --end-sec 226.0 --category sponsor   # 节点直投单个片段（也支持 --batch-json 批量）
 bsb-mesh node vote --config config.toml --uuid <UUID> --vote-type up     # 节点直投投票（up|down|undo|category）
 bsb-mesh sign-profile --key ./author.key --name "独立贡献者" --rev 1     # 离线签发独立公钥展示名称（POST /fed/v1/profiles）
@@ -129,6 +139,7 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 | 项 | 含义 |
 | --- | --- |
 | `genesis_hash` | 创世数据的指纹。创世数据是唯一的根，所有节点都从它往后记。 |
+| `genesis_hashes` | 可选的按站点独立创世指纹表（`[network.genesis_hashes]`），非空时计入 `network_id`。 |
 | `genesis_keys` | 创世公钥：持有对应私钥的人可以在出事时重新指定锚点名单，除此之外什么都不能做。 |
 | `genesis_keys_required` | 一次指定需要几把创世密钥签同样的内容（默认 1；可以设成例如 3 把里签 2 把）。 |
 | `seed_keys` | 起始锚点节点（节点公钥）。此后由锚点节点自己改名单。 |

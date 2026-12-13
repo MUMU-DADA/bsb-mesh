@@ -505,6 +505,7 @@ fn native_vote(kp: &NodeKeyPair, target: &str, vote_type: VoteType) -> SignedEve
         EventKind::SegmentVote,
         serde_json::to_value(SegmentVotePayload {
             target_uuid: target.into(),
+            service: "Bilibili".into(),
             rev: 1,
             vote_type,
             category: None,
@@ -543,6 +544,7 @@ async fn anonymous_keys_cannot_hide_a_segment() {
                 EventKind::SegmentVote,
                 serde_json::to_value(SegmentVotePayload {
                     target_uuid: "legacy-genesis-uuid-01".into(),
+                    service: "Bilibili".into(),
                     rev: 1,
                     vote_type: VoteType::Category,
                     category: Some("sponsor".into()),

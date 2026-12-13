@@ -13,6 +13,11 @@
 # With it set, `import-genesis` refuses any other file and the node refuses to start on other data.
 # Empty: not pinned (fine for a private test network).
 genesis_hash = ""
+# Optional per-site genesis fingerprints (empty by default; mainnet starts from Bilibili genesis
+# and grows additional built-in sites incrementally).
+# [network.genesis_hashes]
+# Bilibili = ""
+# YouTube = ""
 # The genesis keys of this network (public keys). Whoever holds the private half of one can name
 # the network's anchor nodes outright (`bsb-mesh appoint`, docs/ANCHORS.md): the way out in an
 # emergency, not used in normal running; a genesis key does nothing else. They are part of the
@@ -84,6 +89,11 @@ client_ip_header = ""
 # Empty (default): direct unproxied loopback (127.0.0.1 / [::1]) only; proxied traffic is rejected.
 # Non-empty: require `Authorization: Bearer <local_api_token>` (enables authenticated remote scripts).
 local_api_token = ""
+# Built-in video sites hosted by this community node (must include at least 1 supported site:
+# "Bilibili", "YouTube"). Community nodes only sync and persist `global` + selected sites.
+# Active anchor nodes — and community nodes proposed as anchors during the 3-day notice period —
+# automatically expand to host and backfill all built-in sites.
+enabled_services = ["Bilibili"]
 
 [storage]
 # Storage backend engine: "sqlite" (default, single-file WAL) or "postgres" (MVCC connection pool

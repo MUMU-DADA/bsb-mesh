@@ -464,6 +464,10 @@ async fn batch_prepass_key_invariant_unknown_key_and_censorship_resistance() {
         event_count: 1,
         latest_seq: 1,
         known_peers: vec![],
+        supported_services: bsb_mesh::sites::supported_service_names(),
+        enabled_services: vec!["Bilibili".to_string()],
+        global_root_xor: String::new(),
+        site_roots_xor: Default::default(),
     };
     let fake_page = FedEventsPage {
         events: vec![ghost_ev],
@@ -725,6 +729,7 @@ async fn in_repo_test_genesis_key_and_testnet_end_to_end() {
             subject_id: seg.event_id.clone(),
             action: TrustAction::Hide,
             category: None,
+            service: None,
             reason: "testnet verification".into(),
             expires_at: None,
         })

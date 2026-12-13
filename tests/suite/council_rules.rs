@@ -204,6 +204,7 @@ fn hide(kp: &NodeKeyPair, segment: &str) -> SignedEvent {
             subject_id: segment.into(),
             action: TrustAction::Hide,
             category: None,
+            service: None,
             reason: String::new(),
             expires_at: None,
         })

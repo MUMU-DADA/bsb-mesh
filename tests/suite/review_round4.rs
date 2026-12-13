@@ -81,6 +81,7 @@ fn vote(kp: &NodeKeyPair, target: &str, vt: VoteType, category: Option<&str>) ->
         EventKind::SegmentVote,
         serde_json::to_value(SegmentVotePayload {
             target_uuid: target.into(),
+            service: "Bilibili".into(),
             rev: 1,
             vote_type: vt,
             category: category.map(|c| c.to_string()),
@@ -103,6 +104,7 @@ fn attest(kp: &NodeKeyPair, st: TrustSubjectType, subject: &str, action: TrustAc
             subject_id: subject.into(),
             action,
             category: category.map(|c| c.to_string()),
+            service: (st == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: String::new(),
             expires_at: None,
         })
@@ -136,6 +138,7 @@ fn migrate(kp: &NodeKeyPair, video: &str, old: &str, new: &str) -> SignedEvent {
             video_id: video.into(),
             old_cid: old.into(),
             new_cid: new.into(),
+            service: "Bilibili".into(),
             reason: String::new(),
         })
         .unwrap(),
@@ -172,7 +175,18 @@ async fn seg(state: &AppState, id: &str) -> (String, String, i64, i64) {
 /// Empty the view and force the node to recompute everything at its next start.
 fn force_from_scratch(db: &Path) {
     let conn = rusqlite::Connection::open(db).unwrap();
-    conn.execute("DELETE FROM segments_view", []).unwrap();
+    conn.execute_batch(
+        "DELETE FROM segments_view WHERE has_genesis_base = 0;
+         UPDATE segments_view
+         SET cid = '__scratch__',
+             category = '__scratch__',
+             votes = -999999,
+             vote_score = -999999.0,
+             locked = -1,
+             hidden = -1
+         WHERE has_genesis_base = 1;",
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('rematerialize_all_on_start', '1')
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -319,7 +333,7 @@ async fn f1c_single_anchor_replaced_by_its_unit_key_keeps_the_lock_exemption() {
     pull(&n1, vec![appoint(&g, &net, 1, &[&kk])]).await;
     let t = n1.db.current_trust();
     assert!(t.is_anchor(&kk.pubkey_hex()) && !t.is_anchor(&a.pubkey_hex()));
-    assert!(t.is_category_locked("BVlk", "sponsor"));
+    assert!(t.is_category_locked("Bilibili", "BVlk", "sponsor"));
 
     let stored = seg(&n1, &s.event_id).await.3;
     let n1 = restart(n1, &cfg, true).await;
@@ -557,6 +571,7 @@ fn f6_a_seventeenth_key_joins_a_unit_through_another_anchors_signature() {
                     subject_id: subject.to_string(),
                     action: TrustAction::Trust,
                     category: None,
+                    service: None,
                     reason: String::new(),
                     expires_at: None,
                 },
@@ -684,6 +699,7 @@ async fn f9_a_unit_that_forms_at_an_expiry_is_swept() {
             subject_id: b.pubkey_hex(),
             action: TrustAction::Trust,
             category: None,
+            service: None,
             reason: String::new(),
             expires_at: Some(now + 1_500),
         })
@@ -698,6 +714,7 @@ async fn f9_a_unit_that_forms_at_an_expiry_is_swept() {
         EventKind::SegmentVote,
         serde_json::to_value(SegmentVotePayload {
             target_uuid: s.event_id.clone(),
+            service: "Bilibili".into(),
             rev: 1,
             vote_type: VoteType::Down,
             category: None,

@@ -5,7 +5,7 @@ use crate::db::traits::RecentEventRow;
 use crate::db::{IngestOutcome, IngestSource};
 use crate::protocol::{
     event_bucket4, CidMigratePayload, CouncilAppointPayload, CouncilProposePayload,
-    CouncilVotePayload, EventKind, EventOrigin, ParsedPayload, ReconcileIndex,
+    CouncilVotePayload, EventKind, EventOrigin, ParsedPayload, ScopedReconcileIndex,
     SegmentSubmitPayload, SegmentVotePayload, SignedEvent, TrustAttestPayload, VoteType,
 };
 use crate::sql_params;
@@ -483,7 +483,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
     conn: &C,
     events: &[(SignedEvent, u8, Vec<u8>)],
     source: IngestSource,
-    reconcile_index: &Arc<RwLock<ReconcileIndex>>,
+    reconcile_index: &Arc<RwLock<ScopedReconcileIndex>>,
     trust_snapshot: &Arc<RwLock<TrustSnapshot>>,
     known_event_ids: &Arc<RwLock<HashSet<String>>>,
     known_segment_ids: &Arc<RwLock<crate::db::SegmentIdSet>>,
@@ -506,6 +506,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         quota_rejected,
         quota_errors,
         new_event_ids,
+        new_event_scopes,
         new_segment_ids,
         new_keys,
         max_seq,
@@ -513,12 +514,14 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         trust_snap,
         trust_diff,
         view_was_in_line,
+        touched_prefixes,
     ) = conn.with_tx(|tx| {
         let mut inserted = 0usize;
         let mut duplicates = 0usize;
         let mut quota_rejected = 0usize;
         let mut quota_errors = Vec::new();
         let mut new_event_ids = Vec::new();
+        let mut new_event_scopes: Vec<(String, &'static str)> = Vec::new();
         let mut new_segment_ids = Vec::new();
         let mut new_keys: Vec<(String, u8, Vec<u8>)> = Vec::new();
         let mut dirty_segments: HashSet<String> = HashSet::new();
@@ -530,6 +533,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
 
         for (ev, suite, pk_bytes) in events {
             let parsed = ev.parse_and_validate_payload()?;
+            let scope = SignedEvent::logical_scope_from_parsed(&parsed);
 
             let quota_key = if source == IngestSource::DirectPost
                 && !trust_snap.is_trusted(&ev.author)
@@ -581,8 +585,8 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             let inserted_seq: Option<i64> = tx.query_opt(
                 "INSERT INTO events (
                     event_id, v, kind, origin, author, created_at, received_at, bucket4,
-                    payload_json, pow_nonce, sig, target_uuid, video_id, legacy_user_hash
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                    payload_json, pow_nonce, sig, target_uuid, video_id, legacy_user_hash, scope
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                  ON CONFLICT(event_id) DO NOTHING
                  RETURNING ingest_seq",
                 sql_params![
@@ -600,6 +604,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
                     target_uuid,
                     video_id,
                     legacy_hash_of(&parsed, ev.origin),
+                    scope,
                 ],
                 |r| r.get(0),
             )?;
@@ -623,6 +628,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
 
             inserted += 1;
             new_event_ids.push(ev.event_id.clone());
+            new_event_scopes.push((ev.event_id.clone(), scope));
 
             match parsed {
                 ParsedPayload::SegmentSubmit(_) => {
@@ -687,8 +693,8 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         for (author, mig) in dirty_cid_migrations {
             if trust_snap.is_anchor(&author) {
                 tx.query_each(
-                    "SELECT segment_id FROM segments_view WHERE video_id = ?1",
-                    sql_params![&mig.video_id],
+                    "SELECT segment_id FROM segments_view WHERE service = ?1 AND video_id = ?2",
+                    sql_params![&mig.service, &mig.video_id],
                     |r| {
                         dirty_segments.insert(r.get::<String>(0)?);
                         Ok(())
@@ -697,8 +703,11 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             }
         }
 
+        let mut touched_prefixes: Vec<u16> = Vec::with_capacity(dirty_segments.len());
         for seg_id in &dirty_segments {
-            materialize_one_segment(tx, seg_id, &trust_snap, mat)?;
+            if let Some(p4) = materialize_one_segment(tx, seg_id, &trust_snap, mat)? {
+                touched_prefixes.push(p4);
+            }
         }
         if !trust_diff.is_empty() {
             set_view_trust_digest(tx, VIEW_DIGEST_PENDING)?;
@@ -710,6 +719,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             quota_rejected,
             quota_errors,
             new_event_ids,
+            new_event_scopes,
             new_segment_ids,
             new_keys,
             max_seq,
@@ -717,6 +727,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             trust_snap,
             trust_diff,
             view_was_in_line,
+            touched_prefixes,
         ))
     })?;
 
@@ -727,12 +738,12 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             kk.entry(kid).or_insert((suite, pk));
         }
     }
-    if !new_event_ids.is_empty() {
+    if !new_event_scopes.is_empty() {
         let mut r_idx = reconcile_index.write().unwrap();
         let mut k_ids = known_event_ids.write().unwrap();
-        for eid in &new_event_ids {
+        for (eid, scope) in &new_event_scopes {
             if let Ok(arr) = parse_hex_32(eid) {
-                r_idx.insert(&arr);
+                r_idx.insert(scope, &arr);
             }
             k_ids.insert(eid.clone());
         }
@@ -745,6 +756,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         }
     }
 
+    let invalidate_all_segments = trust_changed && !trust_diff.is_empty();
     if trust_changed {
         *trust_snapshot.write().unwrap() = trust_snap.clone();
         if !trust_diff.is_empty() {
@@ -762,6 +774,8 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         quota_errors,
         new_event_ids,
         latest_seq: max_seq,
+        touched_prefixes,
+        invalidate_all_segments,
     })
 }
 
@@ -775,7 +789,7 @@ fn materialize_in_batches<C: DbConn + ?Sized>(
     for chunk in ids.chunks(200) {
         conn.with_tx(|tx| {
             for seg_id in chunk {
-                materialize_one_segment(tx, seg_id, trust, mat)?;
+                let _ = materialize_one_segment(tx, seg_id, trust, mat)?;
             }
             Ok(())
         })?;
@@ -825,7 +839,8 @@ pub fn repair_view_fully<C: DbConn + ?Sized>(
 ) -> Result<usize> {
     let orphans = conn.execute(
         "DELETE FROM segments_view
-         WHERE origin != 'genesis'
+         WHERE has_genesis_base = 0
+           AND origin != 'genesis'
            AND segment_id NOT IN (SELECT event_id FROM events WHERE kind = 'segment.submit')",
         sql_params![],
     )? as usize;
@@ -838,7 +853,7 @@ pub fn repair_view_fully<C: DbConn + ?Sized>(
 }
 
 const EVENT_COLUMNS: &str = "event_id, v, kind, origin, author, created_at, received_at, bucket4, \
-     payload_json, pow_nonce, sig, target_uuid, video_id, legacy_user_hash";
+     payload_json, pow_nonce, sig, target_uuid, video_id, legacy_user_hash, scope";
 
 fn event_meets_pow(net: &crate::network::NetworkParams, event_id: &str, kind: &str) -> bool {
     let need = if kind == "segment.vote" {
@@ -903,17 +918,19 @@ pub fn rematerialize_deviating_genesis_rows<C: DbConn + ?Sized>(
     trust: &TrustSnapshot,
     mat: &MaterializeParams,
 ) -> Result<usize> {
+    // Note: live `service` is intentionally decoupled from raw `base_service` so Bilibili genesis
+    // rows whose legacy CSV carried `service="YouTube"` stay normalized to `"Bilibili"` without
+    // mutating `base_service` (which feeds `genesis_hash` v2).
     let ids: Vec<String> = conn.query_collect(
-        "SELECT g.segment_id
-         FROM genesis_segments g
-         LEFT JOIN segments_view v ON v.segment_id = g.segment_id
-         WHERE v.segment_id IS NULL
-            OR v.votes != g.base_votes
-            OR v.vote_score != CAST(g.base_votes AS DOUBLE PRECISION)
-            OR v.category != g.category
-            OR v.cid != g.cid
-            OR v.locked != CASE WHEN g.base_locked != 0 THEN 1 ELSE 0 END
-            OR v.hidden != CASE WHEN g.base_hidden != 0 OR g.base_shadow_hidden != 0 THEN 1 ELSE 0 END",
+        "SELECT segment_id
+         FROM segments_view
+         WHERE has_genesis_base = 1
+           AND (votes != base_votes
+                OR vote_score != CAST(base_votes AS DOUBLE PRECISION)
+                OR category != base_category
+                OR cid != base_cid
+                OR locked != CASE WHEN base_locked != 0 THEN 1 ELSE 0 END
+                OR hidden != CASE WHEN base_hidden != 0 OR base_shadow_hidden != 0 THEN 1 ELSE 0 END)",
         sql_params![],
         |r| r.get(0),
     )?;
@@ -927,7 +944,7 @@ pub fn rematerialize_dirty_from_trust_diff<C: DbConn + ?Sized>(
     mat: &MaterializeParams,
 ) -> Result<usize> {
     let mut dirty: HashSet<String> = diff.changed_segments.clone();
-    let mut dirty_videos: HashSet<String> = diff.changed_videos.clone();
+    let mut dirty_videos: HashSet<(String, String)> = diff.changed_videos.clone();
 
     if diff.weights_changed {
         conn.query_each(
@@ -943,11 +960,11 @@ pub fn rematerialize_dirty_from_trust_diff<C: DbConn + ?Sized>(
 
     if diff.majority_changed {
         conn.query_each(
-            "SELECT DISTINCT video_id FROM events
+            "SELECT DISTINCT scope, video_id FROM events
              WHERE kind = 'segment.cid_migrate' AND video_id IS NOT NULL",
             sql_params![],
             |r| {
-                dirty_videos.insert(r.get::<String>(0)?);
+                dirty_videos.insert((r.get::<String>(0)?, r.get::<String>(1)?));
                 Ok(())
             },
         )?;
@@ -963,11 +980,11 @@ pub fn rematerialize_dirty_from_trust_diff<C: DbConn + ?Sized>(
             },
         )?;
         conn.query_each(
-            "SELECT DISTINCT video_id FROM events
+            "SELECT DISTINCT scope, video_id FROM events
              WHERE author = ?1 AND kind = 'segment.cid_migrate' AND video_id IS NOT NULL",
             sql_params![pk],
             |r| {
-                dirty_videos.insert(r.get::<String>(0)?);
+                dirty_videos.insert((r.get::<String>(0)?, r.get::<String>(1)?));
                 Ok(())
             },
         )?;
@@ -991,7 +1008,7 @@ pub fn rematerialize_dirty_from_trust_diff<C: DbConn + ?Sized>(
         }
         let stripped = lu.strip_prefix("genesis:").unwrap_or(lu);
         conn.query_each(
-            "SELECT segment_id FROM genesis_segments WHERE legacy_user_id = ?1",
+            "SELECT segment_id FROM segments_view WHERE contributor_id = ?1 AND has_genesis_base = 1",
             sql_params![stripped],
             |r| {
                 dirty.insert(r.get::<String>(0)?);
@@ -1009,10 +1026,10 @@ pub fn rematerialize_dirty_from_trust_diff<C: DbConn + ?Sized>(
         )?;
     }
 
-    for vid in &dirty_videos {
+    for (svc, vid) in &dirty_videos {
         conn.query_each(
-            "SELECT segment_id FROM segments_view WHERE video_id = ?1",
-            sql_params![vid],
+            "SELECT segment_id FROM segments_view WHERE service = ?1 AND video_id = ?2",
+            sql_params![svc, vid],
             |r| {
                 dirty.insert(r.get::<String>(0)?);
                 Ok(())
@@ -1104,7 +1121,7 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
     segment_id: &str,
     trust: &TrustSnapshot,
     mat: &MaterializeParams,
-) -> Result<()> {
+) -> Result<Option<u16>> {
     struct BaseSeg {
         video_id: String,
         cid: String,
@@ -1130,10 +1147,10 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
     }
 
     let mut base: Option<BaseSeg> = tx.query_opt(
-        "SELECT video_id, cid, hash_full, hash_prefix4, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, service, legacy_user_id,
+        "SELECT video_id, base_cid, hash_full, hash_prefix4, start_ms, end_ms, video_duration_ms,
+                base_category, action_type, description, service, contributor_id,
                 base_votes, base_locked, base_hidden, base_shadow_hidden, base_views, time_submitted_ms
-         FROM genesis_segments WHERE segment_id = ?1",
+         FROM segments_view WHERE segment_id = ?1 AND has_genesis_base = 1",
         sql_params![segment_id],
         |r| {
             let luid: String = r.get(11)?;
@@ -1151,7 +1168,7 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
                 action_type: r.get(8)?,
                 description: r.get(9)?,
                 service: r.get(10)?,
-                author: format!("genesis:{luid}"),
+                author: String::new(),
                 contributor_id: luid.clone(),
                 legacy_user_hash: Some(luid),
                 origin: "genesis".to_string(),
@@ -1218,12 +1235,15 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
     }
 
     let Some(mut seg) = base else {
-        return Ok(());
+        return Ok(None);
     };
 
     let base_views = seg.base_views;
 
-    // 2. Apply trusted CID migrations for this video_id
+    // 2. Apply trusted CID migrations for this (service, video_id) when the site uses CIDs.
+    if crate::sites::lookup_site_exact(&seg.service)
+        .map(|s| s.uses_cid)
+        .unwrap_or(false)
     {
         let need = trust.majority();
         let mut signers: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
@@ -1239,6 +1259,9 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
                 }
                 let raw: String = r.get(1)?;
                 if let Ok(mig) = serde_json::from_str::<CidMigratePayload>(&raw) {
+                    if mig.service != seg.service {
+                        return Ok(());
+                    }
                     let set = signers
                         .entry((mig.old_cid.clone(), mig.new_cid.clone()))
                         .or_default();
@@ -1252,7 +1275,8 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
         )?;
     }
 
-    // 3. Deterministic LWW-CRDT per voter
+    // 3. Deterministic LWW-CRDT per voter (strictly scoped to votes matching `seg.service` so a
+    // mis-labeled cross-site vote can never diverge a full-hosting anchor from a single-site node).
     #[derive(Clone)]
     struct VoteWin {
         rev: u32,
@@ -1276,6 +1300,9 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
             let Ok(payload) = serde_json::from_str::<SegmentVotePayload>(&raw) else {
                 return Ok(());
             };
+            if payload.service != seg.service {
+                return Ok(());
+            }
             let origin = if origin_s == "bridge" {
                 EventOrigin::Bridge
             } else {
@@ -1414,8 +1441,8 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
                 let is_vip = match legacy {
                     Some(lh) => tx
                         .query_opt(
-                            "SELECT 1 FROM genesis_vip_users WHERE legacy_user_id = ?1 LIMIT 1",
-                            sql_params![lh],
+                            "SELECT 1 FROM genesis_vip_users WHERE scope = ?1 AND legacy_user_id = ?2 LIMIT 1",
+                            sql_params![&seg.service, lh],
                             |_| Ok(()),
                         )?
                         .is_some(),
@@ -1571,7 +1598,7 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
 
     // 4. Visibility arbitration from TrustSnapshot + genesis_lock_categories
     let author_banned = if seg.is_genesis {
-        trust.is_legacy_user_banned(&seg.author)
+        trust.is_legacy_user_banned(&seg.contributor_id)
     } else if seg.origin == "bridge" {
         // A legacy user can be banned under the plain ID, or (behind a bridge no anchor node answers for)
         // under the namespaced ID it is listed with, which leaves the genuine user alone.
@@ -1585,17 +1612,21 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
     } else {
         trust.is_banned(&seg.author)
     };
-    // A locked (video, category) means moderators decided what belongs there: submissions that are
-    // not part of the genesis snapshot and do not come from the single anchor node's own key are not served.
-    let category_locked = trust.is_category_locked(&seg.video_id, &final_category)
-        || tx
+    // A locked (service, video, category) means moderators decided what belongs there: submissions
+    // that are not part of the genesis snapshot and do not come from the single anchor node's own
+    // key are not served.
+    let mut category_locked = trust.is_category_locked(&seg.service, &seg.video_id, &final_category);
+    if !category_locked {
+        category_locked = tx
             .query_opt(
                 "SELECT 1 FROM genesis_lock_categories
-                 WHERE video_id = ?1 AND category = ?2 AND action_type = ?3 LIMIT 1",
-                sql_params![seg.video_id, final_category, seg.action_type],
+                 WHERE scope = ?1 AND video_id = ?2 AND category = ?3 AND action_type = ?4
+                 LIMIT 1",
+                sql_params![&seg.service, seg.video_id, final_category, seg.action_type],
                 |_| Ok(true),
             )?
             .unwrap_or(false);
+    }
     // (Only where a single anchor node is the whole authority can its own key write into a
     // locked category; with several, no anchor node has powers of its own.)
     let submitted_by_trusted_key =
@@ -1618,72 +1649,105 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
     };
     let vote_score = vote_score_milli as f64 / 1000.0;
 
-    tx.execute(
-        "INSERT INTO segments_view (
-            segment_id, video_id, cid, hash_full, hash_prefix4,
-            start_ms, end_ms, video_duration_ms, category, action_type,
-            description, service, author, contributor_id, origin, votes, vote_score,
-            locked, hidden, views, time_submitted_ms
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
-         ON CONFLICT(segment_id) DO UPDATE SET
-            video_id = excluded.video_id,
-            cid = excluded.cid,
-            hash_full = excluded.hash_full,
-            hash_prefix4 = excluded.hash_prefix4,
-            start_ms = excluded.start_ms,
-            end_ms = excluded.end_ms,
-            video_duration_ms = excluded.video_duration_ms,
-            category = excluded.category,
-            action_type = excluded.action_type,
-            description = excluded.description,
-            service = excluded.service,
-            author = excluded.author,
-            contributor_id = excluded.contributor_id,
-            origin = excluded.origin,
-            votes = excluded.votes,
-            vote_score = excluded.vote_score,
-            locked = excluded.locked,
-            hidden = excluded.hidden,
-            views = excluded.views,
-            time_submitted_ms = excluded.time_submitted_ms",
-        sql_params![
-            segment_id,
-            seg.video_id,
-            seg.cid,
-            seg.hash_full,
-            seg.hash_prefix4,
-            seg.start_ms,
-            seg.end_ms,
-            seg.video_duration_ms,
-            final_category,
-            seg.action_type,
-            seg.description,
-            seg.service,
-            seg.author,
-            seg.contributor_id,
-            seg.origin,
-            votes_int,
-            vote_score,
-            locked,
-            hidden,
-            base_views,
-            seg.time_submitted_ms,
-        ],
-    )?;
+    if seg.is_genesis {
+        tx.execute(
+            "UPDATE segments_view
+             SET cid = ?1,
+                 category = ?2,
+                 service = ?3,
+                 votes = ?4,
+                 vote_score = ?5,
+                 locked = ?6,
+                 hidden = ?7,
+                 views = ?8
+             WHERE segment_id = ?9 AND has_genesis_base = 1",
+            sql_params![
+                seg.cid,
+                final_category,
+                seg.service,
+                votes_int,
+                vote_score,
+                locked,
+                hidden,
+                base_views,
+                segment_id,
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO segments_view (
+                segment_id, video_id, cid, hash_full, hash_prefix4,
+                start_ms, end_ms, video_duration_ms, category, action_type,
+                description, service, author, contributor_id, origin, votes, vote_score,
+                locked, hidden, views, time_submitted_ms, has_genesis_base
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,0)
+             ON CONFLICT(segment_id) DO UPDATE SET
+                video_id = excluded.video_id,
+                cid = excluded.cid,
+                hash_full = excluded.hash_full,
+                hash_prefix4 = excluded.hash_prefix4,
+                start_ms = excluded.start_ms,
+                end_ms = excluded.end_ms,
+                video_duration_ms = excluded.video_duration_ms,
+                category = excluded.category,
+                action_type = excluded.action_type,
+                description = excluded.description,
+                service = excluded.service,
+                author = excluded.author,
+                contributor_id = excluded.contributor_id,
+                origin = excluded.origin,
+                votes = excluded.votes,
+                vote_score = excluded.vote_score,
+                locked = excluded.locked,
+                hidden = excluded.hidden,
+                views = excluded.views,
+                time_submitted_ms = excluded.time_submitted_ms,
+                has_genesis_base = 0",
+            sql_params![
+                segment_id,
+                seg.video_id,
+                seg.cid,
+                seg.hash_full,
+                seg.hash_prefix4,
+                seg.start_ms,
+                seg.end_ms,
+                seg.video_duration_ms,
+                final_category,
+                seg.action_type,
+                seg.description,
+                seg.service,
+                seg.author,
+                seg.contributor_id,
+                seg.origin,
+                votes_int,
+                vote_score,
+                locked,
+                hidden,
+                base_views,
+                seg.time_submitted_ms,
+            ],
+        )?;
+    }
 
-    Ok(())
+    Ok(u16::from_str_radix(&seg.hash_prefix4, 16).ok())
 }
 
 pub(crate) fn service_matches(seg_service: &str, req_service: &str) -> bool {
-    if seg_service.eq_ignore_ascii_case(req_service) {
-        return true;
-    }
-    let is_bsb_default = |s: &str| {
-        s.is_empty()
-            || s.eq_ignore_ascii_case("bilibili")
-            || s.eq_ignore_ascii_case("youtube")
-    };
-    is_bsb_default(seg_service) && is_bsb_default(req_service)
+    let seg_norm = crate::sites::lookup_site(seg_service)
+        .map(|s| s.name)
+        .unwrap_or(if seg_service.is_empty() {
+            crate::sites::DEFAULT_SITE
+        } else {
+            seg_service
+        });
+    let req_norm = crate::sites::lookup_site(req_service)
+        .map(|s| s.name)
+        .unwrap_or(if req_service.is_empty() {
+            crate::sites::DEFAULT_SITE
+        } else {
+            req_service
+        });
+    seg_norm == req_norm
 }
 
 /// Query segments by 4..=32 hex hash prefix (k-anonymity), grouped by videoID.
@@ -2132,7 +2196,46 @@ pub fn query_events_since_seq<C: DbConn + ?Sized>(
     since_seq: u64,
     limit: usize,
 ) -> Result<EventPage> {
+    query_events_since_seq_scoped(conn, since_seq, None, limit)
+}
+
+/// Cursor-based event page optionally filtered to a set of logical scopes (`"global"`, `"Bilibili"`,
+/// `"YouTube"`, ...).
+pub fn query_events_since_seq_scoped<C: DbConn + ?Sized>(
+    conn: &C,
+    since_seq: u64,
+    scopes: Option<&[String]>,
+    limit: usize,
+) -> Result<EventPage> {
     let limit = limit.clamp(1, 500);
+    if let Some(scope_list) = scopes {
+        if scope_list.is_empty() {
+            return Ok(EventPage {
+                events: Vec::new(),
+                last_seq: since_seq,
+                last_id: None,
+                has_more: false,
+            });
+        }
+        let mut placeholders = Vec::with_capacity(scope_list.len());
+        let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(scope_list.len() + 2);
+        params.push(SqlParam::Int(since_seq as i64));
+        for (i, s) in scope_list.iter().enumerate() {
+            placeholders.push(format!("?{}", i + 2));
+            params.push(SqlParam::Text(s.as_str()));
+        }
+        let lim_idx = scope_list.len() + 2;
+        params.push(SqlParam::Int((limit + 1) as i64));
+        let sql = format!(
+            "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
+             FROM events
+             WHERE ingest_seq > ?1 AND scope IN ({})
+             ORDER BY ingest_seq ASC
+             LIMIT ?{lim_idx}",
+            placeholders.join(",")
+        );
+        return collect_event_page(conn, &sql, &params, limit, since_seq);
+    }
     collect_event_page(
         conn,
         "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
@@ -2154,27 +2257,66 @@ pub fn query_events_by_bucket<C: DbConn + ?Sized>(
     after_id: Option<&str>,
     limit: usize,
 ) -> Result<EventPage> {
+    query_events_by_bucket_scoped(conn, None, bucket_prefix, after_id, limit)
+}
+
+/// Bucket query optionally scoped to a single logical scope (`"global"` or canonical site name),
+/// served directly via `idx_ev_scope_bucket_eid`.
+pub fn query_events_by_bucket_scoped<C: DbConn + ?Sized>(
+    conn: &C,
+    scope: Option<&str>,
+    bucket_prefix: &str,
+    after_id: Option<&str>,
+    limit: usize,
+) -> Result<EventPage> {
     let limit = limit.clamp(1, 500);
     let bp = &bucket_prefix[..bucket_prefix.len().min(4)];
     let lo = format!("{bp}{}", "0".repeat(4 - bp.len()));
     let hi = format!("{bp}{}", "f".repeat(4 - bp.len()));
 
-    if let Some(aid) = after_id.filter(|s| s.len() == 64 && s.is_ascii()) {
-        let ab4 = event_bucket4(aid);
-        collect_event_page(
+    match (scope, after_id.filter(|s| s.len() == 64 && s.is_ascii())) {
+        (Some(sc), Some(aid)) => {
+            let ab4 = event_bucket4(aid);
+            collect_event_page(
+                conn,
+                "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
+                 FROM events
+                 WHERE scope = ?1 AND bucket4 >= ?2 AND bucket4 <= ?3
+                   AND (bucket4 > ?4 OR (bucket4 = ?4 AND event_id > ?5))
+                 ORDER BY bucket4 ASC, event_id ASC
+                 LIMIT ?6",
+                sql_params![sc, lo, hi, ab4, aid, (limit + 1) as i64],
+                limit,
+                0,
+            )
+        }
+        (Some(sc), None) => collect_event_page(
             conn,
             "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
              FROM events
-             WHERE bucket4 >= ?1 AND bucket4 <= ?2
-               AND (bucket4 > ?3 OR (bucket4 = ?3 AND event_id > ?4))
+             WHERE scope = ?1 AND bucket4 >= ?2 AND bucket4 <= ?3
              ORDER BY bucket4 ASC, event_id ASC
-             LIMIT ?5",
-            sql_params![lo, hi, ab4, aid, (limit + 1) as i64],
+             LIMIT ?4",
+            sql_params![sc, lo, hi, (limit + 1) as i64],
             limit,
             0,
-        )
-    } else {
-        collect_event_page(
+        ),
+        (None, Some(aid)) => {
+            let ab4 = event_bucket4(aid);
+            collect_event_page(
+                conn,
+                "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
+                 FROM events
+                 WHERE bucket4 >= ?1 AND bucket4 <= ?2
+                   AND (bucket4 > ?3 OR (bucket4 = ?3 AND event_id > ?4))
+                 ORDER BY bucket4 ASC, event_id ASC
+                 LIMIT ?5",
+                sql_params![lo, hi, ab4, aid, (limit + 1) as i64],
+                limit,
+                0,
+            )
+        }
+        (None, None) => collect_event_page(
             conn,
             "SELECT ingest_seq, event_id, v, kind, origin, author, created_at, payload_json, pow_nonce, sig
              FROM events
@@ -2184,7 +2326,7 @@ pub fn query_events_by_bucket<C: DbConn + ?Sized>(
             sql_params![lo, hi, (limit + 1) as i64],
             limit,
             0,
-        )
+        ),
     }
 }
 
@@ -2304,17 +2446,19 @@ pub struct SegmentBrief {
     pub video_id: String,
     pub category: String,
     pub contributor_id: String,
+    pub service: String,
 }
 
 pub fn segment_brief<C: DbConn + ?Sized>(conn: &C, segment_id: &str) -> Result<Option<SegmentBrief>> {
     conn.query_opt(
-        "SELECT video_id, category, contributor_id FROM segments_view WHERE segment_id = ?1",
+        "SELECT video_id, category, contributor_id, service FROM segments_view WHERE segment_id = ?1",
         sql_params![segment_id],
         |r| {
             Ok(SegmentBrief {
                 video_id: r.get(0)?,
                 category: r.get(1)?,
                 contributor_id: r.get(2)?,
+                service: r.get(3)?,
             })
         },
     )
@@ -2343,6 +2487,7 @@ pub fn user_has_visible_submission<C: DbConn + ?Sized>(
 
 pub fn find_duplicate_segment<C: DbConn + ?Sized>(
     conn: &C,
+    service: &str,
     video_id: &str,
     cid: &str,
     start_ms: u64,
@@ -2352,10 +2497,11 @@ pub fn find_duplicate_segment<C: DbConn + ?Sized>(
 ) -> Result<Option<String>> {
     conn.query_opt(
         "SELECT segment_id FROM segments_view
-         WHERE video_id = ?1 AND cid = ?2 AND start_ms = ?3 AND end_ms = ?4
-           AND category = ?5 AND action_type = ?6 AND hidden = 0 AND votes > -2
+         WHERE service = ?1 AND video_id = ?2 AND cid = ?3 AND start_ms = ?4 AND end_ms = ?5
+           AND category = ?6 AND action_type = ?7 AND hidden = 0 AND votes > -2
          LIMIT 1",
         sql_params![
+            service,
             video_id,
             cid,
             start_ms as i64,
@@ -2370,20 +2516,22 @@ pub fn find_duplicate_segment<C: DbConn + ?Sized>(
 pub fn category_lock_reason<C: DbConn + ?Sized>(
     conn: &C,
     trust: &TrustSnapshot,
+    service: &str,
     video_id: &str,
     category: &str,
     action_type: &str,
 ) -> Result<Option<String>> {
-    let genesis: Option<String> = conn.query_opt(
+    if let Some(reason) = conn.query_opt(
         "SELECT reason FROM genesis_lock_categories
-         WHERE video_id = ?1 AND category = ?2 AND action_type = ?3 LIMIT 1",
-        sql_params![video_id, category, action_type],
-        |r| r.get(0),
-    )?;
-    if genesis.is_some() {
-        return Ok(genesis);
+         WHERE scope = ?1 AND video_id = ?2 AND category = ?3 AND action_type = ?4
+         ORDER BY length(reason) DESC, reason DESC
+         LIMIT 1",
+        sql_params![service, video_id, category, action_type],
+        |r| r.get::<String>(0),
+    )? {
+        return Ok(Some(reason));
     }
-    if trust.is_category_locked(video_id, category) {
+    if trust.is_category_locked(service, video_id, category) {
         return Ok(Some(String::new()));
     }
     Ok(None)
@@ -2426,7 +2574,7 @@ pub fn query_network_breakdown_with_baseline<C: DbConn + ?Sized>(
     baseline: Option<&crate::db::stats::GenesisStatsBaseline>,
 ) -> Result<DbNetworkBreakdown> {
     let mut b = DbNetworkBreakdown::default();
-    if let Some(base) = baseline {
+    if let Some(base) = baseline.and_then(|b| b.global_scope()) {
         let _snap = crate::db::stats::ReadSnapshotGuard::enter(conn)?;
         let delta = crate::db::stats::collect_view_delta(conn)?;
         let total_segs = base.all_segments.saturating_add(delta.federated_total_count);
@@ -2434,7 +2582,7 @@ pub fn query_network_breakdown_with_baseline<C: DbConn + ?Sized>(
         b.visible_segments = vis;
         b.hidden_segments = total_segs.saturating_sub(vis);
         b.total_views = (base.all_base_views + delta.d_all_views).max(0) as u64;
-        b.unique_videos = delta.adjust_all_videos(base);
+        b.unique_videos = delta.adjust_all_videos(conn, "", base)?;
         b.genesis_segments = base.all_segments;
         b.federated_segments = delta.federated_total_count;
     } else {

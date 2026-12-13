@@ -1160,13 +1160,20 @@ fn build_all_node_aggregates<C: DbConn + ?Sized>(
         }
     }
 
-    // 4. Attribute valid federated submissions via partial index `idx_seg_non_genesis` (0 genesis rows scanned)
+    // 4. Attribute valid federated submissions via partial index `idx_seg_non_genesis` (0 genesis rows scanned).
+    // Filter `hidden` and `votes` in Rust so SQLite never picks `idx_seg_service_vis` (19M+ genesis rows)
+    // over `idx_seg_non_genesis` when `sqlite_stat1` is absent.
     conn.query_each(
-        "SELECT video_id, author, contributor_id, origin, time_submitted_ms
+        "SELECT video_id, author, contributor_id, origin, time_submitted_ms, hidden, votes
          FROM segments_view
-         WHERE origin != 'genesis' AND hidden = 0 AND votes > -2",
+         WHERE origin != 'genesis'",
         sql_params![],
         |r| {
+            let hidden: i64 = r.get(5)?;
+            let votes: i64 = r.get(6)?;
+            if hidden != 0 || votes <= -2 {
+                return Ok(());
+            }
             let vid: String = r.get(0)?;
             let author: String = r.get(1)?;
             let cid: String = r.get(2)?;
@@ -1231,22 +1238,30 @@ fn build_all_node_aggregates<C: DbConn + ?Sized>(
     // 6. Attribute eligible skips & savedMs from `daily_skip_counters` strictly under `StatsPolicyFilter`
     {
         let mut seg_dur_cache: HashMap<String, Option<u64>> = HashMap::new();
-        let mut per_node_day: HashMap<(String, String), u64> = HashMap::new();
+        let mut per_node_day: HashMap<(String, String, String), u64> = HashMap::new();
         conn.query_each(
-            "SELECT stat_date, node_pubkey, segment_id, skip_count
+            "SELECT service, stat_date, node_pubkey, segment_id, skip_count
              FROM daily_skip_counters
              WHERE skip_count > 0
-             ORDER BY stat_date ASC, node_pubkey ASC, segment_id ASC",
+             ORDER BY service ASC, stat_date ASC, node_pubkey ASC, segment_id ASC",
             sql_params![],
             |r| {
-                let stat_date: String = r.get(0)?;
-                let node_pk: String = r.get(1)?;
+                let svc: String = r.get(0)?;
+                let stat_date: String = r.get(1)?;
+                let node_pk: String = r.get(2)?;
                 if !policy.is_node_eligible(&node_pk) {
                     return Ok(());
                 }
-                let seg_id: String = r.get(2)?;
-                let raw_skips = r.get::<i64>(3)?.max(0) as u64;
-                let cnt = apply_daily_budgets(policy, &stat_date, &node_pk, raw_skips, &mut per_node_day);
+                let seg_id: String = r.get(3)?;
+                let raw_skips = r.get::<i64>(4)?.max(0) as u64;
+                let cnt = apply_daily_budgets(
+                    policy,
+                    &svc,
+                    &stat_date,
+                    &node_pk,
+                    raw_skips,
+                    &mut per_node_day,
+                );
                 if cnt == 0 {
                     return Ok(());
                 }
