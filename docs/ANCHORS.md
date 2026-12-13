@@ -1,4 +1,4 @@
-# Who holds authority: the genesis key and the anchor nodes (rule set 7)
+# Who holds authority: the genesis key and the anchor nodes (rule set 8)
 
 This document is the complete rule by which a bsb-mesh network decides whose word counts. It is
 part of the network definition: every node of a network applies exactly this rule.
@@ -41,7 +41,8 @@ The `[network]` section of the config file, identical on every node of a network
 | field | meaning | default |
 |---|---|---|
 | `genesis_hash` | fingerprint of the genesis data | (not pinned) |
-| `genesis_keys` | public keys that can appoint anchor nodes, at most 16 | made by `init` |
+| `genesis_hashes` | optional per-site genesis fingerprints (`[network.genesis_hashes]`); unlisted built-in sites are pinned to `"none"` | (empty) |
+| `genesis_keys` | public keys that can appoint anchor nodes (or enact in-network rule upgrades), at most 16 | made by `init` |
 | `genesis_keys_required` | how many of them have to sign the same appointment | 1 |
 | `seed_keys` | node keys of the anchor nodes the network starts with, at most 32 | the node `init` ran on |
 | `submit_pow_bits`, `vote_pow_bits` | proof-of-work every record carries | 18, 14 |
@@ -53,8 +54,9 @@ de-duplicated, comma separated):
 
 ```
 bsb-mesh-network-v2
-rules=7
+rules=8
 genesis=<genesis fingerprint, or "none">
+[genesis_hashes=<sorted Site:hash pairs, omitted when empty>]
 genesis_keys=<...>
 genesis_keys_required=<u32>
 seeds=<...>
@@ -77,14 +79,16 @@ Three signed event kinds (`origin = native`) govern the anchor list. All three c
 network id) and are void in every other network, though like every record they are stored and
 passed on by every node whether or not they count.
 
-1. **`council.appoint`** (proof-of-work as for a submission; emergency genesis appointments only):
+1. **`council.appoint`** (proof-of-work as for a submission; emergency genesis appointments and optional in-network rule upgrades):
 
    ```json
-   { "network": "<network id>", "epoch": 2, "seq": 0, "anchors": ["<node key>", "..."] }
+   { "network": "<network id>", "epoch": 2, "seq": 0, "anchors": ["<node key>", "..."], "rules_version": 9 }
    ```
 
    - `anchors`: 1 to 32 node keys, lowercase hex, sorted, without duplicates (always the complete
      list that starts the epoch).
+   - `rules_version`: optional `u32` (`RULES_VERSION ..= 1000`) setting the epoch's active rule
+     version in-place without changing `network_id`.
    - `seq` must be `0`, and `epoch` is `1 ..= 2^53 - 1`. It counts when its author is a genesis key.
    - Its `created_at` plays no part in epoch calculation, and a node never declines a
      `council.appoint` record for future timestamp skew.
@@ -97,6 +101,7 @@ passed on by every node whether or not they count.
      "epoch": 0,
      "add": ["<node key>"],
      "remove": [],
+     "rules_version": null,
      "reason": "admit community volunteer node",
      "voting_secs": 604800
    }
@@ -104,9 +109,12 @@ passed on by every node whether or not they count.
 
    - An independent resolution identified by `resolution_id = event_id`.
    - `epoch`: `0 ..= 2^53 - 1`, naming the epoch the resolution belongs to.
-   - `add`, `remove`: disjoint sorted unique lists of 64-hex node keys (each at most 32 entries, at
-     least one non-empty). Applying the delta to a list `L` yields `(L ∪ add) \ remove`, valid when
-     the result has `1 ..= 32` keys and differs from `L`.
+   - `add`, `remove`: disjoint sorted unique lists of 64-hex node keys (each at most 32 entries).
+   - `rules_version`: optional `u32` (`RULES_VERSION + 1 ..= 1000`) proposing an in-network rule
+     upgrade (must strictly exceed the current `active_rules_version`). At least one of `add`,
+     `remove`, or `rules_version` must be present; applying the delta to `(L, active_rules_version)`
+     is valid when the resulting roster has `1 ..= 32` keys and either the roster changes or
+     `rules_version > active_rules_version`.
    - `reason`: optional human-readable motivation, at most 512 UTF-8 bytes.
    - `voting_secs`: voting duration in seconds. Default is **7 days** (`604800` s). Upper bound is
      **30 days** (`2592000` s). Lower bound is `min(council_notice_secs, 259200)` when
@@ -127,11 +135,13 @@ passed on by every node whether or not they count.
    ```
 
    - `choice`: `"approve"`, `"reject"`, or `"abstain"`.
-   - `rev`: explicit monotonic revision `1 ..= 32` per `(author, resolution_id)`, resolved via
-     deterministic LWW order `(rev, created_at, event_id)`.
+   - `rev`: explicit monotonic revision `1 ..= 32` per `(author, resolution_id)`. Ballots are
+     normalized so higher `rev` never takes an earlier effective timestamp than a lower `rev`
+     (`effective_ts = max(created_at, prev_rev_effective_ts)`), resolved via deterministic LWW order
+     `(rev, created_at, event_id)`.
    - `reason`: optional vote rationale, at most 256 UTF-8 bytes.
    - The resolution's proposer holds an **implicit `approve` (`rev = 0`, timestamp `propose.created_at`)**
-     which they may override at any time with an explicit `council.vote` (`rev >= 1`).
+     which they may override with an explicit `council.vote` (`rev >= 1`).
 
 ### 3.2 Epochs: what the genesis key says
 
@@ -165,26 +175,31 @@ current anchor list at the step in progress (at step 1: the list the epoch start
   an earlier step, has `voting_secs` within the network's allowed bounds, and `apply_delta(L, add,
   remove)` produces a valid non-empty change to `L`.
 - **Full-roster supermajority & non-voters.** Only ballots of members of `L` count. A resolution is
-  **live-complete** ("reaches quorum") against `L` when at least `need(L) = floor(2 * |L| / 3) + 1`
-  members of `L` currently hold an effective `approve` ballot whose timestamp is `<= deadline_ms`:
+  **live-complete** ("reaches quorum") against `L` when at least `need(|L|)` members of `L`
+  currently hold an effective `approve` ballot whose timestamp is `<= deadline_ms`, where
+  `need(3) = 2` (tolerating one offline founder in a 3-anchor launch council) and
+  `need(n) = floor(2 * n / 3) + 1` for all other `n >= 1`:
 
   | members | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
   |---|---|---|---|---|---|---|---|---|---|
-  | approvals needed | 1 | 2 | 3 | 3 | 4 | 5 | 5 | 6 | 7 |
+  | approvals needed | 1 | 2 | 2 | 3 | 4 | 5 | 5 | 6 | 7 |
 
   Non-voters and `abstain` voters do **not** shrink the denominator `|L|`; in the tally their effect
   is identical to opposing (preventing DDoS or holiday takeovers).
-- **Early notice entry & mid-notice retraction.** As soon as a resolution reaches `>= need(L)`
-  approvals before `deadline_ms`, it immediately enters the notice period without waiting for
-  `deadline_ms` to elapse. New `approve` ballots are only accepted with `created_at <= deadline_ms`.
-  However, `reject` and `abstain` ballots (with higher `rev`) remain valid even past `deadline_ms`
-  while the resolution has not finalized, so anchors can still change their vote and cancel passage
-  during the notice or grace period.
-- **Historical proof for finalized steps.** Once a step is finalized, a resolution is **historically
-  borne out** against that step's list `L` if at least `need(L)` distinct members of `L` cast a
-  timely `approve` (`created_at <= deadline_ms`, including the proposer's implicit approve). Thus a
-  compromised key casting a `rev + 1` `reject` *after* finalization cannot brick newly joining nodes
-  that verify historical steps from pinned peers or `council adopt`.
+- **Early notice entry & notice-period retraction cutoff.** As soon as a resolution reaches
+  `>= need(|L|)` approvals before `deadline_ms`, it immediately enters the notice period without
+  waiting for `deadline_ms` to elapse. New `approve` ballots are only accepted with
+  `created_at <= deadline_ms`. `reject` and `abstain` ballots (with higher `rev`) remain valid even
+  past `deadline_ms` **during the voting and notice periods** so anchors can still change their vote
+  and cancel passage before the notice period completes. **Once the notice period finishes and the
+  step is decided (settling/grace), vote retractions are locked out** and cannot cancel passage.
+- **Simultaneous historical proof for finalized steps.** Once a step is finalized, a resolution is
+  **historically borne out** against that step's list `L` only if replaying its normalized monotonic
+  `(rev, created_at)` ballot timeline reaches `>= need(|L|)` **simultaneous** effective `approve`
+  ballots at some moment `<= deadline_ms` (a member who approved and later retracted before quorum
+  was reached does not count toward quorum). Thus a compromised key casting a `rev + 1` `reject`
+  *after* finalization cannot brick newly joining nodes, while forged histories that never held
+  simultaneous quorum are rejected.
 - **Audit states & participation statistics.** Every resolution in the current epoch has a
   deterministic audit status (`voting`, `notice`, `settling`, `passed`, `rejected`, `expired`, or
   `moot`). A resolution is `rejected` as soon as `reject + abstain` makes reaching `need(L)`
@@ -248,16 +263,19 @@ d. **Until a decision is final** the node goes on listening to its pinned peers:
    - if more than half of them report a `resolution_id` for the step as final, and it is
      historically borne out, the node takes that outcome as final (also when it is the outcome the
      node already holds);
-   - else if `R` loses live quorum on this node (mid-grace retraction), the unfinalized decision is
-     dropped;
-   - else if more than half of the pinned peers have converged on a different live-complete
-     `resolution_id` for the step, the node switches to it;
+   - else if `R` lost live quorum AND no pinned peer has finalized `R` AND this node is an unbacked
+     minority (`<= 1/2` of pinned peers reporting `R` while peers are undecided or backing another
+     resolution), the premature unfinalized decision is dropped so the node rejoins the undecided
+     majority (otherwise, post-notice retractions are locked out once `R` has settled);
+   - else if more than half of the pinned peers have converged on a different historically borne-out
+     `resolution_id` for the step (or a different locally-ripe conflicting resolution with an
+     earlier `(created_at, resolution_id)`), the node switches to it;
    - otherwise a settled decision `R` becomes final when the pinned peers **back** `R` deep enough
      and it has stood for `G`. A decision that is not final has a **count**, which the node reports
      with it: the highest number `n` for which more than half of the pinned peers report the
      **same** `resolution_id = R` for that step, each with a count of at least `n - 1` (or as
      `final`; no such `n`: 0). `R` becomes **final** when its count reaches 8, it has stood for `G`,
-     and it is still live-complete.
+     and it is historically borne out.
 
    In plain words: a decision is final when peers back the exact same resolution eight levels deep.
    Nodes that back each other (a clique, a ring, two nodes that pin each other) raise each other's
@@ -282,9 +300,13 @@ f. **After that.** Once a step is final on a node, nothing that arrives later ch
    - **`former_roster_quorum`**: a resolution that did not pass at an earlier finalized step yet
      accumulated `>= need(L_old)` timely approvals from that step's former roster (indicating stolen
      old keys or removed members attempting to rewrite history).
-   At most 8 alarms are kept per step and 256 in all; they are shown in the log, `/fed/v1/council`,
-   `/fed/v1/network-definition`, telemetry and the dashboard, and cleared by the next genesis
-   appointment.
+   - **`unsupported_rules_upgrade`**: the network's `active_rules_version` (enacted by a finalized
+     council resolution or genesis appointment) exceeds this binary's `MAX_SUPPORTED_RULES_VERSION`.
+     The node fails closed (`503`) until upgraded.
+   At most 8 alarms are kept per step and 256 in all; they are persisted in the chain file (along
+   with `recheck` timestamps so restart never drops active warnings), shown in the log,
+   `/fed/v1/council`, `/fed/v1/network-definition`, telemetry and the dashboard, and cleared by the
+   next genesis appointment.
 
 **A node without pinned peers** has nobody whose word it could take, and no way to know whether
 the records it holds are all there are. So:
@@ -334,13 +356,14 @@ no anchor nodes as far as it is concerned), serves no segments or statistics (`5
 - **The chain is a file of its own** next to the database (for `bsb-mesh.db`:
   `bsb-mesh.council.json`; deleting `bsb-mesh.db*` to rebuild a database leaves it alone), and is
   also automatically mirrored to `meta.council_chain_json` inside the database (SQLite or
-  PostgreSQL, leaving the four immutable genesis tables untouched). It therefore survives both a
-  database rebuild (when `.council.json` is kept) and a stateless container/host rebuild against an
-  intact database (when `.council.json` is absent, restored automatically if `network_id` and
-  definition match). A corrupted chain file that cannot be read stops a node that is starting; a
-  running node goes on with the copy it holds in memory, writes the file again and says so. A chain
-  made under another network id does not carry over: under a new definition the node starts as not
-  established (section 7).
+  (SQLite or PostgreSQL, leaving the four immutable genesis tables untouched). When `.council.json`
+  is absent, the mirrored JSON is restored automatically only after `verify_mirrored_chain` verifies
+  its `network_id`, `epoch_start`, and that every finalized step is historically borne out by the
+  node's own signed event log (so a tampered database mirror cannot forge an anchor roster). A
+  corrupted chain file that cannot be read stops a node that is starting; a running node goes on
+  with the copy it holds in memory, writes the file again and says so. A chain made under another
+  network id does not carry over: under a new definition the node starts as not established
+  (section 7).
 
 ### 3.6 A network without notice period
 
@@ -433,10 +456,13 @@ Known limits. These are the fires the genesis key is for, or the operator's job.
 7. Nodes that pin only each other and were all away during a step agree with each other about
    it, not with the rest of the network. Whoever holds more than two thirds of the keys of the
    list at the step they missed can give such nodes any list after `T + G`.
-8. If a late retraction arrives while some nodes already finalized a step and others have not, and
-   a pinned peer lies, is silent or is down at that moment, nodes whose pinned peers are evenly
-   divided can stay divided until pinned peers settle. Each of them then shows that it differs from
-   a pinned peer; `council adopt` or a genesis appointment brings them together.
+8. Post-notice vote retractions are locked out once a step is decided, preventing late retraction
+   splits during the grace period. In the extreme boundary case where a retraction arrives moments
+   before the notice period expires so a fast minority prematurely decides while the majority stays
+   undecided, the unbacked minority automatically drops its unfinalized decision unless pinned peers
+   are simultaneously broken/partitioned symmetrically; in any remaining split, affected nodes
+   report `differ > 0` against their pinned peers so `council adopt` or a genesis appointment
+   reconciles them.
 9. After every node lost its chain: the genesis key names the list (a new epoch has no steps
    yet), the operators of the nodes the others pin run `council establish` (enough of them that
    every other node has more than half of its pinned peers established), the rest follow.
@@ -444,7 +470,12 @@ Known limits. These are the fires the genesis key is for, or the operator's job.
     a notice period as over that is not (the others' clocks hold it back, 3.4 c 3).
 11. A stolen genesis key acts at once (section 5).
 
-## 4. What anchor nodes decide
+## 4. What anchor nodes decide (multi-site aware)
+
+Active anchor nodes automatically host every built-in site (`Bilibili`, `YouTube`, ...). Site-scoped
+rules (`video_category` locks and `segment.cid_migrate`) are strictly isolated by canonical
+`service`; global rules (`segment` hides, `pubkey` / `legacy_user` bans, and bridge `trust` units)
+apply network-wide (forbidding `service` on `trust.attest` for those subject types).
 
 Let `n` be the number of anchor nodes and **more than half** mean `floor(n / 2) + 1`.
 

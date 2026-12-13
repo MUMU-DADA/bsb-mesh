@@ -41,6 +41,17 @@ pub const MAX_EVENT_CANONICAL_BYTES: usize = 4096;
 pub const MAX_SERVICE_LEN: usize = 32;
 pub const MAX_ID_FIELD_LEN: usize = 64;
 
+/// Reject any Unicode/ASCII control character (including `U+0000`) in identifier fields so SQLite
+/// and PostgreSQL text columns always accept the exact same set of protocol records.
+pub fn has_forbidden_id_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+/// Reject `U+0000` and control characters (allowing `\n` and `\t`) in human-readable text fields.
+pub fn has_forbidden_text_chars(s: &str) -> bool {
+    s.chars().any(|c| c == '\0' || (c.is_control() && c != '\n' && c != '\t'))
+}
+
 pub const VALID_CATEGORIES: &[&str] = &[
     "sponsor",
     "selfpromo",
@@ -263,11 +274,15 @@ pub struct CouncilAppointPayload {
     pub seq: u64,
     /// The node keys of the anchor nodes: the complete list, lowercase hex, sorted, no duplicates.
     pub anchors: Vec<String>,
+    /// Optional in-network rules version activated by this genesis appointment (preserves `network_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_version: Option<u32>,
 }
 
 /// `council.propose`: an independent council resolution proposing additions and/or removals of
-/// anchor nodes within `epoch`, with a custom voting window `voting_secs`. Its `event_id` is the
-/// unique `resolution_id`. The proposer holds an implicit initial `approve` ballot (`rev = 0`).
+/// anchor nodes (and/or an in-network rules version upgrade) within `epoch`, with a custom voting
+/// window `voting_secs`. Its `event_id` is the unique `resolution_id`. The proposer holds an
+/// implicit initial `approve` ballot (`rev = 0`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CouncilProposePayload {
@@ -281,6 +296,9 @@ pub struct CouncilProposePayload {
     /// Node keys to remove (0..=MAX_ANCHORS, sorted, unique, lowercase 64-hex).
     #[serde(default)]
     pub remove: Vec<String>,
+    /// Optional target rules version upgrade (`> current active_rules_version`, preserving `network_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_version: Option<u32>,
     /// Human-readable motivation / summary (UTF-8, max 512 bytes).
     #[serde(default)]
     pub reason: String,
@@ -550,15 +568,9 @@ impl SignedEvent {
                 .map(|s| s.name)
                 .unwrap_or(crate::sites::DEFAULT_SITE),
             ParsedPayload::TrustAttest(t) => match t.subject_type {
-                TrustSubjectType::Pubkey | TrustSubjectType::LegacyUser => {
-                    crate::sites::GLOBAL_SCOPE
-                }
-                TrustSubjectType::Segment => t
-                    .service
-                    .as_deref()
-                    .and_then(crate::sites::lookup_site_exact)
-                    .map(|s| s.name)
-                    .unwrap_or(crate::sites::GLOBAL_SCOPE),
+                TrustSubjectType::Pubkey
+                | TrustSubjectType::LegacyUser
+                | TrustSubjectType::Segment => crate::sites::GLOBAL_SCOPE,
                 TrustSubjectType::VideoCategory => {
                     let svc = t.service.as_deref().unwrap_or(crate::sites::DEFAULT_SITE);
                     crate::sites::lookup_site_exact(svc)
@@ -605,7 +617,7 @@ pub fn validate_payload(
                     format!("unsupported service '{}'", p.service),
                 ));
             };
-            if !site.is_valid_video_id(&p.video_id) {
+            if !site.is_valid_video_id(&p.video_id) || has_forbidden_id_chars(&p.video_id) {
                 return Err(ProtocolError::InvalidPayload(kind_str, "invalid video_id".into()));
             }
             if !site.uses_cid && !p.cid.is_empty() {
@@ -614,8 +626,8 @@ pub fn validate_payload(
                     format!("service '{}' does not use cid", site.name),
                 ));
             }
-            if p.cid.len() > 64 {
-                return Err(ProtocolError::InvalidPayload(kind_str, "cid too long".into()));
+            if p.cid.len() > 64 || has_forbidden_id_chars(&p.cid) {
+                return Err(ProtocolError::InvalidPayload(kind_str, "invalid cid".into()));
             }
             if p.end_ms < p.start_ms {
                 return Err(ProtocolError::InvalidPayload(kind_str, "end_ms < start_ms".into()));
@@ -647,8 +659,11 @@ pub fn validate_payload(
                     "zero-length segment only allowed for full/poi".into(),
                 ));
             }
-            if p.description.len() > MAX_DESCRIPTION_LEN {
-                return Err(ProtocolError::InvalidPayload(kind_str, "description too long".into()));
+            if p.description.len() > MAX_DESCRIPTION_LEN || has_forbidden_text_chars(&p.description) {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "description too long or contains control characters".into(),
+                ));
             }
             if origin == EventOrigin::Native && p.legacy_user_hash.is_some() {
                 return Err(ProtocolError::InvalidPayload(
@@ -675,7 +690,10 @@ pub fn validate_payload(
                     format!("unsupported service '{}'", p.service),
                 ));
             };
-            if p.target_uuid.is_empty() || p.target_uuid.len() > 128 {
+            if p.target_uuid.is_empty()
+                || p.target_uuid.len() > 128
+                || has_forbidden_id_chars(&p.target_uuid)
+            {
                 return Err(ProtocolError::InvalidPayload(kind_str, "invalid target_uuid".into()));
             }
             if p.rev == 0 || p.rev > MAX_VOTE_REV {
@@ -744,11 +762,17 @@ pub fn validate_payload(
             if p.video_id.len() > MAX_ID_FIELD_LEN
                 || p.old_cid.len() > MAX_ID_FIELD_LEN
                 || p.new_cid.len() > MAX_ID_FIELD_LEN
+                || has_forbidden_id_chars(&p.video_id)
+                || has_forbidden_id_chars(&p.old_cid)
+                || has_forbidden_id_chars(&p.new_cid)
             {
-                return Err(ProtocolError::InvalidPayload(kind_str, "cid_migrate field too long".into()));
+                return Err(ProtocolError::InvalidPayload(kind_str, "cid_migrate field invalid or too long".into()));
             }
-            if p.reason.len() > MAX_REASON_LEN {
-                return Err(ProtocolError::InvalidPayload(kind_str, "reason too long".into()));
+            if p.reason.len() > MAX_REASON_LEN || has_forbidden_text_chars(&p.reason) {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "reason too long or contains control characters".into(),
+                ));
             }
             Ok(ParsedPayload::SegmentCidMigrate(p))
         }
@@ -785,6 +809,20 @@ pub fn validate_payload(
                     format!("anchors must be 1..={MAX_ANCHORS} node keys, sorted, without duplicates"),
                 ));
             }
+            if let Some(v) = p.rules_version {
+                if !(crate::network::RULES_VERSION..=crate::network::MAX_FUTURE_RULES_VERSION)
+                    .contains(&v)
+                {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        format!(
+                            "rules_version must be in {}..={}",
+                            crate::network::RULES_VERSION,
+                            crate::network::MAX_FUTURE_RULES_VERSION
+                        ),
+                    ));
+                }
+            }
             Ok(ParsedPayload::CouncilAppoint(p))
         }
         EventKind::CouncilPropose => {
@@ -802,11 +840,26 @@ pub fn validate_payload(
                     format!("epoch must be at most {MAX_APPOINT_SEQ}"),
                 ));
             }
-            if p.add.is_empty() && p.remove.is_empty() {
+            if p.add.is_empty() && p.remove.is_empty() && p.rules_version.is_none() {
                 return Err(ProtocolError::InvalidPayload(
                     kind_str,
-                    "resolution must specify at least one key to add or remove".into(),
+                    "resolution must specify at least one key to add/remove or a rules_version upgrade"
+                        .into(),
                 ));
+            }
+            if let Some(v) = p.rules_version {
+                if !(crate::network::RULES_VERSION + 1..=crate::network::MAX_FUTURE_RULES_VERSION)
+                    .contains(&v)
+                {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        format!(
+                            "rules_version upgrade must be in {}..={}",
+                            crate::network::RULES_VERSION + 1,
+                            crate::network::MAX_FUTURE_RULES_VERSION
+                        ),
+                    ));
+                }
             }
             let valid_list = |xs: &[String]| {
                 xs.len() <= MAX_ANCHORS
@@ -887,38 +940,34 @@ pub fn is_valid_legacy_user_hash(lh: &str) -> bool {
 
 impl TrustAttestPayload {
     pub fn validate(&self, ctx: &str) -> Result<(), ProtocolError> {
-        if self.subject_id.is_empty() || self.subject_id.len() > 128 {
+        if self.subject_id.is_empty()
+            || self.subject_id.len() > 128
+            || has_forbidden_id_chars(&self.subject_id)
+        {
             return Err(ProtocolError::InvalidPayload(
                 ctx.into(),
                 "invalid subject_id".into(),
             ));
         }
-        if self.reason.len() > MAX_REASON_LEN {
+        if self.reason.len() > MAX_REASON_LEN || has_forbidden_text_chars(&self.reason) {
             return Err(ProtocolError::InvalidPayload(
                 ctx.into(),
-                "reason too long".into(),
+                "reason too long or contains control characters".into(),
             ));
         }
         if self.subject_type == TrustSubjectType::Pubkey {
             let _ = parse_hex_32(&self.subject_id)?;
         }
         match self.subject_type {
-            TrustSubjectType::Pubkey | TrustSubjectType::LegacyUser => {
+            TrustSubjectType::Pubkey
+            | TrustSubjectType::LegacyUser
+            | TrustSubjectType::Segment => {
                 if self.service.is_some() {
                     return Err(ProtocolError::InvalidPayload(
                         ctx.into(),
-                        "global trust rule (pubkey/legacy_user) must not specify service".into(),
+                        "global trust rule (pubkey/legacy_user/segment) must not specify service"
+                            .into(),
                     ));
-                }
-            }
-            TrustSubjectType::Segment => {
-                if let Some(ref svc) = self.service {
-                    if crate::sites::lookup_site_exact(svc).is_none() {
-                        return Err(ProtocolError::InvalidPayload(
-                            ctx.into(),
-                            format!("unsupported service '{svc}' in segment trust rule"),
-                        ));
-                    }
                 }
             }
             TrustSubjectType::VideoCategory => {
@@ -953,10 +1002,10 @@ impl TrustAttestPayload {
             if let Some(cat) = &self.category {
                 // Not interpreted for these rule types; only bounded, so a list written for a newer
                 // category set is not rejected as a whole by older nodes.
-                if cat.len() > MAX_ID_FIELD_LEN {
+                if cat.len() > MAX_ID_FIELD_LEN || has_forbidden_id_chars(cat) {
                     return Err(ProtocolError::InvalidPayload(
                         ctx.into(),
-                        "category too long in trust rule".into(),
+                        "category invalid or too long in trust rule".into(),
                     ));
                 }
             }
@@ -1131,12 +1180,7 @@ impl SignedStatsRollup {
                 "rev must be >= 1".into(),
             ));
         }
-        if parse_cst_date(&self.stat_date).is_none() {
-            return Err(ProtocolError::InvalidPayload(
-                "stats_rollup".into(),
-                format!("invalid stat_date '{}'", self.stat_date),
-            ));
-        }
+        validate_stat_date_bounds("stats_rollup", &self.stat_date, self.updated_at)?;
         if self.entries.len() > max_entries {
             return Err(ProtocolError::InvalidPayload(
                 "stats_rollup".into(),
@@ -1145,7 +1189,10 @@ impl SignedStatsRollup {
         }
         let mut prev_id: Option<&str> = None;
         for e in &self.entries {
-            if e.segment_id.is_empty() || e.segment_id.len() > 128 {
+            if e.segment_id.is_empty()
+                || e.segment_id.len() > 128
+                || has_forbidden_id_chars(&e.segment_id)
+            {
                 return Err(ProtocolError::InvalidPayload(
                     "stats_rollup".into(),
                     "invalid segment_id in rollup entry".into(),
@@ -1406,7 +1453,45 @@ pub fn verify_node_bridge_bind(
     Ok(())
 }
 
+/// Earliest accepted `stat_date` for signed stats and node census rollups, blocking
+/// multi-decade historical backfills (1970–2024) by a compromised anchor key.
+pub const MIN_VALID_STAT_DATE: &str = "2025-01-01";
+
+/// Validate `stat_date` format, lower bound (`>= 2025-01-01`), and consistency with `updated_at`
+/// (`stat_date` must lie within `[cst_day(updated_at) - 7, cst_day(updated_at) + 1]`).
+pub fn validate_stat_date_bounds(
+    kind: &str,
+    stat_date: &str,
+    updated_at: u64,
+) -> Result<(), ProtocolError> {
+    let Some(entry_day) = parse_cst_date(stat_date) else {
+        return Err(ProtocolError::InvalidPayload(
+            kind.into(),
+            format!("invalid stat_date '{stat_date}'"),
+        ));
+    };
+    let min_day = parse_cst_date(MIN_VALID_STAT_DATE).unwrap();
+    if entry_day < min_day {
+        return Err(ProtocolError::InvalidPayload(
+            kind.into(),
+            format!("stat_date '{stat_date}' predates minimum {MIN_VALID_STAT_DATE}"),
+        ));
+    }
+    let upd_day = unix_ms_to_cst_day_index(updated_at);
+    if entry_day < upd_day - 7 || entry_day > upd_day + 1 {
+        return Err(ProtocolError::InvalidPayload(
+            kind.into(),
+            format!(
+                "stat_date '{stat_date}' is outside [updated_at - 7d, updated_at + 1d] window"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Canonical 32-byte digest signed by `node_kp` when answering `GET /fed/v1/info?challenge=...`.
+/// When `target_url` is provided, it is cryptographically bound into the challenge preimage so a
+/// reverse proxy cannot relay a victim node's challenge response to hijack its `public_url`.
 pub fn node_ping_challenge_hash(
     network_id: &str,
     genesis_hash: &str,
@@ -1414,18 +1499,23 @@ pub fn node_ping_challenge_hash(
     bridge_pubkey: &str,
     challenge: &str,
     established: bool,
+    target_url: Option<&str>,
 ) -> Result<[u8; 32], ProtocolError> {
-    let canon = canonical_json(&json!({
-        "bridge_pubkey": bridge_pubkey,
-        "challenge": challenge,
-        "established": established,
-        "genesis_hash": genesis_hash,
-        "network_id": network_id,
-        "node_pubkey": node_pubkey,
-    }))?;
+    let mut obj = serde_json::Map::with_capacity(7);
+    obj.insert("bridge_pubkey".into(), json!(bridge_pubkey));
+    obj.insert("challenge".into(), json!(challenge));
+    obj.insert("established".into(), json!(established));
+    obj.insert("genesis_hash".into(), json!(genesis_hash));
+    obj.insert("network_id".into(), json!(network_id));
+    obj.insert("node_pubkey".into(), json!(node_pubkey));
+    if let Some(url) = target_url.filter(|u| !u.is_empty()) {
+        obj.insert("target_url".into(), json!(url));
+    }
+    let canon = canonical_json(&Value::Object(obj))?;
     Ok(sha256_bytes(canon.as_bytes()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sign_node_ping_challenge(
     node_kp: &NodeKeyPair,
     network_id: &str,
@@ -1433,6 +1523,7 @@ pub fn sign_node_ping_challenge(
     bridge_pubkey: &str,
     challenge: &str,
     established: bool,
+    target_url: Option<&str>,
 ) -> Result<String, ProtocolError> {
     let hash32 = node_ping_challenge_hash(
         network_id,
@@ -1441,6 +1532,7 @@ pub fn sign_node_ping_challenge(
         bridge_pubkey,
         challenge,
         established,
+        target_url,
     )?;
     Ok(node_kp.sign_domain(DOMAIN_NODE_PING_V1, &hash32)?)
 }
@@ -1455,6 +1547,7 @@ pub fn verify_node_ping_challenge(
     bridge_pubkey: &str,
     challenge: &str,
     established: bool,
+    target_url: Option<&str>,
     sig_b64: &str,
 ) -> Result<u8, ProtocolError> {
     if challenge.len() < 16 || challenge.len() > 64 || !is_lower_hex(challenge) {
@@ -1471,6 +1564,7 @@ pub fn verify_node_ping_challenge(
         bridge_pubkey,
         challenge,
         established,
+        target_url,
     )?;
     verify_hybrid_signature(
         node_pubkey_b64,
@@ -1740,6 +1834,13 @@ pub struct NodeCensusEntry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub public_url: String,
     pub last_seen_ms: u64,
+    /// Full base64url public key of `bridge_pubkey` carrying the node's own bilateral
+    /// `DOMAIN_NODE_BRIDGE_BIND_V1` proof so peers can cryptographically verify bridge ownership.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bridge_pubkey_b64: String,
+    /// Bilateral signature by `bridge_pubkey` binding `bridge_pubkey -> node_pubkey` for this network.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bridge_bind_sig: String,
 }
 
 /// Anchor-signed daily node census LWW-CRDT rollup synced across all nodes via `/fed/v1/stats/nodes`.
@@ -1887,12 +1988,7 @@ impl SignedNodeCensusRollup {
                 "rev must be >= 1".into(),
             ));
         }
-        if parse_cst_date(&self.stat_date).is_none() {
-            return Err(ProtocolError::InvalidPayload(
-                "node_census".into(),
-                format!("invalid stat_date '{}'", self.stat_date),
-            ));
-        }
+        validate_stat_date_bounds("node_census", &self.stat_date, self.updated_at)?;
         if self.entries.is_empty() || self.entries.len() > max_entries {
             return Err(ProtocolError::InvalidPayload(
                 "node_census".into(),
@@ -1921,6 +2017,28 @@ impl SignedNodeCensusRollup {
                     "node_census".into(),
                     "invalid entry version".into(),
                 ));
+            }
+            if !e.bridge_pubkey_b64.is_empty() || !e.bridge_bind_sig.is_empty() {
+                if e.bridge_pubkey_b64.is_empty() || e.bridge_bind_sig.is_empty() {
+                    return Err(ProtocolError::InvalidPayload(
+                        "node_census".into(),
+                        "bridge_pubkey_b64 and bridge_bind_sig must be paired".into(),
+                    ));
+                }
+                let (b_suite, b_pk) = decode_pubkey_b64(&e.bridge_pubkey_b64)?;
+                if crate::crypto::compute_key_id_hex(&b_pk) != e.bridge_pubkey {
+                    return Err(ProtocolError::InvalidPayload(
+                        "node_census".into(),
+                        "entry bridge_pubkey_b64 does not hash to bridge_pubkey".into(),
+                    ));
+                }
+                let b_sig = decode_sig_b64(&e.bridge_bind_sig)?;
+                if Some(b_sig.len()) != crate::crypto::sig_len_for_suite(b_suite) {
+                    return Err(ProtocolError::InvalidPayload(
+                        "node_census".into(),
+                        "entry bridge_bind_sig length does not match suite".into(),
+                    ));
+                }
             }
             match e.reachability {
                 NodeReachability::Nat => {
@@ -3077,6 +3195,7 @@ mod tests {
         .is_err());
 
         let chal = "abcdef0123456789abcdef0123456789";
+        let target = "https://node.example.org";
         let ping_sig = sign_node_ping_challenge(
             &node_kp,
             &net_id,
@@ -3084,6 +3203,7 @@ mod tests {
             &bridge_kp.pubkey_hex(),
             chal,
             true,
+            Some(target),
         )
         .unwrap();
         let suite = verify_node_ping_challenge(
@@ -3094,12 +3214,13 @@ mod tests {
             &bridge_kp.pubkey_hex(),
             chal,
             true,
+            Some(target),
             &ping_sig,
         )
         .unwrap();
         assert_eq!(suite, node_kp.suite());
 
-        // Different challenge or established flag fails
+        // Different challenge, established flag, or target_url fails
         assert!(verify_node_ping_challenge(
             node_kp.public_key_b64(),
             &node_kp.pubkey_hex(),
@@ -3108,6 +3229,7 @@ mod tests {
             &bridge_kp.pubkey_hex(),
             "00000000000000000000000000000000",
             true,
+            Some(target),
             &ping_sig,
         )
         .is_err());
@@ -3119,6 +3241,19 @@ mod tests {
             &bridge_kp.pubkey_hex(),
             chal,
             false,
+            Some(target),
+            &ping_sig,
+        )
+        .is_err());
+        assert!(verify_node_ping_challenge(
+            node_kp.public_key_b64(),
+            &node_kp.pubkey_hex(),
+            &net_id,
+            &gen_hash,
+            &bridge_kp.pubkey_hex(),
+            chal,
+            true,
+            Some("https://evil-proxy.example.org"),
             &ping_sig,
         )
         .is_err());
@@ -3197,6 +3332,8 @@ mod tests {
                     reachability: NodeReachability::Nat,
                     public_url: "https://should-be-stripped.example".into(),
                     last_seen_ms: now,
+                    bridge_pubkey_b64: String::new(),
+                    bridge_bind_sig: String::new(),
                 },
                 NodeCensusEntry {
                     node_pubkey: n1.pubkey_hex(),
@@ -3206,6 +3343,8 @@ mod tests {
                     reachability: NodeReachability::Nat,
                     public_url: String::new(),
                     last_seen_ms: now + 500,
+                    bridge_pubkey_b64: String::new(),
+                    bridge_bind_sig: String::new(),
                 },
                 NodeCensusEntry {
                     node_pubkey: n1.pubkey_hex(),
@@ -3215,6 +3354,8 @@ mod tests {
                     reachability: NodeReachability::Public,
                     public_url: "https://n1.example.org".into(),
                     last_seen_ms: now,
+                    bridge_pubkey_b64: String::new(),
+                    bridge_bind_sig: String::new(),
                 },
             ],
             0,

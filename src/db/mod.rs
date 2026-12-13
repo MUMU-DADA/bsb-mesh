@@ -306,6 +306,8 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             public_url TEXT NOT NULL DEFAULT '',
             last_seen_ms INTEGER NOT NULL,
             dirty INTEGER NOT NULL DEFAULT 1,
+            bridge_pubkey_b64 TEXT NOT NULL DEFAULT '',
+            bridge_bind_sig TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (stat_date, node_pubkey)
         );
 
@@ -332,6 +334,8 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             reachability TEXT NOT NULL,
             public_url TEXT NOT NULL DEFAULT '',
             last_seen_ms INTEGER NOT NULL,
+            bridge_pubkey_b64 TEXT NOT NULL DEFAULT '',
+            bridge_bind_sig TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (stat_date, anchor_pubkey, node_pubkey)
         );
 
@@ -346,7 +350,7 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             profile_hash TEXT NOT NULL,
             raw_json TEXT NOT NULL,
             recv_seq INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (subject_kind, subject_id)
+            PRIMARY KEY (subject_kind, subject_id, signer_pubkey)
         );
 
         -- Federation peer sync cursor & health state
@@ -457,6 +461,8 @@ pub(crate) fn init_secondary_indexes_sqlite_with_options(
         CREATE INDEX IF NOT EXISTS idx_daily_node_census_node ON daily_node_census(node_pubkey);
 
         CREATE INDEX IF NOT EXISTS idx_display_profiles_seq ON display_profiles(recv_seq);
+        CREATE INDEX IF NOT EXISTS idx_display_profiles_subject ON display_profiles(subject_kind, subject_id);
+        CREATE INDEX IF NOT EXISTS idx_display_profiles_signer ON display_profiles(signer_pubkey);
         "#,
     )?;
 
@@ -801,6 +807,71 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             }
         }
     }
+    // Upgrade legacy 2-column PK `display_profiles(subject_kind, subject_id)` to the commutative
+    // 3-column PK `(subject_kind, subject_id, signer_pubkey)` (idempotent).
+    {
+        let mut signer_is_pk = false;
+        let mut stmt = conn.prepare("PRAGMA table_info(display_profiles)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let name: String = r.get(1)?;
+            let pk_pos: i64 = r.get(5)?;
+            if name == "signer_pubkey" && pk_pos > 0 {
+                signer_is_pk = true;
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        if !signer_is_pk {
+            conn.execute_batch("SAVEPOINT v8_display_profiles_pk;")?;
+            let mig_res = conn.execute_batch(
+                r#"
+                CREATE TABLE display_profiles_v2 (
+                    subject_kind TEXT NOT NULL,
+                    subject_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    rev INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    signer_pubkey TEXT NOT NULL,
+                    profile_hash TEXT NOT NULL,
+                    raw_json TEXT NOT NULL,
+                    recv_seq INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (subject_kind, subject_id, signer_pubkey)
+                );
+                INSERT OR REPLACE INTO display_profiles_v2
+                    (subject_kind, subject_id, display_name, rev, updated_at, signer_pubkey, profile_hash, raw_json, recv_seq)
+                SELECT subject_kind, subject_id, display_name, rev, updated_at, signer_pubkey, profile_hash, raw_json, recv_seq
+                FROM display_profiles;
+                DROP TABLE display_profiles;
+                ALTER TABLE display_profiles_v2 RENAME TO display_profiles;
+                "#,
+            );
+            match mig_res {
+                Ok(()) => conn.execute_batch("RELEASE SAVEPOINT v8_display_profiles_pk;")?,
+                Err(e) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT v8_display_profiles_pk; RELEASE SAVEPOINT v8_display_profiles_pk;",
+                    );
+                    return Err(e);
+                }
+            }
+        }
+    }
+    // Add bilateral bridge-binding proof columns to node census tables (idempotent).
+    for (tbl, col) in [
+        ("local_node_witnesses", "bridge_pubkey_b64"),
+        ("local_node_witnesses", "bridge_bind_sig"),
+        ("daily_node_census", "bridge_pubkey_b64"),
+        ("daily_node_census", "bridge_bind_sig"),
+    ] {
+        if !table_has_col(tbl, col)? {
+            conn.execute(
+                &format!("ALTER TABLE {tbl} ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
+                [],
+            )?;
+        }
+    }
     // Backfills are idempotent and run on every start, so a crash between adding a column and
     // filling it cannot leave the new column empty for good.
     conn.execute(
@@ -901,47 +972,80 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         .is_some();
     if has_legacy_genesis_table {
         conn.execute_batch("SAVEPOINT l2_merge_genesis;")?;
-        let mig_res = conn.execute_batch(
-            r#"
-            INSERT INTO segments_view (
-                segment_id, video_id, cid, hash_full, hash_prefix4,
-                start_ms, end_ms, video_duration_ms, category, action_type,
-                description, service, author, contributor_id, origin,
-                votes, vote_score, locked, hidden, views, time_submitted_ms,
-                has_genesis_base, base_cid, base_category, base_service,
-                base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
-            )
-            SELECT
-                g.segment_id, g.video_id, g.cid, g.hash_full, g.hash_prefix4,
-                g.start_ms, g.end_ms, g.video_duration_ms, g.category, g.action_type,
-                g.description, g.service, '', g.legacy_user_id, 'genesis',
-                g.base_votes, CAST(g.base_votes AS REAL),
-                CASE WHEN g.base_locked != 0 THEN 1 ELSE 0 END,
-                CASE WHEN g.base_hidden != 0 OR g.base_shadow_hidden != 0 THEN 1 ELSE 0 END,
-                g.base_views, g.time_submitted_ms,
-                1, g.cid, g.category, g.service,
-                g.base_votes, g.base_locked, g.base_hidden, g.base_shadow_hidden, g.base_views
-            FROM genesis_segments g
-            WHERE true
-            ON CONFLICT(segment_id) DO UPDATE SET
-                author = '',
-                contributor_id = excluded.contributor_id,
-                origin = 'genesis',
-                has_genesis_base = 1,
-                base_cid = excluded.base_cid,
-                base_category = excluded.base_category,
-                base_service = excluded.base_service,
-                base_votes = excluded.base_votes,
-                base_locked = excluded.base_locked,
-                base_hidden = excluded.base_hidden,
-                base_shadow_hidden = excluded.base_shadow_hidden,
-                base_views = excluded.base_views;
-            DROP INDEX IF EXISTS idx_gen_vid;
-            DROP INDEX IF EXISTS idx_gen_legacy_user;
-            DROP TABLE genesis_segments;
-            RELEASE SAVEPOINT l2_merge_genesis;
-            "#,
-        );
+        let mig_res: rusqlite::Result<()> = (|| {
+            let old_cnt: i64 =
+                conn.query_row("SELECT COUNT(*) FROM genesis_segments", [], |r| r.get(0))?;
+            conn.execute_batch(
+                r#"
+                INSERT INTO segments_view (
+                    segment_id, video_id, cid, hash_full, hash_prefix4,
+                    start_ms, end_ms, video_duration_ms, category, action_type,
+                    description, service, author, contributor_id, origin,
+                    votes, vote_score, locked, hidden, views, time_submitted_ms,
+                    has_genesis_base, base_cid, base_category, base_service,
+                    base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+                )
+                SELECT
+                    g.segment_id, g.video_id, g.cid, g.hash_full, g.hash_prefix4,
+                    g.start_ms, g.end_ms, g.video_duration_ms, g.category, g.action_type,
+                    g.description, g.service, '', g.legacy_user_id, 'genesis',
+                    g.base_votes, CAST(g.base_votes AS REAL),
+                    CASE WHEN g.base_locked != 0 THEN 1 ELSE 0 END,
+                    CASE WHEN g.base_hidden != 0 OR g.base_shadow_hidden != 0 THEN 1 ELSE 0 END,
+                    g.base_views, g.time_submitted_ms,
+                    1, g.cid, g.category, g.service,
+                    g.base_votes, g.base_locked, g.base_hidden, g.base_shadow_hidden, g.base_views
+                FROM genesis_segments g
+                WHERE true
+                ON CONFLICT(segment_id) DO UPDATE SET
+                    author = '',
+                    contributor_id = excluded.contributor_id,
+                    origin = 'genesis',
+                    has_genesis_base = 1,
+                    base_cid = excluded.base_cid,
+                    base_category = excluded.base_category,
+                    base_service = excluded.base_service,
+                    base_votes = excluded.base_votes,
+                    base_locked = excluded.base_locked,
+                    base_hidden = excluded.base_hidden,
+                    base_shadow_hidden = excluded.base_shadow_hidden,
+                    base_views = excluded.base_views;
+                "#,
+            )?;
+            let merged_cnt: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM segments_view WHERE has_genesis_base = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            if merged_cnt < old_cnt {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "legacy genesis merge row count mismatch: expected >= {old_cnt}, got {merged_cnt}"
+                )));
+            }
+            if old_cnt > 0 {
+                // Verify the merged `segments_view` rows yield a valid non-"none" genesis fingerprint
+                // BEFORE irreversibly dropping the legacy `genesis_segments` table.
+                let refreshed_fp = genesis::load_or_refresh_genesis_fingerprint(conn).map_err(|e| {
+                    rusqlite::Error::InvalidParameterName(format!(
+                        "failed verifying merged genesis fingerprint before dropping genesis_segments: {e}"
+                    ))
+                })?;
+                if refreshed_fp.is_empty() || refreshed_fp == "none" {
+                    return Err(rusqlite::Error::InvalidParameterName(
+                        "merged genesis fingerprint unexpectedly evaluated to 'none'".into(),
+                    ));
+                }
+            }
+            conn.execute_batch(
+                r#"
+                DROP INDEX IF EXISTS idx_gen_vid;
+                DROP INDEX IF EXISTS idx_gen_legacy_user;
+                DROP TABLE genesis_segments;
+                RELEASE SAVEPOINT l2_merge_genesis;
+                "#,
+            )?;
+            Ok(())
+        })();
         if let Err(e) = mig_res {
             let _ = conn.execute_batch(
                 "ROLLBACK TO SAVEPOINT l2_merge_genesis; RELEASE SAVEPOINT l2_merge_genesis;",
@@ -1397,10 +1501,42 @@ pub struct RollupMergeOutcome {
     pub equivocations: usize,
 }
 
+fn purge_non_anchor_rollup_rows_tx<C: DbConn + ?Sized>(
+    tx: &C,
+    trust: &TrustSnapshot,
+    self_node_pubkey: &str,
+) -> Result<u64> {
+    let mut keep: Vec<&str> = trust.anchors.iter().map(String::as_str).collect();
+    if !self_node_pubkey.is_empty() && !keep.contains(&self_node_pubkey) {
+        keep.push(self_node_pubkey);
+    }
+    if keep.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = (1..=keep.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let params: Vec<backend::SqlParam<'_>> =
+        keep.iter().map(|s| backend::SqlParam::Text(s)).collect();
+    let mut total = 0u64;
+    for (tbl, col) in [
+        ("stats_rollups", "node_pubkey"),
+        ("daily_skip_counters", "node_pubkey"),
+        ("node_census_rollups", "anchor_pubkey"),
+        ("daily_node_census", "anchor_pubkey"),
+    ] {
+        let sql = format!("DELETE FROM {tbl} WHERE {col} NOT IN ({placeholders})");
+        total += tx.execute(&sql, &params)?;
+    }
+    Ok(total)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MaintenanceReport {
     pub pruned_skip_drafts: u64,
     pub pruned_witness_drafts: u64,
+    pub pruned_non_anchor_rollups: u64,
 }
 
 pub(crate) const META_COUNCIL_CHAIN_JSON: &str = "council_chain_json";
@@ -1527,11 +1663,19 @@ pub enum WriteCommand {
     RunMaintenance {
         reply: oneshot::Sender<Result<MaintenanceReport>>,
     },
+    BootstrapGenesisSites {
+        cfg: Box<Config>,
+        missing_sites: Vec<(String, String)>,
+        reply: oneshot::Sender<Result<Vec<(String, String)>>>,
+    },
 }
 
 struct WriterInner {
     tx: Option<mpsc::Sender<WriteCommand>>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Exclusive advisory lock file `<db_path>.active.lock` held for SQLite databases until after
+    /// the writer thread has cleanly exited and closed SQLite.
+    _active_lock: Option<std::fs::File>,
 }
 
 impl Drop for WriterInner {
@@ -1551,6 +1695,166 @@ impl Drop for WriterInner {
 /// PK index probes, eliminating ~540 MiB RAM allocation and full-table scans on startup.
 pub const EAGER_SEGMENT_SET_MAX: u64 = 1_000_000;
 const HOT_CACHE_MAX_TAGS: usize = 65_536;
+/// Maximum number of event IDs held eagerly in [`EventIdCache`] (~4.5 MiB) before switching to
+/// bounded hot-cache mode backed by PK index lookups on `events`.
+pub const EAGER_EVENT_ID_CACHE_MAX: usize = 131_072;
+/// Maximum number of non-pinned public keys cached in [`KeyCache`] (~20 MiB even for ML-DSA-65).
+pub const EAGER_KEY_CACHE_MAX: usize = 8_192;
+
+/// Bounded 32-byte event-ID cache backed by `events` PK index probes when the database exceeds
+/// [`EAGER_EVENT_ID_CACHE_MAX`] rows (prevents unbounded RAM growth under 1M+ disposable events).
+#[derive(Debug)]
+pub struct EventIdCache {
+    complete: bool,
+    present: HashSet<[u8; 32]>,
+    absent: HashSet<[u8; 32]>,
+}
+
+impl Default for EventIdCache {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            present: HashSet::new(),
+            absent: HashSet::new(),
+        }
+    }
+}
+
+impl EventIdCache {
+    #[inline]
+    fn key(event_id: &str) -> [u8; 32] {
+        parse_hex_32(event_id).unwrap_or_else(|_| crate::crypto::sha256_bytes(event_id.as_bytes()))
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub fn insert(&mut self, event_id: &str) -> bool {
+        let k = Self::key(event_id);
+        if self.complete {
+            if self.present.len() >= EAGER_EVENT_ID_CACHE_MAX && !self.present.contains(&k) {
+                self.complete = false;
+                self.present.clear();
+                self.absent.clear();
+            }
+        } else {
+            self.absent.remove(&k);
+            if self.present.len() >= HOT_CACHE_MAX_TAGS {
+                self.present.clear();
+            }
+        }
+        self.present.insert(k)
+    }
+
+    pub fn lookup_cached(&self, event_id: &str) -> Option<bool> {
+        let k = Self::key(event_id);
+        if self.complete {
+            return Some(self.present.contains(&k));
+        }
+        if self.present.contains(&k) {
+            Some(true)
+        } else if self.absent.contains(&k) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn cache_probe_result(&mut self, event_id: &str, exists: bool) {
+        if self.complete {
+            if exists {
+                self.insert(event_id);
+            }
+            return;
+        }
+        let k = Self::key(event_id);
+        if exists {
+            self.absent.remove(&k);
+            if self.present.len() >= HOT_CACHE_MAX_TAGS {
+                self.present.clear();
+            }
+            self.present.insert(k);
+        } else if !self.present.contains(&k) {
+            if self.absent.len() >= HOT_CACHE_MAX_TAGS {
+                self.absent.clear();
+            }
+            self.absent.insert(k);
+        }
+    }
+
+    pub fn contains(&self, event_id: &str) -> bool {
+        self.present.contains(&Self::key(event_id))
+    }
+
+    pub fn len(&self) -> usize {
+        self.present.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.present.is_empty()
+    }
+}
+
+/// Bounded hybrid public-key cache: pins own + authority/genesis/seed keys permanently and bounds
+/// regular keys to [`EAGER_KEY_CACHE_MAX`], falling back to `keys` PK index lookups on cold misses.
+#[derive(Debug)]
+pub struct KeyCache {
+    complete: bool,
+    pinned: HashMap<String, (u8, Vec<u8>)>,
+    hot: HashMap<String, (u8, Vec<u8>)>,
+}
+
+impl Default for KeyCache {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            pinned: HashMap::new(),
+            hot: HashMap::new(),
+        }
+    }
+}
+
+impl KeyCache {
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub fn insert_pinned(&mut self, key_id: String, val: (u8, Vec<u8>)) {
+        self.hot.remove(&key_id);
+        self.pinned.insert(key_id, val);
+    }
+
+    pub fn insert(&mut self, key_id: String, val: (u8, Vec<u8>)) {
+        if self.pinned.contains_key(&key_id) || self.hot.contains_key(&key_id) {
+            return;
+        }
+        if self.hot.len() >= EAGER_KEY_CACHE_MAX {
+            self.complete = false;
+            self.hot.clear();
+        }
+        self.hot.insert(key_id, val);
+    }
+
+    pub fn get_cached(&self, key_id: &str) -> Option<(u8, Vec<u8>)> {
+        self.pinned
+            .get(key_id)
+            .or_else(|| self.hot.get(key_id))
+            .cloned()
+    }
+
+    pub fn contains_key(&self, key_id: &str) -> bool {
+        self.pinned.contains_key(key_id) || self.hot.contains_key(key_id)
+    }
+
+    pub fn mark_incomplete(&mut self) {
+        self.complete = false;
+    }
+
+    pub fn hot_len(&self) -> usize {
+        self.hot.len()
+    }
+}
 
 /// Compact 128-bit cryptographic tag set for O(1) `has_segment` pre-filtering.
 /// Stores up to 1M segment IDs eagerly in contiguous memory (~18 MB max), or switches to a bounded
@@ -1674,9 +1978,9 @@ pub struct DbHandle {
     writer: Arc<WriterInner>,
     pub reconcile_index: Arc<RwLock<ScopedReconcileIndex>>,
     pub trust_snapshot: Arc<RwLock<TrustSnapshot>>,
-    pub known_event_ids: Arc<RwLock<HashSet<String>>>,
+    pub known_event_ids: Arc<RwLock<EventIdCache>>,
     pub known_segment_ids: Arc<RwLock<SegmentIdSet>>,
-    pub known_keys: Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
+    pub known_keys: Arc<RwLock<KeyCache>>,
     pub latest_seq: Arc<AtomicU64>,
     pub stats_epoch: Arc<AtomicU64>,
     pub segment_epochs: Arc<SegmentEpochTracker>,
@@ -1699,6 +2003,8 @@ pub struct DbHandle {
     pub promotion_notice: Arc<RwLock<Option<PromotionNoticeStatus>>>,
     /// Sites last synced into this DB (`meta['active_synced_services']`), used to detect scope expansion.
     pub active_synced_services: Arc<RwLock<BTreeSet<String>>>,
+    /// Sites whose pinned genesis snapshot (if any) is verified and ready to serve.
+    pub ready_genesis_services: Arc<RwLock<BTreeSet<String>>>,
     /// Monotonically incremented whenever effective hosted sites expand (triggers rollup cursor rewind).
     pub service_scope_epoch: Arc<AtomicU64>,
 }
@@ -1731,6 +2037,11 @@ impl DbHandle {
         }
 
         let backend_kind = cfg.storage_backend_kind()?;
+        let active_lock = if backend_kind == StorageBackendKind::Sqlite {
+            Some(genesis::acquire_sqlite_active_lock(db_path)?)
+        } else {
+            None
+        };
         let mut conn: Box<dyn DbConn + Send> = match backend_kind {
             StorageBackendKind::Sqlite => {
                 let c = Connection::open(db_path)
@@ -1763,7 +2074,11 @@ impl DbHandle {
             match backend_kind {
                 StorageBackendKind::Sqlite => {
                     drop(conn);
-                    genesis::bootstrap_genesis_from_peers_sqlite(cfg, &missing_genesis)?;
+                    genesis::bootstrap_genesis_from_peers_sqlite_already_locked(
+                        cfg,
+                        &missing_genesis,
+                        genesis::DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
+                    )?;
                     let c = Connection::open(db_path).with_context(|| {
                         format!(
                             "failed to reopen sqlite db after P2P genesis bootstrap at {}",
@@ -1803,28 +2118,51 @@ impl DbHandle {
         let genesis_primary_service: String = genesis::read_genesis_primary_service(conn.as_ref());
         let network = NetworkParams::resolve(&cfg.network, &genesis_hash)?;
         if !network.genesis_hashes.is_empty() {
-            for svc in configured_services.iter() {
-                if let Some(expected_site_hash) = network.genesis_hashes.get(svc) {
-                    let per_site_key = format!("genesis_hash:{svc}");
-                    let actual: Option<String> = conn.query_opt(
-                        "SELECT value FROM meta WHERE key = ?1",
-                        sql_params![&per_site_key],
-                        |r| r.get(0),
-                    )?;
-                    let effective_actual = match actual {
-                        Some(v) if !v.is_empty() => v,
-                        _ if genesis_hash != "none" && genesis_primary_service == *svc => {
-                            genesis_hash.clone()
+            // Strict partial pinning: any built-in site NOT listed in `[network.genesis_hashes]`
+            // (or pinned to `"none"`) must hold 0 genesis rows.
+            for site in crate::sites::BUILTIN_SITES {
+                let svc = site.name;
+                let per_site_key = format!("genesis_hash:{svc}");
+                let actual: Option<String> = conn.query_opt(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    sql_params![&per_site_key],
+                    |r| r.get(0),
+                )?;
+                let effective_actual = match actual {
+                    Some(v) if !v.is_empty() => v,
+                    _ if genesis_hash != "none" && genesis_primary_service == svc => {
+                        genesis_hash.clone()
+                    }
+                    _ => "none".to_string(),
+                };
+                match network.genesis_hashes.get(svc) {
+                    Some(expected_site_hash)
+                        if !expected_site_hash.is_empty() && expected_site_hash != "none" =>
+                    {
+                        if configured_services.contains(svc)
+                            && effective_actual != *expected_site_hash
+                        {
+                            bail!(
+                                "this node enables '{svc}' and [network.genesis_hashes] pins\n  {expected_site_hash}\n\
+                                 but the database holds\n  {effective_actual}\n\
+                                 Import the genesis data for '{svc}' (`bsb-mesh import-genesis --service {svc}`), \
+                                 or correct `[network.genesis_hashes]`."
+                            );
                         }
-                        _ => "none".to_string(),
-                    };
-                    if effective_actual != *expected_site_hash {
-                        bail!(
-                            "this node enables '{svc}' and [network.genesis_hashes] pins\n  {expected_site_hash}\n\
-                             but the database holds\n  {effective_actual}\n\
-                             Import the genesis data for '{svc}' (`bsb-mesh import-genesis --service {svc}`), \
-                             or correct `[network.genesis_hashes]`."
-                        );
+                    }
+                    _ => {
+                        let has_unpinned_rows = conn
+                            .query_opt(
+                                "SELECT 1 FROM segments_view WHERE has_genesis_base = 1 AND service = ?1 LIMIT 1",
+                                sql_params![svc],
+                                |_| Ok(true),
+                            )?
+                            .unwrap_or(false);
+                        if effective_actual != "none" || has_unpinned_rows {
+                            bail!(
+                                "network pins [network.genesis_hashes] without site '{svc}', but the database holds unpinned genesis data ({effective_actual})"
+                            );
+                        }
                     }
                 }
             }
@@ -1835,6 +2173,7 @@ impl DbHandle {
         // When the local file is missing (e.g. remote PostgreSQL / container disk recreation),
         // restore it from the `meta` mirror if one was recorded for this network.
         let chain_path = crate::council::ChainStore::path_for(db_path);
+        let mut rules = MembershipRules::from_network(&network);
         if !chain_path.exists() {
             if let Ok(Some(raw)) = conn.query_opt(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -1842,10 +2181,27 @@ impl DbHandle {
                 |r| r.get::<String>(0),
             ) {
                 if let Ok(mirrored) = serde_json::from_str::<ChainState>(&raw) {
-                    let same_net = mirrored.network_id == network.network_id
-                        || (!mirrored.creator_of.is_empty()
-                            && mirrored.creator_of == network.definition_id);
-                    if same_net && mirrored.check().is_ok() {
+                    let is_creator_stub = mirrored.network_id.is_empty()
+                        && mirrored.epoch == 0
+                        && mirrored.decided.is_empty()
+                        && !mirrored.creator_of.is_empty()
+                        && mirrored.creator_of == network.definition_id;
+                    let verified = if is_creator_stub {
+                        mirrored.check().is_ok()
+                    } else if mirrored.network_id == network.network_id {
+                        match repo::load_all_council_records(conn.as_ref()) {
+                            Ok(council_events) => {
+                                mirrored.verify_mirrored_chain(&rules.council, &council_events)
+                            }
+                            Err(e) => {
+                                warn!("Could not load governance events to verify council mirror: {e:#}");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if verified {
                         if let Err(e) = crate::council::ChainStore::write_file(&chain_path, &mirrored) {
                             warn!(
                                 "Could not restore council chain file {} from database mirror: {e:#}",
@@ -1853,17 +2209,21 @@ impl DbHandle {
                             );
                         } else {
                             info!(
-                                "Restored missing council chain file {} from database mirror (epoch {}, established={})",
+                                "Restored verified council chain file {} from database mirror (epoch {}, established={})",
                                 chain_path.display(),
                                 mirrored.epoch,
                                 mirrored.established
                             );
                         }
+                    } else {
+                        warn!(
+                            "Discarding unverified or tampered council chain mirror in database for network {}; starting fresh",
+                            &network.network_id[..network.network_id.len().min(12)]
+                        );
                     }
                 }
             }
         }
-        let mut rules = MembershipRules::from_network(&network);
         rules.chain = Arc::new(crate::council::ChainStore::open(&chain_path)?);
         // The peers whose word it takes about the list (before the chain is first brought up to
         // date below: a restarted node must not decide by its own clock what it would otherwise
@@ -1936,9 +2296,9 @@ impl DbHandle {
         }
         migrate_local_skip_counters(conn.as_ref(), &node_pubkey)?;
 
-        // Hydrate in-memory scoped reconcile index, known event IDs, known segment IDs & latest_seq
+        // Hydrate in-memory scoped reconcile index, bounded EventIdCache & latest_seq
         let mut reconcile = ScopedReconcileIndex::new();
-        let mut known_ids = HashSet::new();
+        let mut known_ids = EventIdCache::default();
         let mut max_seq: u64 = 0;
         conn.query_stream(
             "SELECT ingest_seq, scope, event_id FROM events",
@@ -1953,7 +2313,7 @@ impl DbHandle {
                 if let Ok(arr) = parse_hex_32(&eid) {
                     reconcile.insert(&scope, &arr);
                 }
-                known_ids.insert(eid);
+                known_ids.insert(&eid);
                 Ok(())
             },
         )?;
@@ -2061,17 +2421,14 @@ impl DbHandle {
             &active_synced_services,
             &service_scope_epoch,
         )?;
-        // Enforce optional per-site `[network.genesis_hashes]` for every site this node hosts.
-        // Anchors must hold pinned genesis for every built-in site; community nodes must hold
-        // pinned genesis for every site in `configured_services`, while emitting a warning if a
-        // newly-expanded promotion-notice site has not had its genesis snapshot imported yet.
-        if !network.genesis_hashes.is_empty() {
-            let is_anchor_now = trust_snap.is_anchor(&node_pubkey);
-            let effective_now = active_synced_services.read().unwrap().clone();
-            for (svc, expected_fp) in &network.genesis_hashes {
-                if !effective_now.contains(svc) {
-                    continue;
-                }
+        let mut ready_genesis_set: BTreeSet<String> = BTreeSet::new();
+        for site in crate::sites::BUILTIN_SITES {
+            let svc = site.name;
+            let expected_opt = network
+                .genesis_hashes
+                .get(svc)
+                .filter(|h| !h.is_empty() && h.as_str() != "none");
+            if let Some(expected_fp) = expected_opt {
                 let meta_key = format!("genesis_hash:{svc}");
                 let actual_fp = conn
                     .query_opt(
@@ -2080,28 +2437,42 @@ impl DbHandle {
                         |r| r.get::<String>(0),
                     )?
                     .or_else(|| {
-                        (svc == &genesis_primary_service && genesis_hash != "none")
+                        (svc == genesis_primary_service && genesis_hash != "none")
                             .then(|| genesis_hash.clone())
                     })
                     .unwrap_or_else(|| "none".to_string());
-                if &actual_fp != expected_fp {
-                    let must_hard_fail = is_anchor_now || configured_services.contains(svc);
-                    if must_hard_fail {
-                        bail!(
-                            "this node hosts site '{svc}' and [network.genesis_hashes] pins\n  {expected_fp}\n\
-                             but the database holds\n  {actual_fp}\n\
-                             Import the genesis snapshot with `bsb-mesh import-genesis --service {svc} ...`."
-                        );
-                    } else {
-                        warn!(
-                            "Promotion-notice backfill site '{svc}' is missing pinned genesis {expected_fp} \
-                             (currently {actual_fp}); run `bsb-mesh import-genesis --service {svc} ...` before \
-                             anchor promotion takes effect."
-                        );
+                if actual_fp == *expected_fp {
+                    ready_genesis_set.insert(svc.to_string());
+                } else {
+                    let effective_now = active_synced_services.read().unwrap().clone();
+                    if effective_now.contains(svc) {
+                        let is_anchor_now = trust_snap.is_anchor(&node_pubkey);
+                        let can_online_backfill = cfg.federation.enabled
+                            && !cfg.federation.pinned_peers.is_empty()
+                            && actual_fp == "none"
+                            && !configured_services.contains(svc);
+                        let must_hard_fail = actual_fp != "none"
+                            || configured_services.contains(svc)
+                            || (is_anchor_now && !can_online_backfill);
+                        if must_hard_fail {
+                            bail!(
+                                "this node hosts site '{svc}' and [network.genesis_hashes] pins\n  {expected_fp}\n\
+                                 but the database holds\n  {actual_fp}\n\
+                                 Import the genesis snapshot with `bsb-mesh import-genesis --service {svc} ...`."
+                            );
+                        } else {
+                            warn!(
+                                "Hosted site '{svc}' is missing pinned genesis {expected_fp} (currently {actual_fp}); \
+                                 serving 503 service_backfilling for '{svc}' until automatic P2P genesis backfill completes."
+                            );
+                        }
                     }
                 }
+            } else {
+                ready_genesis_set.insert(svc.to_string());
             }
         }
+        let ready_genesis_services = Arc::new(RwLock::new(ready_genesis_set));
         let trust_digest = trust_snap.digest();
         let import_pending: bool = conn
             .query_opt(
@@ -2136,22 +2507,49 @@ impl DbHandle {
             open_now_ms(),
         )?;
 
-        // Hydrate known public keys and report any configured genesis/seed key ids not yet seen
-        // with a public key (`docs/SIGNATURES.md` §2).
-        let mut keys_map: HashMap<String, (u8, Vec<u8>)> = HashMap::new();
-        conn.query_stream("SELECT key_id, suite, pubkey FROM keys", sql_params![], |row| {
-            let kid: String = row.get(0)?;
-            let suite = row.get::<i64>(1)? as u8;
-            let pk: Vec<u8> = row.get(2)?;
-            keys_map.insert(kid, (suite, pk));
-            Ok(())
-        })?;
+        // Hydrate bounded KeyCache (pinning own + authority/genesis/seed keys and capping regular
+        // keys to EAGER_KEY_CACHE_MAX so 1M disposable keys cannot exhaust RAM on startup).
+        let mut keys_cache = KeyCache::default();
+        let mut pinned_ids: BTreeSet<String> = BTreeSet::new();
+        pinned_ids.insert(node_kp.pubkey_hex());
+        pinned_ids.insert(bridge_kp.pubkey_hex());
+        pinned_ids.extend(network.genesis_keys.iter().cloned());
+        pinned_ids.extend(network.seed_keys.iter().cloned());
+        pinned_ids.extend(trust_snap.anchors.iter().cloned());
+        pinned_ids.extend(trust_snap.trusted_pubkeys.iter().cloned());
+        for kid in &pinned_ids {
+            if let Ok(Some((suite, pk))) = conn.query_opt(
+                "SELECT suite, pubkey FROM keys WHERE key_id = ?1",
+                sql_params![kid],
+                |row| Ok((row.get::<i64>(0)? as u8, row.get::<Vec<u8>>(1)?)),
+            ) {
+                keys_cache.insert_pinned(kid.clone(), (suite, pk));
+            }
+        }
+        let mut loaded_keys = 0usize;
+        let limit_keys = (EAGER_KEY_CACHE_MAX + 1) as i64;
+        conn.query_each(
+            "SELECT key_id, suite, pubkey FROM keys LIMIT ?1",
+            sql_params![limit_keys],
+            |row| {
+                loaded_keys += 1;
+                if loaded_keys <= EAGER_KEY_CACHE_MAX {
+                    let kid: String = row.get(0)?;
+                    let suite = row.get::<i64>(1)? as u8;
+                    let pk: Vec<u8> = row.get(2)?;
+                    keys_cache.insert(kid, (suite, pk));
+                } else {
+                    keys_cache.mark_incomplete();
+                }
+                Ok(())
+            },
+        )?;
         for (role, list) in [
             ("genesis_keys", &network.genesis_keys),
             ("seed_keys", &network.seed_keys),
         ] {
             for kid in list {
-                if !keys_map.contains_key(kid) {
+                if !keys_cache.contains_key(kid) {
                     info!(
                         "Configured [network] {role} key id {kid} has not been seen with a public key yet \
                          (if this config still lists a pre-v2 32-byte Ed25519 public key, no key will ever match it)"
@@ -2200,7 +2598,7 @@ impl DbHandle {
         let trust_snapshot = Arc::new(RwLock::new(trust_snap));
         let known_event_ids = Arc::new(RwLock::new(known_ids));
         let known_segment_ids = Arc::new(RwLock::new(known_segs));
-        let known_keys = Arc::new(RwLock::new(keys_map));
+        let known_keys = Arc::new(RwLock::new(keys_cache));
         let latest_seq = Arc::new(AtomicU64::new(max_seq));
         let stats_epoch = Arc::new(AtomicU64::new(1));
         let segment_epochs = Arc::new(SegmentEpochTracker::new());
@@ -2223,6 +2621,7 @@ impl DbHandle {
         let w_configured_services = configured_services.clone();
         let w_promotion_notice = promotion_notice.clone();
         let w_active_synced = active_synced_services.clone();
+        let w_ready_genesis = ready_genesis_services.clone();
         let w_scope_epoch = service_scope_epoch.clone();
         let w_mat = mat;
         let w_rules = rules;
@@ -2251,6 +2650,7 @@ impl DbHandle {
                         w_configured_services,
                         w_promotion_notice,
                         w_active_synced,
+                        w_ready_genesis,
                         w_scope_epoch,
                         w_rules,
                         w_mat,
@@ -2273,6 +2673,7 @@ impl DbHandle {
             writer: Arc::new(WriterInner {
                 tx: Some(tx),
                 join: Mutex::new(Some(join)),
+                _active_lock: active_lock,
             }),
             reconcile_index,
             trust_snapshot,
@@ -2293,6 +2694,7 @@ impl DbHandle {
             configured_services,
             promotion_notice,
             active_synced_services,
+            ready_genesis_services,
             service_scope_epoch,
         })
     }
@@ -2313,6 +2715,70 @@ impl DbHandle {
     /// period does not until it has the list's history from its pinned peers.)
     pub fn is_established(&self) -> bool {
         self.trust_snapshot.read().unwrap().council.established
+    }
+
+    /// Active in-network rules version enacted by governance (`>= RULES_VERSION`).
+    pub fn active_rules_version(&self) -> u32 {
+        self.trust_snapshot
+            .read()
+            .unwrap()
+            .active_rules_version
+            .max(crate::network::RULES_VERSION)
+    }
+
+    /// Whether this binary supports the network's currently enacted `active_rules_version`.
+    pub fn is_rules_version_supported(&self) -> bool {
+        self.active_rules_version() <= crate::network::MAX_SUPPORTED_RULES_VERSION
+    }
+
+    /// Whether pinned genesis data (if required by `[network.genesis_hashes]`) for `site` is
+    /// verified and ready to serve.
+    pub fn is_service_genesis_ready(&self, site: &str) -> bool {
+        self.ready_genesis_services.read().unwrap().contains(site)
+    }
+
+    /// Any currently hosted site whose pinned `[network.genesis_hashes]` snapshot has not been
+    /// imported/verified locally yet.
+    pub fn missing_genesis_sites_for_hosted(&self) -> Vec<(String, String)> {
+        if self.network.genesis_hashes.is_empty() {
+            return Vec::new();
+        }
+        let hosted = self.effective_enabled_services();
+        let ready = self.ready_genesis_services.read().unwrap();
+        let mut out = Vec::new();
+        for svc in hosted {
+            if ready.contains(&svc) {
+                continue;
+            }
+            if let Some(expected) = self
+                .network
+                .genesis_hashes
+                .get(&svc)
+                .filter(|h| !h.is_empty() && h.as_str() != "none")
+            {
+                out.push((svc, expected.clone()));
+            }
+        }
+        out
+    }
+
+    /// Online P2P genesis backfill into the live writer connection (e.g. after runtime anchor
+    /// promotion expands hosted sites to a pinned site not previously hosted).
+    pub async fn bootstrap_genesis_sites_online(
+        &self,
+        cfg: Config,
+        missing_sites: Vec<(String, String)>,
+    ) -> Result<Vec<(String, String)>> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::BootstrapGenesisSites {
+                cfg: Box::new(cfg),
+                missing_sites,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
     }
 
     pub async fn ingest_events(
@@ -2560,7 +3026,27 @@ impl DbHandle {
     }
 
     pub fn has_event(&self, event_id: &str) -> bool {
-        self.known_event_ids.read().unwrap().contains(event_id)
+        if let Some(hit) = self.known_event_ids.read().unwrap().lookup_cached(event_id) {
+            return hit;
+        }
+        let eid = event_id.to_string();
+        let exists = self
+            .reader
+            .with_db_sync(move |conn| {
+                Ok(conn
+                    .query_opt(
+                        "SELECT 1 FROM events WHERE event_id = ?1 LIMIT 1",
+                        sql_params![&eid],
+                        |_| Ok(true),
+                    )?
+                    .unwrap_or(false))
+            })
+            .unwrap_or(false);
+        self.known_event_ids
+            .write()
+            .unwrap()
+            .cache_probe_result(event_id, exists);
+        exists
     }
 
     pub fn has_segment(&self, segment_id: &str) -> bool {
@@ -2588,7 +3074,34 @@ impl DbHandle {
     }
 
     pub fn get_key(&self, key_id: &str) -> Option<(u8, Vec<u8>)> {
-        self.known_keys.read().unwrap().get(key_id).cloned()
+        {
+            let guard = self.known_keys.read().unwrap();
+            if let Some(hit) = guard.get_cached(key_id) {
+                return Some(hit);
+            }
+            if guard.is_complete() {
+                return None;
+            }
+        }
+        let kid = key_id.to_string();
+        let found = self
+            .reader
+            .with_db_sync(move |conn| {
+                conn.query_opt(
+                    "SELECT suite, pubkey FROM keys WHERE key_id = ?1 LIMIT 1",
+                    sql_params![&kid],
+                    |r| Ok((r.get::<i64>(0)? as u8, r.get::<Vec<u8>>(1)?)),
+                )
+            })
+            .ok()
+            .flatten();
+        if let Some((suite, ref pk)) = found {
+            self.known_keys
+                .write()
+                .unwrap()
+                .insert(key_id.to_string(), (suite, pk.clone()));
+        }
+        found
     }
 
     pub fn current_trust(&self) -> TrustSnapshot {
@@ -2778,9 +3291,9 @@ fn writer_loop(
     mut rx: mpsc::Receiver<WriteCommand>,
     reconcile_index: Arc<RwLock<ScopedReconcileIndex>>,
     trust_snapshot: Arc<RwLock<TrustSnapshot>>,
-    known_event_ids: Arc<RwLock<HashSet<String>>>,
+    known_event_ids: Arc<RwLock<EventIdCache>>,
     known_segment_ids: Arc<RwLock<SegmentIdSet>>,
-    known_keys: Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
+    known_keys: Arc<RwLock<KeyCache>>,
     latest_seq: Arc<AtomicU64>,
     stats_epoch: Arc<AtomicU64>,
     segment_epochs: Arc<SegmentEpochTracker>,
@@ -2789,6 +3302,7 @@ fn writer_loop(
     configured_services: Arc<BTreeSet<String>>,
     promotion_notice: Arc<RwLock<Option<PromotionNoticeStatus>>>,
     active_synced_services: Arc<RwLock<BTreeSet<String>>>,
+    ready_genesis_services: Arc<RwLock<BTreeSet<String>>>,
     service_scope_epoch: Arc<AtomicU64>,
     rules: MembershipRules,
     mat: repo::MaterializeParams,
@@ -3133,8 +3647,7 @@ fn writer_loop(
                         known_keys
                             .write()
                             .unwrap()
-                            .entry(rollup.node_pubkey.clone())
-                            .or_insert((suite, pubkey));
+                            .insert(rollup.node_pubkey.clone(), (suite, pubkey));
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(stored)
@@ -3322,7 +3835,7 @@ fn writer_loop(
                     if !new_keys.is_empty() {
                         let mut kk = known_keys.write().unwrap();
                         for (kid, suite, pk) in new_keys {
-                            kk.entry(kid).or_insert((suite, pk));
+                            kk.insert(kid, (suite, pk));
                         }
                     }
                     if out.accepted > 0 {
@@ -3372,8 +3885,7 @@ fn writer_loop(
                         known_keys
                             .write()
                             .unwrap()
-                            .entry(rollup.anchor_pubkey.clone())
-                            .or_insert((suite, pubkey));
+                            .insert(rollup.anchor_pubkey.clone(), (suite, pubkey));
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(stored)
@@ -3390,7 +3902,7 @@ fn writer_loop(
                     if !new_keys.is_empty() {
                         let mut kk = known_keys.write().unwrap();
                         for (kid, suite, pk) in new_keys {
-                            kk.entry(kid).or_insert((suite, pk));
+                            kk.insert(kid, (suite, pk));
                         }
                     }
                     if out.accepted > 0 {
@@ -3440,7 +3952,13 @@ fn writer_loop(
                         .into_iter()
                         .next()
                         .unwrap_or_default();
+                    let cur_trust = trust_snapshot.read().unwrap().clone();
                     let report = conn.with_tx(|tx| {
+                        let pruned_non_anchor_rollups = if cur_trust.council.established {
+                            purge_non_anchor_rollup_rows_tx(tx, &cur_trust, &node_pubkey)?
+                        } else {
+                            0
+                        };
                         let pruned_skip_drafts = if cutoff_date.is_empty() {
                             0
                         } else {
@@ -3476,6 +3994,7 @@ fn writer_loop(
                         Ok(MaintenanceReport {
                             pruned_skip_drafts,
                             pruned_witness_drafts,
+                            pruned_non_anchor_rollups,
                         })
                     })?;
                     if conn.dialect() == SqlDialect::Sqlite {
@@ -3488,13 +4007,7 @@ fn writer_loop(
                 let _ = reply.send(res);
             }
             WriteCommand::MergeDisplayProfiles { profiles, reply } => {
-                let trust = trust_snapshot.read().unwrap().clone();
-                let res = profiles::merge_display_profiles_tx(
-                    conn.as_ref(),
-                    &profiles,
-                    &trust,
-                    &known_keys,
-                );
+                let res = profiles::merge_display_profiles_tx(conn.as_ref(), &profiles);
                 if let Ok(ref out) = res {
                     if out.accepted > 0 {
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
@@ -3536,13 +4049,38 @@ fn writer_loop(
                     let out = profiles::merge_display_profiles_tx(
                         conn.as_ref(),
                         &[(prof.clone(), kp.suite(), kp.public_key_bytes().to_vec())],
-                        &trust,
-                        &known_keys,
                     )?;
                     if out.accepted > 0 {
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(Some(prof))
+                })();
+                let _ = reply.send(res);
+            }
+            WriteCommand::BootstrapGenesisSites {
+                cfg,
+                missing_sites,
+                reply,
+            } => {
+                let res = (|| -> Result<Vec<(String, String)>> {
+                    let imported = genesis::bootstrap_genesis_from_peers_into_conn(
+                        conn.as_ref(),
+                        &cfg,
+                        &missing_sites,
+                    )?;
+                    if !imported.is_empty() {
+                        let trust = trust_snapshot.read().unwrap().clone();
+                        let _ = repo::repair_view_fully(conn.as_ref(), &trust, &mat)?;
+                        {
+                            let mut rg = ready_genesis_services.write().unwrap();
+                            for (svc, _) in &imported {
+                                rg.insert(svc.clone());
+                            }
+                        }
+                        stats_epoch.fetch_add(1, Ordering::Relaxed);
+                        service_scope_epoch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(imported)
                 })();
                 let _ = reply.send(res);
             }

@@ -257,6 +257,9 @@ enum Commands {
         /// Generate a suite-2 (Ed25519 + ML-DSA-87) keypair for a network's offline genesis key
         #[arg(long, default_value_t = false)]
         genesis: bool,
+        /// Overwrite an existing file at `--out` (refused by default to protect genesis/anchor keys)
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Construct and sign a native segment.submit event (with PoW) and output JSON
     SignSubmit {
@@ -357,6 +360,9 @@ enum Commands {
         /// The node public keys of the anchor nodes, comma-separated.
         #[arg(long, value_delimiter = ',')]
         anchors: Vec<String>,
+        /// Optional in-network rules version activated by this genesis appointment (preserves `network_id`)
+        #[arg(long)]
+        rules_version: Option<u32>,
         /// Proof-of-work bits. Default: the network's level from `--config`, or 18 with `--network-id`.
         #[arg(long)]
         pow_bits: Option<u32>,
@@ -655,6 +661,9 @@ async fn main() -> Result<()> {
                     cfg.node.db_path = data_dir.join("bsb-mesh.db");
                     cfg.node.node_key_path = data_dir.join("node.key");
                     cfg.node.bridge_key_path = data_dir.join("bridge.key");
+                    if cfg.node.local_api_token.trim().is_empty() {
+                        cfg.node.local_api_token = bsb_mesh::config::generate_local_api_token_hex();
+                    }
                     onboarding::apply_node_overrides(&mut cfg, &overrides)?;
 
                     let node_existed = cfg.node.node_key_path.exists();
@@ -756,7 +765,25 @@ async fn main() -> Result<()> {
                     cfg.network.genesis_hash.clone()
                 }
             });
+            if !cfg.network.genesis_hashes.is_empty() {
+                let net_pin = cfg
+                    .network
+                    .genesis_hashes
+                    .get(site.name)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty() && s != "none");
+                if net_pin.is_none() {
+                    anyhow::bail!(
+                        "network pins [network.genesis_hashes] without site '{}'; importing arbitrary genesis for an unpinned site is forbidden",
+                        site.name
+                    );
+                }
+            }
             let expected = Some(pinned.as_str()).filter(|p| !p.trim().is_empty());
+            if cfg.storage_backend_kind()? == db::backend::StorageBackendKind::Sqlite {
+                // Fail fast if a live `bsb-mesh serve` process holds the SQLite active lock.
+                let _lock_probe = db::genesis::acquire_sqlite_active_lock(&cfg.node.db_path)?;
+            }
             let report = db::genesis::import_genesis_for_config_service(
                 &cfg,
                 &zip_path,
@@ -1024,6 +1051,23 @@ async fn main() -> Result<()> {
                     cfg.node.enabled_services,
                     cfg.federation.pinned_peers.len()
                 );
+            } else {
+                // Guard against mis-mounted or empty data directories silently regenerating
+                // a fresh anchor/node identity when `config.toml` already exists.
+                if !cfg.node.node_key_path.exists() {
+                    anyhow::bail!(
+                        "node key file {} is missing while config {} already exists (refusing to silently regenerate identity; check mounted data volume or run `bsb-mesh init`)",
+                        cfg.node.node_key_path.display(),
+                        config.display()
+                    );
+                }
+                if !cfg.node.bridge_key_path.exists() {
+                    anyhow::bail!(
+                        "bridge key file {} is missing while config {} already exists (refusing to silently regenerate identity; check mounted data volume or run `bsb-mesh init`)",
+                        cfg.node.bridge_key_path.display(),
+                        config.display()
+                    );
+                }
             }
             run_server(cfg).await?;
         }
@@ -1046,7 +1090,15 @@ async fn main() -> Result<()> {
                 print_pretty_network_status(&v);
             }
         }
-        Commands::Keygen { out, genesis } => {
+        Commands::Keygen { out, genesis, force } => {
+            if let Some(ref p) = out {
+                if p.exists() && !force {
+                    anyhow::bail!(
+                        "refusing to overwrite existing key file {} (pass --force to overwrite)",
+                        p.display()
+                    );
+                }
+            }
             let kp = if genesis {
                 NodeKeyPair::generate_genesis()
             } else {
@@ -1184,10 +1236,22 @@ async fn main() -> Result<()> {
                 other => anyhow::bail!("invalid action '{other}'"),
             };
             let resolved_service = match (st, service.as_deref()) {
-                (TrustSubjectType::Pubkey | TrustSubjectType::LegacyUser, Some(s)) if !s.trim().is_empty() => {
-                    anyhow::bail!("--service is not allowed for global subject_type '{subject_type}'");
+                (
+                    TrustSubjectType::Pubkey
+                    | TrustSubjectType::LegacyUser
+                    | TrustSubjectType::Segment,
+                    Some(s),
+                ) if !s.trim().is_empty() => {
+                    anyhow::bail!(
+                        "--service is not allowed for global subject_type '{subject_type}'"
+                    );
                 }
-                (TrustSubjectType::Pubkey | TrustSubjectType::LegacyUser, _) => None,
+                (
+                    TrustSubjectType::Pubkey
+                    | TrustSubjectType::LegacyUser
+                    | TrustSubjectType::Segment,
+                    _,
+                ) => None,
                 (TrustSubjectType::VideoCategory, raw) => {
                     let s = raw.filter(|x| !x.trim().is_empty()).unwrap_or(bsb_mesh::sites::DEFAULT_SITE);
                     let Some(site) = bsb_mesh::sites::lookup_site(s) else {
@@ -1198,16 +1262,6 @@ async fn main() -> Result<()> {
                     };
                     Some(site.name.to_string())
                 }
-                (TrustSubjectType::Segment, Some(raw)) if !raw.trim().is_empty() => {
-                    let Some(site) = bsb_mesh::sites::lookup_site(raw) else {
-                        anyhow::bail!(
-                            "unsupported --service '{raw}' (supported: {})",
-                            bsb_mesh::sites::supported_service_names().join(", ")
-                        );
-                    };
-                    Some(site.name.to_string())
-                }
-                (TrustSubjectType::Segment, _) => None,
             };
             let now = now_unix_ms();
             let payload = serde_json::to_value(TrustAttestPayload {
@@ -1242,6 +1296,7 @@ async fn main() -> Result<()> {
             key,
             number: seq,
             anchors,
+            rules_version,
             pow_bits,
             out,
         } => {
@@ -1362,6 +1417,7 @@ async fn main() -> Result<()> {
                 epoch: seq,
                 seq: 0,
                 anchors: list.clone(),
+                rules_version,
             })?;
             let ev = SignedEvent::build_and_sign(
                 &kp,
@@ -1425,7 +1481,17 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
             .unwrap_or_else(|| state::local_connect_url_for_listen(&cfg.node.listen))
             .trim_end_matches('/')
             .to_string();
-        let tok = token_override.unwrap_or_else(|| cfg.node.local_api_token.trim().to_string());
+        let tok = token_override.unwrap_or_else(|| {
+            let from_cfg = cfg.node.local_api_token.trim().to_string();
+            if !from_cfg.is_empty() {
+                from_cfg
+            } else {
+                let sidecar = bsb_mesh::config::local_api_token_path_for(&cfg.node.node_key_path);
+                std::fs::read_to_string(&sidecar)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            }
+        });
         Ok((base, tok))
     };
 

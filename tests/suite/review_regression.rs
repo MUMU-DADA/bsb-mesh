@@ -66,7 +66,7 @@ fn appoint_event(genesis: &NodeKeyPair, network_id: &str, seq: u64, anchors: &[&
         genesis,
         EventOrigin::Native,
         EventKind::CouncilAppoint,
-        serde_json::to_value(bsb_mesh::protocol::CouncilAppointPayload { network: network_id.to_string(), epoch: seq, seq: 0, anchors: list, })
+        serde_json::to_value(bsb_mesh::protocol::CouncilAppointPayload { network: network_id.to_string(), epoch: seq, seq: 0, anchors: list, rules_version: None })
         .unwrap(),
         now_unix_ms(),
         SUBMIT_BITS,
@@ -1092,8 +1092,8 @@ async fn genesis_mismatch_is_not_synced() {
     assert_eq!(peer.health_state(state_b.now_ms()), "network_mismatch");
 }
 
-/// 19. An announce cannot point this node at an arbitrary address: the address has to answer the
-///     node handshake under the announced key before it becomes a peer.
+/// 19. An announce must carry a valid fresh signature AND the announced address has to answer
+///     the node handshake under the announced key before it becomes a peer.
 #[tokio::test]
 async fn announce_requires_a_node_handshake() {
     let root = temp_dir("announce");
@@ -1102,7 +1102,7 @@ async fn announce_requires_a_node_handshake() {
     let http = reqwest::Client::new();
     let fake_id = "ab".repeat(32);
 
-    // Not a node at all.
+    // Unsigned announce is rejected outright.
     let r = http
         .post(format!("{url_a}/fed/v1/announce"))
         .json(&json!({"node_pubkey": "cd".repeat(32), "public_url": "http://127.0.0.1:9",
@@ -1110,12 +1110,38 @@ async fn announce_requires_a_node_handshake() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 202);
-    // A real node, but announced under somebody else's key.
+    assert_eq!(r.status(), 400);
+
+    // Signed announce pointing at a non-node address fails handshake.
+    let other_kp = NodeKeyPair::generate();
+    let bad_url_req = bsb_mesh::federation::FedAnnounceRequest::build_and_sign(
+        &other_kp,
+        "http://127.0.0.1:9".into(),
+        1,
+        vec![fake_id.clone()],
+        now_unix_ms(),
+    )
+    .unwrap();
     let r = http
         .post(format!("{url_a}/fed/v1/announce"))
-        .json(&json!({"node_pubkey": "ef".repeat(32), "public_url": url_b,
-                      "latest_seq": 1, "event_ids": [fake_id]}))
+        .json(&bad_url_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+
+    // A real node, but announced & signed under somebody else's key fails handshake.
+    let wrong_key_req = bsb_mesh::federation::FedAnnounceRequest::build_and_sign(
+        &other_kp,
+        url_b.clone(),
+        1,
+        vec![fake_id.clone()],
+        now_unix_ms(),
+    )
+    .unwrap();
+    let r = http
+        .post(format!("{url_a}/fed/v1/announce"))
+        .json(&wrong_key_req)
         .send()
         .await
         .unwrap();
@@ -1123,11 +1149,18 @@ async fn announce_requires_a_node_handshake() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(state_a.peers.list_all().is_empty());
 
-    // The real node under its real key is accepted.
+    // The real node signed under its real key is accepted and added after handshake.
+    let real_req = bsb_mesh::federation::FedAnnounceRequest::build_and_sign(
+        &state_b.node_kp,
+        url_b.clone(),
+        1,
+        vec![fake_id],
+        now_unix_ms(),
+    )
+    .unwrap();
     let r = http
         .post(format!("{url_a}/fed/v1/announce"))
-        .json(&json!({"node_pubkey": state_b.node_kp.pubkey_hex(), "public_url": url_b,
-                      "latest_seq": 1, "event_ids": [fake_id]}))
+        .json(&real_req)
         .send()
         .await
         .unwrap();

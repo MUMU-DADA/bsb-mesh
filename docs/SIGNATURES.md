@@ -1,6 +1,8 @@
 # Post-Quantum Hybrid Signatures (`docs/SIGNATURES.md`)
 
-Status: Implemented in Rule Set 6–7 (`RULES_VERSION = 7`, `SignedEvent` `v = 2`, `SignedStatsRollup` `v = 3`, `NodeHeartbeatProof` & `SignedNodeCensusRollup` `v = 1`, `SignedDisplayProfile` `v = 1`).
+Status: Implemented in Rule Set 6–8 (`RULES_VERSION = 8`, `SignedEvent` `v = 2`, `SignedStatsRollup` `v = 3`, `NodeHeartbeatProof` & `SignedNodeCensusRollup` `v = 1`, `SignedDisplayProfile` `v = 1`). Note: `docs/vectors/hybrid_test_vectors.json` records `rules_version = 6`, the rule set in which the `v = 2` event and `v = 3` rollup signature formats were frozen; the cryptographic wire formats are byte-for-byte unchanged in Rule Set 8.
+
+> **Mainnet Key Isolation Warning**: Non-council records (`segment.*`, `trust.attest`, `stats_rollup`, `display_profiles`) deliberately omit `network_id` so history survives future network migrations. **Never reuse testnet keys (node, bridge, or genesis) on mainnet**—a record signed by a key that is an anchor on mainnet is valid on mainnet regardless of which network it was originally created for.
 
 ## 1. Suites
 
@@ -68,16 +70,17 @@ A verifier accepts both suites for any key; which suite a key belongs to is comm
 
 ### `NodeHeartbeatProof` & `SignedNodeCensusRollup` (`v = 1`)
 
-- **Live reachability probe (`GET /fed/v1/info?challenge=...`)**: `node_kp` signs `"bsb-mesh:node-ping:v1:" || SHA-256(JCS({bridge_pubkey, challenge, established, genesis_hash, network_id, node_pubkey}))`.
-- **Bilateral bridge binding**: `bridge_kp` signs `"bsb-mesh:node-bridge-bind:v1:" || SHA-256(JCS({bridge_pubkey, network_id, node_pubkey}))` (`node_pubkey != bridge_pubkey`).
+- **Live reachability probe (`GET /fed/v1/info?challenge=...&target_url=...`)**: `node_kp` signs `"bsb-mesh:node-ping:v1:" || SHA-256(JCS({bridge_pubkey, challenge, established, genesis_hash, network_id, node_pubkey[, target_url]}))` (when `target_url` is supplied, the server rejects mismatches against its configured `public_url` and binds `target_url` into the signed digest).
+- **Bilateral bridge binding**: `bridge_kp` signs `"bsb-mesh:node-bridge-bind:v1:" || SHA-256(JCS({bridge_pubkey, network_id, node_pubkey}))` (`node_pubkey != bridge_pubkey`). This proof (`bridge_pubkey_b64`, `bridge_bind_sig`) is also carried inside `NodeCensusEntry` and verified by peers before attributing bridged submissions to a node.
 - **`NodeHeartbeatProof` (`v = 1`)**: carries both `node_sig` over `"bsb-mesh:node-heartbeat:v1:" || heartbeat_hash` (`32` raw bytes) and `bridge_sig` (bilateral bridge binding), with inline `node_pubkey_b64` and `bridge_pubkey_b64`.
 - **`SignedNodeCensusRollup` (`v = 1`)**: `anchor_pubkey` signs `"bsb-mesh:node-census:v1:" || rollup_hash (32 raw bytes)`; `sig` and optional `pubkey` follow the same rules as `SignedEvent`.
+- **Signed announce (`POST /fed/v1/announce`)**: `node_kp` signs `"bsb-mesh:fed-announce:v1:" || SHA-256(JCS({event_ids, latest_seq, node_pubkey, public_url, timestamp_ms}))` (`±5 min` freshness window).
 
 ### `SignedDisplayProfile` (`v = 1`)
 
 - Format version `v = 1`; signs `"bsb-mesh:display-profile:v1:" || profile_hash (32 raw bytes)` with `signer_pubkey`.
 - For `subject_kind = "pubkey"`, `signer_pubkey` must equal `subject_id` (self-signed).
-- For `subject_kind = "legacy_user"`, `signer_pubkey` is the signing bridge/node key, and ownership of `subject_id = SHA256^5000(privateUserID)` is proved independently by the Lamport hash-chain preimage `lamport_proof = SHA256^(5000 - rev)(privateUserID)` (`rev` in `1..=256`, verified via `SHA256^rev(lamport_proof) == subject_id`).
+- For `subject_kind = "legacy_user"`, `signer_pubkey` is the signing bridge/node key, and the Lamport hash-chain preimage `lamport_proof = SHA256^(5000 - rev)(privateUserID)` (`rev` in `1..=256`, verified via `SHA256^rev(lamport_proof) == subject_id`) proves possession of a preimage without exposing `privateUserID` to peers. Because legacy BSB clients disclose `privateUserID` to whichever bridge they use, federated `legacy_user` profiles are accepted **only** from trusted signers (anchors or vouched bridges, `trust.is_trusted(&signer_pubkey)`), and rows are stored per `(subject_kind, subject_id, signer_pubkey)`.
 
 ### Domain Separation Registry
 
@@ -90,11 +93,12 @@ Every hash derivation and hybrid signature uses an explicit, non-overlapping ASC
 | `DOMAIN_KEY_ID_V2` | `bsb-mesh:key-id:v2:` | 64-hex `key_id` hash |
 | `DOMAIN_EVENT_V2` | `bsb-mesh:event:v2:` | `SignedEvent` (`v = 2`) |
 | `DOMAIN_STATS_ROLLUP_V3` | `bsb-mesh:stats-rollup:v3:` | `SignedStatsRollup` (`v = 3`) |
-| `DOMAIN_NODE_PING_V1` | `bsb-mesh:node-ping:v1:` | Live `/fed/v1/info?challenge=...` probe |
+| `DOMAIN_NODE_PING_V1` | `bsb-mesh:node-ping:v1:` | Live `/fed/v1/info?challenge=...&target_url=...` probe |
 | `DOMAIN_NODE_BRIDGE_BIND_V1` | `bsb-mesh:node-bridge-bind:v1:` | Bilateral `node_pubkey <-> bridge_pubkey` bind |
 | `DOMAIN_NODE_HEARTBEAT_V1` | `bsb-mesh:node-heartbeat:v1:` | `NodeHeartbeatProof` (`v = 1`) |
 | `DOMAIN_NODE_CENSUS_V1` | `bsb-mesh:node-census:v1:` | `SignedNodeCensusRollup` (`v = 1`) |
 | `DOMAIN_DISPLAY_PROFILE_V1` | `bsb-mesh:display-profile:v1:` | `SignedDisplayProfile` (`v = 1`) |
+| `DOMAIN_FED_ANNOUNCE_V1` | `bsb-mesh:fed-announce:v1:` | Signed `POST /fed/v1/announce` notification |
 
 ## 4. Self-Contained Public Key Distribution
 
@@ -102,7 +106,7 @@ Each node maintains a local database table `keys(key_id TEXT PRIMARY KEY, suite 
 
 - **Self-contained batches**: Every served page (`/fed/v1/events*`, `/fed/v1/stats/rollups`, `/fed/v1/stats/nodes`, `/fed/v1/profiles`) and every posted batch attaches `pubkey` on at least one record (specifically the first record) of every distinct author/signer in that batch. There is no separate public-key fetch endpoint.
 - **Whole-batch pre-pass**: When receiving a batch, a node first scans the entire batch and collects every attached `pubkey` that decodes validly and hashes to its record's `author`/`node_pubkey`/`anchor_pubkey`/`signer_pubkey`, regardless of whether the carrying record is later duplicate or declined (clock, PoW, quota). Each record then resolves its key from its own attached `pubkey`, the batch pre-pass map, or `keys`.
-- **Atomic persistence invariant**: A key is written into `keys` in the **same database transaction** as the first stored record of its author (`events`, `events_set_aside`, `stats_rollups`, `node_census_rollups`, or `display_profiles`). Every stored author always has a row in `keys`.
+- **Atomic persistence invariant**: A key is written into `keys` in the **same database transaction** as the first stored record of its author (`events`, `events_set_aside`, `stats_rollups`, or `node_census_rollups`). Every stored event/rollup author always has a row in `keys`. (`display_profiles` embeds each signer's `pubkey` directly inside its `raw_json` rather than inserting arbitrary profile signers into `keys`.)
 - **`unknown_key`**: A record whose author has no key in either the batch or `keys` is *declined* with machine-readable reason `unknown_key`. On a direct post, the client attaches `pubkey` and retries. On a peer pull, it is a serving-rule violation (**penalty 1**), because an honest peer always has the key of everything it stored.
 
 ## 5. Verification Order and Defenses

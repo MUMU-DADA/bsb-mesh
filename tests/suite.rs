@@ -7,6 +7,8 @@
 
 pub mod common;
 
+#[path = "suite/audit_2026_12_12.rs"]
+mod audit_2026_12_12;
 #[path = "suite/client_compat.rs"]
 mod client_compat;
 #[path = "suite/council_rules.rs"]

@@ -75,15 +75,27 @@ async fn bind() -> (TcpListener, String) {
     (listener, url)
 }
 
-fn serve(listener: TcpListener, mut cfg: Config, url: &str) -> AppState {
+fn serve_with_handle(
+    listener: TcpListener,
+    mut cfg: Config,
+    url: &str,
+) -> (AppState, tokio::task::JoinHandle<()>) {
     cfg.node.listen = listener.local_addr().unwrap().to_string();
     cfg.node.public_url = url.to_string();
     let state = AppState::build(cfg).unwrap();
     let router = build_router(state.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
-    state
+    (state, handle)
+}
+
+fn serve(listener: TcpListener, cfg: Config, url: &str) -> AppState {
+    serve_with_handle(listener, cfg, url).0
 }
 
 fn keys_of(list: &[&NodeKeyPair]) -> Vec<String> {
@@ -109,6 +121,7 @@ fn propose_raw(
             epoch,
             add,
             remove,
+            rules_version: None,
             reason: String::new(),
             voting_secs: DEFAULT_RESOLUTION_VOTING_SECS,
         })
@@ -172,6 +185,7 @@ fn appoint(genesis: &NodeKeyPair, network: &str, number: u64, anchors: &[&NodeKe
             epoch: number,
             seq: 0,
             anchors: keys_of(anchors),
+            rules_version: None,
         })
         .unwrap(),
         now_unix_ms(),
@@ -250,7 +264,7 @@ async fn r7n_01_a_restarted_creator_without_pinned_peers_does_not_settle_retract
     cfg_c.clock_offset_ms = clock.clone();
     as_creator(&cfg_c);
     let (lc, url_c) = bind().await;
-    let c = serve(lc, cfg_c.clone(), &url_c);
+    let (c, hc) = serve_with_handle(lc, cfg_c.clone(), &url_c);
     let mut cfg_s = node_cfg(&root, "s", &net_cfg);
     cfg_s.clock_offset_ms = clock.clone();
     cfg_s.federation.enabled = false;
@@ -269,12 +283,16 @@ async fn r7n_01_a_restarted_creator_without_pinned_peers_does_not_settle_retract
     sync_all_peers_fast(&c).await;
     tick(&c).await;
 
-    let (rid, p) = resolution_with_votes(&[&m1, &m2, &m3], &net, 0, &[&m4], &[], clock_now(&clock));
+    // 3-anchor roster (`need(3) == 2`): start with 2 approvals (m1, m3) so m3 retracting drops
+    // approvals to 1/3 < 2 and cancels notice.
+    let (rid, p) = resolution_with_votes(&[&m1, &m3], &net, 0, &[&m4], &[], clock_now(&clock));
     for n in [&c, &s, &x] {
         pull_in(n, p.clone()).await;
     }
     assert_eq!(chain(&c).pending.len(), 1);
     assert_eq!(chain(&s).pending.len(), 1);
+    hc.abort();
+    let _ = hc.await;
     drop(c);
 
     // While C is down, m3 retracts its approval (rev 2 Reject).
@@ -308,7 +326,12 @@ async fn r7n_01_a_restarted_creator_without_pinned_peers_does_not_settle_retract
 async fn r7n_02_a_node_is_not_established_by_an_old_appointment_in_its_first_pull() {
     let root = temp_dir("oldappointment");
     let g = NodeKeyPair::generate_genesis();
-    let (b_key, c_key, thief) = (NodeKeyPair::generate(), NodeKeyPair::generate(), NodeKeyPair::generate());
+    let (b_key, c_key, d_key, thief) = (
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+        NodeKeyPair::generate(),
+    );
     let dir = root.join("a");
     std::fs::create_dir_all(&dir).unwrap();
     let a_key = NodeKeyPair::load_or_create(&dir.join("node.key")).unwrap();
@@ -325,19 +348,19 @@ async fn r7n_02_a_node_is_not_established_by_an_old_appointment_in_its_first_pul
 
     pull_in(&a, vec![appoint(&g, &net, 1, &[&a_key, &b_key])]).await;
     assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key]));
-    let (_, evs) = resolution_with_votes(&[&a_key, &b_key], &net, 1, &[&c_key], &[], clock_now(&clock));
+    let (_, evs) = resolution_with_votes(&[&a_key, &b_key], &net, 1, &[&c_key, &d_key], &[], clock_now(&clock));
     pull_in(&a, evs).await;
     for _ in 0..10 {
         advance_clock(&clock, 1_000).await;
         tick(&a).await;
     }
-    assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key, &c_key]));
+    assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key, &c_key, &d_key]));
 
-    // Old keys (a, b) try to remove c & add thief (2/3 of new 3-roster is NOT >2/3, but 2/2 of old roster -> alarm!).
-    let (_, evil) = resolution_with_votes(&[&a_key, &b_key], &net, 1, &[&thief], &[&a_key, &b_key, &c_key], clock_now(&clock));
+    // Old keys (a, b) try to remove c,d & add thief (2/4 of new 4-roster < need(4)=3, but 2/2 of old roster -> alarm!).
+    let (_, evil) = resolution_with_votes(&[&a_key, &b_key], &net, 1, &[&thief], &[&a_key, &b_key, &c_key, &d_key], clock_now(&clock));
     pull_in(&a, evil).await;
     tick(&a).await;
-    assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key, &c_key]));
+    assert_eq!(anchors(&a), keys_of(&[&a_key, &b_key, &c_key, &d_key]));
     assert!(!chain(&a).alarms.is_empty());
 
     let mut cfg_n = node_cfg(&root, "n", &net_cfg);

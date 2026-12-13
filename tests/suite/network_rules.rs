@@ -505,7 +505,7 @@ fn appoint(genesis: &NodeKeyPair, network_id: &str, seq: u64, anchors: &[&NodeKe
         genesis,
         EventOrigin::Native,
         EventKind::CouncilAppoint,
-        serde_json::to_value(bsb_mesh::protocol::CouncilAppointPayload { network: network_id.to_string(), epoch: seq, seq: 0, anchors: list, })
+        serde_json::to_value(bsb_mesh::protocol::CouncilAppointPayload { network: network_id.to_string(), epoch: seq, seq: 0, anchors: list, rules_version: None })
         .unwrap(),
         now_unix_ms(),
         SUBMIT_BITS,

@@ -8,9 +8,9 @@ use bsb_mesh::db::genesis::import_database_zip;
 use bsb_mesh::db::stats as db_stats;
 use bsb_mesh::db::IngestSource;
 use bsb_mesh::protocol::{
-    day_index_to_cst_date, event_bucket4, now_unix_ms, unix_ms_to_cst_day_index, CidMigratePayload,
-    EventKind, EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent,
-    SignedStatsRollup, TrustAction, TrustAttestPayload, TrustSubjectType, VoteType,
+    event_bucket4, now_unix_ms, unix_ms_to_cst_date, CidMigratePayload, DailySkipEntry, EventKind,
+    EventOrigin, SegmentSubmitPayload, SegmentVotePayload, SignedEvent, SignedStatsRollup,
+    TrustAction, TrustAttestPayload, TrustSubjectType, VoteType,
 };
 use bsb_mesh::state::AppState;
 use std::fs::File;
@@ -500,7 +500,8 @@ async fn a_member_counts_of_itself_what_it_publishes() {
     assert!(a.db.current_trust().is_trusted(&a.node_kp.pubkey_hex()));
 
     for i in 0..n_segments {
-        assert!(a.record_view("203.0.113.7", &format!("tail-{i:05}")));
+        let ip = format!("198.{}.{}.7", 18 + (i / 250), i % 250);
+        assert!(a.record_view(&ip, &format!("tail-{i:05}")));
     }
     a.flush_view_buffer().await;
     let rollups = own_rollups(&a).await;
@@ -546,12 +547,27 @@ async fn a_node_that_joins_later_reaches_the_same_totals() {
     let a = AppState::build(cfg_a).unwrap();
 
     // Forty days ago the member node counted five skips and signed its report for that day.
-    let old_day = day_index_to_cst_date(unix_ms_to_cst_day_index(now_unix_ms()) - 40);
-    a.db
-        .flush_views(vec![(old_day.clone(), "late-1".to_string(), 5)], 2_000)
-        .await
-        .unwrap();
-    a.recover_unsigned_local_rollups().await;
+    let forty_days_ago_ms = now_unix_ms() - 40 * 86_400_000;
+    let old_day = unix_ms_to_cst_date(forty_days_ago_ms);
+    let old_rollup = SignedStatsRollup::build_and_sign(
+        &key_a,
+        old_day.clone(),
+        1,
+        forty_days_ago_ms,
+        vec![DailySkipEntry {
+            segment_id: "late-1".to_string(),
+            skips: 5,
+        }],
+        0,
+    )
+    .unwrap();
+    a.db.store_local_rollup(
+        old_rollup,
+        key_a.suite(),
+        key_a.public_key_bytes().to_vec(),
+    )
+    .await
+    .unwrap();
     let rollups = own_rollups(&a).await;
     assert_eq!(rollups.len(), 1);
     assert_eq!(rollups[0].stat_date, old_day);

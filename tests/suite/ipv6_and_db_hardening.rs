@@ -348,6 +348,8 @@ async fn council_chain_recovers_from_db_meta_mirror_and_draft_pruning_preserves_
         reachability: NodeReachability::Public,
         public_url: "https://node.example.test".into(),
         last_seen_ms: state.now_ms(),
+        bridge_pubkey_b64: state.bridge_kp.public_key_b64().to_string(),
+        bridge_bind_sig: state.own_bridge_bind_sig.clone(),
     };
     state
         .db
@@ -491,6 +493,8 @@ async fn run_5000_row_batch_rollup_scenario(
                 String::new()
             },
             last_seen_ms: now_ms,
+            bridge_pubkey_b64: String::new(),
+            bridge_bind_sig: String::new(),
         })
         .collect();
     let census_rollup = SignedNodeCensusRollup::build_and_sign(

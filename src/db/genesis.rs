@@ -729,6 +729,22 @@ pub fn import_genesis_for_config_service(
             )
         })?
         .name;
+    if !cfg.network.genesis_hashes.is_empty() {
+        let pinned_for_site = cfg
+            .network
+            .genesis_hashes
+            .iter()
+            .find(|(raw, _)| {
+                crate::sites::lookup_site(raw).map(|s| s.name) == Some(canonical_service)
+            })
+            .map(|(_, h)| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "none");
+        if pinned_for_site.is_none() {
+            bail!(
+                "network pins [network.genesis_hashes] without site '{canonical_service}'; importing arbitrary genesis for an unpinned site is forbidden"
+            );
+        }
+    }
     match cfg.storage_backend_kind()? {
         StorageBackendKind::Sqlite => {
             import_database_zip_for_service(&cfg.node.db_path, zip_path, expected, canonical_service)
@@ -987,33 +1003,32 @@ pub fn import_database_zip_for_service(
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty());
 
-    // Fresh DB fast path (missing or empty 0-byte stub): zero 2x WAL disk peak, sorted sequential
-    // index builds, persisted stats baseline, atomic rename.
-    let is_fresh = match std::fs::metadata(db_path) {
-        Ok(m) => m.len() == 0,
-        Err(_) => true,
-    };
-    if is_fresh {
-        return import_database_sqlite_staged(
-            db_path,
-            zip_path,
-            expected_norm.as_deref(),
-            canonical_service,
-            false,
-        );
-    }
-
-    // Existing offline DB fast path (e.g. additive `--service YouTube` onto a Bilibili DB):
-    // briefly probe for exclusive access so we never break an in-process live DbHandle, then
-    // stage into a sibling file with journal_mode = OFF and deferred secondary index rebuild.
-    if try_checkpoint_offline_sqlite(db_path)? {
-        return import_database_sqlite_staged(
-            db_path,
-            zip_path,
-            expected_norm.as_deref(),
-            canonical_service,
-            true,
-        );
+    // Acquire exclusive `<db_path>.active.lock` before using the offline copy-and-rename fast path.
+    // If a live `DbHandle` already holds the lock (e.g., an in-process server), never rename over
+    // the live SQLite file; fall through cleanly to the transactional in-place WAL import below.
+    if let Some(_active_lock) = try_acquire_sqlite_active_lock_opt(db_path)? {
+        let is_fresh = match std::fs::metadata(db_path) {
+            Ok(m) => m.len() == 0,
+            Err(_) => true,
+        };
+        if is_fresh {
+            return import_database_sqlite_staged(
+                db_path,
+                zip_path,
+                expected_norm.as_deref(),
+                canonical_service,
+                false,
+            );
+        }
+        if try_checkpoint_offline_sqlite(db_path)? {
+            return import_database_sqlite_staged(
+                db_path,
+                zip_path,
+                expected_norm.as_deref(),
+                canonical_service,
+                true,
+            );
+        }
     }
 
     // Existing live DB in-place fallback: safe even for re-import under a running node.
@@ -1173,12 +1188,12 @@ fn import_database_sqlite_staged(
         report
     };
 
-    // Remove empty WAL/SHM sidecars of the closed staging file and target before atomic rename.
+    // Remove empty WAL/SHM sidecars of the closed staging file and target before durable atomic rename.
     StagingCleanupGuard::cleanup_sidecars(&tmp_path);
     if copy_existing {
         StagingCleanupGuard::cleanup_sidecars(db_path);
     }
-    std::fs::rename(&tmp_path, db_path).with_context(|| {
+    sync_file_and_rename(&tmp_path, db_path).with_context(|| {
         format!(
             "failed to move staged genesis db {} -> {}",
             tmp_path.display(),
@@ -1807,14 +1822,101 @@ fn get_col<'a>(
 }
 
 // ===========================================================================
+// Exclusive SQLite Active Lock & Durable Atomic Rename Helpers
+// ===========================================================================
+
+pub fn sqlite_active_lock_path(db_path: &Path) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push(".active.lock");
+    PathBuf::from(os)
+}
+
+fn try_acquire_sqlite_active_lock_opt(db_path: &Path) -> Result<Option<std::fs::File>> {
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let lock_path = sqlite_active_lock_path(db_path);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open SQLite active lock {}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(anyhow::Error::new(e).context(format!(
+            "failed to acquire SQLite active lock {}",
+            lock_path.display()
+        ))),
+    }
+}
+
+/// Acquire the exclusive advisory lock `<db_path>.active.lock` guarding a SQLite database against
+/// concurrent offline file replacement (`bootstrap-genesis` / `import-genesis`) while `serve` runs.
+pub fn acquire_sqlite_active_lock(db_path: &Path) -> Result<std::fs::File> {
+    match try_acquire_sqlite_active_lock_opt(db_path)? {
+        Some(f) => Ok(f),
+        None => bail!(
+            "database {} is currently in use by another bsb-mesh process (stop `bsb-mesh serve` before running offline genesis import/bootstrap)",
+            db_path.display()
+        ),
+    }
+}
+
+/// `fsync` a newly staged database file before atomically renaming it into place, then `fsync`
+/// its parent directory so power loss cannot leave a torn rename or corrupt file header.
+fn sync_file_and_rename(src: &Path, dst: &Path) -> Result<()> {
+    let f = std::fs::File::open(src)
+        .with_context(|| format!("failed opening staged file {} for fsync", src.display()))?;
+    f.sync_all()
+        .with_context(|| format!("failed fsyncing staged file {}", src.display()))?;
+    drop(f);
+    std::fs::rename(src, dst)?;
+    #[cfg(unix)]
+    if let Some(parent) = dst.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+// ===========================================================================
 // Zero-Touch P2P Genesis Bootstrap (`/fed/v1/genesis/manifest` & `/chunk`)
 // ===========================================================================
 
 const GENESIS_CHUNK_MAGIC: &[u8; 8] = b"BSBGEN01";
-const MAX_WIRE_STRING_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WIRE_STRING_BYTES: usize = 65_536;
+const MAX_GENESIS_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_GENESIS_COMPRESSED_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
 const SQLITE_SEGMENT_SCAN_STEP: i64 = 50_000;
 const SQLITE_SEGMENT_MAX_SCAN_PER_CHUNK: usize = 2_000_000;
 pub const DEFAULT_BOOTSTRAP_CHUNK_LIMIT: usize = 100_000;
+
+async fn read_response_bytes_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            bail!("genesis HTTP response exceeds safety limit ({cl} > {max_bytes} bytes)");
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("genesis HTTP response body exceeded {max_bytes} byte safety limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FedGenesisManifestResponse {
@@ -2248,8 +2350,32 @@ pub(crate) fn required_missing_genesis_sites<C: DbConn + ?Sized>(
             .seed_keys
             .iter()
             .any(|k| k.trim().eq_ignore_ascii_case(node_pubkey));
+        let is_promoted_anchor = if !node_pubkey.is_empty() {
+            let chain_path = crate::council::ChainStore::path_for(&cfg.node.db_path);
+            let from_file = crate::council::ChainStore::read_file(&chain_path)
+                .ok()
+                .flatten();
+            let from_meta = if from_file.is_none() {
+                conn.query_opt(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    sql_params![crate::db::META_COUNCIL_CHAIN_JSON],
+                    |r| r.get::<String>(0),
+                )
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<crate::council::ChainState>(&raw).ok())
+            } else {
+                None
+            };
+            from_file.or(from_meta).is_some_and(|ch| {
+                ch.applied_list().iter().any(|k| k.eq_ignore_ascii_case(node_pubkey))
+                    || ch.tip_list().iter().any(|k| k.eq_ignore_ascii_case(node_pubkey))
+            })
+        } else {
+            false
+        };
         let mut required: BTreeSet<String> = configured_services.clone();
-        if is_seed {
+        if is_seed || is_promoted_anchor {
             for k in pinned_map.keys() {
                 required.insert(k.clone());
             }
@@ -2340,7 +2466,14 @@ async fn discover_genesis_peers(
                 continue;
             }
         };
-        let manifest: FedGenesisManifestResponse = match resp.json().await {
+        let manifest_bytes = match read_response_bytes_bounded(resp, MAX_GENESIS_MANIFEST_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("P2P genesis manifest {url} rejected: {e}");
+                continue;
+            }
+        };
+        let manifest: FedGenesisManifestResponse = match serde_json::from_slice(&manifest_bytes) {
             Ok(m) => m,
             Err(e) => {
                 warn!("P2P genesis manifest {url} invalid JSON: {e}");
@@ -2403,10 +2536,12 @@ async fn fetch_genesis_chunk_single_peer(
             .append_pair("cursor", cursor)
             .append_pair("limit", &limit.to_string());
         match client.get(url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) => return Ok(b.to_vec()),
-                Err(e) => last_err = anyhow::anyhow!("peer {peer} body read failed: {e}"),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                match read_response_bytes_bounded(resp, MAX_GENESIS_COMPRESSED_CHUNK_BYTES).await {
+                    Ok(b) => return Ok(b),
+                    Err(e) => last_err = anyhow::anyhow!("peer {peer} body read failed: {e}"),
+                }
+            }
             Ok(resp) => {
                 let st = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
@@ -2447,10 +2582,12 @@ async fn fetch_genesis_chunk_with_retry(
             .append_pair("cursor", cursor)
             .append_pair("limit", &limit.to_string());
         match client.get(url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) => return Ok(b.to_vec()),
-                Err(e) => last_err = anyhow::anyhow!("peer {peer} body read failed: {e}"),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                match read_response_bytes_bounded(resp, MAX_GENESIS_COMPRESSED_CHUNK_BYTES).await {
+                    Ok(b) => return Ok(b),
+                    Err(e) => last_err = anyhow::anyhow!("peer {peer} body read failed: {e}"),
+                }
+            }
             Ok(resp) => {
                 let st = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
@@ -2470,7 +2607,7 @@ async fn fetch_genesis_chunk_with_retry(
     Err(last_err)
 }
 
-fn decode_chunk_header<R: Read>(r: &mut R) -> Result<(bool, u32, String)> {
+fn decode_chunk_header<R: Read>(r: &mut R, max_rows: usize) -> Result<(bool, u32, String)> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     if &magic != GENESIS_CHUNK_MAGIC {
@@ -2478,6 +2615,9 @@ fn decode_chunk_header<R: Read>(r: &mut R) -> Result<(bool, u32, String)> {
     }
     let has_more = read_u8(r)? != 0;
     let row_count = read_u32(r)?;
+    if row_count as usize > max_rows {
+        bail!("genesis chunk row_count {row_count} exceeds requested limit {max_rows}");
+    }
     let next_cursor = read_str(r)?;
     Ok((has_more, row_count, next_cursor))
 }
@@ -2496,6 +2636,18 @@ pub fn bootstrap_genesis_from_peers_sqlite(
 }
 
 pub fn bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
+    cfg: &Config,
+    missing_sites: &[(String, String)],
+    chunk_limit: usize,
+) -> Result<Vec<(String, String)>> {
+    if missing_sites.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _active_lock = acquire_sqlite_active_lock(&cfg.node.db_path)?;
+    bootstrap_genesis_from_peers_sqlite_already_locked(cfg, missing_sites, chunk_limit)
+}
+
+pub(crate) fn bootstrap_genesis_from_peers_sqlite_already_locked(
     cfg: &Config,
     missing_sites: &[(String, String)],
     chunk_limit: usize,
@@ -2657,8 +2809,10 @@ pub fn bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
                         &client, peers, chunk_no, svc, "vips", &cursor, chunk_limit,
                     ))?;
                     chunk_no += 1;
-                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..])
+                        .take(MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES);
+                    let (has_more, count, next_cursor) =
+                        decode_chunk_header(&mut dec, chunk_limit)?;
                     if count > 0 {
                         conn.with_tx(|tx| {
                             for _ in 0..count {
@@ -2690,8 +2844,10 @@ pub fn bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
                         &client, peers, chunk_no, svc, "locks", &cursor, chunk_limit,
                     ))?;
                     chunk_no += 1;
-                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..])
+                        .take(MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES);
+                    let (has_more, count, next_cursor) =
+                        decode_chunk_header(&mut dec, chunk_limit)?;
                     if count > 0 {
                         conn.with_tx(|tx| {
                             for _ in 0..count {
@@ -2735,8 +2891,10 @@ pub fn bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
                         &client, peers, chunk_no, svc, "usernames", &cursor, chunk_limit,
                     ))?;
                     chunk_no += 1;
-                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..])
+                        .take(MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES);
+                    let (has_more, count, next_cursor) =
+                        decode_chunk_header(&mut dec, chunk_limit)?;
                     if count > 0 {
                         conn.with_tx(|tx| {
                             for _ in 0..count {
@@ -2786,8 +2944,10 @@ pub fn bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
                                 &client, seg_peer, svc, "segments", &cursor, chunk_limit,
                             ))?;
                             wire_bytes_total += raw.len() as u64;
-                            let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                            let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                            let mut dec = flate2::read::GzDecoder::new(&raw[..])
+                                .take(MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES);
+                            let (has_more, count, next_cursor) =
+                                decode_chunk_header(&mut dec, chunk_limit)?;
                             if count > 0 {
                                 let tx_sql = "INSERT INTO stg.segments_stage (
                                     segment_id, video_id, cid, hash_full, hash_prefix4,
@@ -2981,7 +3141,7 @@ pub fn bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
 
         StagingCleanupGuard::cleanup_sidecars(&tmp_path);
         StagingCleanupGuard::cleanup_sidecars(db_path);
-        std::fs::rename(&tmp_path, db_path).with_context(|| {
+        sync_file_and_rename(&tmp_path, db_path).with_context(|| {
             format!(
                 "failed to promote bootstrapped genesis db {} -> {}",
                 tmp_path.display(),
@@ -2999,10 +3159,11 @@ pub fn bootstrap_genesis_from_peers_sqlite_with_chunk_limit(
     })
 }
 
-/// PostgreSQL backend P2P genesis bootstrap (runs inside a per-site transaction so any mismatch
-/// rolls back cleanly without modifying committed tables).
-#[cfg(feature = "postgres")]
-pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
+/// Backend-agnostic P2P genesis bootstrap into an open `DbConn` (runs inside a per-site
+/// transaction so any mismatch rolls back cleanly without modifying committed tables). Used by
+/// PostgreSQL startup bootstrap and live online backfill on both SQLite and PostgreSQL when a
+/// community node is promoted to anchor.
+pub fn bootstrap_genesis_from_peers_into_conn<C: DbConn + ?Sized>(
     conn: &C,
     cfg: &Config,
     missing_sites: &[(String, String)],
@@ -3030,6 +3191,7 @@ pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
         let mut site_err: Option<anyhow::Error> = None;
         for seg_peer in peers {
             let tx_res = conn.with_tx(|tx| {
+                let chunk_limit = DEFAULT_BOOTSTRAP_CHUNK_LIMIT;
                 let mut chunk_no = 0usize;
                 let mut cursor = String::new();
                 loop {
@@ -3037,8 +3199,10 @@ pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
                         &client, peers, chunk_no, svc, "vips", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
                     ))?;
                     chunk_no += 1;
-                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..])
+                        .take(MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES);
+                    let (has_more, count, next_cursor) =
+                        decode_chunk_header(&mut dec, chunk_limit)?;
                     for _ in 0..count {
                         let uid = read_str(&mut dec)?;
                         tx.execute(
@@ -3057,8 +3221,10 @@ pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
                         &client, peers, chunk_no, svc, "locks", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
                     ))?;
                     chunk_no += 1;
-                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..])
+                        .take(MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES);
+                    let (has_more, count, next_cursor) =
+                        decode_chunk_header(&mut dec, chunk_limit)?;
                     for _ in 0..count {
                         let vid = read_str(&mut dec)?;
                         let cat = read_str(&mut dec)?;
@@ -3090,8 +3256,10 @@ pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
                         &client, peers, chunk_no, svc, "usernames", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
                     ))?;
                     chunk_no += 1;
-                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..])
+                        .take(MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES);
+                    let (has_more, count, next_cursor) =
+                        decode_chunk_header(&mut dec, chunk_limit)?;
                     for _ in 0..count {
                         let uid = read_str(&mut dec)?;
                         let uname = read_str(&mut dec)?;
@@ -3114,8 +3282,10 @@ pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
                     let raw = rt.block_on(fetch_genesis_chunk_single_peer(
                         &client, seg_peer, svc, "segments", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
                     ))?;
-                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                    let (has_more, count, next_cursor) = decode_chunk_header(&mut dec)?;
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..])
+                        .take(MAX_GENESIS_DECOMPRESSED_CHUNK_BYTES);
+                    let (has_more, count, next_cursor) =
+                        decode_chunk_header(&mut dec, chunk_limit)?;
                     for _ in 0..count {
                         let uuid = read_str(&mut dec)?;
                         let video_id = read_str(&mut dec)?;
@@ -3214,6 +3384,15 @@ pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
         crate::db::stats::GenesisStatsBaseline::rebuild_and_persist(conn, &whole_db_fp)?;
     }
     Ok(verified_out)
+}
+
+#[cfg(feature = "postgres")]
+pub fn bootstrap_genesis_from_peers_pg<C: DbConn + ?Sized>(
+    conn: &C,
+    cfg: &Config,
+    missing_sites: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    bootstrap_genesis_from_peers_into_conn(conn, cfg, missing_sites)
 }
 
 /// Standalone CLI entry point for `bsb-mesh bootstrap-genesis --config config.toml`.

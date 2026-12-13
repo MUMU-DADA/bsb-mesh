@@ -1501,6 +1501,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
     // Restart under a network definition in which this key is not an anchor node ->
     // startup MUST synchronously rematerialize & restore `gen-yt-uuid-01`!
     handle.abort();
+    let _ = handle.await;
     drop(state);
     let mut cfg_restarted = cfg;
     cfg_restarted.network.seed_keys = vec![NodeKeyPair::generate().pubkey_hex()];

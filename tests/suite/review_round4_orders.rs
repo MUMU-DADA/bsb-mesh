@@ -129,7 +129,7 @@ impl Maker {
             genesis,
             EventOrigin::Native,
             EventKind::CouncilAppoint,
-            serde_json::to_value(CouncilAppointPayload { network: network.into(), epoch: seq, seq: 0, anchors: list }).unwrap(),
+            serde_json::to_value(CouncilAppointPayload { network: network.into(), epoch: seq, seq: 0, anchors: list, rules_version: None }).unwrap(),
             t,
             SUBMIT_BITS,
         )

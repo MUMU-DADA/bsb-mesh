@@ -486,12 +486,34 @@ async fn being_one_report_ahead_does_not_make_a_node_download_its_peers_whole_hi
     for n in [&a, &b] {
         assert_eq!(ingest(n, vec![seg.clone()]).await, (1, 0));
     }
-    // Node A has published reports for forty past days.
+    // Node A has published reports for forty past days (each signed on its own day).
     const DAYS: i64 = 40;
+    let base_now = now_unix_ms();
     for d in 1..=DAYS {
-        a.db.flush_views(vec![(day(d + 60), seg.event_id.clone(), 3)], 2_000).await.unwrap();
+        let past_ts = base_now.saturating_sub(((d + 60) as u64) * 86_400_000);
+        let past_day = unix_ms_to_cst_date(past_ts);
+        let r = SignedStatsRollup::build_and_sign(
+            &a.node_kp,
+            past_day,
+            1,
+            past_ts,
+            vec![bsb_mesh::protocol::DailySkipEntry {
+                segment_id: seg.event_id.clone(),
+                skips: 3,
+            }],
+            0,
+        )
+        .unwrap();
+        assert!(a
+            .db
+            .store_local_rollup(
+                r,
+                a.node_kp.suite(),
+                a.node_kp.public_key_bytes().to_vec(),
+            )
+            .await
+            .unwrap());
     }
-    a.recover_unsigned_local_rollups().await;
     assert!(b.peers.add_discovered(&url_a));
 
     assert_eq!(sync_one_peer_stats_rollups(&b, &url_a).await.unwrap(), DAYS as usize);

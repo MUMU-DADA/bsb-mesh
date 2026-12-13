@@ -235,6 +235,13 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             let policy3 = policy.clone();
             let now_ms = st_clone.now_ms();
             let baseline = st_clone.db.genesis_baseline.clone();
+            let mut node_name_pks: Vec<String> = policy3.trust.anchors.iter().cloned().collect();
+            node_name_pks.push(st_clone.node_kp.pubkey_hex());
+            for p in st_clone.peers.list_all() {
+                if let Some(pk) = p.node_pubkey {
+                    node_name_pks.push(pk);
+                }
+            }
             let snap = st_clone
                 .db
                 .reader
@@ -248,7 +255,13 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
                     let census_summary = db_census::query_node_census_summary(conn, &policy3, now_ms)?;
                     let (total_profiles, profiles_root_hash) =
                         db_profiles::query_profiles_summary(conn, &policy3.trust)?;
-                    let profile_map = db_profiles::load_display_profiles_map(conn, &policy3.trust)?;
+                    let profile_map = db_profiles::load_display_profiles_for_subjects(
+                        conn,
+                        &policy3.trust,
+                        None,
+                        &node_name_pks,
+                        &[],
+                    )?;
                     Ok(CachedNetworkDbSnapshot {
                         data,
                         rollup_summary,
@@ -868,8 +881,14 @@ pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
         .db
         .reader
         .with_db(move |conn| {
-            let profiles = db_profiles::load_display_profiles_map(conn, &trust)?;
             let list = repo::query_recent_events(conn, 40)?;
+            let mut pks: Vec<String> = Vec::with_capacity(list.len() + 1);
+            pks.push(self_pk_q.clone());
+            for r in &list {
+                pks.push(r.author.clone());
+            }
+            let profiles =
+                db_profiles::load_display_profiles_for_subjects(conn, &trust, None, &pks, &[])?;
             let self_name = profiles.resolve_node_name(&self_pk_q);
             let mapped = list
                 .into_iter()

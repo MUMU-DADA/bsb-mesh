@@ -91,7 +91,9 @@ fn as_creator(cfg: &Config) {
     .unwrap();
 }
 
-async fn spawn(mut cfg: Config) -> (AppState, String) {
+async fn spawn_with_handle(
+    mut cfg: Config,
+) -> (AppState, String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("http://{addr}");
@@ -99,13 +101,18 @@ async fn spawn(mut cfg: Config) -> (AppState, String) {
     cfg.node.public_url = url.clone();
     let state = AppState::build(cfg).unwrap();
     let router = build_router(state.clone());
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await;
     });
+    (state, url, handle)
+}
+
+async fn spawn(cfg: Config) -> (AppState, String) {
+    let (state, url, _handle) = spawn_with_handle(cfg).await;
     (state, url)
 }
 
@@ -245,7 +252,7 @@ async fn scenario1_bilibili_genesis_youtube_isolation_and_hash_invariance() {
     assert_eq!(rep.segments_imported, 2);
     assert_eq!(rep.locks_imported, 2);
 
-    let (state, url) = spawn(cfg.clone()).await;
+    let (state, url, handle) = spawn_with_handle(cfg.clone()).await;
     assert_eq!(state.db.genesis_hash.as_str(), rep.genesis_hash);
     assert_eq!(
         state.effective_enabled_services(),
@@ -361,6 +368,8 @@ async fn scenario1_bilibili_genesis_youtube_isolation_and_hash_invariance() {
     assert_eq!(yt_submit.status(), 200, "YouTube sponsor submit must not be blocked by Bilibili genesis lock");
 
     // Reopen database and confirm `genesis_hash` v2 and `base_service` are untouched.
+    handle.abort();
+    let _ = handle.await;
     drop(state);
     let reopened = AppState::build(cfg).unwrap();
     assert_eq!(reopened.db.genesis_hash.as_str(), rep.genesis_hash);
@@ -418,6 +427,7 @@ async fn scenario2_builtin_site_registry_and_youtube_protocol_rules() {
 
     let r_yt_mute = http
         .post(format!("{anchor_url}/api/node/submitSegments"))
+        .bearer_auth(anchor.effective_local_api_token())
         .json(&json!({
             "videoID": "dQw4w9WgXcQ",
             "service": "YouTube",
@@ -462,6 +472,7 @@ async fn scenario2_builtin_site_registry_and_youtube_protocol_rules() {
 
     let r_yt_aigc = http
         .post(format!("{anchor_url}/api/node/submitSegments"))
+        .bearer_auth(anchor.effective_local_api_token())
         .json(&json!({
             "videoID": "dQw4w9WgXcQ",
             "service": "YouTube",
@@ -474,6 +485,7 @@ async fn scenario2_builtin_site_registry_and_youtube_protocol_rules() {
 
     let r_yt_bad_id = http
         .post(format!("{anchor_url}/api/node/submitSegments"))
+        .bearer_auth(anchor.effective_local_api_token())
         .json(&json!({
             "videoID": "BV1TooLongForYouTube",
             "service": "YouTube",
@@ -859,6 +871,7 @@ async fn scenario4_smooth_promotion_backfills_missing_sites_during_notice_window
             epoch: 0,
             add: vec![cand_kp.pubkey_hex()],
             remove: vec![],
+            rules_version: None,
             reason: "promote community node to anchor".into(),
             voting_secs: 600,
         })

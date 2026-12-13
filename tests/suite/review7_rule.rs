@@ -50,6 +50,7 @@ fn res(tag: &str, signers: &str, epoch: u64, add: &str, remove: &str, created_at
         epoch,
         add: keys(add),
         remove: keys(remove),
+        rules_version: None,
         reason: tag.into(),
         voting_secs: DEFAULT_RESOLUTION_VOTING_SECS,
     }];
@@ -180,22 +181,54 @@ fn r7_12_with_two_of_three_pinned_peers_answering_node_follows_them() {
 }
 
 #[test]
-fn r7_13_node_with_one_pinned_peer_follows_retraction_while_fresh() {
+fn r7_13_post_notice_retraction_is_locked_out_while_mid_notice_cancels() {
     let r = rules("9", "abcd", T / 1000);
+    // Part A: mid-notice retraction cancels passage cleanly on both hub and leaf.
+    {
+        let mut evs = res("admit_e_mid", "abc", 0, "e", "", B);
+        let mut hub = ChainState::new(&r, true, B);
+        let mut leaf = ChainState::new(&r, true, B);
+        hub.advance(&r, &evs, B + 1000, &alone(B + 1000));
+        leaf.advance(&r, &evs, B + 1000, &pinned(&r, &[&hub], 1, B + 1000));
+        assert!(hub.pending.contains_key(&rid("admit_e_mid")));
+        assert!(leaf.pending.contains_key(&rid("admit_e_mid")));
+
+        let t_mid = B + T / 2;
+        evs.push(CouncilEvent::Vote {
+            event_id: rid("retract_mid"),
+            voter: key('c'),
+            created_at: t_mid,
+            network: "net-1".into(),
+            resolution_id: rid("admit_e_mid"),
+            choice: CouncilVoteChoice::Reject,
+            rev: 2,
+            reason: "retract during notice".into(),
+        });
+        hub.advance(&r, &evs, t_mid + 1000, &alone(t_mid + 1000));
+        leaf.advance(&r, &evs, t_mid + 2000, &pinned(&r, &[&hub], 1, t_mid + 2000));
+        assert!(hub.pending.is_empty());
+        assert!(leaf.pending.is_empty());
+        hub.advance(&r, &evs, B + T + 5000, &alone(B + T + 5000));
+        leaf.advance(&r, &evs, B + T + 6000, &pinned(&r, &[&hub], 1, B + T + 6000));
+        assert!(hub.decided.is_empty());
+        assert!(leaf.decided.is_empty());
+    }
+
+    // Part B: once notice ends and hub+leaf decide, a late post-notice retraction CANNOT un-decide
+    // or split hub and leaf across the finalization boundary.
     let mut evs = res("admit_e", "abc", 0, "e", "", B);
     let mut hub = ChainState::new(&r, true, B);
     let mut leaf = ChainState::new(&r, true, B);
     hub.advance(&r, &evs, B + 1000, &alone(B + 1000));
     leaf.advance(&r, &evs, B + 1000, &pinned(&r, &[&hub], 1, B + 1000));
 
-    // Hub provisionally decides admit_e (`!is_final`); leaf follows hub (`!is_final`).
     let t_decide = B + T + 2000;
     hub.advance(&r, &evs, t_decide, &alone(t_decide));
     leaf.advance(&r, &evs, t_decide + 500, &pinned(&r, &[&hub], 1, t_decide + 500));
     assert_eq!(leaf.decided.len(), 1);
     assert!(!leaf.decided[0].is_final);
 
-    // Mid-grace: c flips its vote to Reject (rev 2) -> both hub and leaf cleanly retract!
+    // Post-notice retraction arrives during settling grace -> ignored; both converge cleanly to final!
     evs.push(CouncilEvent::Vote {
         event_id: rid("retract_c"),
         voter: key('c'),
@@ -204,13 +237,17 @@ fn r7_13_node_with_one_pinned_peer_follows_retraction_while_fresh() {
         resolution_id: rid("admit_e"),
         choice: CouncilVoteChoice::Reject,
         rev: 2,
-        reason: "retract".into(),
+        reason: "late post-notice retract".into(),
     });
     hub.advance(&r, &evs, t_decide + 2000, &alone(t_decide + 2000));
     leaf.advance(&r, &evs, t_decide + 3000, &pinned(&r, &[&hub], 1, t_decide + 3000));
-    assert!(hub.decided.is_empty());
-    assert!(leaf.decided.is_empty());
-    assert_eq!(leaf.applied_list(), keys("abcd"));
+    assert_eq!(hub.decided.len(), 1);
+    assert_eq!(leaf.decided.len(), 1);
+    let t_final = t_decide + G + 5000;
+    hub.advance(&r, &evs, t_final, &alone(t_final));
+    leaf.advance(&r, &evs, t_final + 1000, &pinned(&r, &[&hub], 1, t_final + 1000));
+    assert_eq!(hub.applied_list(), keys("abcde"));
+    assert_eq!(leaf.applied_list(), keys("abcde"));
 }
 
 #[test]

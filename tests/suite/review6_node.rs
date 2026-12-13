@@ -111,6 +111,7 @@ fn propose_raw(
             epoch,
             add,
             remove,
+            rules_version: None,
             reason: String::new(),
             voting_secs: DEFAULT_RESOLUTION_VOTING_SECS,
         })
@@ -165,6 +166,7 @@ fn appoint(genesis: &NodeKeyPair, network: &str, number: u64, anchors: &[&NodeKe
             epoch: number,
             seq: 0,
             anchors: keys_of(anchors),
+            rules_version: None,
         })
         .unwrap(),
         now_unix_ms(),

@@ -5,8 +5,9 @@ use crate::db::stats::{
 };
 use crate::db::RollupMergeOutcome;
 use crate::protocol::{
-    last_n_cst_dates, parse_cst_date, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc, NodeCensusEntry,
-    NodeReachability, SignedNodeCensusRollup, NODE_CENSUS_FORMAT_VERSION,
+    last_n_cst_dates, parse_cst_date, unix_ms_to_cst_date, unix_ms_to_rfc3339_utc,
+    verify_node_bridge_bind, NodeCensusEntry, NodeReachability, SignedNodeCensusRollup,
+    NODE_CENSUS_FORMAT_VERSION,
 };
 use crate::sql_params;
 use anyhow::Result;
@@ -302,21 +303,22 @@ fn publish_census_entries<C: DbConn + ?Sized>(tx: &C, rollup: &SignedNodeCensusR
         "DELETE FROM daily_node_census WHERE stat_date = ?1 AND anchor_pubkey = ?2",
         sql_params![rollup.stat_date, rollup.anchor_pubkey],
     )?;
-    for chunk in rollup.entries.chunks(300) {
+    for chunk in rollup.entries.chunks(250) {
         let mut sql = String::from(
             "INSERT INTO daily_node_census (
                 stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
-                suite, version, reachability, public_url, last_seen_ms
+                suite, version, reachability, public_url, last_seen_ms,
+                bridge_pubkey_b64, bridge_bind_sig
              ) VALUES ",
         );
-        let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 9);
+        let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 11);
         for (i, e) in chunk.iter().enumerate() {
             if i > 0 {
                 sql.push(',');
             }
-            let b = i * 9;
+            let b = i * 11;
             sql.push_str(&format!(
-                "(?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
                 b + 1,
                 b + 2,
                 b + 3,
@@ -325,7 +327,9 @@ fn publish_census_entries<C: DbConn + ?Sized>(tx: &C, rollup: &SignedNodeCensusR
                 b + 6,
                 b + 7,
                 b + 8,
-                b + 9
+                b + 9,
+                b + 10,
+                b + 11
             ));
             params.push(SqlParam::Text(rollup.stat_date.as_str()));
             params.push(SqlParam::Text(rollup.anchor_pubkey.as_str()));
@@ -336,6 +340,8 @@ fn publish_census_entries<C: DbConn + ?Sized>(tx: &C, rollup: &SignedNodeCensusR
             params.push(SqlParam::Text(e.reachability.as_str()));
             params.push(SqlParam::Text(e.public_url.as_str()));
             params.push(SqlParam::Int(e.last_seen_ms as i64));
+            params.push(SqlParam::Text(e.bridge_pubkey_b64.as_str()));
+            params.push(SqlParam::Text(e.bridge_bind_sig.as_str()));
         }
         sql.push_str(
             " ON CONFLICT(stat_date, anchor_pubkey, node_pubkey) DO UPDATE SET
@@ -344,7 +350,9 @@ fn publish_census_entries<C: DbConn + ?Sized>(tx: &C, rollup: &SignedNodeCensusR
                 version = excluded.version,
                 reachability = excluded.reachability,
                 public_url = excluded.public_url,
-                last_seen_ms = excluded.last_seen_ms",
+                last_seen_ms = excluded.last_seen_ms,
+                bridge_pubkey_b64 = excluded.bridge_pubkey_b64,
+                bridge_bind_sig = excluded.bridge_bind_sig",
         );
         tx.execute(&sql, &params)?;
     }
@@ -359,7 +367,8 @@ fn build_local_census_draft_tx<C: DbConn + ?Sized>(
 ) -> Result<Option<LocalNodeCensusDraft>> {
     let mut entries = Vec::new();
     tx.query_each(
-        "SELECT node_pubkey, bridge_pubkey, suite, version, reachability, public_url, last_seen_ms
+        "SELECT node_pubkey, bridge_pubkey, suite, version, reachability, public_url, last_seen_ms,
+                bridge_pubkey_b64, bridge_bind_sig
          FROM local_node_witnesses
          WHERE stat_date = ?1
          ORDER BY CASE WHEN reachability = 'public' THEN 0 ELSE 1 END ASC, node_pubkey ASC
@@ -380,6 +389,8 @@ fn build_local_census_draft_tx<C: DbConn + ?Sized>(
                 reachability: reach,
                 public_url: pub_url,
                 last_seen_ms: r.get::<i64>(6)?.max(0) as u64,
+                bridge_pubkey_b64: r.get(7)?,
+                bridge_bind_sig: r.get(8)?,
             });
             Ok(())
         },
@@ -446,11 +457,12 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
 
     conn.with_tx(|tx| {
         // Preload existing rows for all touched dates in 1 query per date instead of N+1 queries.
-        type ExistingRow = (String, u8, String, NodeReachability, String, u64, bool);
+        type ExistingRow = (String, u8, String, NodeReachability, String, u64, bool, String, String);
         let mut existing_map: HashMap<(String, String), ExistingRow> = HashMap::new();
         for stat_date in &touched_dates {
             tx.query_each(
-                "SELECT node_pubkey, bridge_pubkey, suite, version, reachability, public_url, last_seen_ms, dirty
+                "SELECT node_pubkey, bridge_pubkey, suite, version, reachability, public_url,
+                        last_seen_ms, dirty, bridge_pubkey_b64, bridge_bind_sig
                  FROM local_node_witnesses
                  WHERE stat_date = ?1",
                 sql_params![stat_date],
@@ -466,6 +478,8 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
                             r.get::<String>(5)?,
                             r.get::<i64>(6)? as u64,
                             r.get::<i64>(7)? != 0,
+                            r.get::<String>(8)?,
+                            r.get::<String>(9)?,
                         ),
                     );
                     Ok(())
@@ -474,8 +488,12 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
         }
 
         let mut merged_rows: Vec<(String, NodeCensusEntry, bool)> = Vec::with_capacity(dedup.len());
+        // Track dates that saw a structural witness change (new node, bridge/suite change, or
+        // reachability/URL change). Pure `version` flips mark `dirty = 1` for periodic signing
+        // without triggering immediate rollup re-sign amplification.
+        let mut urgent_dates: BTreeSet<String> = BTreeSet::new();
         for ((stat_date, _), mut entry) in dedup {
-            let next_dirty = if let Some((eb, es, ev, er, eu, el, edirty)) =
+            let next_dirty = if let Some((eb, es, ev, er, eu, el, edirty, eb64, ebsig)) =
                 existing_map.get(&(stat_date.clone(), entry.node_pubkey.clone()))
             {
                 let (reach, url) = if *er == NodeReachability::Public
@@ -485,36 +503,46 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
                 } else {
                     (entry.reachability, entry.public_url.clone())
                 };
-                let changed = *eb != entry.bridge_pubkey
+                if entry.bridge_pubkey_b64.is_empty() && !eb64.is_empty() && entry.bridge_pubkey == *eb {
+                    entry.bridge_pubkey_b64 = eb64.clone();
+                    entry.bridge_bind_sig = ebsig.clone();
+                }
+                let structural_changed = *eb != entry.bridge_pubkey
                     || *es != entry.suite
-                    || *ev != entry.version
                     || *er != reach
-                    || *eu != url;
+                    || *eu != url
+                    || (*ebsig != entry.bridge_bind_sig && !entry.bridge_bind_sig.is_empty());
+                if structural_changed {
+                    urgent_dates.insert(stat_date.clone());
+                }
+                let changed = structural_changed || *ev != entry.version;
                 entry.reachability = reach;
                 entry.public_url = url;
                 entry.last_seen_ms = (*el).max(entry.last_seen_ms);
                 *edirty || changed
             } else {
+                urgent_dates.insert(stat_date.clone());
                 true
             };
             merged_rows.push((stat_date, entry, next_dirty));
         }
 
-        for chunk in merged_rows.chunks(300) {
+        for chunk in merged_rows.chunks(250) {
             let mut sql = String::from(
                 "INSERT INTO local_node_witnesses (
                     stat_date, node_pubkey, bridge_pubkey, suite, version,
-                    reachability, public_url, last_seen_ms, dirty
+                    reachability, public_url, last_seen_ms, dirty,
+                    bridge_pubkey_b64, bridge_bind_sig
                  ) VALUES ",
             );
-            let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 9);
+            let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(chunk.len() * 11);
             for (i, (stat_date, entry, next_dirty)) in chunk.iter().enumerate() {
                 if i > 0 {
                     sql.push(',');
                 }
-                let b = i * 9;
+                let b = i * 11;
                 sql.push_str(&format!(
-                    "(?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                    "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
                     b + 1,
                     b + 2,
                     b + 3,
@@ -523,7 +551,9 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
                     b + 6,
                     b + 7,
                     b + 8,
-                    b + 9
+                    b + 9,
+                    b + 10,
+                    b + 11
                 ));
                 params.push(SqlParam::Text(stat_date.as_str()));
                 params.push(SqlParam::Text(entry.node_pubkey.as_str()));
@@ -534,6 +564,8 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
                 params.push(SqlParam::Text(entry.public_url.as_str()));
                 params.push(SqlParam::Int(entry.last_seen_ms as i64));
                 params.push(SqlParam::Int(if *next_dirty { 1 } else { 0 }));
+                params.push(SqlParam::Text(entry.bridge_pubkey_b64.as_str()));
+                params.push(SqlParam::Text(entry.bridge_bind_sig.as_str()));
             }
             sql.push_str(
                 " ON CONFLICT(stat_date, node_pubkey) DO UPDATE SET
@@ -543,20 +575,15 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
                    reachability = excluded.reachability,
                    public_url = excluded.public_url,
                    last_seen_ms = excluded.last_seen_ms,
-                   dirty = excluded.dirty",
+                   dirty = excluded.dirty,
+                   bridge_pubkey_b64 = excluded.bridge_pubkey_b64,
+                   bridge_bind_sig = excluded.bridge_bind_sig",
             );
             tx.execute(&sql, &params)?;
         }
 
         let mut drafts = Vec::new();
         for stat_date in touched_dates {
-            let has_dirty = tx
-                .query_opt(
-                    "SELECT 1 FROM local_node_witnesses WHERE stat_date = ?1 AND dirty != 0 LIMIT 1",
-                    sql_params![&stat_date],
-                    |_| Ok(true),
-                )?
-                .unwrap_or(false);
             let has_signed = tx
                 .query_opt(
                     "SELECT 1 FROM node_census_rollups WHERE stat_date = ?1 AND anchor_pubkey = ?2 LIMIT 1",
@@ -564,7 +591,7 @@ pub fn upsert_local_node_witnesses_tx<C: DbConn + ?Sized>(
                     |_| Ok(true),
                 )?
                 .unwrap_or(false);
-            if (has_dirty && sign_now) || !has_signed {
+            if (sign_now && urgent_dates.contains(&stat_date)) || !has_signed {
                 if let Some(d) =
                     build_local_census_draft_tx(tx, &stat_date, anchor_pubkey, max_entries)?
                 {
@@ -1065,10 +1092,14 @@ fn build_all_node_aggregates<C: DbConn + ?Sized>(
 
     // 2. Fold all policy-eligible witnessed rows from `daily_node_census`
     // Track canonical 1-to-1 bridge ownership: `bridge_pk -> (stat_date, last_seen_ms, node_pk)`
+    // Only entries carrying a valid bilateral `bridge_bind_sig` (or vouched in `trust.unit_of`)
+    // may bind `bridge_pubkey -> node_pubkey`, preventing a rogue anchor from stealing attribution.
     let mut bridge_claims: HashMap<String, (String, u64, String)> = HashMap::new();
+    let mut verified_binds: HashMap<(String, String, String), bool> = HashMap::new();
     conn.query_each(
         "SELECT stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
-                suite, version, reachability, public_url, last_seen_ms
+                suite, version, reachability, public_url, last_seen_ms,
+                bridge_pubkey_b64, bridge_bind_sig
          FROM daily_node_census
          ORDER BY stat_date ASC, anchor_pubkey ASC, node_pubkey ASC",
         sql_params![],
@@ -1092,6 +1123,8 @@ fn build_all_node_aggregates<C: DbConn + ?Sized>(
                 String::new()
             };
             let last_seen_ms = r.get::<i64>(8)?.max(0) as u64;
+            let bridge_pk_b64: String = r.get(9)?;
+            let bridge_bind_sig: String = r.get(10)?;
 
             let is_anchor = policy.trust.is_anchor(&node_pk);
             let is_seed = policy.trust.seed_pubkeys.contains(&node_pk);
@@ -1131,13 +1164,37 @@ fn build_all_node_aggregates<C: DbConn + ?Sized>(
             }
 
             if !policy.trust.is_anchor(&bridge_pk) {
-                let cand = (stat_date, last_seen_ms, node_pk);
-                let replace = match bridge_claims.get(&bridge_pk) {
-                    None => true,
-                    Some(cur) => cand > *cur,
-                };
-                if replace {
-                    bridge_claims.insert(bridge_pk, cand);
+                let vouched_unit = policy
+                    .trust
+                    .unit_of
+                    .get(&bridge_pk)
+                    .map(String::as_str)
+                    == Some(node_pk.as_str());
+                let bind_verified = vouched_unit
+                    || (!bridge_pk_b64.is_empty()
+                        && !bridge_bind_sig.is_empty()
+                        && !policy.network_id.is_empty()
+                        && *verified_binds
+                            .entry((bridge_pk.clone(), node_pk.clone(), bridge_bind_sig.clone()))
+                            .or_insert_with(|| {
+                                verify_node_bridge_bind(
+                                    &bridge_pk_b64,
+                                    &bridge_pk,
+                                    &policy.network_id,
+                                    &node_pk,
+                                    &bridge_bind_sig,
+                                )
+                                .is_ok()
+                            }));
+                if bind_verified {
+                    let cand = (stat_date, last_seen_ms, node_pk);
+                    let replace = match bridge_claims.get(&bridge_pk) {
+                        None => true,
+                        Some(cur) => cand > *cur,
+                    };
+                    if replace {
+                        bridge_claims.insert(bridge_pk, cand);
+                    }
                 }
             }
             Ok(())
@@ -1324,8 +1381,15 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
 
     let (nodes_root_hash, reporting_anchors, total_census_rollups) =
         scan_node_census_root(conn, policy)?;
-    let profiles = crate::db::profiles::load_display_profiles_map(conn, &policy.trust)?;
     let (nodes, _) = build_all_node_aggregates(conn, policy)?;
+    let node_pks: Vec<String> = nodes.keys().cloned().collect();
+    let profiles = crate::db::profiles::load_display_profiles_for_subjects(
+        conn,
+        &policy.trust,
+        None,
+        &node_pks,
+        &[],
+    )?;
 
     let mut today_active_nodes = 0usize;
     let mut today_anchor_nodes = 0usize;
@@ -1561,11 +1625,17 @@ pub fn query_node_contribution<C: DbConn + ?Sized>(
     let days = days.clamp(1, 90);
     let today = unix_ms_to_cst_date(now_ms);
     let dates = last_n_cst_dates(now_ms, days);
-    let profiles = crate::db::profiles::load_display_profiles_map(conn, &policy.trust)?;
     let (nodes, _) = build_all_node_aggregates(conn, policy)?;
     let Some(agg) = nodes.get(node_pubkey) else {
         return Ok(None);
     };
+    let profiles = crate::db::profiles::load_display_profiles_for_subjects(
+        conn,
+        &policy.trust,
+        None,
+        &[node_pubkey.to_string()],
+        &[],
+    )?;
 
     let history: Vec<NodeDailyContribRow> = dates
         .into_iter()

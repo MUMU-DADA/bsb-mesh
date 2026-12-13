@@ -92,6 +92,8 @@ pub struct TrustSnapshot {
     pub locked_video_categories: HashMap<(String, String, String), bool>,
     /// How the list of anchor nodes came about: the appointment in force and who signed it.
     pub council: Arc<Council>,
+    /// Active in-network rules version (`>= RULES_VERSION`, updated by genesis appointment or council resolution).
+    pub active_rules_version: u32,
     /// The keys anchor nodes signed `trust` for that are among an anchor node's first
     /// `MAX_UNIT_KEYS`, whether or not a unit came of it. Only such a key's own statement about
     /// an anchor node can change the snapshot. (Bounded by `MAX_UNIT_KEYS` per anchor node; not
@@ -195,6 +197,9 @@ impl TrustSnapshot {
         let mut snap = TrustSnapshot::default();
         let anchors = council.anchors.clone();
         snap.seed_pubkeys = rules.council.seeds.iter().cloned().collect();
+        snap.active_rules_version = council
+            .active_rules_version
+            .max(crate::network::RULES_VERSION);
         snap.council = Arc::new(council);
         if anchors.is_empty() {
             return Ok(snap);
@@ -795,6 +800,7 @@ mod tests {
             network: "net".into(),
             epoch: 1,
             anchors: vec![key('b')],
+            rules_version: None,
         });
         let after = log.compile(&r);
         assert_eq!(after.anchors.iter().cloned().collect::<Vec<_>>(), vec![key('b')]);

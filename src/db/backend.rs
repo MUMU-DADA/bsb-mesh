@@ -1633,6 +1633,8 @@ pub mod pg {
                 public_url TEXT COLLATE "C" NOT NULL DEFAULT '',
                 last_seen_ms BIGINT NOT NULL,
                 dirty BIGINT NOT NULL DEFAULT 1,
+                bridge_pubkey_b64 TEXT COLLATE "C" NOT NULL DEFAULT '',
+                bridge_bind_sig TEXT COLLATE "C" NOT NULL DEFAULT '',
                 PRIMARY KEY (stat_date, node_pubkey)
             );
 
@@ -1659,6 +1661,8 @@ pub mod pg {
                 reachability TEXT COLLATE "C" NOT NULL,
                 public_url TEXT COLLATE "C" NOT NULL DEFAULT '',
                 last_seen_ms BIGINT NOT NULL,
+                bridge_pubkey_b64 TEXT COLLATE "C" NOT NULL DEFAULT '',
+                bridge_bind_sig TEXT COLLATE "C" NOT NULL DEFAULT '',
                 PRIMARY KEY (stat_date, anchor_pubkey, node_pubkey)
             );
             CREATE INDEX IF NOT EXISTS idx_daily_node_census_date ON daily_node_census(stat_date);
@@ -1674,9 +1678,11 @@ pub mod pg {
                 profile_hash TEXT COLLATE "C" NOT NULL,
                 raw_json TEXT COLLATE "C" NOT NULL,
                 recv_seq BIGINT NOT NULL DEFAULT 0,
-                PRIMARY KEY (subject_kind, subject_id)
+                PRIMARY KEY (subject_kind, subject_id, signer_pubkey)
             );
             CREATE INDEX IF NOT EXISTS idx_display_profiles_seq ON display_profiles(recv_seq);
+            CREATE INDEX IF NOT EXISTS idx_display_profiles_subject ON display_profiles(subject_kind, subject_id);
+            CREATE INDEX IF NOT EXISTS idx_display_profiles_signer ON display_profiles(signer_pubkey);
 
             CREATE TABLE IF NOT EXISTS peer_cursors (
                 peer_url TEXT COLLATE "C" PRIMARY KEY,
@@ -1821,6 +1827,53 @@ pub mod pg {
             "CREATE INDEX IF NOT EXISTS idx_rollups_service_date ON stats_rollups(service, stat_date);
              CREATE INDEX IF NOT EXISTS idx_daily_skips_service_date ON daily_skip_counters(service, stat_date);",
         )?;
+        // Upgrade legacy 2-column PK `display_profiles(subject_kind, subject_id)` to the
+        // commutative 3-column PK `(subject_kind, subject_id, signer_pubkey)` (idempotent).
+        {
+            let pk_cols_cnt: i64 = conn.query_row(
+                "SELECT COUNT(*)
+                 FROM information_schema.table_constraints tc
+                 JOIN information_schema.key_column_usage kcu
+                   ON tc.constraint_name = kcu.constraint_name
+                  AND tc.table_schema = kcu.table_schema
+                 WHERE tc.table_schema = current_schema()
+                   AND tc.table_name = 'display_profiles'
+                   AND tc.constraint_type = 'PRIMARY KEY'",
+                sql_params![],
+                |r| r.get(0),
+            )?;
+            if pk_cols_cnt < 3 {
+                let pkey_name: Option<String> = conn.query_opt(
+                    "SELECT constraint_name
+                     FROM information_schema.table_constraints
+                     WHERE table_schema = current_schema()
+                       AND table_name = 'display_profiles'
+                       AND constraint_type = 'PRIMARY KEY'
+                     LIMIT 1",
+                    sql_params![],
+                    |r| r.get(0),
+                )?;
+                conn.with_tx(|tx| {
+                    if let Some(ref cname) = pkey_name {
+                        let escaped = cname.replace('"', "\"\"");
+                        tx.execute_batch(&format!(
+                            "ALTER TABLE display_profiles DROP CONSTRAINT IF EXISTS \"{escaped}\";"
+                        ))?;
+                    }
+                    tx.execute_batch(
+                        "ALTER TABLE display_profiles ADD PRIMARY KEY (subject_kind, subject_id, signer_pubkey);",
+                    )
+                })?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_display_profiles_subject ON display_profiles(subject_kind, subject_id);
+                 CREATE INDEX IF NOT EXISTS idx_display_profiles_signer ON display_profiles(signer_pubkey);
+                 ALTER TABLE local_node_witnesses ADD COLUMN IF NOT EXISTS bridge_pubkey_b64 TEXT COLLATE \"C\" NOT NULL DEFAULT '';
+                 ALTER TABLE local_node_witnesses ADD COLUMN IF NOT EXISTS bridge_bind_sig TEXT COLLATE \"C\" NOT NULL DEFAULT '';
+                 ALTER TABLE daily_node_census ADD COLUMN IF NOT EXISTS bridge_pubkey_b64 TEXT COLLATE \"C\" NOT NULL DEFAULT '';
+                 ALTER TABLE daily_node_census ADD COLUMN IF NOT EXISTS bridge_bind_sig TEXT COLLATE \"C\" NOT NULL DEFAULT '';",
+            )?;
+        }
         conn.execute(
             &format!(
                 "UPDATE stats_rollups SET updated_at = 0

@@ -434,8 +434,43 @@ impl Config {
             }
         }
         let text = toml::to_string_pretty(self)?;
-        std::fs::write(path, text)?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            if !self.node.local_api_token.trim().is_empty() {
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(path)?;
+            f.write_all(text.as_bytes())?;
+            if !self.node.local_api_token.trim().is_empty() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, text)?;
+        }
         Ok(())
+    }
+}
+
+/// Generate a fresh 256-bit CSPRNG hex token for `/api/node/*` authentication.
+pub fn generate_local_api_token_hex() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Default sidecar token path (`<node_key_parent>/local_api.token`) used when `[node] local_api_token`
+/// is left empty in an existing `config.toml`.
+pub fn local_api_token_path_for(node_key_path: &Path) -> PathBuf {
+    match node_key_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join("local_api.token"),
+        _ => PathBuf::from("local_api.token"),
     }
 }
 

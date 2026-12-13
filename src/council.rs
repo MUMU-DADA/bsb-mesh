@@ -152,6 +152,7 @@ pub enum CouncilEvent {
         network: String,
         epoch: u64,
         anchors: Vec<String>,
+        rules_version: Option<u32>,
     },
     /// Independent council resolution (`resolution_id == event_id`).
     Propose {
@@ -162,6 +163,7 @@ pub enum CouncilEvent {
         epoch: u64,
         add: Vec<String>,
         remove: Vec<String>,
+        rules_version: Option<u32>,
         reason: String,
         voting_secs: u64,
     },
@@ -178,12 +180,20 @@ pub enum CouncilEvent {
     },
 }
 
-/// How many members of a list of `n` are strictly "more than two thirds".
+/// How many members of a list of `n` are required to pass a resolution:
+/// - `n = 1` -> `1`
+/// - `n = 2` -> `2` (unanimous)
+/// - `n = 3` -> `2` (2-of-3 tolerance for 1 offline founding anchor; any two quorums still overlap)
+/// - `n >= 4` -> `floor(2n / 3) + 1` (strictly more than two thirds)
 pub fn need(n: usize) -> usize {
-    2 * n / 3 + 1
+    match n {
+        0 => 1,
+        3 => 2,
+        _ => 2 * n / 3 + 1,
+    }
 }
 
-/// How many active `reject` votes mathematically block a resolution from reaching `> 2/3`
+/// How many active `reject` votes mathematically block a resolution from reaching quorum
 /// without someone changing their vote (`n - need(n) + 1`).
 pub fn reject_blocking_threshold(n: usize) -> usize {
     if n == 0 {
@@ -195,11 +205,27 @@ pub fn reject_blocking_threshold(n: usize) -> usize {
 
 /// Deterministic id for a genesis appointment (`seq == 0`).
 pub fn genesis_appointment_id(network: &str, epoch: u64, anchors: &[String]) -> String {
+    genesis_appointment_id_with_rules(network, epoch, anchors, None)
+}
+
+/// Deterministic id for a genesis appointment (`seq == 0`), binding `rules_version` only when
+/// upgrading past baseline [`crate::network::RULES_VERSION`] so legacy appointment IDs stay identical.
+pub fn genesis_appointment_id_with_rules(
+    network: &str,
+    epoch: u64,
+    anchors: &[String],
+    rules_version: Option<u32>,
+) -> String {
     let mut h = Sha256::new();
     h.update(b"bsb-mesh:council:v1\n");
     h.update(network.as_bytes());
     h.update(format!("\n{epoch}\n0\n").as_bytes());
     h.update(anchors.join(",").as_bytes());
+    if let Some(rv) = rules_version {
+        if rv > crate::network::RULES_VERSION {
+            h.update(format!("\nrv={rv}").as_bytes());
+        }
+    }
     hex::encode(h.finalize())
 }
 
@@ -225,6 +251,42 @@ pub fn apply_delta(list: &[String], add: &[String], remove: &[String]) -> Option
     }
 }
 
+/// Apply an independent resolution's `(add, remove)` roster delta and optional `target_rules_v`
+/// upgrade to `(list, current_rules_v)`.
+///
+/// - When `target_rules_v` is `Some(v)`, requires `v > current_rules_v` and
+///   `v <= MAX_FUTURE_RULES_VERSION`.
+/// - A pure rules-upgrade resolution (`add.is_empty() && remove.is_empty()`) keeps `list` unchanged
+///   as long as `1..=MAX_ANCHORS` and `target_rules_v.is_some()`.
+pub fn apply_transition(
+    list: &[String],
+    current_rules_v: u32,
+    add: &[String],
+    remove: &[String],
+    target_rules_v: Option<u32>,
+) -> Option<(Vec<String>, u32)> {
+    let cur_v = current_rules_v.max(crate::network::RULES_VERSION);
+    let next_v = match target_rules_v {
+        Some(v) => {
+            if v <= cur_v || v > crate::network::MAX_FUTURE_RULES_VERSION {
+                return None;
+            }
+            v
+        }
+        None => cur_v,
+    };
+    let next_list = if add.is_empty() && remove.is_empty() {
+        target_rules_v?;
+        if list.is_empty() || list.len() > MAX_ANCHORS {
+            return None;
+        }
+        list.to_vec()
+    } else {
+        apply_delta(list, add, remove)?
+    };
+    Some((next_list, next_v))
+}
+
 /// Where an epoch starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochStart {
@@ -232,6 +294,8 @@ pub struct EpochStart {
     /// The appointment's id; `"definition"` for epoch 0.
     pub id: String,
     pub list: Vec<String>,
+    /// Active rules version set by this epoch start (`>= RULES_VERSION`).
+    pub rules_version: u32,
     /// The genesis keys that signed it.
     pub signers: BTreeSet<String>,
 }
@@ -241,9 +305,9 @@ pub struct EpochStart {
 /// one that sorts first (key by key, a shorter list before the longer one it starts).
 pub fn epoch_start(rules: &CouncilRules, events: &[CouncilEvent]) -> EpochStart {
     let required = rules.required.max(1);
-    let mut signed: BTreeMap<(u64, &[String]), BTreeSet<&str>> = BTreeMap::new();
+    let mut signed: BTreeMap<(u64, &[String], u32), BTreeSet<&str>> = BTreeMap::new();
     for ev in events {
-        let CouncilEvent::Appoint { author, network, epoch, anchors, .. } = ev else {
+        let CouncilEvent::Appoint { author, network, epoch, anchors, rules_version, .. } = ev else {
             continue;
         };
         if *epoch == 0
@@ -253,26 +317,39 @@ pub fn epoch_start(rules: &CouncilRules, events: &[CouncilEvent]) -> EpochStart 
         {
             continue;
         }
-        signed.entry((*epoch, anchors.as_slice())).or_default().insert(author.as_str());
+        let rv = rules_version
+            .unwrap_or(crate::network::RULES_VERSION)
+            .max(crate::network::RULES_VERSION);
+        if rv > crate::network::MAX_FUTURE_RULES_VERSION {
+            continue;
+        }
+        signed.entry((*epoch, anchors.as_slice(), rv)).or_default().insert(author.as_str());
     }
-    let mut best: Option<(u64, &[String], &BTreeSet<&str>)> = None;
-    for ((epoch, anchors), signers) in &signed {
-        if signers.len() >= required && best.map(|(e, _, _)| *epoch > e).unwrap_or(true) {
-            best = Some((*epoch, anchors, signers));
+    let mut best: Option<(u64, &[String], u32, &BTreeSet<&str>)> = None;
+    for ((epoch, anchors, rv), signers) in &signed {
+        if signers.len() >= required && best.map(|(e, _, _, _)| *epoch > e).unwrap_or(true) {
+            best = Some((*epoch, anchors, *rv, signers));
         }
     }
     match best {
-        Some((epoch, anchors, signers)) => EpochStart {
+        Some((epoch, anchors, rv, signers)) => EpochStart {
             epoch,
-            id: genesis_appointment_id(&rules.network_id, epoch, anchors),
+            id: genesis_appointment_id_with_rules(&rules.network_id, epoch, anchors, Some(rv)),
             list: anchors.to_vec(),
+            rules_version: rv,
             signers: signers.iter().map(|s| s.to_string()).collect(),
         },
         None => {
             let mut list = rules.seeds.clone();
             list.sort();
             list.dedup();
-            EpochStart { epoch: 0, id: "definition".into(), list, signers: BTreeSet::new() }
+            EpochStart {
+                epoch: 0,
+                id: "definition".into(),
+                list,
+                rules_version: crate::network::RULES_VERSION,
+                signers: BTreeSet::new(),
+            }
         }
     }
 }
@@ -285,6 +362,7 @@ struct PropRef<'a> {
     epoch: u64,
     add: &'a [String],
     remove: &'a [String],
+    rules_version: Option<u32>,
     reason: &'a str,
     voting_secs: u64,
 }
@@ -343,13 +421,14 @@ impl<'a> ResolutionIndex<'a> {
                     epoch,
                     add,
                     remove,
+                    rules_version,
                     reason,
                     voting_secs,
                 } => {
                     if network != &rules.network_id
                         || *voting_secs < min_v
                         || *voting_secs > max_v
-                        || (add.is_empty() && remove.is_empty())
+                        || (add.is_empty() && remove.is_empty() && rules_version.is_none())
                     {
                         continue;
                     }
@@ -363,6 +442,7 @@ impl<'a> ResolutionIndex<'a> {
                         epoch: *epoch,
                         add: add.as_slice(),
                         remove: remove.as_slice(),
+                        rules_version: *rules_version,
                         reason: reason.as_str(),
                         voting_secs: *voting_secs,
                     };
@@ -391,6 +471,43 @@ impl<'a> ResolutionIndex<'a> {
                     });
                 }
             }
+        }
+        // Normalize per-(resolution, voter) ballots into a strictly monotonic `rev` sequence with
+        // non-decreasing `created_at` so a voter cannot backdate a higher-rev Reject earlier than
+        // their own prior Approve (or earlier than their own proposal if proposer).
+        for ((res_id, voter), vs) in votes.iter_mut() {
+            vs.sort_by(|a, b| {
+                (a.rev, a.created_at, a.event_id).cmp(&(b.rev, b.created_at, b.event_id))
+            });
+            let mut deduped: Vec<VoteRef<'a>> = Vec::with_capacity(vs.len());
+            for v in vs.drain(..) {
+                if let Some(last) = deduped.last_mut() {
+                    if last.rev == v.rev {
+                        *last = v;
+                        continue;
+                    }
+                }
+                deduped.push(v);
+            }
+            let min_proposer_ts = props
+                .get(res_id)
+                .filter(|p| p.proposer == *voter)
+                .map(|p| p.created_at);
+            let mut monotonic: Vec<VoteRef<'a>> = Vec::with_capacity(deduped.len());
+            for v in deduped {
+                if let Some(min_ts) = min_proposer_ts {
+                    if v.created_at < min_ts {
+                        continue;
+                    }
+                }
+                if let Some(prev) = monotonic.last() {
+                    if v.created_at < prev.created_at {
+                        continue;
+                    }
+                }
+                monotonic.push(v);
+            }
+            *vs = monotonic;
         }
         // Keep deterministic canonical order `(created_at, resolution_id)` inside every epoch.
         for ids in by_epoch.values_mut() {
@@ -453,14 +570,16 @@ impl<'a> ResolutionIndex<'a> {
             .unwrap_or(0)
     }
 
-    /// Live LWW completeness check against roster `list` (used while undecided or fresh/`!is_final`).
+    /// Live LWW completeness check against `(list, current_rules_v)` (used while undecided or in
+    /// the notice period).
     fn is_complete_now(
         &self,
         epoch: u64,
         list: &[String],
+        current_rules_v: u32,
         allowed_proposers: &BTreeSet<String>,
         resolution_id: &str,
-    ) -> Option<(PropRef<'a>, Vec<String>)> {
+    ) -> Option<(PropRef<'a>, Vec<String>, u32)> {
         if list.is_empty() {
             return None;
         }
@@ -468,7 +587,8 @@ impl<'a> ResolutionIndex<'a> {
         if prop.epoch != epoch || !allowed_proposers.contains(prop.proposer) {
             return None;
         }
-        let next = apply_delta(list, prop.add, prop.remove)?;
+        let (next, next_rv) =
+            apply_transition(list, current_rules_v, prop.add, prop.remove, prop.rules_version)?;
         let approves = list
             .iter()
             .filter(|m| {
@@ -478,21 +598,21 @@ impl<'a> ResolutionIndex<'a> {
                 )
             })
             .count();
-        (approves >= need(list.len())).then_some((prop, next))
+        (approves >= need(list.len())).then_some((prop, next, next_rv))
     }
 
-    /// Historical finality check against roster `list` (used ONLY when verifying a step already
-    /// reported `is_final` by `> 1/2` of pinned peers or during `adopt_from`, and for post-hoc
-    /// alarms): checks whether `>= need(list.len())` distinct members of `list` signed at least one
-    /// timely `Approve` (`created_at <= deadline_ms`) on `resolution_id`, immune to post-finalization
-    /// malicious `rev + 1 Reject` flips.
+    /// Simultaneous historical quorum check against `(list, current_rules_v)`:
+    /// verifies that there existed at least one timestamp `t <= prop.deadline_ms()` at which
+    /// `>= need(list.len())` distinct members of `list` *simultaneously* held `Approve` as their
+    /// highest-`rev` monotonic ballot with `created_at <= t`.
     fn is_borne_out_historical(
         &self,
         epoch: u64,
         list: &[String],
+        current_rules_v: u32,
         allowed_proposers: &BTreeSet<String>,
         resolution_id: &str,
-    ) -> Option<(PropRef<'a>, Vec<String>)> {
+    ) -> Option<(PropRef<'a>, Vec<String>, u32)> {
         if list.is_empty() {
             return None;
         }
@@ -500,35 +620,54 @@ impl<'a> ResolutionIndex<'a> {
         if prop.epoch != epoch || !allowed_proposers.contains(prop.proposer) {
             return None;
         }
-        let next = apply_delta(list, prop.add, prop.remove)?;
+        let (next, next_rv) =
+            apply_transition(list, current_rules_v, prop.add, prop.remove, prop.rules_version)?;
         let deadline = prop.deadline_ms();
-        let approves = list
-            .iter()
-            .filter(|m| {
-                if m.as_str() == prop.proposer {
-                    return true;
+        let req = need(list.len());
+
+        let mut candidate_ts = BTreeSet::new();
+        if prop.created_at <= deadline {
+            candidate_ts.insert(prop.created_at);
+        }
+        for m in list {
+            if let Some(vs) = self.votes.get(&(prop.resolution_id, m.as_str())) {
+                for v in vs {
+                    if v.choice == CouncilVoteChoice::Approve && v.created_at <= deadline {
+                        candidate_ts.insert(v.created_at);
+                    }
                 }
-                self.votes
-                    .get(&(prop.resolution_id, m.as_str()))
-                    .map(|vs| {
-                        vs.iter()
-                            .any(|v| v.choice == CouncilVoteChoice::Approve && v.created_at <= deadline)
-                    })
-                    .unwrap_or(false)
-            })
-            .count();
-        (approves >= need(list.len())).then_some((prop, next))
+            }
+        }
+
+        let held_quorum_simultaneously = candidate_ts.into_iter().any(|t| {
+            let approves_at_t = list
+                .iter()
+                .filter(|m| {
+                    let latest = self.votes.get(&(prop.resolution_id, m.as_str())).and_then(|vs| {
+                        vs.iter().rfind(|v| v.created_at <= t)
+                    });
+                    match latest {
+                        Some(v) => v.choice == CouncilVoteChoice::Approve,
+                        None => m.as_str() == prop.proposer && prop.created_at <= t,
+                    }
+                })
+                .count();
+            approves_at_t >= req
+        });
+
+        held_quorum_simultaneously.then_some((prop, next, next_rv))
     }
 
-    /// All unsettled resolutions in `epoch` currently complete against `list`, sorted canonically
-    /// by `(created_at, resolution_id)`.
+    /// All unsettled resolutions in `epoch` currently complete against `(list, current_rules_v)`,
+    /// sorted canonically by `(created_at, resolution_id)`.
     fn complete_unsettled(
         &self,
         epoch: u64,
         list: &[String],
+        current_rules_v: u32,
         allowed_proposers: &BTreeSet<String>,
         settled: &BTreeSet<&str>,
-    ) -> Vec<(PropRef<'a>, Vec<String>)> {
+    ) -> Vec<(PropRef<'a>, Vec<String>, u32)> {
         if list.is_empty() {
             return Vec::new();
         }
@@ -537,7 +676,13 @@ impl<'a> ResolutionIndex<'a> {
             if settled.contains(prop.resolution_id) {
                 continue;
             }
-            if let Some(hit) = self.is_complete_now(epoch, list, allowed_proposers, prop.resolution_id) {
+            if let Some(hit) = self.is_complete_now(
+                epoch,
+                list,
+                current_rules_v,
+                allowed_proposers,
+                prop.resolution_id,
+            ) {
                 out.push(hit);
             }
         }
@@ -555,12 +700,15 @@ pub struct DecidedStep {
     pub add: Vec<String>,
     #[serde(default)]
     pub remove: Vec<String>,
+    /// Optional in-network rules version activated by this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_version: Option<u32>,
     /// Resulting sorted unique anchor roster after applying this resolution.
     pub anchors: Vec<String>,
     /// This node's clock when it decided this step.
     pub decided_at_ms: u64,
-    /// False while the decision is fresh: follows pinned peers, retracting on mid-grace vote flips,
-    /// and not yet applied until `is_final == true`.
+    /// False while the decision is fresh: reconciles conflicting outcomes with pinned peers,
+    /// and is not applied until `is_final == true`.
     pub is_final: bool,
 }
 
@@ -714,6 +862,32 @@ impl PeerView {
         self.tally(c, seq).get(resolution_id).map(|t| t.0).unwrap_or(0)
     }
 
+    /// How many same-epoch established pinned peers report that step `seq` is NOT decided yet AND
+    /// `resolution_id` is NOT ripe on them, plus whether ANY pinned peer already reports
+    /// `resolution_id` as `is_final` at `seq`.
+    fn undecided_against(&self, c: &ChainState, seq: u64, resolution_id: &str) -> (usize, bool) {
+        if seq == 0 {
+            return (0, false);
+        }
+        let mut undecided = 0usize;
+        let mut any_final = false;
+        for r in self.on_same_epoch(c) {
+            match r.decided.get(seq as usize - 1).filter(|s| s.seq == seq) {
+                Some(s) if s.resolution_id == resolution_id && s.is_final => {
+                    any_final = true;
+                }
+                Some(s) if s.resolution_id != resolution_id => {
+                    undecided += 1;
+                }
+                None if r.decided.len() as u64 + 1 == seq && !r.ripe.contains(resolution_id) => {
+                    undecided += 1;
+                }
+                _ => {}
+            }
+        }
+        (undecided, any_final)
+    }
+
     /// Do more than half of ALL pinned peers vouch that `seq` is the current transition index?
     fn vouches(&self, c: &ChainState, seq: u64) -> bool {
         if seq == 0 {
@@ -782,6 +956,9 @@ pub struct ChainState {
     pub epoch_signers: Vec<String>,
     /// The list the epoch started with.
     pub base: Vec<String>,
+    /// Rules version the epoch started with (`0` defaults to `RULES_VERSION`).
+    #[serde(default)]
+    pub base_rules_version: u32,
     /// Decided independent resolutions, in order from seq 1. Final steps come first.
     pub decided: Vec<DecidedStep>,
     /// When the current step slot opened on this node.
@@ -792,18 +969,36 @@ pub struct ChainState {
     /// The backing depth of each decided step that is not final yet.
     pub counts: BTreeMap<u64, u8>,
     pub alarms: Vec<Alarm>,
+    /// Persisted alarm-recheck queue so pending old-resolution checks survive daemon restarts.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub recheck: BTreeSet<String>,
     /// Set in the file `init --new-network` writes: the founding fingerprint.
     pub creator_of: String,
 }
 
 /// What the rest of the node needs to know: the list that applies, and how it came about.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Council {
     pub anchors: BTreeSet<String>,
     pub epoch: u64,
     pub steps: u64,
     pub signers: BTreeSet<String>,
     pub established: bool,
+    /// Active in-network rules version (`>= RULES_VERSION`).
+    pub active_rules_version: u32,
+}
+
+impl Default for Council {
+    fn default() -> Self {
+        Self {
+            anchors: BTreeSet::new(),
+            epoch: 0,
+            steps: 0,
+            signers: BTreeSet::new(),
+            established: false,
+            active_rules_version: crate::network::RULES_VERSION,
+        }
+    }
 }
 
 /// The list as a pure function of the records: what a network without notice period applies.
@@ -841,11 +1036,13 @@ impl ChainState {
             epoch_start: start.id,
             epoch_signers: Vec::new(),
             base: start.list,
+            base_rules_version: start.rules_version,
             decided: Vec::new(),
             step_started_at_ms: now_ms,
             pending: BTreeMap::new(),
             counts: BTreeMap::new(),
             alarms: Vec::new(),
+            recheck: BTreeSet::new(),
             creator_of: String::new(),
         }
     }
@@ -886,8 +1083,22 @@ impl ChainState {
         list.clone()
     }
 
+    pub fn rules_version_after(&self, steps: usize) -> u32 {
+        let mut rv = self.base_rules_version.max(crate::network::RULES_VERSION);
+        for s in self.decided.iter().take(steps) {
+            if let Some(v) = s.rules_version {
+                rv = rv.max(v);
+            }
+        }
+        rv
+    }
+
     pub fn tip_list(&self) -> Vec<String> {
         self.list_after(self.decided.len())
+    }
+
+    pub fn tip_rules_version(&self) -> u32 {
+        self.rules_version_after(self.decided.len())
     }
 
     pub fn step_in_progress(&self) -> u64 {
@@ -906,6 +1117,14 @@ impl ChainState {
         }
     }
 
+    pub fn applied_rules_version(&self) -> u32 {
+        if self.established {
+            self.rules_version_after(self.final_steps())
+        } else {
+            crate::network::RULES_VERSION
+        }
+    }
+
     pub fn council(&self) -> Council {
         Council {
             anchors: self.applied_list().into_iter().collect(),
@@ -913,7 +1132,57 @@ impl ChainState {
             steps: self.final_steps() as u64,
             signers: self.epoch_signers.iter().cloned().collect(),
             established: self.established,
+            active_rules_version: self.applied_rules_version(),
         }
+    }
+
+    /// Cryptographically verify a mirrored `ChainState` (e.g. restored from `meta.council_chain_json`)
+    /// against the stored governance records before trusting it on disk.
+    pub fn verify_mirrored_chain(&self, rules: &CouncilRules, events: &[CouncilEvent]) -> bool {
+        if self.network_id != rules.network_id || self.check().is_err() {
+            return false;
+        }
+        let start = epoch_start(rules, events);
+        let expected_base_rv = start.rules_version.max(crate::network::RULES_VERSION);
+        let mirrored_base_rv = self.base_rules_version.max(crate::network::RULES_VERSION);
+        if self.epoch != start.epoch
+            || self.epoch_start != start.id
+            || self.base != start.list
+            || mirrored_base_rv != expected_base_rv
+        {
+            return false;
+        }
+        let idx = ResolutionIndex::new(rules, events);
+        let mut cur_list = self.base.clone();
+        let mut cur_rv = expected_base_rv;
+        let mut allowed: BTreeSet<String> = self.base.iter().cloned().collect();
+        let mut seen = BTreeSet::new();
+        for (i, step) in self.decided.iter().enumerate() {
+            if step.seq != i as u64 + 1 || !seen.insert(step.resolution_id.as_str()) {
+                return false;
+            }
+            let Some((prop, next_list, next_rv)) = idx.is_borne_out_historical(
+                self.epoch,
+                &cur_list,
+                cur_rv,
+                &allowed,
+                &step.resolution_id,
+            ) else {
+                return false;
+            };
+            let expected_step_rv = (next_rv > cur_rv).then_some(next_rv);
+            if step.anchors != next_list
+                || step.add.as_slice() != prop.add
+                || step.remove.as_slice() != prop.remove
+                || step.rules_version != expected_step_rv
+            {
+                return false;
+            }
+            allowed.extend(next_list.iter().cloned());
+            cur_list = next_list;
+            cur_rv = next_rv;
+        }
+        true
     }
 
     /// All unsettled resolutions in `self.pending` whose notice period is over on this node.
@@ -1044,8 +1313,16 @@ impl ChainState {
         });
     }
 
-    fn decide(&mut self, prop: PropRef<'_>, anchors: Vec<String>, now_ms: u64, is_final: bool) {
+    fn decide(
+        &mut self,
+        prop: PropRef<'_>,
+        anchors: Vec<String>,
+        next_rules_v: u32,
+        now_ms: u64,
+        is_final: bool,
+    ) {
         let seq = self.step_in_progress();
+        let prev_rv = self.tip_rules_version();
         let is_final = is_final && self.final_steps() == self.decided.len();
         self.pending.remove(prop.resolution_id);
         self.decided.push(DecidedStep {
@@ -1053,6 +1330,7 @@ impl ChainState {
             resolution_id: prop.resolution_id.to_string(),
             add: prop.add.to_vec(),
             remove: prop.remove.to_vec(),
+            rules_version: (next_rules_v > prev_rv).then_some(next_rules_v),
             anchors,
             decided_at_ms: now_ms,
             is_final,
@@ -1061,9 +1339,10 @@ impl ChainState {
     }
 
     /// Keep `self.pending` synchronized with currently-complete unsettled resolutions:
-    /// - Retain parallel pending resolutions that remain complete against `tip_list()` (preserving
-    ///   their original `first_complete_at_ms` across other resolutions settling).
-    /// - Drop any resolution that settled, became moot, or lost `> 2/3` via a vote change.
+    /// - Retain parallel pending resolutions that remain complete against `tip_list()` (or against
+    ///   the pre-fresh roster while an unfinalized step is reconciling so genuinely ripe competing
+    ///   resolutions retain their local notice timestamp).
+    /// - Drop any resolution that settled, became moot, or lost quorum via a vote change.
     /// - Start notice for newly-complete resolutions iff `now_ms <= deadline_ms + deadline_grace_ms`;
     ///   if a resolution's deadline already passed before it ever reached quorum on this node,
     ///   refuse it and raise an `"expired_backdated_quorum"` alarm.
@@ -1072,21 +1351,29 @@ impl ChainState {
             return;
         }
         let tip = self.tip_list();
+        let tip_rv = self.tip_rules_version();
+        let has_fresh = self.final_steps() < self.decided.len();
+        let applied = if has_fresh { self.applied_list() } else { Vec::new() };
+        let applied_rv = if has_fresh { self.applied_rules_version() } else { tip_rv };
         let allowed = self.member_keys();
         let settled_owned = self.settled_ids();
         let settled: BTreeSet<&str> = settled_owned.iter().map(String::as_str).collect();
         let grace = rules.deadline_grace_ms();
 
-        // Drop anything settled, moot, or retracted below >2/3.
+        // Drop anything settled, moot, or retracted below quorum.
         self.pending.retain(|id, _| {
             !settled.contains(id.as_str())
-                && idx.is_complete_now(self.epoch, &tip, &allowed, id).is_some()
+                && (idx.is_complete_now(self.epoch, &tip, tip_rv, &allowed, id).is_some()
+                    || (has_fresh
+                        && idx
+                            .is_complete_now(self.epoch, &applied, applied_rv, &allowed, id)
+                            .is_some()))
         });
 
         // Add newly-complete resolutions whose voting deadline has not already passed.
-        let complete = idx.complete_unsettled(self.epoch, &tip, &allowed, &settled);
+        let complete = idx.complete_unsettled(self.epoch, &tip, tip_rv, &allowed, &settled);
         let cur_seq = self.step_in_progress();
-        for (prop, _) in complete {
+        for (prop, _, _) in complete {
             if self.pending.contains_key(prop.resolution_id) {
                 continue;
             }
@@ -1118,14 +1405,19 @@ impl ChainState {
             self.epoch = start.epoch;
             self.epoch_start = start.id.clone();
             self.base = start.list.clone();
+            self.base_rules_version = start.rules_version;
             self.decided.clear();
             self.pending.clear();
             self.counts.clear();
             self.step_started_at_ms = now_ms;
             self.alarms.clear();
+            self.recheck.clear();
         }
         if start.epoch == self.epoch && start.id == self.epoch_start {
             self.epoch_signers = start.signers.into_iter().collect();
+            if self.base_rules_version < start.rules_version {
+                self.base_rules_version = start.rules_version;
+            }
         }
 
         if rules.immediate() || rules.names_nobody() {
@@ -1136,6 +1428,22 @@ impl ChainState {
             waiting = self.take_steps(rules, &idx, now_ms, view);
             self.raise_alarms(&idx, now_ms);
         }
+        if self.applied_rules_version() > crate::network::MAX_SUPPORTED_RULES_VERSION {
+            let rid = self
+                .decided
+                .iter()
+                .take(self.final_steps())
+                .rev()
+                .find(|s| s.rules_version.is_some())
+                .map(|s| s.resolution_id.clone())
+                .unwrap_or_else(|| self.epoch_start.clone());
+            self.record_alarm(
+                self.final_steps() as u64,
+                &rid,
+                "unsupported_rules_upgrade",
+                now_ms,
+            );
+        }
         Advance { changed: before != self.council(), waiting }
     }
 
@@ -1144,12 +1452,13 @@ impl ChainState {
     fn recompute_without_notice(&mut self, idx: &ResolutionIndex<'_>, now_ms: u64) {
         let mut decided: Vec<DecidedStep> = Vec::new();
         let mut list = self.base.clone();
+        let mut cur_rv = self.base_rules_version.max(crate::network::RULES_VERSION);
         let mut allowed: BTreeSet<String> = self.base.iter().cloned().collect();
         let mut settled_owned: BTreeSet<String> = BTreeSet::new();
         loop {
             let settled: BTreeSet<&str> = settled_owned.iter().map(String::as_str).collect();
-            let complete = idx.complete_unsettled(self.epoch, &list, &allowed, &settled);
-            let Some((prop, next)) = complete.into_iter().next() else {
+            let complete = idx.complete_unsettled(self.epoch, &list, cur_rv, &allowed, &settled);
+            let Some((prop, next, next_rv)) = complete.into_iter().next() else {
                 break;
             };
             let seq = decided.len() as u64 + 1;
@@ -1161,12 +1470,15 @@ impl ChainState {
                 .unwrap_or(now_ms);
             settled_owned.insert(prop.resolution_id.to_string());
             allowed.extend(next.iter().cloned());
+            let step_rv = (next_rv > cur_rv).then_some(next_rv);
             list = next.clone();
+            cur_rv = next_rv;
             decided.push(DecidedStep {
                 seq,
                 resolution_id: prop.resolution_id.to_string(),
                 add: prop.add.to_vec(),
                 remove: prop.remove.to_vec(),
+                rules_version: step_rv,
                 anchors: next,
                 decided_at_ms,
                 is_final: true,
@@ -1178,13 +1490,15 @@ impl ChainState {
     }
 
     /// Reconcile and finalize decisions that are not final yet (`!is_final`):
-    /// 1. If `> 1/2` of pinned peers report an outcome `FINAL` (and historical `> 2/3` timely
-    ///    approvals bear it out), adopt it as `FINAL`.
-    /// 2. Else if the resolution's live LWW approvals dropped below `> 2/3` (an anchor retracted
-    ///    their vote before finalization!), drop this fresh provisional decision cleanly.
-    /// 3. Else if pinned peers report a different live-complete resolution: adopt a `> 1/2` majority
-    ///    outcome, or in an exact tie (`own` not backed by `> 1/2`), converge to the canonically
-    ///    earlier `(created_at, resolution_id)`.
+    /// 1. If `> 1/2` of pinned peers report an outcome `FINAL` (and simultaneous historical quorum
+    ///    bears it out), adopt it as `FINAL`.
+    /// 2. Retractions are locked out once the notice period has ended and a step is decided
+    ///    (retractions during `voting` and `pending` notice still cancel passage via `sync_pending`,
+    ///    preventing finalization-boundary splits).
+    /// 3. If pinned peers report a different outcome: adopt a `> 1/2` majority outcome (verified
+    ///    historically), or in an exact tie (`own` not backed by `> 1/2`), switch to a canonically
+    ///    earlier `(created_at, resolution_id)` ONLY if it also completed its full local notice
+    ///    period on this node (closing notice-period bypass attacks).
     /// 4. Otherwise mark `is_final = true` once backed to depth `FINAL_COUNT` and stood for `grace`.
     fn settle_what_is_not_final(
         &mut self,
@@ -1194,12 +1508,14 @@ impl ChainState {
         view: &PeerView,
     ) {
         let grace = rules.grace_ms();
+        let notice = rules.notice_ms();
         let mut i = self.final_steps();
         let mut all_final_so_far = true;
         while i < self.decided.len() {
             let seq = self.decided[i].seq;
             let own = self.decided[i].resolution_id.clone();
             let list_before = self.list_after(i);
+            let rv_before = self.rules_version_after(i);
             let allowed = self.member_keys();
 
             // 1. Majority-FINAL from pinned peers always wins (verified historically).
@@ -1207,7 +1523,13 @@ impl ChainState {
                 if let Some(fin_id) = view.final_majority(self, seq) {
                     if fin_id == own {
                         if idx
-                            .is_borne_out_historical(self.epoch, &list_before, &allowed, &fin_id)
+                            .is_borne_out_historical(
+                                self.epoch,
+                                &list_before,
+                                rv_before,
+                                &allowed,
+                                &fin_id,
+                            )
                             .is_some()
                             && all_final_so_far
                         {
@@ -1216,13 +1538,17 @@ impl ChainState {
                             i += 1;
                             continue;
                         }
-                    } else if let Some((prop, next)) =
-                        idx.is_borne_out_historical(self.epoch, &list_before, &allowed, &fin_id)
-                    {
+                    } else if let Some((prop, next, next_rv)) = idx.is_borne_out_historical(
+                        self.epoch,
+                        &list_before,
+                        rv_before,
+                        &allowed,
+                        &fin_id,
+                    ) {
                         self.decided.truncate(i);
                         self.counts.retain(|s, _| *s < seq);
                         let is_final = all_final_so_far;
-                        self.decide(prop, next, now_ms, is_final);
+                        self.decide(prop, next, next_rv, now_ms, is_final);
                         if self.decided[i].is_final {
                             self.counts.remove(&seq);
                         } else {
@@ -1234,61 +1560,91 @@ impl ChainState {
                 }
             }
 
-            // 2. Retraction before finalization: if live LWW approvals dropped below > 2/3,
-            //    drop this fresh provisional decision (and anything speculated after it).
-            let own_live = idx.is_complete_now(self.epoch, &list_before, &allowed, &own);
-            if own_live.is_none() {
-                self.decided.truncate(i);
-                self.counts.retain(|s, _| *s < seq);
-                self.step_started_at_ms = now_ms;
-                break;
+            // 2. Post-notice retraction lockout with minority-stranding escape:
+            //    Once notice finishes and a step is decided, retractions cannot un-decide it once
+            //    >= 1/2 of nodes have decided it or any peer reports it final (preventing
+            //    finalization-boundary splits). However, if a retraction arrived right at the
+            //    notice boundary so the majority of pinned peers never decided `own`, drop this
+            //    unbacked minority provisional decision so it does not stall in `!is_final`.
+            if view.pinned_total > 0
+                && idx
+                    .is_complete_now(self.epoch, &list_before, rv_before, &allowed, &own)
+                    .is_none()
+            {
+                let rep = view.reporting(self, seq, &own);
+                let (undecided, any_peer_final) = view.undecided_against(self, seq, &own);
+                let stranded_minority = !any_peer_final
+                    && 2 * rep <= view.pinned_total
+                    && ((view.pinned_total == 1 && undecided == 1) || undecided > rep + 1);
+                if stranded_minority {
+                    self.decided.truncate(i);
+                    self.counts.retain(|s, _| *s < seq);
+                    self.step_started_at_ms = now_ms;
+                    break;
+                }
             }
 
-            // 3. Reconcile conflicting fresh decisions across pinned peers.
+            // 3. Reconcile conflicting fresh decisions across pinned peers (post-notice retractions
+            //    cannot un-decide a settled step).
             if view.pinned_total > 0 {
-                let mut switch_to: Option<(PropRef<'_>, Vec<String>)> = None;
+                let mut switch_to: Option<(PropRef<'_>, Vec<String>, u32)> = None;
                 if let Some((maj_id, _)) = view.majority_outcome(self, seq) {
                     if maj_id != own {
-                        if let Some(hit) =
-                            idx.is_complete_now(self.epoch, &list_before, &allowed, &maj_id)
-                        {
+                        if let Some(hit) = idx.is_borne_out_historical(
+                            self.epoch,
+                            &list_before,
+                            rv_before,
+                            &allowed,
+                            &maj_id,
+                        ) {
                             switch_to = Some(hit);
                         }
                     }
                 } else if 2 * view.reporting(self, seq, &own) <= view.pinned_total {
                     // Tie-breaker when neither `own` nor another resolution has > 1/2:
-                    // converge deterministically to the canonically earliest `(created_at, id)`
-                    // reported by any same-epoch pinned peer at `seq`.
-                    if let Some((own_prop, _)) = own_live {
-                        let mut best_other: Option<(PropRef<'_>, Vec<String>)> = None;
+                    // only switch to a canonically earlier resolution that ALSO completed its full
+                    // local notice period on THIS node (preventing single-peer notice-period bypass).
+                    if let Some(own_prop) = idx.get(&own) {
+                        let mut best_other: Option<(PropRef<'_>, Vec<String>, u32)> = None;
                         for (other_id, _) in view.tally(self, seq) {
                             if other_id == own {
                                 continue;
                             }
-                            if let Some((prop, next)) =
-                                idx.is_complete_now(self.epoch, &list_before, &allowed, &other_id)
-                            {
+                            let locally_ripe = self
+                                .pending
+                                .get(&other_id)
+                                .is_some_and(|first| now_ms.saturating_sub(*first) >= notice);
+                            if !locally_ripe {
+                                continue;
+                            }
+                            if let Some((prop, next, next_rv)) = idx.is_borne_out_historical(
+                                self.epoch,
+                                &list_before,
+                                rv_before,
+                                &allowed,
+                                &other_id,
+                            ) {
                                 if prop.canonical_key() < own_prop.canonical_key()
                                     && best_other
                                         .as_ref()
-                                        .map(|(b, _)| prop.canonical_key() < b.canonical_key())
+                                        .map(|(b, _, _)| prop.canonical_key() < b.canonical_key())
                                         .unwrap_or(true)
                                 {
-                                    best_other = Some((prop, next));
+                                    best_other = Some((prop, next, next_rv));
                                 }
                             }
                         }
                         switch_to = best_other;
                     }
                 }
-                if let Some((prop, next)) = switch_to {
+                if let Some((prop, next, next_rv)) = switch_to {
                     self.decided.truncate(i);
                     self.counts.retain(|s, _| *s < seq);
-                    self.decide(prop, next, now_ms, false);
+                    self.decide(prop, next, next_rv, now_ms, false);
                 }
             }
 
-            // 4. Finalization check (depth FINAL_COUNT + grace_ms).
+            // 3. Finalization check (depth FINAL_COUNT + grace_ms).
             if !self.decided[i].is_final {
                 let d = &self.decided[i];
                 let key = d.resolution_id.clone();
@@ -1330,6 +1686,7 @@ impl ChainState {
             }
             let seq = self.step_in_progress();
             let tip = self.tip_list();
+            let tip_rv = self.tip_rules_version();
             let allowed = self.member_keys();
 
             if view.pinned_total == 0 {
@@ -1350,34 +1707,34 @@ impl ChainState {
                     return None;
                 }
                 let notice = rules.notice_ms();
-                let mut ripe_candidates: Vec<(PropRef<'_>, Vec<String>)> = self
+                let mut ripe_candidates: Vec<(PropRef<'_>, Vec<String>, u32)> = self
                     .pending
                     .iter()
                     .filter(|(_, first)| now_ms.saturating_sub(**first) >= notice)
-                    .filter_map(|(id, _)| idx.is_complete_now(self.epoch, &tip, &allowed, id))
+                    .filter_map(|(id, _)| {
+                        idx.is_complete_now(self.epoch, &tip, tip_rv, &allowed, id)
+                    })
                     .collect();
-                ripe_candidates.sort_by_key(|(p, _)| p.canonical_key());
-                let Some((prop, next)) = ripe_candidates.into_iter().next() else {
+                ripe_candidates.sort_by_key(|(p, _, _)| p.canonical_key());
+                let Some((prop, next, next_rv)) = ripe_candidates.into_iter().next() else {
                     return None;
                 };
-                self.decide(prop, next, now_ms, false);
+                self.decide(prop, next, next_rv, now_ms, false);
                 continue;
             }
 
-            // (a) A step more than half of pinned peers already decided: adopt it if records bear it out.
+            // (a) A step more than half of pinned peers already decided: adopt it if simultaneous
+            //     historical quorum bears it out (even if a late post-notice retraction arrived).
             if let Some((maj_id, majority_final)) = view.majority_outcome(self, seq) {
-                let borne = if majority_final {
-                    idx.is_borne_out_historical(self.epoch, &tip, &allowed, &maj_id)
-                } else {
-                    idx.is_complete_now(self.epoch, &tip, &allowed, &maj_id)
-                };
-                let Some((prop, next)) = borne else {
+                let borne =
+                    idx.is_borne_out_historical(self.epoch, &tip, tip_rv, &allowed, &maj_id);
+                let Some((prop, next, next_rv)) = borne else {
                     return Some(format!(
                         "step {seq}: more than half of the pinned peers decided resolution {}; the records are still on their way",
                         short(&maj_id)
                     ));
                 };
-                self.decide(prop, next, now_ms, majority_final);
+                self.decide(prop, next, next_rv, now_ms, majority_final);
                 continue;
             }
 
@@ -1400,7 +1757,7 @@ impl ChainState {
             // (b) Settle the canonically earliest ripe resolution that is also ripe/settled on
             //     more than half of (pinned_peers + self) after a fresh pull.
             let notice = rules.notice_ms();
-            let mut ripe_candidates: Vec<(PropRef<'_>, Vec<String>, u64)> = self
+            let mut ripe_candidates: Vec<(PropRef<'_>, Vec<String>, u32, u64)> = self
                 .pending
                 .iter()
                 .filter_map(|(id, first)| {
@@ -1408,18 +1765,19 @@ impl ChainState {
                     if now_ms < ripe_at {
                         return None;
                     }
-                    let (prop, next) = idx.is_complete_now(self.epoch, &tip, &allowed, id)?;
-                    Some((prop, next, ripe_at))
+                    let (prop, next, next_rv) =
+                        idx.is_complete_now(self.epoch, &tip, tip_rv, &allowed, id)?;
+                    Some((prop, next, next_rv, ripe_at))
                 })
                 .collect();
             if ripe_candidates.is_empty() {
                 return None;
             }
-            ripe_candidates.sort_by_key(|(p, _, _)| p.canonical_key());
+            ripe_candidates.sort_by_key(|(p, _, _, _)| p.canonical_key());
 
             let mut waiting_msg: Option<String> = None;
             let mut settled_one = false;
-            for (prop, next, ripe_at) in ripe_candidates {
+            for (prop, next, next_rv, ripe_at) in ripe_candidates {
                 if view.caught_up_at_ms < ripe_at {
                     waiting_msg.get_or_insert_with(|| {
                         format!(
@@ -1440,7 +1798,7 @@ impl ChainState {
                     });
                     continue;
                 }
-                self.decide(prop, next, now_ms, false);
+                self.decide(prop, next, next_rv, now_ms, false);
                 settled_one = true;
                 break;
             }
@@ -1451,7 +1809,7 @@ impl ChainState {
         None
     }
 
-    /// Detect stolen/former keys trying to gather a `> 2/3` quorum on an unsettled resolution
+    /// Detect stolen/former keys trying to gather a quorum on an unsettled resolution
     /// against an old finalized roster `L_old` that no longer holds power.
     fn raise_alarms(&mut self, idx: &ResolutionIndex<'_>, now_ms: u64) {
         if self.alarms.len() >= MAX_ALARMS {
@@ -1462,12 +1820,14 @@ impl ChainState {
             return;
         }
         let tip = self.tip_list();
+        let tip_rv = self.tip_rules_version();
         let allowed = self.member_keys();
         let settled_owned = self.settled_ids();
         let settled: BTreeSet<&str> = settled_owned.iter().map(String::as_str).collect();
 
         for i in 0..finals {
             let old_list = self.list_after(i);
+            let old_rv = self.rules_version_after(i);
             if old_list == tip {
                 continue;
             }
@@ -1476,11 +1836,20 @@ impl ChainState {
                 if settled.contains(prop.resolution_id) {
                     continue;
                 }
-                if idx.is_complete_now(self.epoch, &tip, &allowed, prop.resolution_id).is_some() {
+                if idx
+                    .is_complete_now(self.epoch, &tip, tip_rv, &allowed, prop.resolution_id)
+                    .is_some()
+                {
                     continue;
                 }
                 if idx
-                    .is_borne_out_historical(self.epoch, &old_list, &allowed, prop.resolution_id)
+                    .is_borne_out_historical(
+                        self.epoch,
+                        &old_list,
+                        old_rv,
+                        &allowed,
+                        prop.resolution_id,
+                    )
                     .is_some()
                 {
                     self.record_alarm(seq, prop.resolution_id, "former_roster_quorum", now_ms);
@@ -1564,6 +1933,7 @@ impl ChainState {
         chain.epoch = start.epoch;
         chain.epoch_start = start.id;
         chain.base = start.list;
+        chain.base_rules_version = start.rules_version;
         chain.epoch_signers = start.signers.into_iter().collect();
         let mut stopped = None;
         for step in &report.decided {
@@ -1573,16 +1943,21 @@ impl ChainState {
                 break;
             }
             let tip = chain.tip_list();
+            let tip_rv = chain.tip_rules_version();
             let allowed = chain.member_keys();
-            let Some((prop, next)) =
-                idx.is_borne_out_historical(chain.epoch, &tip, &allowed, &step.resolution_id)
-            else {
+            let Some((prop, next, next_rv)) = idx.is_borne_out_historical(
+                chain.epoch,
+                &tip,
+                tip_rv,
+                &allowed,
+                &step.resolution_id,
+            ) else {
                 bail!(
                     "step {seq}: the records this node holds do not bear out resolution {}. Nothing was changed. Let this node finish pulling records and run the command again",
                     short(&step.resolution_id)
                 );
             };
-            chain.decide(prop, next, now_ms, true);
+            chain.decide(prop, next, next_rv, now_ms, true);
         }
         let same_epoch = (self.epoch, &self.epoch_start) == (chain.epoch, &chain.epoch_start);
         let replaced: Vec<u64> = if same_epoch {
@@ -1711,6 +2086,8 @@ pub struct ResolutionView {
     pub deadline_ms: u64,
     pub add: Vec<String>,
     pub remove: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_version: Option<u32>,
     pub reason: String,
     pub status: ResolutionStatus,
     pub decided_seq: Option<u64>,
@@ -1835,7 +2212,15 @@ pub fn inspect_governance(
                     None,
                     None,
                 )
-            } else if apply_delta(&tip, prop.add, prop.remove).is_none() {
+            } else if apply_transition(
+                &tip,
+                chain.tip_rules_version(),
+                prop.add,
+                prop.remove,
+                prop.rules_version,
+            )
+            .is_none()
+            {
                 (tip.clone(), ResolutionStatus::Moot, None, None, None, None)
             } else if let Some(&first) = chain.pending.get(prop.resolution_id) {
                 (
@@ -1970,6 +2355,7 @@ pub fn inspect_governance(
             deadline_ms,
             add: prop.add.to_vec(),
             remove: prop.remove.to_vec(),
+            rules_version: prop.rules_version,
             reason: prop.reason.to_string(),
             status,
             decided_seq,
@@ -2098,8 +2484,6 @@ struct StoreInner {
     peers: PeerNotes,
     definition: String,
     waiting: Option<String>,
-    /// Specific resolution ids whose recent vote/proposal warrants a check on the next pass.
-    recheck: BTreeSet<String>,
     rollback: Option<ChainState>,
 }
 
@@ -2147,7 +2531,6 @@ impl ChainStore {
                 peers: PeerNotes { solo: true, ..PeerNotes::default() },
                 definition: String::new(),
                 waiting: None,
-                recheck: BTreeSet::new(),
                 rollback: None,
             }),
         }
@@ -2171,7 +2554,6 @@ impl ChainStore {
                 peers: PeerNotes::default(),
                 definition: String::new(),
                 waiting: None,
-                recheck: BTreeSet::new(),
                 rollback: None,
             }),
         })
@@ -2295,7 +2677,7 @@ impl ChainStore {
         let mut wanted = g.chain.wanted(rules, now_ms, &view);
         let mut taken = 0;
         while taken < MAX_OLD_CHECKS_PER_PASS {
-            let Some(rid) = g.recheck.pop_first() else { break };
+            let Some(rid) = g.chain.recheck.pop_first() else { break };
             taken += 1;
             wanted.pinned_resolutions.insert(rid);
         }
@@ -2417,8 +2799,10 @@ impl ChainStore {
         if !g.chain.member_keys().contains(author) {
             return false;
         }
-        if g.recheck.len() < MAX_OLD_CHECKS_WAITING {
-            g.recheck.insert(resolution_id.to_string());
+        if g.chain.recheck.len() < MAX_OLD_CHECKS_WAITING
+            && g.chain.recheck.insert(resolution_id.to_string())
+        {
+            g.unsaved = true;
         }
         true
     }
@@ -2438,8 +2822,10 @@ impl ChainStore {
         if !g.chain.member_keys().contains(author) {
             return false;
         }
-        if g.recheck.len() < MAX_OLD_CHECKS_WAITING {
-            g.recheck.insert(resolution_id.to_string());
+        if g.chain.recheck.len() < MAX_OLD_CHECKS_WAITING
+            && g.chain.recheck.insert(resolution_id.to_string())
+        {
+            g.unsaved = true;
         }
         true
     }
@@ -2602,6 +2988,7 @@ mod tests {
             network: NET.into(),
             epoch,
             anchors: keys(anchors),
+            rules_version: None,
         }
     }
 
@@ -2622,6 +3009,7 @@ mod tests {
             epoch,
             add: keys(add),
             remove: keys(remove),
+            rules_version: None,
             reason: format!("res {id}"),
             voting_secs,
         }
@@ -2904,25 +3292,30 @@ mod tests {
             ChainState::new(&r, true, t0),
             ChainState::new(&r, true, t0),
         ];
-        // Split initial fresh decisions on a 4-ring: 0 & 1 provisionally decided r2_later; 2 & 3 decided r1_earlier.
+        // Both conflicting resolutions completed their 3-day notice period on all nodes before
+        // the 4-ring split: 0 & 1 provisionally decided r2_later; 2 & 3 decided r1_earlier.
         let t_settle = t0 + 3 * DAY_MS + 10_000;
         for nd in &mut nodes[0..2] {
+            nd.pending.insert(rid("r1_earlier"), t0 + 1200);
             nd.decided.push(DecidedStep {
                 seq: 1,
                 resolution_id: rid("r2_later"),
                 add: keys("f"),
                 remove: keys("ab"),
+                rules_version: None,
                 anchors: keys("cdf"),
                 decided_at_ms: t_settle,
                 is_final: false,
             });
         }
         for nd in &mut nodes[2..4] {
+            nd.pending.insert(rid("r2_later"), t0 + 1200);
             nd.decided.push(DecidedStep {
                 seq: 1,
                 resolution_id: rid("r1_earlier"),
                 add: keys("e"),
                 remove: keys("cd"),
+                rules_version: None,
                 anchors: keys("abe"),
                 decided_at_ms: t_settle,
                 is_final: false,

@@ -424,6 +424,7 @@ async fn node_display_name_auto_publish_runtime_rename_and_council_names() {
     // Runtime rename via POST /api/node/profile bumps rev and syncs to Peer 2.
     let ren: Value = http
         .post(format!("{url1}/api/node/profile"))
+        .bearer_auth(st1.effective_local_api_token())
         .json(&json!({ "name": "上海主力节点-v2" }))
         .send()
         .await
@@ -484,10 +485,9 @@ async fn node_automated_submit_vote_auth_dedup_and_leaderboard_filters() {
 
     let http = reqwest::Client::new();
 
-    // 1. Auth defense on Node 1 (no token configured -> direct loopback allowed, proxy headers blocked!)
-    let proxied_resp = http
+    // 1. Auth defense on Node 1 (mandatory auto-generated Bearer token + Origin/CSRF block!)
+    let unauth_resp = http
         .post(format!("{url1}/api/node/submitSegments"))
-        .header("x-forwarded-for", "203.0.113.55")
         .json(&json!({
             "videoID": "BV1AutoBlocked1",
             "segments": [{"segment": [10.0, 25.0], "category": "sponsor"}]
@@ -495,11 +495,12 @@ async fn node_automated_submit_vote_auth_dedup_and_leaderboard_filters() {
         .send()
         .await
         .unwrap();
-    assert_eq!(proxied_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    let cf_resp = http
+    let origin_resp = http
         .post(format!("{url1}/api/node/submitSegments"))
-        .header("cf-connecting-ip", "198.51.100.7")
+        .bearer_auth(st1.effective_local_api_token())
+        .header("origin", "https://evil.example")
         .json(&json!({
             "videoID": "BV1AutoBlocked2",
             "segments": [{"segment": [10.0, 25.0], "category": "sponsor"}]
@@ -507,7 +508,7 @@ async fn node_automated_submit_vote_auth_dedup_and_leaderboard_filters() {
         .send()
         .await
         .unwrap();
-    assert_eq!(cf_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(origin_resp.status(), reqwest::StatusCode::FORBIDDEN);
 
     // 2. Auth defense on Node 2 (`local_api_token` configured -> missing/wrong token returns 401,
     //    valid Bearer token succeeds even when behind a proxy!).
@@ -541,6 +542,7 @@ async fn node_automated_submit_vote_auth_dedup_and_leaderboard_filters() {
     // 3. Direct loopback batch submit as Node 1 + idempotent retry dedup!
     let batch1: Value = http
         .post(format!("{url1}/api/node/submitSegments"))
+        .bearer_auth(st1.effective_local_api_token())
         .json(&json!({
             "videoID": "BV1AutoGemini01",
             "cid": "88001",
@@ -573,6 +575,7 @@ async fn node_automated_submit_vote_auth_dedup_and_leaderboard_filters() {
     // Retry same first 2 segments + 1 brand new segment: existing return duplicate=true, new returns duplicate=false!
     let batch2: Value = http
         .post(format!("{url1}/api/node/submitSegments"))
+        .bearer_auth(st1.effective_local_api_token())
         .json(&json!({
             "videoID": "BV1AutoGemini01",
             "cid": "88001",
@@ -601,6 +604,7 @@ async fn node_automated_submit_vote_auth_dedup_and_leaderboard_filters() {
     // 4. Node 1 votes on its own segment (idempotent retry + recategorize).
     let v1: Value = http
         .post(format!("{url1}/api/node/vote"))
+        .bearer_auth(st1.effective_local_api_token())
         .json(&json!({ "UUID": seg_uuid_2, "type": "category", "category": "selfpromo" }))
         .send()
         .await
@@ -613,6 +617,7 @@ async fn node_automated_submit_vote_auth_dedup_and_leaderboard_filters() {
     assert_eq!(v1["duplicate"], false);
     let v1_dup: Value = http
         .post(format!("{url1}/api/node/vote"))
+        .bearer_auth(st1.effective_local_api_token())
         .json(&json!({ "UUID": seg_uuid_2, "type": "category", "category": "selfpromo" }))
         .send()
         .await
@@ -783,8 +788,10 @@ async fn postgres_display_profiles_parity() {
             let now = now_unix_ms();
 
             // Build deterministic signed profiles and ingest identically into SQLite & PG!
+            // Sign `p_leg` with `sq_st.node_kp` (a trusted seed anchor) so canonical
+            // `store_query_profiles_summary` includes both records.
             let p_leg = SignedDisplayProfile::build_and_sign_legacy_user(
-                &sq_st.bridge_kp,
+                &sq_st.node_kp,
                 priv_uid,
                 "PG中文昵称",
                 1,
@@ -825,8 +832,12 @@ async fn postgres_display_profiles_parity() {
             assert_eq!(sq_root, pg_root, "profiles_root_hash must match between SQLite & PG");
 
             // Submit a node segment on both and check /api/leaderboard?filter=nodes parity!
-            for u in [&sq_url, &pg_url_http] {
+            for (u, tok) in [
+                (&sq_url, sq_st.effective_local_api_token()),
+                (&pg_url_http, pg_st.effective_local_api_token()),
+            ] {
                 http.post(format!("{u}/api/node/submitSegments"))
+                    .bearer_auth(tok)
                     .json(&json!({
                         "videoID": "BV1PgNodeSub01",
                         "segments": [{ "segment": [5.0, 20.0], "category": "sponsor" }]

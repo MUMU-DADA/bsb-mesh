@@ -121,7 +121,7 @@ fn appoint(genesis: &NodeKeyPair, network_id: &str, seq: u64, anchors: &[&NodeKe
         genesis,
         EventOrigin::Native,
         EventKind::CouncilAppoint,
-        serde_json::to_value(CouncilAppointPayload { network: network_id.to_string(), epoch: seq, seq: 0, anchors: list }).unwrap(),
+        serde_json::to_value(CouncilAppointPayload { network: network_id.to_string(), epoch: seq, seq: 0, anchors: list, rules_version: None }).unwrap(),
         now_unix_ms(),
         SUBMIT_BITS,
     )
@@ -349,9 +349,10 @@ async fn r5_4_served_collection_start_follows_the_counted_reports() {
     let n2 = AppState::build(node_cfg(&root, "n2", &[&g], &[&a])).unwrap();
     let net = n1.db.network.network_id.clone();
     let s = submit(&author, "BVstat", "sponsor", 30_000);
+    let past_day = unix_ms_to_cst_date(now_unix_ms() - 3 * 86_400_000);
     let report = SignedStatsRollup::build_and_sign(
         &a,
-        "2001-01-01".to_string(),
+        past_day.clone(),
         1,
         now_unix_ms(),
         vec![DailySkipEntry { segment_id: s.event_id.clone(), skips: 5 }],
@@ -383,7 +384,7 @@ async fn r5_4_served_collection_start_follows_the_counted_reports() {
         n1.db.collection_started_date(),
         n2.db.collection_started_date()
     );
-    assert_eq!(while_counted, "2001-01-01");
+    assert_eq!(while_counted, past_day);
     assert_eq!(after_replacement, today);
     assert_eq!(other_order, today);
 
@@ -395,7 +396,7 @@ async fn r5_4_served_collection_start_follows_the_counted_reports() {
     pull(&n3, vec![s.clone()]).await;
     assert_eq!(served(&n3).await, today, "no report counts yet");
     assert_eq!(n3.verify_and_merge_rollups(vec![report.clone()]).await.unwrap().accepted, 1);
-    assert_eq!(served(&n3).await, "2001-01-01");
+    assert_eq!(served(&n3).await, past_day);
     pull(&n3, vec![replacement.clone()]).await;
     assert_eq!(served(&n3).await, today);
 }

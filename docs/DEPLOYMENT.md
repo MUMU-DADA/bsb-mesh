@@ -47,7 +47,13 @@ PostgreSQL 后端内置以下生产级加固能力：
 
 PostgreSQL 默认可能受操作系统 locale（如 `en_US.UTF-8` / `zh_CN.UTF-8`）影响文本排序顺序；`bsb-mesh` 在初始化 PostgreSQL 表结构时为全部 `TEXT` 列显式声明 `COLLATE "C"`（UTF-8 二进制字节序），与 SQLite 的默认 `BINARY` 排序完全一致，因此跨引擎混合组网可直接互相同步，无需对数据库实例的全局 locale 做特殊要求。
 
-> **议会链双重持久化（`council.json` + 数据库 `meta` 镜像）**：议会决议链档案默认保存在 `<db_path>.council.json`，同时会在启动与决议推进时**自动镜像写入数据库 `meta.council_chain_json`**（四张创世表零改动）。即使在容器重建或切换无状态节点时丢失本地 `.council.json`，只要连接的数据库仍在，节点重启即可按 `network_id` 校验并自动无损恢复 `established = true`；生产环境仍建议将 `node.key`、`bridge.key` 与 `.council.json` 纳入离线备份。
+> **议会链双重持久化（`council.json` + 数据库 `meta` 镜像）**：议会决议链档案默认保存在 `<db_path>.council.json`，同时会在启动与决议推进时**自动镜像写入数据库 `meta.council_chain_json`**（四张创世表零改动）。当容器重建或切换无状态节点丢失本地 `.council.json` 时，节点会**先用本地已验证的事件日志与网络定义核验该镜像的每一步是否都有同时期法定票数支撑（`verify_mirrored_chain`）**，通过后才自动恢复 `established = true`；生产环境仍建议将 `node.key`、`bridge.key` 与 `.council.json` 纳入离线备份。
+>
+> **主网密钥隔离与启动防误建保护**：
+> - **主网绝不要复用测试网的 `node.key`、`bridge.key` 或 `genesis.key`**（非议会记录不绑定 `network_id`）。
+> - 当 `config.toml` 已存在但 `node.key` 或 `bridge.key` 缺失时（例如数据卷未挂载），`bsb-mesh serve` 会**直接拒绝启动**而不会静默生成一套新密钥。
+> - `bsb-mesh keygen --out <路径>` 默认拒绝覆盖已存在文件，防止误覆盖创世或锚点密钥（需显式加 `--force`）。
+> - `serve`、`import-genesis`、`bootstrap-genesis` 在 SQLite 模式下共用 `<db_path>.active.lock` 排他锁，禁止在节点运行期间用离线工具覆盖正在写入的数据库文件。
 
 ### 1.3 SQLite ↔ PostgreSQL 迁移方式
 
@@ -69,7 +75,7 @@ PostgreSQL 默认可能受操作系统 locale（如 `en_US.UTF-8` / `zh_CN.UTF-8
   enabled_services = ["Bilibili"]
   ```
   - 社区节点仅同步与落盘 `global` + 已选站点的事件与统计汇总；对未启用或不支持站点的 `/api/*` 请求返回 `400` + `Cache-Control: no-store` 结构化 JSON（`service_not_enabled` / `unsupported_service`），不会被 Cloudflare 误缓存。
-  - 当单站社区节点被议会提案增补为锚点并进入表决/3 天公示期时，节点自动在日志、`/fed/v1/network`、`bsb-mesh status`、`/api/capabilities` 与 Web 控制台顶部发出 **`promotion_notice`** 告警，自动扩展有效站点至全站并回卷 peer 游标，在正式生效前后台补齐缺失站点的历史事件与统计汇总。
+  - 当单站社区节点被议会提案增补为锚点并进入表决/3 天公示期时，节点自动在日志、`/fed/v1/network`、`bsb-mesh status`、`/api/capabilities` 与 Web 控制台顶部发出 **`promotion_notice`** 告警，自动扩展有效站点至全站、回卷 peer 游标，并在后台在线执行 P2P 创世补齐；缺失站点的创世快照完成 SHA-256 校验前，该站点的 `/api/*` 请求会返回 `503 service_backfilling`（不向外提供不完整的片段数据）。
 - **无损存储瘦身与旧库自动升级**：L1（删除冗余 64-hex 用户索引）+ L2（单表合并 `genesis_segments` 至 `segments_view` 只读 `base_*` 基准列）使磁盘占用下降约 51%，`genesis_hash` v2 逐字节不变；从 pre-v8 升级启动时，SQLite 与 PostgreSQL 均在事务/Savepoint 内自动补全 `events.scope`、规范化 B 站创世行活 `service` 并为统计表迁移前导 `service` 主键，无需手动重建库。
 
 ---
@@ -91,7 +97,8 @@ PostgreSQL 默认可能受操作系统 locale（如 `en_US.UTF-8` / `zh_CN.UTF-8
 1. 在同目录创建 `<db_path>.importing.<pid>` 临时文件，开启 `PRAGMA journal_mode = OFF; synchronous = OFF; locking_mode = EXCLUSIVE;`。
 2. 仅建基础表与主键，先流式导入 48 万条创世数据并校验 `genesis_hash`（若 `--expect` 或配置中 `genesis_hash` 不匹配，自动删除临时文件，目标路径不留任何残留）。
 3. 数据落盘后顺序构建 11 个二级索引与部分索引（利用 SQLite 排序 B-Tree 构建，大幅减少随机 I/O）。
-4. 切回 `PRAGMA journal_mode = WAL; synchronous = NORMAL; wal_checkpoint(TRUNCATE);` 并原子 `rename` 至目标路径。
+4. 切回 `PRAGMA journal_mode = WAL; synchronous = NORMAL; wal_checkpoint(TRUNCATE);`，对临时文件执行 `fsync`，原子 `rename` 至目标路径后再对父目录 `fsync`。
+> 注意：运行 `import-genesis` 或 `bootstrap-genesis` 前请先停止 `bsb-mesh serve`（两者共用 `<db_path>.active.lock` 排他锁，运行期不会覆盖活跃库）。
 
 该机制将 1C1G 主机全量导入的峰值磁盘占用从 ~2.0x（曾产生 >600 MB `-wal` 峰值）压降至 **~1.0x**，且导入耗时缩短数倍。
 
@@ -157,7 +164,7 @@ WantedBy=multi-user.target
 
 - **双栈单监听套接字**：在 `[node]` 中配置 `listen = "[::]:9876"` 时，程序通过 `socket2` 显式设置 `IPV6_V6ONLY = false`，在 Linux 与 macOS 上均可用同一套接字同时接受 IPv4 与 IPv6 连接。
 - **CLI 通配符自动映射**：当 `[node] listen` 为 `0.0.0.0:9876` 或 `[::]:9876` 时，`bsb-mesh council` 与 `bsb-mesh node` 子命令会自动连接本机回环地址（`http://127.0.0.1:9876` / `http://[::1]:9876`），无需手动指定 `--url`。
-- **IPv6 SSRF 与限流分桶**：`[federation] reject_private_peers = true`（默认）除拦截私有 IPv4 外，同时拦截全部 IPv6 私有/链路本地/过渡与保留段（含 `::x.y.z.w`、`64:ff9b:1::/48`、6to4 `2002::/16`、Teredo `2001:0000::/32`、`100::/64`、`2001:2::/48`、`2001:db8::/32`、ORCHID/ORCHIDv2）；客户端 IPv6 限流与单 IP 投票去重按 `/64` 前缀分桶，避免用户切换同网段隐私地址绕过限流。
+- **IPv6 SSRF 与限流分桶**：`[federation] reject_private_peers = true`（默认）除拦截私有 IPv4 外，同时拦截全部 IPv6 私有/链路本地/过渡与保留段（含 `::x.y.z.w`、`64:ff9b:1::/48`、6to4 `2002::/16`、Teredo `2001:0000::/32`、`100::/64`、`2001:2::/48`、`2001:db8::/32`、ORCHID/ORCHIDv2）；客户端短窗口 IPv6 限流与单 IP 投票去重按 `/64` 分桶，每日跳过视图配额（`2,000`/日）与 NAT 节点普查准入按更粗的 **IPv4 `/24` 与 IPv6 `/48`** 分桶（防止单个 `/48` 网段刷出上万假节点或刷满锚点跳过配额）；对使用域名的 `Public` 节点探活改按可注册域名（`dom:<eTLD+1>`）分桶，避免经过 Cloudflare/CDN 共享出口 IP 的诚实节点互相误伤。
 
 ### 3.2 真实客户端 IP 与限流配置
 
@@ -266,11 +273,13 @@ client_ip_header = "cf-connecting-ip"
      profiles_root: .stats_federation.profiles_root_hash
    }'
    ```
-4. 确认公网经反向代理无法越权调用本机节点直投接口（未配置 `local_api_token` 时必须返回 `403`；已配置时未带令牌必须返回 `401`）：
+4. 确认公网经反向代理无法越权调用本机节点直投接口（未携带有效 Bearer 令牌必须返回 `401`，浏览器跨站 `Origin` / `Sec-Fetch-Site` 请求返回 `403`）：
    ```bash
    curl -s -o /dev/null -w "%{http_code}\n" -X POST "https://node1.example.com/api/node/submitSegments" \
      -H 'Content-Type: application/json' -d '{}'
    ```
+
+> **关于 `/api/localMonitor` 与 `/monitor` 的访问控制**：`/api/localMonitor` 统计的是**仅本机的流量与进程指标**（不向全网同步），接口本身默认对外只读开放以方便看板展示；如果运营者不希望公开本机流量与内存数据，请在 Nginx / Caddy 或 Cloudflare Access 中对 `/api/localMonitor` 与 `/monitor` 配置访问限制。
 
 ---
 
@@ -291,21 +300,25 @@ client_ip_header = "cf-connecting-ip"
 
 `POST /api/node/submitSegments`、`POST /api/node/vote`、`POST /api/node/profile` 使用本节点的 `node.key`（`origin = "native"`）直接签名入库并广播全网，自动完成批内与库内幂等去重（返回 `duplicate: true/false`），适合作为无人值守视频分析流水线的入库出口。
 
-- **默认安全策略（`[node] local_api_token = ""`）**：仅放行**直连本机回环（`127.0.0.1` / `[::1]`）且不携带任何反代转发头**（`X-Forwarded-For`、`CF-Connecting-IP`、`X-Real-IP`、`Forwarded`、`CF-Ray`、`True-Client-IP`）的请求。即便 Nginx / Caddy / `cloudflared` 运行在本机并反代到 `127.0.0.1:9876`，来自公网的请求仍会被严格拒绝（`403 Forbidden`）。
-- **跨机授权调用**：如需让另一台机器上的自动化 Worker 调用本节点直投接口，请生成高熵随机密钥填入 `[node] local_api_token`（切勿使用弱口令，且仅经 HTTPS 访问）：
+- **强制常量时间 Bearer 鉴权 + 禁 CORS + 禁跨站浏览请求**：
+  - `/api/node/*` 挂载在独立无 CORS 路由上；任何携带 `Origin` 头或非 `none` `Sec-Fetch-Site` 头的请求直接返回 **`403 Forbidden`**（阻断浏览器跨站与 DNS Rebinding 攻击）。
+  - **不再提供免认证的本机回环放行**（避免不添加转发头的反向代理导致公网绕过）：每次调用都必须携带 `Authorization: Bearer <token>`（未带或错误一律返回 **`401 Unauthorized`**）。
+  - 通过 `bsb-mesh init` / `bsb-mesh join` 初始化配置时会自动生成高熵随机 `[node] local_api_token`（并以 `0600` 权限落盘 `config.toml`）；若旧配置留空，节点启动时会自动在 `<node_key_dir>/local_api.token`（`0600`）生成并读取令牌，`bsb-mesh node ...` CLI 会自动加载该令牌，无需手工复制。
+- **跨机授权调用**：如需让另一台机器上的自动化 Worker 调用本节点直投接口，请将高熵随机密钥写入 `[node] local_api_token`（仅经 HTTPS 访问）：
   ```toml
   [node]
   local_api_token = "replace-with-64-hex-random-secret"
   ```
   调用时携带 `Authorization: Bearer <local_api_token>`：
   ```bash
-  # 使用 CLI 直投单个片段（默认读取 config.toml 的监听地址与 local_api_token）
+  # 使用 CLI 直投单个片段（默认读取 config.toml 或 local_api.token 中的令牌）
   bsb-mesh node submit --config /etc/bsb-mesh/config.toml \
     --video-id BV14741127BN --cid 168885122 \
     --start-sec 177.0 --end-sec 226.0 --category sponsor
 
   # 或通过 HTTP API 批量直投（单次最多 25 条，支持幂等重试）
   curl -sS -X POST "http://127.0.0.1:9876/api/node/submitSegments" \
+    -H "Authorization: Bearer $(cat /var/lib/bsb-mesh/local_api.token)" \
     -H "Content-Type: application/json" \
     -d '{
       "videoID": "BV14741127BN",
@@ -357,7 +370,7 @@ docker compose up -d
 ### 6.2 CI 与多平台预编译发布（`.github/workflows/`）
 
 - **[ci.yml](../.github/workflows/ci.yml)**：自动校验 `src/db/` 外零 `rusqlite` 引用、`--no-default-features` 纯 SQLite 零警告编译、全量单元/集成测试、真实 PostgreSQL 16 跨引擎对等/断线重连/展示名测试，以及 `Dockerfile` 构建验证。
-- **[release.yml](../.github/workflows/release.yml)**：推送 `v*` 标签（或手动 `workflow_dispatch` 预演）时，在全量测试通过后自动交叉编译并打包 5 份单二进制发行包及 `SHA256SUMS.txt`：
+- **[release.yml](../.github/workflows/release.yml)**：所有第三方 GitHub Action 均锁定到完整 commit SHA；推送 `v*` 标签（或手动 `workflow_dispatch` 预演）时，在全量测试通过后自动交叉编译并打包 5 份单二进制发行包、`SHA256SUMS.txt` 以及 GitHub Sigstore **Build Provenance Attestation**（可通过 `gh attestation verify` 校验）：
   - `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`（全静态链接，跨发行版零 `glibc` 依赖）
   - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`（基于 `glibc 2.31` 目标的高吞吐发行版，兼容 Debian 11+ / Ubuntu 20.04+ / RHEL 9+）
   - `aarch64-apple-darwin`（macOS Apple Silicon 原生构建）

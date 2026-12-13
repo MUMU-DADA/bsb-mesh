@@ -54,6 +54,7 @@ fn make_resolution(tag: &str, proposer: char, approvers: &str, add: &str, remove
         epoch: 0,
         add: keys(add),
         remove: keys(remove),
+        rules_version: None,
         reason: tag.into(),
         voting_secs: 7 * 86_400,
     }];

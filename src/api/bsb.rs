@@ -112,34 +112,69 @@ pub(crate) fn resolve_requested_service(
             .into_response());
     }
 
+    if !state.db.is_service_genesis_ready(site.name) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            Json(json!({
+                "error": "service_backfilling",
+                "service": site.name,
+                "message": format!(
+                    "Service '{}' is currently backfilling pinned genesis data and is not ready to serve yet.",
+                    site.name
+                )
+            })),
+        )
+            .into_response());
+    }
+
     Ok(site)
 }
 
 pub async fn get_ready(State(state): State<AppState>) -> impl IntoResponse {
-    if state.db.is_established() {
-        (StatusCode::OK, "OK")
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "not established: waiting for the anchor list's history")
+    if !state.db.is_established() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not established: waiting for the anchor list's history",
+        );
     }
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        );
+    }
+    (StatusCode::OK, "OK")
 }
 
 /// A node that applies no anchor list yet (council.rs: not established) would serve what the
-/// anchor nodes hid or banned. It serves no segments until it knows the list.
+/// anchor nodes hid or banned, and a binary older than the network's enacted `active_rules_version`
+/// would disagree with upgraded nodes. Fail closed (`503`) in both cases.
 pub async fn refuse_until_established(
     State(state): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if state.db.is_established() {
-        next.run(req).await
-    } else {
-        (
+    if !state.db.is_established() {
+        return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(axum::http::header::RETRY_AFTER, "60")],
             "this node is not established yet (it is taking the anchor list's history from its pinned peers)",
         )
-            .into_response()
+            .into_response();
     }
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn build_status_value(state: &AppState) -> Value {
@@ -1385,8 +1420,11 @@ pub async fn post_viewed_video_sponsor_time(
 /// Mainline BSB compatible `GET /api/userInfo?userID=...` or `?publicUserID=...`.
 pub async fn get_user_info(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
     let mut user_id: Option<String> = None;
     let mut public_user_id: Option<String> = None;
     let mut values: Vec<String> = Vec::new();
@@ -1406,7 +1444,10 @@ pub async fn get_user_info(
     }
 
     let resolved_uid = if let Some(priv_uid) = user_id {
-        state.cached_public_user_id(&priv_uid)
+        let Some(pub_id) = state.cached_public_user_id_for_ip(&ip_key, &priv_uid) else {
+            return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+        };
+        pub_id
     } else if let Some(pub_uid) = public_user_id {
         pub_uid
     } else {
@@ -1518,10 +1559,16 @@ pub async fn get_user_info(
 /// Mainline BSB compatible `GET /api/getUsername?userID=...` or `?publicUserID=...`.
 pub async fn get_username(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
     let resolved = if let Some(uid) = q.get("userID").filter(|s| !s.is_empty()) {
-        state.cached_public_user_id(uid)
+        let Some(pub_id) = state.cached_public_user_id_for_ip(&ip_key, uid) else {
+            return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+        };
+        pub_id
     } else if let Some(puid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
         puid.clone()
     } else {
@@ -1529,10 +1576,13 @@ pub async fn get_username(
     };
 
     let trust = state.db.current_trust();
+    let own_bridge = state.bridge_kp.pubkey_hex();
     match state
         .db
         .reader
-        .with_db(move |conn| db_stats::query_bsb_username(conn, &trust, &resolved))
+        .with_db(move |conn| {
+            db_stats::query_bsb_username_with_local(conn, &trust, &resolved, Some(&own_bridge))
+        })
         .await
     {
         Ok(user_name) => Json(json!({ "userName": user_name })).into_response(),
@@ -1605,10 +1655,12 @@ pub async fn post_set_username(
     };
 
     let ip_key = client_ip_key(&state, &headers, addr);
-    if !state.bridge_vote_limiter.allow(
-        &ip_key,
-        state.config.legacy_bridge.max_votes_per_ip_per_min,
-    ) {
+    if !state.set_username_limiter.allow(&ip_key, 20)
+        || !state.bridge_vote_limiter.allow(
+            &ip_key,
+            state.config.legacy_bridge.max_votes_per_ip_per_min,
+        )
+    {
         state
             .metrics
             .bridge_rate_limited
@@ -1624,13 +1676,15 @@ pub async fn post_set_username(
 
     let puid_q = public_user_id.clone();
     let trust_q = trust.clone();
+    let own_bridge_q = state.bridge_kp.pubkey_hex();
     let (existing_state, genesis_name) = match state
         .db
         .reader
         .with_db(move |conn| {
-            let st = db_profiles::query_subject_profile_state(
+            let st = db_profiles::query_subject_profile_state_with_local(
                 conn,
                 &trust_q,
+                Some(&own_bridge_q),
                 ProfileSubjectKind::LegacyUser,
                 &puid_q,
             )?;
@@ -1719,7 +1773,7 @@ pub async fn post_set_username(
         .await
     {
         Ok(stats) if stats.accepted > 0 || stats.duplicates > 0 => {
-            if stats.accepted > 0 {
+            if stats.accepted > 0 && trust.is_trusted(&prof.signer_pubkey) {
                 let st = state.clone();
                 tokio::spawn(async move {
                     crate::federation::broadcast_display_profile(&st, prof).await;
@@ -1736,68 +1790,53 @@ pub async fn post_set_username(
 }
 
 fn ct_eq_str(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut diff = ab.len() ^ bb.len();
-    let len = ab.len().min(bb.len());
-    for i in 0..len {
-        diff |= (ab[i] ^ bb[i]) as usize;
+    let ha = crate::crypto::sha256_bytes(a.as_bytes());
+    let hb = crate::crypto::sha256_bytes(b.as_bytes());
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= ha[i] ^ hb[i];
     }
-    diff == 0
+    diff == 0 && a.len() == b.len()
 }
 
 /// Guard local/automated node write endpoints (`/api/node/*`):
-/// - When `[node] local_api_token` is configured: require constant-time `Authorization: Bearer <token>`.
-/// - When `[node] local_api_token` is empty (default): require a direct unproxied loopback TCP
-///   connection (`127.0.0.1` / `::1`) carrying NO reverse-proxy forwarding headers so public
-///   internet requests behind Nginx/Caddy/cloudflared can never bypass loopback protection.
+/// 1. Unconditionally reject browser / cross-origin requests carrying `Origin` or a non-`none`
+///    `Sec-Fetch-Site` header (`403 Forbidden`), blocking local-webpage CSRF.
+/// 2. Always require constant-time `Authorization: Bearer <effective_local_api_token>` (`401 Unauthorized`
+///    otherwise, with no unauthenticated loopback bypass).
 fn check_local_node_api_auth(
     state: &AppState,
-    addr: SocketAddr,
+    _addr: SocketAddr,
     headers: &HeaderMap,
 ) -> Result<(), (StatusCode, &'static str)> {
-    let configured = state.config.node.local_api_token.trim();
-    if !configured.is_empty() {
-        let provided = headers
-            .get(header::AUTHORIZATION)
+    if headers.contains_key(header::ORIGIN)
+        || headers
+            .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| {
-                s.strip_prefix("Bearer ")
-                    .or_else(|| s.strip_prefix("bearer "))
-            })
-            .map(str::trim)
-            .unwrap_or("");
-        if ct_eq_str(provided, configured) {
-            return Ok(());
-        }
+            .is_some_and(|s| !s.trim().eq_ignore_ascii_case("none"))
+    {
         return Err((
-            StatusCode::UNAUTHORIZED,
-            "valid Authorization: Bearer token required",
+            StatusCode::FORBIDDEN,
+            "browser or cross-origin requests are forbidden on /api/node/*",
         ));
     }
 
-    const PROXY_HEADERS: &[&str] = &[
-        "x-forwarded-for",
-        "cf-connecting-ip",
-        "x-real-ip",
-        "forwarded",
-        "cf-ray",
-        "true-client-ip",
-    ];
-    let has_proxy_header = PROXY_HEADERS.iter().any(|h| headers.contains_key(*h));
-    let direct_loopback = match addr.ip() {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
-        }
-    };
-    let resolved_loopback = resolve_client_ip(state, headers, addr).is_loopback();
-    if direct_loopback && resolved_loopback && !has_proxy_header {
+    let expected = state.effective_local_api_token();
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .unwrap_or("");
+    if !expected.is_empty() && ct_eq_str(provided, expected) {
         Ok(())
     } else {
         Err((
-            StatusCode::FORBIDDEN,
-            "node automation API is restricted to direct loopback connections unless [node] local_api_token is configured",
+            StatusCode::UNAUTHORIZED,
+            "valid Authorization: Bearer <local_api_token> required",
         ))
     }
 }
@@ -2475,10 +2514,16 @@ pub async fn get_segment_info(
 /// Mainline BSB compatible `GET /api/userStats?userID=...` or `?publicUserID=...`.
 pub async fn get_user_stats(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
     let resolved_uid = if let Some(priv_uid) = q.get("userID").filter(|s| !s.is_empty()) {
-        state.cached_public_user_id(priv_uid)
+        let Some(pub_id) = state.cached_public_user_id_for_ip(&ip_key, priv_uid) else {
+            return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+        };
+        pub_id
     } else if let Some(pub_uid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
         pub_uid.clone()
     } else {
@@ -2601,10 +2646,16 @@ pub async fn get_video_labels_by_hash(
 /// Mainline-compatible `GET /api/isUserVIP?userID=<private>` (also supports `publicUserID`).
 pub async fn get_is_user_vip(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
     let hashed = if let Some(priv_uid) = q.get("userID").filter(|s| !s.is_empty()) {
-        state.cached_public_user_id(priv_uid)
+        let Some(pub_id) = state.cached_public_user_id_for_ip(&ip_key, priv_uid) else {
+            return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+        };
+        pub_id
     } else if let Some(pub_uid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
         pub_uid.clone()
     } else {
@@ -2629,10 +2680,16 @@ pub async fn get_is_user_vip(
 /// Mainline-compatible `GET /api/getViewsForUser?userID=<private>` (also supports `publicUserID`).
 pub async fn get_views_for_user(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
     let resolved_uid = if let Some(priv_uid) = q.get("userID").filter(|s| !s.is_empty()) {
-        state.cached_public_user_id(priv_uid)
+        let Some(pub_id) = state.cached_public_user_id_for_ip(&ip_key, priv_uid) else {
+            return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+        };
+        pub_id
     } else if let Some(pub_uid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
         pub_uid.clone()
     } else {
@@ -2660,10 +2717,16 @@ pub async fn get_views_for_user(
 /// Mainline-compatible `GET /api/getSavedTimeForUser?userID=<private>` (also supports `publicUserID`).
 pub async fn get_saved_time_for_user(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
     let resolved_uid = if let Some(priv_uid) = q.get("userID").filter(|s| !s.is_empty()) {
-        state.cached_public_user_id(priv_uid)
+        let Some(pub_id) = state.cached_public_user_id_for_ip(&ip_key, priv_uid) else {
+            return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+        };
+        pub_id
     } else if let Some(pub_uid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
         pub_uid.clone()
     } else {
@@ -2693,8 +2756,14 @@ pub async fn get_saved_time_for_user(
 /// Mainline-compatible `GET /api/userID?username=<name>&exact=true|false`.
 pub async fn get_user_id(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.user_id_search_limiter.allow(&ip_key, 60) {
+        return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+    }
     let Some(username) = q.get("username").cloned() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -2707,10 +2776,22 @@ pub async fn get_user_id(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let trust = state.db.current_trust();
+    let own_bridge = state.bridge_kp.pubkey_hex();
+    let reader = state.db.reader.clone();
     match state
-        .db
-        .reader
-        .with_db(move |conn| db_stats::query_user_ids_by_username(conn, &trust, &username, exact))
+        .run_heavy(async move {
+            reader
+                .with_db(move |conn| {
+                    db_stats::query_user_ids_by_username_with_local(
+                        conn,
+                        &trust,
+                        Some(&own_bridge),
+                        &username,
+                        exact,
+                    )
+                })
+                .await
+        })
         .await
     {
         Ok(items) if !items.is_empty() => Json(items).into_response(),
@@ -2965,6 +3046,92 @@ pub(crate) fn rate_limit_key_for_ip(ip: IpAddr) -> String {
             }
         },
     }
+}
+
+/// Coarser subnet key used for daily anti-Sybil caps (node census admission & daily skip-view
+/// budgets): IPv4 `/24` and IPv6 `/48` (blocking a single `/48` allocation from spawning 65k
+/// independent `/64` buckets).
+pub fn census_subnet_key_for_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => {
+                let o = v4.octets();
+                format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+            }
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+            }
+        },
+    }
+}
+
+/// Derive a coarse `/24` / `/48` subnet key from either a raw IP string or a `/64` key produced
+/// by [`rate_limit_key_for_ip`].
+pub(crate) fn subnet_key_for_rate_limit_key(ip_key: &str) -> String {
+    if let Ok(ip) = ip_key.parse::<IpAddr>() {
+        return census_subnet_key_for_ip(ip);
+    }
+    if let Some(prefix) = ip_key.strip_suffix("::/64") {
+        let mut parts = prefix.split(':');
+        if let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) {
+            return format!("{a}:{b}:{c}::/48");
+        }
+    }
+    ip_key.to_string()
+}
+
+/// Registrable-domain bucket (`dom:<etld+1>`) for verified domain-hostname outbound `Public`
+/// census probes so unrelated honest nodes behind shared Cloudflare/CDN egress IPs do not collide
+/// on a single proxy IP. Returns `None` for IP literals or single-label hosts (`localhost`).
+pub fn registrable_domain_bucket_for_url(norm_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(norm_url).ok()?;
+    let url::Host::Domain(domain) = parsed.host()? else {
+        return None;
+    };
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let is_two_part_tld = matches!(
+        last2.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "ac.uk"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "gov.cn"
+            | "edu.cn"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "ac.jp"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "com.tw"
+            | "org.tw"
+            | "com.hk"
+            | "com.br"
+            | "com.sg"
+            | "co.kr"
+            | "co.nz"
+            | "co.in"
+    );
+    let take_n = if is_two_part_tld && labels.len() >= 3 {
+        3
+    } else {
+        2
+    };
+    let start = labels.len() - take_n;
+    Some(format!("dom:{}", labels[start..].join(".")))
 }
 
 /// Client address used for rate limiting.

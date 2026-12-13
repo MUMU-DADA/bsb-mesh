@@ -62,6 +62,9 @@ pub enum CouncilCommand {
         /// Node key ids to remove, comma-separated
         #[arg(long, value_delimiter = ',')]
         remove: Vec<String>,
+        /// Optional in-network rules version upgrade (`> current active_rules_version`, preserves `network_id`)
+        #[arg(long)]
+        upgrade_rules_to: Option<u32>,
         /// Human-readable motivation / summary (max 512 bytes)
         #[arg(long, default_value = "")]
         reason: String,
@@ -187,18 +190,19 @@ pub async fn run(cmd: CouncilCommand) -> Result<()> {
             at,
             add,
             remove,
+            upgrade_rules_to,
             reason,
             voting_days,
             voting_hours,
             voting_secs,
         } => {
-            if add.is_empty() && remove.is_empty() {
-                bail!("give at least one --add or --remove node key");
+            if add.is_empty() && remove.is_empty() && upgrade_rules_to.is_none() {
+                bail!("give at least one --add, --remove node key, or --upgrade-rules-to <version>");
             }
             let custom_secs = voting_secs
                 .or_else(|| voting_hours.map(|h| h.saturating_mul(3600)))
                 .or_else(|| voting_days.map(|d| d.saturating_mul(86_400)));
-            propose(at, add, remove, reason, custom_secs).await
+            propose(at, add, remove, upgrade_rules_to, reason, custom_secs).await
         }
         CouncilCommand::Vote { at, resolution, choice, reason } => {
             vote(at, resolution, choice.into(), reason).await
@@ -301,6 +305,8 @@ struct StatusResponse {
     needed: usize,
     #[serde(default)]
     anchors_in_force: Vec<String>,
+    #[serde(default)]
+    active_rules_version: u32,
     #[serde(default)]
     chain_digest: String,
     #[serde(default)]
@@ -712,6 +718,7 @@ async fn propose(
     at: SignArgs,
     add_raw: Vec<String>,
     remove_raw: Vec<String>,
+    upgrade_rules_to: Option<u32>,
     reason: String,
     custom_voting_secs: Option<u64>,
 ) -> Result<()> {
@@ -744,8 +751,11 @@ async fn propose(
     if add.iter().any(|k| remove.contains(k)) {
         bail!("--add and --remove cannot contain the same key");
     }
-    let Some(resulting) = council::apply_delta(&st.list, &add, &remove) else {
-        bail!("those --add/--remove keys produce no valid change to the current anchor list");
+    let cur_rv = st.active_rules_version.max(bsb_mesh::network::RULES_VERSION);
+    let Some((resulting, next_rv)) =
+        council::apply_transition(&st.list, cur_rv, &add, &remove, upgrade_rules_to)
+    else {
+        bail!("those --add/--remove/--upgrade-rules-to arguments produce no valid transition from the current council state");
     };
     let voting_secs = custom_voting_secs.unwrap_or_else(|| rules.default_voting_secs());
     if voting_secs < rules.min_voting_secs() || voting_secs > rules.max_voting_secs() {
@@ -762,6 +772,7 @@ async fn propose(
         epoch: st.epoch,
         add: add.clone(),
         remove: remove.clone(),
+        rules_version: upgrade_rules_to,
         reason: reason.clone(),
         voting_secs,
     })?;
@@ -784,6 +795,9 @@ async fn propose(
     }
     for k in &remove {
         println!("  - {k}");
+    }
+    if next_rv > cur_rv {
+        println!("  Rules upgrade : v{cur_rv} -> v{next_rv}");
     }
     if !reason.is_empty() {
         println!("  Reason        : {reason}");

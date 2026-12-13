@@ -318,6 +318,9 @@ pub fn prepare_join_config(
         cfg.node.db_path = data_dir.join("bsb-mesh.db");
         cfg.node.node_key_path = data_dir.join("node.key");
         cfg.node.bridge_key_path = data_dir.join("bridge.key");
+        if cfg.node.local_api_token.trim().is_empty() {
+            cfg.node.local_api_token = crate::config::generate_local_api_token_hex();
+        }
         if overrides.listen.is_none() {
             if let Some(dl) = default_init_listen.map(str::trim).filter(|s| !s.is_empty()) {
                 let _: SocketAddr = dl

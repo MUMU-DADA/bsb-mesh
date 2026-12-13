@@ -439,6 +439,8 @@ fn build_parity_fixture() -> ParityFixture {
             reachability: NodeReachability::Public,
             public_url: "https://parity-anchor.example.test".into(),
             last_seen_ms: fixed_now_ms.saturating_sub(15_000),
+            bridge_pubkey_b64: String::new(),
+            bridge_bind_sig: String::new(),
         }],
         0,
     )

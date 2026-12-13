@@ -18,8 +18,15 @@ use std::collections::BTreeMap;
 
 /// Version of the rules that turn records into results (vote weighting, who carries authority,
 /// independent council resolutions, statistics, hybrid signatures, multi-site logical scoping).
-/// Changing any of those rules means raising this number, which changes every network id.
+/// Changing this baseline constant changes every network id; in-network future rule upgrades are
+/// enacted via `active_rules_version` without changing `network_id`.
 pub const RULES_VERSION: u32 = 8;
+/// Highest in-network `active_rules_version` this binary knows how to evaluate.
+/// If governance (`council.appoint` or `council.propose`) activates a higher rules version,
+/// outdated nodes fail closed (`503`) until upgraded.
+pub const MAX_SUPPORTED_RULES_VERSION: u32 = 8;
+/// Upper bound on valid `rules_version` values accepted in governance records.
+pub const MAX_FUTURE_RULES_VERSION: u32 = 1_000;
 
 /// Statistics rules shared by the whole network (part of `RULES_VERSION`).
 pub const ROLLUP_MAX_ENTRIES: usize = 2_000;

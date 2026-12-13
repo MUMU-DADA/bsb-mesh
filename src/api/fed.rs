@@ -30,6 +30,7 @@ use tracing::error;
 #[derive(Debug, Deserialize)]
 pub struct FedInfoQuery {
     pub challenge: Option<String>,
+    pub target_url: Option<String>,
 }
 
 pub async fn get_fed_info(
@@ -53,6 +54,28 @@ pub async fn get_fed_info(
         )
             .into_response();
     }
+    let bound_target_url = if let Some(raw_target) = q.target_url.filter(|s| !s.is_empty()) {
+        let Some(norm_target) = normalize_peer_url(&raw_target) else {
+            return (StatusCode::BAD_REQUEST, "invalid target_url").into_response();
+        };
+        let Some(own_public) = normalize_peer_url(&state.config.node.public_url) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                "target_url requested on node without configured public_url",
+            )
+                .into_response();
+        };
+        if norm_target != own_public {
+            return (
+                StatusCode::BAD_REQUEST,
+                "target_url does not match this node's configured public_url",
+            )
+                .into_response();
+        }
+        Some(norm_target)
+    } else {
+        None
+    };
     let ip_key = client_ip_key(&state, &headers, addr);
     if !state.fed_challenge_limiter.allow(&ip_key, 60) {
         return (
@@ -61,7 +84,7 @@ pub async fn get_fed_info(
         )
             .into_response();
     }
-    match build_fed_info_with_challenge(&state, challenge).await {
+    match build_fed_info_with_challenge(&state, challenge, bound_target_url).await {
         Ok(info) => Json(info).into_response(),
         Err(e) => {
             error!("get_fed_info challenge signing error: {e}");
@@ -389,7 +412,8 @@ pub async fn post_fed_events(
     }
 }
 
-/// Lightweight announce endpoint: rate-limited & concurrency-capped to prevent SSRF reflection floods.
+/// Signed lightweight announce endpoint: signature-verified, rate-limited (30/IP/min), debounced
+/// per peer (>= 5s), and concurrency-capped to prevent SSRF reflection floods.
 pub async fn post_fed_announce(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -400,8 +424,28 @@ pub async fn post_fed_announce(
         return StatusCode::FORBIDDEN;
     }
     let ip_key = client_ip_key(&state, &headers, addr);
-    if !state.fed_announce_limiter.allow(&ip_key, 60) {
+    if !state.fed_announce_limiter.allow(&ip_key, 30) {
         return StatusCode::TOO_MANY_REQUESTS;
+    }
+    if !state
+        .bad_sig_ip_limiter
+        .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
+    {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
+    let now_ms = state.now_ms();
+    let req_verify = req.clone();
+    match tokio::task::spawn_blocking(move || req_verify.verify_signature(now_ms)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            if matches!(e, ProtocolError::Crypto(_)) {
+                state
+                    .bad_sig_ip_limiter
+                    .charge_n(&ip_key, 1, MAX_BAD_SIGS_PER_IP_PER_MIN);
+            }
+            return StatusCode::BAD_REQUEST;
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
     }
     state
         .metrics
@@ -417,16 +461,12 @@ pub async fn post_fed_announce(
         .filter(|id| id.len() == 64 && !state.db.has_event(id))
         .collect();
 
-    // The announce itself proves nothing about its sender. An unknown `public_url` is contacted at
-    // most once per announce, has to answer the node handshake under the claimed key before it is
-    // added as a peer, and only then is asked for the announced events.
     let Some(norm) = crate::state::normalize_peer_url(&req.public_url) else {
         return StatusCode::ACCEPTED;
     };
     if !crate::state::is_allowed_peer_url(&norm, state.config.federation.reject_private_peers) {
         return StatusCode::ACCEPTED;
     }
-    let now_ms = state.now_ms();
     let existing = state.peers.list_all().into_iter().find(|p| p.url == norm);
     // "Known" means it already answered the handshake (so it was checked to be on this network).
     // A configured peer that was not reached yet goes through the handshake like a new one.
@@ -439,8 +479,26 @@ pub async fn post_fed_announce(
     {
         return StatusCode::ACCEPTED;
     }
+    // Never let a third-party signer trigger pulls or consume debounce budget for a known peer URL.
+    if known
+        && existing
+            .as_ref()
+            .and_then(|p| p.node_pubkey.as_deref())
+            != Some(req.node_pubkey.as_str())
+    {
+        return StatusCode::ACCEPTED;
+    }
     let may_add = state.config.federation.enable_peer_discovery;
     if (known && missing.is_empty()) || (!known && !may_add) {
+        return StatusCode::ACCEPTED;
+    }
+    // Debounce pulls per verified peer (or per `(url, claimed_key)` probe for unknown URLs) to >= 5s.
+    let debounce_key = if known {
+        norm.clone()
+    } else {
+        format!("probe:{norm}:{}", req.node_pubkey)
+    };
+    if !state.peers.allow_announce_pull(&debounce_key, now_ms, 5_000) {
         return StatusCode::ACCEPTED;
     }
     if let Ok(permit) = state.announce_pull_sem.clone().try_acquire_owned() {
@@ -487,6 +545,8 @@ pub async fn get_fed_network_definition(State(state): State<AppState>) -> Respon
     Json(serde_json::json!({
         "network_id": net.network_id,
         "rules_version": crate::network::RULES_VERSION,
+        "active_rules_version": trust.active_rules_version,
+        "max_supported_rules_version": crate::network::MAX_SUPPORTED_RULES_VERSION,
         "genesis_hash": net.genesis_hash,
         "genesis_hashes": net.genesis_hashes,
         "supported_services": crate::sites::supported_service_names(),
@@ -543,6 +603,8 @@ fn council_summary(state: &AppState, now_ms: u64) -> serde_json::Value {
         "established": chain.established,
         "epoch": chain.epoch,
         "epoch_start": chain.epoch_start,
+        "active_rules_version": chain.applied_rules_version(),
+        "max_supported_rules_version": crate::network::MAX_SUPPORTED_RULES_VERSION,
         "step_in_progress": chain.step_in_progress(),
         "chain_digest": chain.digest(),
         "pending": chain.pending.iter().map(|(id, first)| serde_json::json!({
@@ -582,6 +644,8 @@ pub async fn get_fed_council(
         "list": list,
         "needed": crate::council::need(list.len()),
         "anchors_in_force": chain.applied_list(),
+        "active_rules_version": chain.applied_rules_version(),
+        "max_supported_rules_version": crate::network::MAX_SUPPORTED_RULES_VERSION,
         "chain_digest": chain.digest(),
         "pending": chain.pending.iter().map(|(id, first)| serde_json::json!({
             "resolution_id": id,
@@ -670,50 +734,48 @@ pub async fn get_fed_council(
         }
     }
     let trust_for_names = state.db.current_trust();
+    let mut name_pks: Vec<String> = list.clone();
+    if let Some(arr) = extra.get("resolutions").and_then(|v| v.as_array()) {
+        for r in arr {
+            if let Some(k) = r.get("proposer").and_then(|v| v.as_str()) {
+                name_pks.push(k.to_string());
+            }
+            for field in ["add", "remove"] {
+                if let Some(ks) = r.get(field).and_then(|v| v.as_array()) {
+                    for k in ks.iter().filter_map(|v| v.as_str()) {
+                        name_pks.push(k.to_string());
+                    }
+                }
+            }
+            if let Some(bs) = r.get("ballots").and_then(|v| v.as_array()) {
+                for b in bs {
+                    if let Some(k) = b.get("member").and_then(|v| v.as_str()) {
+                        name_pks.push(k.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let query_pks = name_pks.clone();
     if let Ok(profile_map) = state
         .db
         .reader
-        .with_db(move |conn| db_profiles::load_display_profiles_map(conn, &trust_for_names))
+        .with_db(move |conn| {
+            db_profiles::load_display_profiles_for_subjects(
+                conn,
+                &trust_for_names,
+                None,
+                &query_pks,
+                &[],
+            )
+        })
         .await
     {
         let mut member_names = std::collections::BTreeMap::<String, String>::new();
-        for pk in &list {
+        for pk in &name_pks {
             let n = profile_map.resolve_node_name(pk);
             if !n.is_empty() {
                 member_names.insert(pk.clone(), n);
-            }
-        }
-        if let Some(arr) = extra.get("resolutions").and_then(|v| v.as_array()) {
-            for r in arr {
-                for key in [r.get("proposer").and_then(|v| v.as_str())]
-                    .into_iter()
-                    .flatten()
-                {
-                    let n = profile_map.resolve_node_name(key);
-                    if !n.is_empty() {
-                        member_names.insert(key.to_string(), n);
-                    }
-                }
-                for field in ["add", "remove"] {
-                    if let Some(ks) = r.get(field).and_then(|v| v.as_array()) {
-                        for k in ks.iter().filter_map(|v| v.as_str()) {
-                            let n = profile_map.resolve_node_name(k);
-                            if !n.is_empty() {
-                                member_names.insert(k.to_string(), n);
-                            }
-                        }
-                    }
-                }
-                if let Some(bs) = r.get("ballots").and_then(|v| v.as_array()) {
-                    for b in bs {
-                        if let Some(k) = b.get("member").and_then(|v| v.as_str()) {
-                            let n = profile_map.resolve_node_name(k);
-                            if !n.is_empty() {
-                                member_names.insert(k.to_string(), n);
-                            }
-                        }
-                    }
-                }
             }
         }
         if let Some(e) = extra.as_object_mut() {
@@ -1109,7 +1171,15 @@ pub async fn post_fed_node_heartbeat(
     }
 
     let today = unix_ms_to_cst_date(now_ms);
-    if !state.admit_census_ip_budget(&today, &ip_key, NodeReachability::Nat, &proof.node_pubkey) {
+    let subnet_key = crate::api::bsb::census_subnet_key_for_ip(
+        crate::api::bsb::resolve_client_ip(&state, &headers, addr),
+    );
+    if !state.admit_census_ip_budget(
+        &today,
+        &subnet_key,
+        NodeReachability::Nat,
+        &proof.node_pubkey,
+    ) {
         state
             .metrics
             .node_heartbeats_rejected
@@ -1118,7 +1188,7 @@ pub async fn post_fed_node_heartbeat(
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
                 "accepted": false,
-                "reason": "daily NAT node admission cap reached for this IP"
+                "reason": "daily NAT node admission cap reached for this subnet"
             })),
         )
             .into_response();
@@ -1132,6 +1202,8 @@ pub async fn post_fed_node_heartbeat(
         reachability: NodeReachability::Nat,
         public_url: String::new(),
         last_seen_ms: now_ms,
+        bridge_pubkey_b64: proof.bridge_pubkey_b64,
+        bridge_bind_sig: proof.bridge_sig,
     };
     state
         .record_witnessed_nodes(vec![(today.clone(), entry)], true)
@@ -1371,6 +1443,13 @@ pub async fn post_fed_profiles(
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
     let ip_key = client_ip_key(&state, &headers, addr);
+    if !state.fed_profiles_limiter.allow(&ip_key, 60) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "display profile ingest rate limit exceeded",
+        )
+            .into_response();
+    }
     if !state
         .bad_sig_ip_limiter
         .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
@@ -1394,7 +1473,7 @@ pub async fn post_fed_profiles(
             .into_response();
     }
 
-    match state.verify_and_merge_display_profiles(profiles).await {
+    match state.verify_and_merge_remote_display_profiles(profiles).await {
         Ok(stats) => {
             if stats.bad_sigs > 0 {
                 state.bad_sig_ip_limiter.charge_n(

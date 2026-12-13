@@ -51,12 +51,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/lockCategories", get(bsb::get_lock_categories))
         .route("/api/lockCategories/{prefix}", get(bsb::get_lock_categories_by_hash))
         .route("/api/lockReason", get(bsb::get_lock_reason))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), bsb::refuse_until_established));
+
+    // Local/automated node write endpoints: mounted OUTSIDE CorsLayer so browsers cannot trigger
+    // CORS preflights or cross-origin credentialed/non-credentialed requests; handlers also reject
+    // any Origin / cross-site Sec-Fetch-Site header and always require constant-time Bearer token.
+    let local_node_needs_list = Router::new()
         .route("/api/node/submitSegments", post(bsb::post_node_submit_segments))
         .route("/api/node/vote", post(bsb::post_node_vote))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), bsb::refuse_until_established));
+    let local_node_router = Router::new()
+        .merge(local_node_needs_list)
+        .route("/api/node/profile", post(bsb::post_node_profile))
+        .with_state(state.clone());
 
     let traffic_state = state.clone();
-    Router::new()
+    let public_router = Router::new()
         .merge(needs_the_list)
         // Built-in live decentralized network & BSB statistics console + Prometheus metrics
         .route("/", get(telemetry::get_dashboard))
@@ -97,7 +107,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/localMonitor", get(telemetry::get_local_monitor))
         .route("/api/getUsername", get(bsb::get_username))
         .route("/api/setUsername", post(bsb::post_set_username))
-        .route("/api/node/profile", post(bsb::post_node_profile))
         .route(
             "/api/viewedVideoSponsorTime",
             get(bsb::post_viewed_video_sponsor_time).post(bsb::post_viewed_video_sponsor_time),
@@ -130,11 +139,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fed/v1/genesis/manifest", get(fed::get_fed_genesis_manifest))
         .route("/fed/v1/genesis/chunk", get(fed::get_fed_genesis_chunk))
         .with_state(state)
+        .layer(cors);
+
+    public_router
+        .merge(local_node_router)
         .layer(RequestBodyLimitLayer::new(512 * 1024)) // Hard 512 KB Ingress cap (docs/SIGNATURES.md §6)
         .layer(axum::middleware::from_fn_with_state(
             traffic_state,
             telemetry::track_local_http_traffic,
         ))
         .layer(CompressionLayer::new())
-        .layer(cors)
 }

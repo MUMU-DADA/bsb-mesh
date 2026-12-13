@@ -1,7 +1,7 @@
 use crate::db::backend::{DbConn, DbConnExt, SqlDialect, SqlParam};
 use crate::db::profiles::{
-    load_display_profiles_map, load_known_node_identities, query_one_dynamic_display_name,
-    NodeIdentityMeta,
+    load_display_profiles_for_contributors, load_display_profiles_for_subjects,
+    load_known_node_identities, query_one_dynamic_display_name_with_local, NodeIdentityMeta,
 };
 use crate::network::{ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT};
 use crate::protocol::{
@@ -31,6 +31,13 @@ pub const EARLIEST_STAT_DATE: &str = "1970-01-01";
 pub struct StatsPolicyFilter {
     /// Only used to split telemetry into "reported by this node" and "by others".
     pub self_pubkey: String,
+    /// Optional local bridge pubkey, allowing unvouched community nodes to resolve their own
+    /// locally-signed `LegacyUser` display names on local BSB read APIs without affecting
+    /// canonical federated root hashes.
+    pub self_bridge_pubkey: Option<String>,
+    /// Current `network_id` used to cryptographically verify `bridge_bind_sig` proofs inside
+    /// `daily_node_census` before attributing bridged submissions to a node.
+    pub network_id: String,
     pub trust: TrustSnapshot,
     pub max_seg_skips: u64,
     pub max_node_daily_skips: u64,
@@ -44,11 +51,23 @@ impl StatsPolicyFilter {
         let active_since_date = EARLIEST_STAT_DATE.to_string();
         Self {
             self_pubkey,
+            self_bridge_pubkey: None,
+            network_id: String::new(),
             trust,
             max_seg_skips: ROLLUP_MAX_SKIPS_PER_SEGMENT,
             max_node_daily_skips: ROLLUP_MAX_SKIPS_PER_NODE_DAY,
             active_since_date,
         }
+    }
+
+    pub fn with_self_bridge(mut self, bridge_pubkey: String) -> Self {
+        self.self_bridge_pubkey = Some(bridge_pubkey);
+        self
+    }
+
+    pub fn with_network_id(mut self, network_id: String) -> Self {
+        self.network_id = network_id;
+        self
     }
 
     /// Does this node's report count? The same answer on every node of the network.
@@ -2483,7 +2502,6 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
 
         let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
         let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
-        let profiles = load_display_profiles_map(conn, &policy.trust)?;
         let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
         let mut delta = collect_view_delta_for_service(conn, service_filter)?;
 
@@ -2710,6 +2728,13 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
         } else {
             total.div_ceil(limit)
         };
+        let page_uids: Vec<String> = page_items.iter().map(|(u, _, _, _)| u.clone()).collect();
+        let profiles = load_display_profiles_for_contributors(
+            conn,
+            &policy.trust,
+            policy.self_bridge_pubkey.as_deref(),
+            &page_uids,
+        )?;
         let mut rows: Vec<BsbLeaderboardRow> = Vec::with_capacity(page_items.len());
         for (idx, (uid, submissions, skips, saved_ms)) in page_items.into_iter().enumerate() {
             let gen_name = lookup_genesis_user_name(conn, &uid, service_filter)?;
@@ -2757,7 +2782,6 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
 
     let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
     let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
-    let profiles = load_display_profiles_map(conn, &policy.trust)?;
     let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
 
     // contributor_id -> (submissions, skips, saved_ms)
@@ -2839,13 +2863,17 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
         total.div_ceil(limit)
     };
     let offset = (page - 1).saturating_mul(limit);
-    let mut rows: Vec<BsbLeaderboardRow> = Vec::with_capacity(limit);
-    for (idx, (uid, submissions, skips, saved_ms)) in list
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .enumerate()
-    {
+    let page_items: Vec<(String, u64, u64, u64)> =
+        list.into_iter().skip(offset).take(limit).collect();
+    let page_uids: Vec<String> = page_items.iter().map(|(u, _, _, _)| u.clone()).collect();
+    let profiles = load_display_profiles_for_contributors(
+        conn,
+        &policy.trust,
+        policy.self_bridge_pubkey.as_deref(),
+        &page_uids,
+    )?;
+    let mut rows: Vec<BsbLeaderboardRow> = Vec::with_capacity(page_items.len());
+    for (idx, (uid, submissions, skips, saved_ms)) in page_items.into_iter().enumerate() {
         let gen_name = lookup_genesis_user_name(conn, &uid, service_filter)?;
         let (user_name, has_custom_name) =
             profiles.resolve_user_display(&uid, gen_name.as_deref());
@@ -2937,15 +2965,8 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
     let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
-    let profiles = load_display_profiles_map(conn, &policy.trust)?;
     let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
     let _ = baseline;
-    let resolve_name = |uid: &str| -> (String, bool) {
-        let gen_fallback = lookup_genesis_user_name(conn, uid, service_filter)
-            .ok()
-            .flatten();
-        profiles.resolve_user_display(uid, gen_fallback.as_deref())
-    };
     let node_meta_of = |uid: &str| match node_ids.get(uid) {
         Some(m) => (true, Some(m.role.clone()), m.is_seed),
         None => (false, None, false),
@@ -3065,9 +3086,81 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
     });
     top_segments.truncate(10);
 
-    let mut top_saved: Vec<BsbCommunityTopSaved> = today_saved_by_user
+    let mut top_saved_raw: Vec<(String, u64, u64)> = today_saved_by_user
         .into_iter()
-        .map(|(uid, (skips, saved_ms))| {
+        .map(|(uid, (skips, saved_ms))| (uid, skips, saved_ms))
+        .collect();
+    top_saved_raw.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(&b.0))
+    });
+    top_saved_raw.truncate(5);
+
+    // 3. Today's top submissions (by time_submitted_ms in Asia/Shanghai today bounds).
+    //    Always query using `idx_seg_submitted` (today's time window) and filter `service` in Rust:
+    //    putting `service = ?1` in SQL causes SQLite (without `sqlite_stat1`) to pick the equality
+    //    index `idx_seg_service_vis` and scan 19M+ YouTube genesis rows across disk.
+    let mut subs_by_user: HashMap<String, (u64, HashSet<String>)> = HashMap::new();
+    conn.query_each(
+        "SELECT video_id, author, contributor_id, service
+         FROM segments_view
+         WHERE hidden = 0 AND votes > -2
+           AND time_submitted_ms >= ?1 AND time_submitted_ms < ?2",
+        sql_params![today_start_ms, today_end_ms],
+        |r| {
+            let seg_svc: String = r.get(3)?;
+            if service_filter.map(|req| req != seg_svc).unwrap_or(false) {
+                return Ok(());
+            }
+            let vid: String = r.get(0)?;
+            let author: String = r.get(1)?;
+            let contrib_raw: String = r.get(2)?;
+            let contrib = effective_contributor_id(contrib_raw, author);
+            if contrib.is_empty() {
+                return Ok(());
+            }
+            today_contributors.insert(contrib.clone());
+            let entry = subs_by_user
+                .entry(contrib)
+                .or_insert_with(|| (0, HashSet::new()));
+            entry.0 += 1;
+            entry.1.insert(vid);
+            Ok(())
+        },
+    )?;
+
+    let mut top_sub_raw: Vec<(String, u64, u64)> = subs_by_user
+        .into_iter()
+        .map(|(uid, (submissions, vids))| (uid, submissions, vids.len() as u64))
+        .collect();
+    top_sub_raw.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then(b.2.cmp(&a.2))
+            .then(a.0.cmp(&b.0))
+    });
+    top_sub_raw.truncate(5);
+
+    let top_uids: Vec<String> = top_saved_raw
+        .iter()
+        .map(|(u, _, _)| u.clone())
+        .chain(top_sub_raw.iter().map(|(u, _, _)| u.clone()))
+        .collect();
+    let profiles = load_display_profiles_for_contributors(
+        conn,
+        &policy.trust,
+        policy.self_bridge_pubkey.as_deref(),
+        &top_uids,
+    )?;
+    let resolve_name = |uid: &str| -> (String, bool) {
+        let gen_fallback = lookup_genesis_user_name(conn, uid, service_filter)
+            .ok()
+            .flatten();
+        profiles.resolve_user_display(uid, gen_fallback.as_deref())
+    };
+    let top_saved: Vec<BsbCommunityTopSaved> = top_saved_raw
+        .into_iter()
+        .map(|(uid, skips, saved_ms)| {
             let (user_name, has_custom_name) = resolve_name(&uid);
             let (is_node, node_role, is_seed) = node_meta_of(&uid);
             BsbCommunityTopSaved {
@@ -3082,55 +3175,9 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
             }
         })
         .collect();
-    top_saved.sort_by(|a, b| {
-        b.saved_ms
-            .cmp(&a.saved_ms)
-            .then(b.skips.cmp(&a.skips))
-            .then(a.public_user_id.cmp(&b.public_user_id))
-    });
-    top_saved.truncate(5);
-
-    // 3. Today's top submissions (by time_submitted_ms in Asia/Shanghai today bounds)
-    let mut subs_by_user: HashMap<String, (u64, HashSet<String>)> = HashMap::new();
-    let mut handle_sub = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
-        let vid: String = r.get(0)?;
-        let author: String = r.get(1)?;
-        let contrib_raw: String = r.get(2)?;
-        let contrib = effective_contributor_id(contrib_raw, author);
-        if contrib.is_empty() {
-            return Ok(());
-        }
-        today_contributors.insert(contrib.clone());
-        let entry = subs_by_user
-            .entry(contrib)
-            .or_insert_with(|| (0, HashSet::new()));
-        entry.0 += 1;
-        entry.1.insert(vid);
-        Ok(())
-    };
-    if let Some(req_svc) = service_filter {
-        conn.query_each(
-            "SELECT video_id, author, contributor_id
-             FROM segments_view
-             WHERE service = ?1 AND hidden = 0 AND votes > -2
-               AND time_submitted_ms >= ?2 AND time_submitted_ms < ?3",
-            sql_params![req_svc, today_start_ms, today_end_ms],
-            &mut handle_sub,
-        )?;
-    } else {
-        conn.query_each(
-            "SELECT video_id, author, contributor_id
-             FROM segments_view
-             WHERE hidden = 0 AND votes > -2
-               AND time_submitted_ms >= ?1 AND time_submitted_ms < ?2",
-            sql_params![today_start_ms, today_end_ms],
-            &mut handle_sub,
-        )?;
-    }
-
-    let mut top_submissions: Vec<BsbCommunityTopSubmission> = subs_by_user
+    let top_submissions: Vec<BsbCommunityTopSubmission> = top_sub_raw
         .into_iter()
-        .map(|(uid, (submissions, vids))| {
+        .map(|(uid, submissions, videos)| {
             let (user_name, has_custom_name) = resolve_name(&uid);
             let (is_node, node_role, is_seed) = node_meta_of(&uid);
             BsbCommunityTopSubmission {
@@ -3141,17 +3188,10 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
                 is_seed,
                 public_user_id: uid,
                 submissions,
-                videos: vids.len() as u64,
+                videos,
             }
         })
         .collect();
-    top_submissions.sort_by(|a, b| {
-        b.submissions
-            .cmp(&a.submissions)
-            .then(b.videos.cmp(&a.videos))
-            .then(a.public_user_id.cmp(&b.public_user_id))
-    });
-    top_submissions.truncate(5);
 
     let collection_started_at = if collection_enabled && !collection_started_date.is_empty() {
         Some(format!("{collection_started_date}T00:00:00+08:00"))
@@ -3312,7 +3352,12 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
         },
     )?;
 
-    let user_name = query_bsb_username(conn, &policy.trust, public_user_id)?;
+    let user_name = query_bsb_username_with_local(
+        conn,
+        &policy.trust,
+        public_user_id,
+        policy.self_bridge_pubkey.as_deref(),
+    )?;
     let has_custom_name = user_name != public_user_id;
     let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
     let (is_node, node_role, is_seed) = match node_ids.get(public_user_id) {
@@ -3367,7 +3412,19 @@ pub fn query_bsb_username<C: DbConn + ?Sized>(
     trust: &TrustSnapshot,
     public_user_id: &str,
 ) -> Result<String> {
-    if let Some(dyn_name) = query_one_dynamic_display_name(conn, trust, public_user_id)? {
+    query_bsb_username_with_local(conn, trust, public_user_id, None)
+}
+
+/// Same as [`query_bsb_username`], also honoring an optional local `own_bridge` fallback.
+pub fn query_bsb_username_with_local<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    public_user_id: &str,
+    own_bridge: Option<&str>,
+) -> Result<String> {
+    if let Some(dyn_name) =
+        query_one_dynamic_display_name_with_local(conn, trust, own_bridge, public_user_id)?
+    {
         if dyn_name.is_empty() {
             return Ok(public_user_id.to_string());
         }
@@ -3391,7 +3448,12 @@ pub fn query_bsb_user_info<C: DbConn + ?Sized>(
     public_user_id: &str,
     door_alias: &str,
 ) -> Result<BsbUserInfoSummary> {
-    let user_name = query_bsb_username(conn, &policy.trust, public_user_id)?;
+    let user_name = query_bsb_username_with_local(
+        conn,
+        &policy.trust,
+        public_user_id,
+        policy.self_bridge_pubkey.as_deref(),
+    )?;
     let is_genesis_vip: bool = conn
         .query_opt(
             "SELECT 1 FROM genesis_vip_users WHERE legacy_user_id = ?1 LIMIT 1",
@@ -3578,32 +3640,71 @@ pub fn query_user_ids_by_username<C: DbConn + ?Sized>(
     username: &str,
     exact: bool,
 ) -> Result<Vec<BsbUserIdLookupItem>> {
+    query_user_ids_by_username_with_local(conn, trust, None, username, exact)
+}
+
+/// Same as [`query_user_ids_by_username`], also honoring an optional local `own_bridge` fallback
+/// and using bounded SQL lookups instead of full-table scans of `display_profiles`.
+pub fn query_user_ids_by_username_with_local<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    own_bridge: Option<&str>,
+    username: &str,
+    exact: bool,
+) -> Result<Vec<BsbUserIdLookupItem>> {
     let mut by_uid: BTreeMap<String, String> = BTreeMap::new();
-    let mut overridden_legacy_ids: HashSet<String> = HashSet::new();
-
-    // Load all non-banned dynamic profiles so renamed/cleared genesis users never match stale names,
-    // and dynamic pubkey/legacy names match consistently (case-insensitively on fuzzy search) across SQLite & Postgres.
-    let profile_map = load_display_profiles_map(conn, trust)?;
     let needle_lower = username.to_lowercase();
-    for (sid, name) in &profile_map.pubkey {
-        if !name.is_empty()
-            && ((exact && name == username)
-                || (!exact && name.to_lowercase().contains(&needle_lower)))
-        {
-            by_uid.entry(sid.clone()).or_insert_with(|| name.clone());
+
+    // 1. Query candidate subjects directly from `display_profiles` (bounded SQL query) and resolve
+    // each candidate's true winning profile across signers so stale lower-rev/banned rows never match.
+    let (prof_sql, prof_pat) = if exact {
+        (
+            "SELECT DISTINCT subject_kind, subject_id
+             FROM display_profiles
+             WHERE display_name = ?1
+             LIMIT 200",
+            username.to_string(),
+        )
+    } else {
+        (
+            "SELECT DISTINCT subject_kind, subject_id
+             FROM display_profiles
+             WHERE LOWER(display_name) LIKE ?1 ESCAPE '!'
+             LIMIT 200",
+            format!("%{}%", escape_like_bang(&needle_lower)),
+        )
+    };
+    let mut cand_pks: Vec<String> = Vec::new();
+    let mut cand_legacy: Vec<String> = Vec::new();
+    conn.query_each(prof_sql, sql_params![&prof_pat], |r| {
+        let kind: String = r.get(0)?;
+        let sid: String = r.get(1)?;
+        match kind.as_str() {
+            "pubkey" => cand_pks.push(sid),
+            "legacy_user" => cand_legacy.push(sid),
+            _ => {}
         }
-    }
-    for (uid, name) in &profile_map.legacy {
-        overridden_legacy_ids.insert(uid.clone());
-        if !name.is_empty()
-            && ((exact && name == username)
-                || (!exact && name.to_lowercase().contains(&needle_lower)))
-        {
-            by_uid.entry(uid.clone()).or_insert_with(|| name.clone());
+        Ok(())
+    })?;
+    if !cand_pks.is_empty() || !cand_legacy.is_empty() {
+        let resolved = load_display_profiles_for_subjects(
+            conn,
+            trust,
+            own_bridge,
+            &cand_pks,
+            &cand_legacy,
+        )?;
+        for (sid, name) in resolved.pubkey.into_iter().chain(resolved.legacy.into_iter()) {
+            if !name.is_empty()
+                && ((exact && name == username)
+                    || (!exact && name.to_lowercase().contains(&needle_lower)))
+            {
+                by_uid.entry(sid).or_insert(name);
+            }
         }
     }
 
-    // 2. Immutable genesis `user_names` fallback (skip users whose name was dynamically overridden/cleared)
+    // 2. Immutable genesis `user_names` fallback (targeted check for dynamically overridden/cleared users)
     let (gen_sql, gen_pat) = if exact {
         (
             "SELECT public_user_id, user_name
@@ -3623,18 +3724,25 @@ pub fn query_user_ids_by_username<C: DbConn + ?Sized>(
             format!("%{}%", escape_like_bang(&needle_lower)),
         )
     };
+    let mut gen_rows: Vec<(String, String)> = Vec::new();
     conn.query_each(gen_sql, sql_params![&gen_pat], |r| {
         let uid: String = r.get(0)?;
         let name: String = r.get(1)?;
-        if overridden_legacy_ids.contains(&uid)
-            || trust.is_legacy_user_banned(&uid)
-            || by_uid.contains_key(&uid)
-        {
-            return Ok(());
+        if !trust.is_legacy_user_banned(&uid) && !by_uid.contains_key(&uid) {
+            gen_rows.push((uid, name));
         }
-        by_uid.insert(uid, name);
         Ok(())
     })?;
+    if !gen_rows.is_empty() {
+        let gen_uids: Vec<String> = gen_rows.iter().map(|(u, _)| u.clone()).collect();
+        let gen_overrides =
+            load_display_profiles_for_subjects(conn, trust, own_bridge, &[], &gen_uids)?;
+        for (uid, name) in gen_rows {
+            if !gen_overrides.legacy.contains_key(&uid) {
+                by_uid.entry(uid).or_insert(name);
+            }
+        }
+    }
 
     let mut out: Vec<BsbUserIdLookupItem> = by_uid
         .into_iter()
@@ -4236,7 +4344,12 @@ pub fn query_bsb_user_stats<C: DbConn + ?Sized>(
     include_categories: bool,
     include_actions: bool,
 ) -> Result<serde_json::Value> {
-    let user_name = query_bsb_username(conn, &policy.trust, public_user_id)?;
+    let user_name = query_bsb_username_with_local(
+        conn,
+        &policy.trust,
+        public_user_id,
+        policy.self_bridge_pubkey.as_deref(),
+    )?;
 
     let mut category_counts: BTreeMap<String, u64> = crate::protocol::VALID_CATEGORIES
         .iter()
@@ -4985,7 +5098,7 @@ mod tests {
                 subject_id: "bili-g-2".into(),
                 action: TrustAction::Hide,
                 category: None,
-                service: Some("Bilibili".into()),
+                service: None,
                 reason: "hide".into(),
                 expires_at: None,
             })
@@ -5154,7 +5267,46 @@ mod tests {
                             }
                         }
                     }
+                    let b_cs = query_bsb_community_stats_for_service(
+                        conn,
+                        &policy,
+                        true,
+                        &started,
+                        now_ms,
+                        Some(&baseline),
+                        svc_filter,
+                    )?;
+                    let f_cs = query_bsb_community_stats_for_service(
+                        conn,
+                        &policy,
+                        true,
+                        &started,
+                        now_ms,
+                        None,
+                        svc_filter,
+                    )?;
+                    assert_eq!(
+                        serde_json::to_value(&b_cs)?,
+                        serde_json::to_value(&f_cs)?,
+                        "community_stats mismatch for service={svc_filter:?}"
+                    );
                 }
+                // Regression guard: ensure the today-submissions query plan uses `idx_seg_submitted`
+                // rather than scanning `idx_seg_service_vis`.
+                let plan_details: Vec<String> = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT video_id, author, contributor_id, service
+                         FROM segments_view
+                         WHERE hidden = 0 AND votes > -2
+                           AND time_submitted_ms >= ?1 AND time_submitted_ms < ?2",
+                    )?
+                    .query_map([0i64, i64::MAX], |r| r.get::<_, String>(3))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                assert!(
+                    plan_details.iter().any(|d| d.contains("idx_seg_submitted")),
+                    "expected idx_seg_submitted in EXPLAIN QUERY PLAN, got {plan_details:?}"
+                );
                 Ok(())
             })
             .await

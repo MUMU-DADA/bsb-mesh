@@ -604,6 +604,10 @@ pub struct PeerRegistry {
     reject_private: bool,
     self_public_url: String,
     clock_offset_ms: Arc<AtomicU64>,
+    /// Persistent DFS lexicographic resume cursor keyed by `(peer_url, scope_key)`.
+    reconcile_resume_prefix: RwLock<HashMap<(String, String), String>>,
+    /// Per-target-peer debounce timestamp (ms) for announce-triggered pulls.
+    last_announce_pull_ms: RwLock<HashMap<String, u64>>,
 }
 
 impl PeerRegistry {
@@ -623,7 +627,71 @@ impl PeerRegistry {
             reject_private: cfg.federation.reject_private_peers,
             self_public_url: self_url,
             clock_offset_ms: cfg.clock_offset_ms.clone(),
+            reconcile_resume_prefix: RwLock::new(HashMap::new()),
+            last_announce_pull_ms: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn reconcile_resume_prefix(&self, peer_url: &str, scope_key: &str) -> String {
+        self.reconcile_resume_prefix
+            .read()
+            .unwrap()
+            .get(&(peer_url.to_string(), scope_key.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_reconcile_resume_prefix(&self, peer_url: &str, scope_key: &str, prefix: String) {
+        let mut guard = self.reconcile_resume_prefix.write().unwrap();
+        if prefix.is_empty() {
+            guard.remove(&(peer_url.to_string(), scope_key.to_string()));
+        } else {
+            if guard.len() >= 2_048 {
+                guard.clear();
+            }
+            guard.insert((peer_url.to_string(), scope_key.to_string()), prefix);
+        }
+    }
+
+    pub fn allow_announce_pull(&self, key: &str, now_ms: u64, debounce_ms: u64) -> bool {
+        let mut guard = self.last_announce_pull_ms.write().unwrap();
+        if let Some(&prev) = guard.get(key) {
+            if now_ms.saturating_sub(prev) < debounce_ms {
+                return false;
+            }
+        }
+        if guard.len() >= 2_048 {
+            guard.retain(|_, ts| now_ms.saturating_sub(*ts) < debounce_ms.saturating_mul(4));
+        }
+        guard.insert(key.to_string(), now_ms);
+        true
+    }
+
+    /// Cheap pre-filter before doing an outbound `/fed/v1/info` handshake for a discovered URL.
+    pub fn can_accept_discovered(&self, raw_url: &str) -> Option<String> {
+        let norm = normalize_peer_url(raw_url)?;
+        if norm.is_empty() || norm == self.self_public_url {
+            return None;
+        }
+        if !is_allowed_peer_url(&norm, self.reject_private) {
+            return None;
+        }
+        let guard = self.peers.read().unwrap();
+        if guard.contains_key(&norm) {
+            return None;
+        }
+        let dyn_count = guard.values().filter(|p| !p.pinned).count();
+        if dyn_count >= self.max_dynamic {
+            let now = self.now_ms();
+            let has_evictable = guard.values().any(|p| {
+                !p.pinned
+                    && (p.effective_bad_score(now) > 0 || p.fail_count >= 3 || p.network_mismatch)
+            });
+            if !has_evictable {
+                return None;
+            }
+        }
+        Some(norm)
     }
 
     fn now_ms(&self) -> u64 {
@@ -1327,6 +1395,8 @@ pub struct AppState {
     pub surge_monitor: Arc<SurgeMonitor>,
     /// Keyed by `(stat_date_cst, segment_uuid)` to eliminate CST midnight drift!
     pub view_buffer: Arc<DashMap<(String, String), u64>>,
+    /// Per-day, per-subnet (`/24` IPv4 or `/48` IPv6) skip view budget (`<= 2,000`/day).
+    pub view_subnet_daily: Arc<DashMap<(String, String), u32>>,
     pub peers: Arc<PeerRegistry>,
     pub status_requests: Arc<AtomicU64>,
     pub metrics: Arc<NodeMetrics>,
@@ -1344,14 +1414,67 @@ pub struct AppState {
     pub fed_challenge_limiter: Arc<RateLimiter>,
     pub fed_heartbeat_limiter: Arc<RateLimiter>,
     pub fed_genesis_limiter: Arc<RateLimiter>,
+    pub fed_profiles_limiter: Arc<RateLimiter>,
+    pub set_username_limiter: Arc<RateLimiter>,
+    pub user_id_search_limiter: Arc<RateLimiter>,
+    pub user_hash_miss_limiter: Arc<RateLimiter>,
     pub genesis_egress_sem: Arc<Semaphore>,
+    /// Mandatory constant-time Bearer token guarding `/api/node/*` (loaded from `[node] local_api_token`
+    /// or auto-generated in `<node_key_parent>/local_api.token` with mode `0600`).
+    pub effective_local_api_token: Arc<String>,
     pub census_lock: Arc<AsyncMutex<()>>,
     /// When each day's node census rollup was last signed.
     pub last_census_signed: Arc<DashMap<String, Instant>>,
-    /// Per-day, per-IP/IPv6-/64, per-reachability set of admitted non-anchor `node_pubkey`s.
+    /// Per-day, per-IP/subnet, per-reachability set of admitted non-anchor `node_pubkey`s.
     pub census_ip_budget: Arc<DashMap<(String, String, &'static str), HashSet<String>>>,
+    /// Bounded queue of `PeerPull` events temporarily declined for `FutureTimestamp`
+    /// (`created_at <= now_ms + 24h`), retried automatically once their timestamp falls in window.
+    pub deferred_future_events: Arc<StdMutex<BTreeMap<(u64, String), SignedEvent>>>,
     /// Local-only HTTP traffic counters & 60-minute ring buffer (never synced across nodes).
     pub traffic: Arc<LocalTrafficMetrics>,
+}
+
+/// Resolve the mandatory Bearer token guarding `/api/node/*`:
+/// 1. Use `[node] local_api_token` when non-empty.
+/// 2. Otherwise read (or atomically create with `0600` permissions) `<node_key_parent>/local_api.token`.
+fn resolve_or_create_local_api_token(cfg: &Config) -> String {
+    let from_cfg = cfg.node.local_api_token.trim();
+    if !from_cfg.is_empty() {
+        return from_cfg.to_string();
+    }
+    let path = crate::config::local_api_token_path_for(&cfg.node.node_key_path);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 16 {
+            return trimmed.to_string();
+        }
+    }
+    let generated = crate::config::generate_local_api_token_hex();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            let _ = f.write_all(generated.as_bytes());
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(&path, generated.as_bytes());
+    }
+    generated
 }
 
 impl AppState {
@@ -1387,6 +1510,8 @@ impl AppState {
         };
 
         let segment_cache_bytes = cfg.bsb_api.segment_cache_mb.saturating_mul(1024 * 1024);
+        let effective_local_api_token = resolve_or_create_local_api_token(&cfg);
+        let genesis_egress_permits = (cfg.node.read_pool_size / 3).clamp(1, 2);
 
         Ok(Self {
             config: Arc::new(cfg),
@@ -1412,6 +1537,7 @@ impl AppState {
             flush_lock: Arc::new(AsyncMutex::new(())),
             surge_monitor: Arc::new(SurgeMonitor::new()),
             view_buffer: Arc::new(DashMap::new()),
+            view_subnet_daily: Arc::new(DashMap::new()),
             peers,
             status_requests: Arc::new(AtomicU64::new(0)),
             metrics: Arc::new(NodeMetrics::default()),
@@ -1423,10 +1549,16 @@ impl AppState {
             fed_challenge_limiter: Arc::new(RateLimiter::new()),
             fed_heartbeat_limiter: Arc::new(RateLimiter::new()),
             fed_genesis_limiter: Arc::new(RateLimiter::new()),
-            genesis_egress_sem: Arc::new(Semaphore::new(4)),
+            fed_profiles_limiter: Arc::new(RateLimiter::new()),
+            set_username_limiter: Arc::new(RateLimiter::new()),
+            user_id_search_limiter: Arc::new(RateLimiter::new()),
+            user_hash_miss_limiter: Arc::new(RateLimiter::new()),
+            genesis_egress_sem: Arc::new(Semaphore::new(genesis_egress_permits)),
+            effective_local_api_token: Arc::new(effective_local_api_token),
             census_lock: Arc::new(AsyncMutex::new(())),
             last_census_signed: Arc::new(DashMap::new()),
             census_ip_budget: Arc::new(DashMap::new()),
+            deferred_future_events: Arc::new(StdMutex::new(BTreeMap::new())),
             traffic: Arc::new(LocalTrafficMetrics::default()),
         })
     }
@@ -1441,6 +1573,66 @@ impl AppState {
 
     pub fn is_service_enabled(&self, service: &str) -> bool {
         self.db.is_service_enabled(service)
+    }
+
+    fn stash_deferred_future_event(&self, ev: &SignedEvent) {
+        const MAX_DEFERRED_FUTURE_EVENTS: usize = 2_048;
+        let key = (ev.created_at, ev.event_id.clone());
+        let mut g = self
+            .deferred_future_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.contains_key(&key) {
+            return;
+        }
+        if g.len() >= MAX_DEFERRED_FUTURE_EVENTS {
+            // Keep events closer to becoming due; drop the farthest-future entry if ours is sooner.
+            if let Some(last_key) = g.keys().next_back().cloned() {
+                if key < last_key {
+                    g.remove(&last_key);
+                    g.insert(key, ev.clone());
+                }
+            }
+        } else {
+            g.insert(key, ev.clone());
+        }
+    }
+
+    /// Re-ingest any `PeerPull` events that were previously deferred solely for `FutureTimestamp`
+    /// once their `created_at` falls within `now_ms + MAX_FUTURE_SKEW_MS`.
+    pub async fn retry_due_deferred_future_events(&self) -> usize {
+        let now_ms = self.now_ms();
+        let due_cutoff = now_ms.saturating_add(crate::protocol::MAX_FUTURE_SKEW_MS);
+        let far_cutoff = now_ms.saturating_add(86_400_000);
+        let due: Vec<SignedEvent> = {
+            let mut g = self
+                .deferred_future_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.retain(|(ts, _), _| *ts <= far_cutoff);
+            let due_keys: Vec<(u64, String)> = g
+                .range(..=(due_cutoff, "\u{10ffff}".to_string()))
+                .take(500)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut out = Vec::with_capacity(due_keys.len());
+            for k in due_keys {
+                if let Some(ev) = g.remove(&k) {
+                    out.push(ev);
+                }
+            }
+            out
+        };
+        if due.is_empty() {
+            return 0;
+        }
+        match self
+            .verify_and_ingest_batch(due, IngestSource::PeerPull)
+            .await
+        {
+            Ok(res) => res.accepted,
+            Err(_) => 0,
+        }
     }
 
     /// Proof-of-work every event of this kind must carry on this network, whoever signed it.
@@ -1519,6 +1711,7 @@ impl AppState {
 
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut seen_in_batch: HashSet<String> = HashSet::new();
+        let mut submitted_in_batch: HashSet<String> = HashSet::new();
 
         macro_rules! decline {
             ($metric:ident, $msg:expr) => {{
@@ -1610,6 +1803,12 @@ impl AppState {
             // Step 4: Clock window, payload rules, and (for DirectPost) ban list: declined.
             if ev.kind != EventKind::CouncilAppoint {
                 if let Err(e) = ev.check_future_skew(now_ms, max_skew_ms) {
+                    if source == IngestSource::PeerPull
+                        && matches!(e, ProtocolError::FutureTimestamp { .. })
+                        && ev.created_at <= now_ms.saturating_add(86_400_000)
+                    {
+                        self.stash_deferred_future_event(&ev);
+                    }
                     decline!(rejected_future_skew, format!("{}: {e}", ev.event_id));
                 }
             }
@@ -1636,6 +1835,26 @@ impl AppState {
                     rejected_bridge_policy,
                     format!("{}: service '{scope}' is not enabled on this node", ev.event_id)
                 );
+            }
+            match &parsed {
+                crate::protocol::ParsedPayload::SegmentSubmit(_) => {
+                    submitted_in_batch.insert(ev.event_id.clone());
+                }
+                crate::protocol::ParsedPayload::SegmentVote(v)
+                    if source == IngestSource::DirectPost
+                        && !trust.is_trusted(&ev.author)
+                        && !self.db.has_segment(&v.target_uuid)
+                        && !submitted_in_batch.contains(&v.target_uuid) =>
+                {
+                    decline!(
+                        rejected_bad_payload_or_hash,
+                        format!(
+                            "{}: vote target segment '{}' does not exist",
+                            ev.event_id, v.target_uuid
+                        )
+                    );
+                }
+                _ => {}
             }
 
             // Step 5: Proof-of-work: declined.
@@ -1819,6 +2038,11 @@ impl AppState {
         Ok(stats)
     }
 
+    /// Effective mandatory Bearer token guarding `/api/node/*`.
+    pub fn effective_local_api_token(&self) -> &str {
+        self.effective_local_api_token.as_str()
+    }
+
     /// Cached 5,000-round BSB mainline `getHash(private_user_id, 5000)` matching `database.zip` & extension.
     pub fn cached_public_user_id(&self, private_user_id: &str) -> String {
         let key = sha256_hex(private_user_id.as_bytes());
@@ -1840,6 +2064,23 @@ impl AppState {
         }
         self.user_hash_cache.insert(key, pub_id.clone());
         pub_id
+    }
+
+    /// Rate-limited variant of [`Self::cached_public_user_id`]: cached hits are free; cache misses
+    /// (5,000-round SHA-256) are bounded per IP to `120` derivations/min.
+    pub fn cached_public_user_id_for_ip(
+        &self,
+        ip_key: &str,
+        private_user_id: &str,
+    ) -> Option<String> {
+        let key = sha256_hex(private_user_id.as_bytes());
+        if let Some(cached) = self.user_hash_cache.get(&key) {
+            return Some(cached.value().clone());
+        }
+        if !self.user_hash_miss_limiter.allow(ip_key, 120) {
+            return None;
+        }
+        Some(self.cached_public_user_id(private_user_id))
     }
 
     /// Singleflight + epoch-invalidated + TTL-bounded JSON cache helper (eliminates 480k-row cache stampedes).
@@ -1927,9 +2168,10 @@ impl AppState {
     /// Run a whole-table statistics computation under `heavy_read_sem` (at most two at a time).
     /// The permit belongs to a spawned task, not to the request: when the requester goes away the
     /// query still runs to its end, and it keeps counting against the limit until it has.
-    async fn run_heavy<Fut>(&self, fut: Fut) -> Result<Vec<u8>>
+    pub async fn run_heavy<T, Fut>(&self, fut: Fut) -> Result<T>
     where
-        Fut: std::future::Future<Output = Result<Vec<u8>>> + Send + 'static,
+        T: Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
     {
         let permit = self.heavy_read_sem.clone().acquire_owned().await?;
         tokio::spawn(async move {
@@ -1942,6 +2184,8 @@ impl AppState {
 
     pub fn stats_policy(&self) -> StatsPolicyFilter {
         StatsPolicyFilter::new(self.node_kp.pubkey_hex(), self.db.current_trust())
+            .with_self_bridge(self.bridge_kp.pubkey_hex())
+            .with_network_id(self.db.network.network_id.clone())
     }
 
     /// Record a local skip view with anti-spam protections:
@@ -1991,6 +2235,26 @@ impl AppState {
             self.view_dedup.insert(dedup_key, now);
         }
         let today_cst = unix_ms_to_cst_date(self.now_ms());
+        // Daily per-subnet (`/24` IPv4 or `/48` IPv6) view budget prevents a handful of IPs
+        // from filling an anchor's daily skip cap and crowding out real views.
+        const MAX_VIEWS_PER_SUBNET_PER_DAY: u32 = 2_000;
+        let subnet_key = crate::api::bsb::subnet_key_for_rate_limit_key(client_ip);
+        if self.view_subnet_daily.len() > 16_384 {
+            self.view_subnet_daily.retain(|(d, _), _| d == &today_cst);
+        }
+        {
+            let mut count = self
+                .view_subnet_daily
+                .entry((today_cst.clone(), subnet_key))
+                .or_insert(0);
+            if *count >= MAX_VIEWS_PER_SUBNET_PER_DAY {
+                self.metrics
+                    .views_deduped_or_limited
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            *count += 1;
+        }
         let buf_key = (today_cst, uuid.to_string());
         if !self.view_buffer.contains_key(&buf_key)
             && self.view_buffer.len() >= MAX_VIEW_BUFFER_ENTRIES
@@ -2706,6 +2970,8 @@ impl AppState {
                 reachability,
                 public_url,
                 last_seen_ms: now_ms,
+                bridge_pubkey_b64: self.bridge_kp.public_key_b64().to_string(),
+                bridge_bind_sig: self.own_bridge_bind_sig.clone(),
             },
         ))
     }
@@ -2948,6 +3214,7 @@ impl AppState {
         }
 
         let pq_cache = self.pq_key_cache.clone();
+        let net_id_for_bind = self.db.network.network_id.clone();
         let (valid_rollups, invalid_msgs, fault_msgs) = tokio::task::spawn_blocking(move || {
             let mut good: Vec<(SignedNodeCensusRollup, u8, Vec<u8>)> =
                 Vec::with_capacity(candidates.len());
@@ -2991,7 +3258,33 @@ impl AppState {
                     &c.hash32,
                     &c.sig_bytes[ED25519_SIG_LEN..],
                 ) {
-                    MlDsaVerifyOutcome::Valid => good.push((c.rollup, c.suite, c.pk_bytes)),
+                    MlDsaVerifyOutcome::Valid => {
+                        let mut bad_bind: Option<String> = None;
+                        for entry in &c.rollup.entries {
+                            if !entry.bridge_pubkey_b64.is_empty()
+                                || !entry.bridge_bind_sig.is_empty()
+                            {
+                                if let Err(e) = crate::protocol::verify_node_bridge_bind(
+                                    &entry.bridge_pubkey_b64,
+                                    &entry.bridge_pubkey,
+                                    &net_id_for_bind,
+                                    &entry.node_pubkey,
+                                    &entry.bridge_bind_sig,
+                                ) {
+                                    bad_bind = Some(format!(
+                                        "{}: invalid bridge_bind_sig for node {}: {e}",
+                                        c.rollup.anchor_pubkey, entry.node_pubkey
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(msg) = bad_bind {
+                            invalid_msgs.push(msg);
+                        } else {
+                            good.push((c.rollup, c.suite, c.pk_bytes));
+                        }
+                    }
                     MlDsaVerifyOutcome::Invalid => {
                         invalid_msgs.push(format!(
                             "{}: invalid node census ml-dsa signature",
@@ -3056,11 +3349,34 @@ impl AppState {
         Ok(stats)
     }
 
-    /// Verify and merge a batch of `SignedDisplayProfile` records (both `Pubkey` self-signed and
-    /// `LegacyUser` Lamport hash-chain proved).
+    /// Verify and merge a locally originated batch of `SignedDisplayProfile` records (both
+    /// `Pubkey` self-signed and `LegacyUser` Lamport hash-chain proved). Locally, an unvouched
+    /// community node may store `LegacyUser` profiles signed by its own `bridge_kp`/`node_kp`
+    /// so `POST /api/setUsername` works out of the box without propagating untrusted signers.
     pub async fn verify_and_merge_display_profiles(
         &self,
         profiles: Vec<SignedDisplayProfile>,
+    ) -> Result<RollupVerifyStats> {
+        self.verify_and_merge_display_profiles_inner(profiles, true)
+            .await
+    }
+
+    /// Verify and merge a remotely received batch of `SignedDisplayProfile` records (from
+    /// `POST /fed/v1/profiles` or peer sync). Remote `LegacyUser` profiles MUST be signed by a
+    /// currently trusted key (`trust.is_trusted(&signer_pubkey)`), closing third-party
+    /// `lamport_proof` swap/replay attacks and untrusted spam.
+    pub async fn verify_and_merge_remote_display_profiles(
+        &self,
+        profiles: Vec<SignedDisplayProfile>,
+    ) -> Result<RollupVerifyStats> {
+        self.verify_and_merge_display_profiles_inner(profiles, false)
+            .await
+    }
+
+    async fn verify_and_merge_display_profiles_inner(
+        &self,
+        profiles: Vec<SignedDisplayProfile>,
+        allow_local_unvouched_legacy: bool,
     ) -> Result<RollupVerifyStats> {
         let mut stats = RollupVerifyStats::default();
         if profiles.is_empty() {
@@ -3068,6 +3384,8 @@ impl AppState {
         }
 
         let trust = self.db.current_trust();
+        let own_bridge_pk = self.bridge_kp.pubkey_hex();
+        let own_node_pk = self.node_kp.pubkey_hex();
         let now_ms = self.now_ms();
         let req_pow = self.profile_pow_bits();
 
@@ -3136,6 +3454,19 @@ impl AppState {
                         .errors
                         .push(format!("{}: legacy user is banned", p.subject_id));
                     continue;
+                }
+                ProfileSubjectKind::LegacyUser => {
+                    let trusted = trust.is_trusted(&p.signer_pubkey);
+                    let local_ok = allow_local_unvouched_legacy
+                        && (p.signer_pubkey == own_bridge_pk || p.signer_pubkey == own_node_pk);
+                    if !trusted && !local_ok {
+                        stats.rejected += 1;
+                        stats.errors.push(format!(
+                            "{}: legacy_user profile signer {} is not a trusted anchor or vouched bridge",
+                            p.subject_id, p.signer_pubkey
+                        ));
+                        continue;
+                    }
                 }
                 _ => {}
             }

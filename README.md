@@ -10,8 +10,8 @@
    - **防时钟锁死 LWW-CRDT 投票**：每对 `(author, target_uuid)` 引入显式单调版本号 `rev`（`1..=32`），乱序到达严格按 `max(rev) > max(created_at) > lex_max(event_id)` 收敛，并拒收未来偏移超 5 分钟的事件。
 2. **多站点单库逻辑分域 + 千万级可扩展双通道 HTTP 联邦同步（`RULES_VERSION = 8`，`/fed/v1/*`）**
    - **内置站点注册表（`Bilibili` / `YouTube`）与角色边界**：物理上始终保持单库（唯一 `bsb-mesh.db` / 唯一 PostgreSQL Database），逻辑上拆分为全网共享的 **`global` 域**（议会、信任/封禁、展示名、节点普查）与按站隔离的 **`site` 域**（事件、统计汇总与 65,536 桶 XOR 索引，拆出 `global_root_xor`、`site_roots_xor[service]`、`site_stats_roots[service]`）。**锚点节点**自动强制托管全部内置站点；**社区节点**通过 `[node] enabled_services` 按需选择至少 1 个站点（默认 `["Bilibili"]`），仅同步与落盘所选站点；当社区节点被议会提案晋升为锚点时，自动触发 `promotion_notice` 并在公示期内回卷游标预拉齐缺失站点历史数据。
-   - **快通道**：`GET /fed/v1/events?since_seq=...&scopes=...` 按双方站点交集游标追平 + 轻量 `POST /fed/v1/announce`（仅推最多 64 个 ID 触发按需拉取，杜绝广播风暴）。
-   - **慢通道对账**：内存中维护按域拆分的 **65,536 桶 2-byte XOR 索引（`ScopedReconcileIndex`）**，通过 `GET /fed/v1/reconcile?prefix=...&scope=...` 做 16 叉自适应前缀分裂对账（深度 `<= 4`、单轮 `<= 64` 请求、每轮随机顺序），离线数周重连几秒自动愈合。
+   - **快通道**：`GET /fed/v1/events?since_seq=...&scopes=...` 按双方站点交集游标追平 + 签名且按对端去抖（`>= 5 s`）的轻量 `POST /fed/v1/announce`（仅推最多 64 个 ID 触发按需拉取，杜绝广播风暴与匿名拉取反射；`known_peers` 需先过 `/fed/v1/info` 握手才入表），并对因短暂未来时钟偏移被拒的对端拉取事件保留有界内存重试队列（最多 2,048 条，时钟追平后自动重试）。
+   - **慢通道对账**：内存中维护按域拆分的 **65,536 桶 2-byte XOR 索引（`ScopedReconcileIndex`）**，通过 `GET /fed/v1/reconcile?prefix=...&scope=...` 做 16 叉自适应**字典序深度优先（DFS）**前缀分裂对账（跨轮次持久化游标续扫，深度 `<= 4`、单轮 `<= 64` 请求），大库离线数周重连也能稳步愈合。
 3. **全网统一一个结果（网络定义）+ 5 层防 DoS 漏斗**
    - 创世数据、创世公钥、起始锚点节点、全部计票与统计规则合起来是一份“网络定义”，算出一个 `network_id`；只有 `network_id` 相同的节点才互相同步。同一个网络里，任何节点拿到同样的记录，算出的结果逐字节相同：结果不取决于节点自己的密钥、本地配置或记录到达的先后。详见下文“[全网统一一个结果](#全网统一一个结果)”。
    - 谁的话算数：**锚点节点**。起始的锚点节点写在网络定义里；之后**锚点节点通过独立决议事件（`council.propose` / `council.vote`）自己改名单**（可并行表决、支持自定义 3–30 天默认 7 天投票窗口，达到全体现任锚点超过三分之二赞成即进入 3 天公示期，并自动统计每个锚点的历史履职率与超时缺席次数），该网络的**创世密钥**只在出事时出面重新指定名单（没有任何节点能自己指定自己）。程序本身不带任何私钥：每个人都可以用自己的创世密钥部署自己的网络，不同创世密钥的网络互不相干。变更时仅对受影响脏集合增量微批重算，读写零阻塞。图文说明见 [docs/GOVERNANCE.md](docs/GOVERNANCE.md)，完整规则见 [docs/ANCHORS.md](docs/ANCHORS.md)。
@@ -19,8 +19,8 @@
 4. **Drop-in 兼容现有空降助手生态（`/api/*` + 主线统计看板 + 节点直投）**
    - 内置 `import-genesis` 流式导入原版 `database.zip`（48 万条公开历史快照及可选 `userNames.csv`；采用 L1 索引瘦身 + L2 单表只读 `base_*` 合并存储，压缩约 51% 磁盘占用且 `genesis_hash` v2 逐字节不变；全新 SQLite 启用原子暂存极速导入，1C1G 实测 17 秒、零双倍 WAL 峰值；整个导入要么全部提交要么原子回滚），保留任意格式历史 UUID 与虚拟作者 `genesis:<old_user_id>`，并将 B 站创世中历史遗留的 `service="YouTube"` 别名行严格收口在 `Bilibili` 作用域内。创世数据是整个网络唯一不可变的根：导入后得到覆盖全部内容的指纹 `genesis_hash`，写进配置后，指纹不同的文件会被拒绝导入。
    - 暴露标准 `/api/skipSegments/:prefix`、`/api/skipSegments`、`/api/videoLabels/:prefix`、`/api/videoLabels`、`/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime`、`/api/lockCategories`、`/api/lockCategories/:prefix`、`/api/lockReason`、`/api/segmentInfo`、`/api/searchSegments`、`/api/userInfo`、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/getUsername`、`/api/setUsername`、`/api/capabilities`（通告 `supportedServices`/`enabledServices`/`promotionNotice`）、`/api/ota`（可选 `[bsb_api] ota_file`）、`/api/ready`、`/api/status`、`/api/status/:value`，以及支持 `?service=all|Bilibili|YouTube` 筛选的统计接口 `/api/overview`、`/api/communityStats`、`/api/leaderboard`（支持 `filter=all|users|nodes`）、`/api/contributionStats`、`/api/getTotalStats`。请求未启用或不支持的站点返回 `400` + `Cache-Control: no-store` 结构化 JSON 错误（`service_not_enabled` / `unsupported_service`）。
-   - **可变展示名称叠加层（`display_profiles`，`profiles_root_hash`）**：节点与原生公钥可通过 `[node] name` / `POST /api/node/profile` / `bsb-mesh sign-profile` 随时设置或清空展示名称；主线插件老用户可通过 `POST /api/setUsername` 改名，由 **Lamport 哈希链零信任证明**（`SHA256^(5000 - rev)(privateUserID)`，单账号最多 256 次改名，不向联邦泄露原始 `userID`）防冒改并通过 `/fed/v1/profiles` 全网同步。名称仅作界面展示，**绝不修改不可变创世表 `user_names` 与 `genesis_hash`，核心识别与权限仍严格以 `pubkey` / `publicUserID` 为准**。
-   - **节点本机自动化直投（`/api/node/*` + `bsb-mesh node` CLI）**：面向无人值守/自动化视频打标场景，节点可使用自身 `node.key` 原生身份（`origin = "native"`）通过 `POST /api/node/submitSegments`、`POST /api/node/vote`、`POST /api/node/profile` 直接签名入库并广播（批内与库内自动幂等去重，返回 `duplicate: true/false`）。默认仅放行**直连且无反代转发头**的本机回环连接，配置 `[node] local_api_token` 后启用常量时间 Bearer 鉴权。
+   - **可变展示名称叠加层（`display_profiles`，`profiles_root_hash`）**：节点与原生公钥可通过 `[node] name` / `POST /api/node/profile` / `bsb-mesh sign-profile` 随时设置或清空展示名称（自签名）；主线插件老用户可通过 `POST /api/setUsername` 改名（以 Lamport 哈希链证明 `SHA256^(5000 - rev)(privateUserID)` 避免向联邦泄露原始 `userID`，单账号最多 256 次改名）。因旧插件本身会把私有 `userID` 发给所连服务器，联邦侧仅采信**受信任锚点或已背书桥**签发的 `legacy_user` 名称（未背书社区节点仅本机生效不外传），底层按 `(subject_kind, subject_id, signer_pubkey)` 交换律分列存储，封禁作恶桥后另一可信桥的记录立即恢复。名称仅作界面展示，**绝不修改不可变创世表 `user_names` 与 `genesis_hash`，核心识别与权限仍严格以 `pubkey` / `publicUserID` 为准**。
+   - **节点本机自动化直投（`/api/node/*` + `bsb-mesh node` CLI）**：面向无人值守/自动化视频打标场景，节点可使用自身 `node.key` 原生身份（`origin = "native"`）通过 `POST /api/node/submitSegments`、`POST /api/node/vote`、`POST /api/node/profile` 直接签名入库并广播（批内与库内自动幂等去重，返回 `duplicate: true/false`）。接口独立于公网 CORS 挂载，拒绝携带 `Origin` / 跨站 `Sec-Fetch-Site` 的浏览器请求（`403`），并**始终强制常量时间 Bearer 令牌鉴权（`401`）**（`init`/`join` 自动生成高熵 `[node] local_api_token`，旧配置留空时自动生成 `0600` 的 `local_api.token` 供本机 CLI 读取）。
 5. **去中心化防作弊全网统计与五项一致性根指纹**
    - **跳过统计汇总（Stats Rollup，`stats_root_hash`）**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（`v = 3`，域分离 `bsb-mesh:stats-rollup:v3:`，混合签名），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成跳过统计根指纹 `stats_root_hash`，任意重放、乱序、多跳中继绝不重复计数。`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；仅采信锚点节点上报并按每日单片段/单节点刷量封顶；节点不再是锚点节点后，其历史上报**在所有节点同时溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
    - **节点普查与贡献统计（Node Census Rollup，`nodes_root_hash`）**：通过 `NodeHeartbeatProof`（节点公钥 + 绑定桥接公钥双向联署与每日 PoW）、锚点节点实时挑战探活（区分 `公网可达` / `NAT 出站` 与子网女巫日限额）及 `/fed/v1/stats/nodes` 长期按日同步 `SignedNodeCensusRollup`，生成节点普查根指纹 `nodes_root_hash`；公开缓存接口 `/api/nodeStats`、`/api/nodeContribution` 展示全网节点规模历史曲线与各节点（锚点节点 / 曾任锚点 / 社区节点）的桥接与原生贡献总榜与明细。
@@ -31,7 +31,7 @@
    - `/stats`（对标原主线 `/stats/`：今日社区动态、贡献者总排行榜支持 **`全部 / 仅用户 / 仅节点`** 筛选、可读名称展示与可点击跳转节点详情的 `[锚点节点]`/`[曾任锚点]`/`[社区节点]` 徽章、个人历史明细）
    - `/stats/nodes`（或 `/nodes`：全网节点规模历史曲线、版本/签名套件分布、今日活跃节点、节点贡献总榜与单节点明细，含节点名称、桥接提交与节点原生直投拆分）
    - `/council`（治理：当前任命纪元、锚点节点可读名称与绑定桥单元、独立决议与逐票明细）
-   - `/monitor`（本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与带可读作者名的最新事件流，不同步全网）
+   - `/monitor`（本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与带可读作者名的最新事件流，不同步全网；接口默认公开只读，如需私有化请在反代侧加鉴权）
 7. **灵活存储、原生 IPv6 双栈与生产级自愈（[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）**
    - 默认零外置依赖单二进制：Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index + 启动创世统计基线预计算 + 原子暂存极速 `import-genesis`），1C1G 低内存主机稳态仅约 70 MB RSS；亦内置可选多阶段 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)（支持 SQLite / PostgreSQL / Cloudflare Tunnel 组合）与 GitHub Actions CI/多架构单二进制 Release 流水线。
    - 原生支持 `[storage]` 多数据库切换：通过抽象仓储层支持 `sqlite`（默认）与 `postgres`（纯 Rust `postgres` 驱动、零 OpenSSL 依赖、全列 `TEXT COLLATE "C"` 保证跨引擎五项根指纹逐字节一致、断线自动重连自愈、单连接 Prepared Statement 缓存与多行批量 `VALUES` 写入），高流量节点可直接接入 PostgreSQL 并配合 Cloudflare 边缘缓存横向扩展。
@@ -155,11 +155,11 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 - **不参与统计的节点**（`stats.enabled = false`）不收也不同步跳过上报，它的统计页不完整。
 - **`federation.require_same_network = false`** 会把不同网络的记录混在一起，仅供实验。
 
-另外，除议会治理记录（`council.appoint`、`council.propose`、`council.vote`）外，记录本身不带“属于哪个网络”的标记（这样换网络定义时历史记录才能保留）：一把节点公钥在哪个网络是锚点节点，它签的声明在那个网络就算数。不相干的两个网络不要共用节点密钥。议会治理记录写明是给哪个网络的，在别的网络里一律无效。
+另外，除议会治理记录（`council.appoint`、`council.propose`、`council.vote`）外，记录本身不带“属于哪个网络”的标记（这样换网络定义时历史记录才能保留）：一把节点公钥在哪个网络是锚点节点，它签的声明在那个网络就算数。**重要警告：主网严禁复用测试网的节点密钥、桥接密钥或创世密钥！** 议会治理记录写明是给哪个网络的，在别的网络里一律无效。
 
 **谁的话算数**（图文说明见 [docs/GOVERNANCE.md](docs/GOVERNANCE.md)，完整规则见 [docs/ANCHORS.md](docs/ANCHORS.md)）：
 
-- **锚点节点**是说话算数的节点。网络定义里写着起始的锚点节点；之后**由锚点节点通过独立决议改名单**：任一现任锚点节点可随时发起独立决议（`council.propose`，支持自定义 3–30 天、默认 7 天投票窗口，多条决议并行互不阻塞），其他锚点节点按决议编号显式投赞成/反对/弃权（`council.vote`）。投票截止前获得超过三分之二**全体**现任锚点赞成即立刻进入 3 天公示期（不投票和弃权不缩小分母，计票等同反对，但在历史审计与参与率统计中单独记为“超时缺席”）；公示期满再经约 1 小时确认后生效，期间任何赞成者都可改票撤回。生效之后才冒出来的旧名单凑票或超时倒签一律无效，节点会告警。
+- **锚点节点**是说话算数的节点。网络定义里写着起始的锚点节点；之后**由锚点节点通过独立决议改名单或发起网内规则升级**：任一现任锚点节点可随时发起独立决议（`council.propose`，支持 `--add`/`--remove` 与 `--upgrade-rules-to <版本号>`，自定义 3–30 天、默认 7 天投票窗口，多条决议并行互不阻塞），其他锚点节点按决议编号显式投赞成/反对/弃权（`council.vote`）。投票截止前获得足够全体现任锚点赞成（2 个锚点需 `2/2`、3 个锚点需 `2/3`、4 个及以上需 `floor(2n/3)+1`）即立刻进入 3 天公示期（不投票和弃权不缩小分母，计票等同反对，但在历史审计与参与率统计中单独记为“超时缺席”）；投票与公示期内赞成者可改票撤回，**公示期满进入定案确认期后锁定不可再撤票**，再经约 1 小时确认后生效。生效之后才冒出来的旧名单凑票或超时倒签一律无效，节点会告警。
 - **创世密钥**只能重新指定锚点名单（立即生效，压过锚点节点此前的决定），只用来救火：超过三分之二的锚点节点串通、名单僵住、等不了公示期的紧急情况。它不投票、不隐藏、不封禁、不上报统计，节点运行也不需要它，私钥应当离线保管。它的每一次使用都是全网可见的记录。创世公钥是网络定义的一部分：换一把创世密钥就是另一个网络，两个网络之间什么都不共享。
 - **节点和它置顶的节点（`pinned_peers`）一起对名单变更下结论**：自己的公示期满、过半数置顶节点那边也期满才生效；离线期间错过的变更，回来后听过半数置顶节点的，且自己手里的签名记录对得上才采纳。新节点在弄清名单之前不对外提供片段（`/api/ready` 返回 503）。多节点的网络里每个节点都应置顶至少 3 个不同人运营的节点，最好是锚点节点（要过半数答得上来才会跟进变更）。没有置顶节点的节点只在“名单上只有它自己”时才自己做决定：网络的创建者在名单上有了第二个锚点节点之后必须配置置顶节点。
 - 创世密钥重新指定名单时，所有正在运行的节点立刻以它为准，包括丢了档案、搞不清名单的节点。
@@ -190,9 +190,9 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 
 ## 与主线的兼容范围
 
-已对照主线 `BilibiliSponsorBlock/server` 与当前插件源码核对实现：按哈希前缀与直查拉取片段（`/api/skipSegments`、`/api/skipSegments/<前缀>`）、全视频标签（`/api/videoLabels`、`/api/videoLabels/<前缀>`，按锁定优先及主线 `sponsor > exclusive_access > selfpromo > aigc_*` 优先级挑选）、提交、投票、上报跳过、`/api/capabilities`、`/api/ota`（默认关闭返回 `503 ota_disabled`，可按需配置 `[bsb_api] ota_file` 提供静态 JSON）、`/api/ready`、`/api/status`、`/api/status/<字段>`、`/api/userInfo`、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/segmentInfo`、`/api/searchSegments`、`/api/getUsername`、`/api/setUsername`（Lamport 哈希链零信任防冒改，最多 256 次改名并全网同步）、`/api/lockCategories`、`/api/lockCategories/<前缀>`、`/api/lockReason`，以及用户 ID / 视频哈希算法。
+已对照主线 `BilibiliSponsorBlock/server` 与当前插件源码核对实现：按哈希前缀与直查拉取片段（`/api/skipSegments`、`/api/skipSegments/<前缀>`）、全视频标签（`/api/videoLabels`、`/api/videoLabels/<前缀>`，按锁定优先及主线 `sponsor > exclusive_access > selfpromo > aigc_*` 优先级挑选）、提交、投票、上报跳过、`/api/capabilities`、`/api/ota`（默认关闭返回 `503 ota_disabled`，可按需配置 `[bsb_api] ota_file` 提供静态 JSON）、`/api/ready`、`/api/status`、`/api/status/<字段>`、`/api/userInfo`、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/segmentInfo`、`/api/searchSegments`、`/api/getUsername`、`/api/setUsername`（Lamport 哈希链证明避免泄露原始 `userID`，最多 256 次改名；联邦仅认受信任锚点/已背书桥签发，未背书社区节点本机立即可见）、`/api/lockCategories`、`/api/lockCategories/<前缀>`、`/api/lockReason`，以及用户 ID / 视频哈希算法。
 
-此外，节点还提供面向本机或授权自动化流水线的原生写接口：`POST /api/node/submitSegments`（自动幂等去重）、`POST /api/node/vote`、`POST /api/node/profile`。该组接口默认仅接受直连本机回环且不含任何反代转发头的请求；若需跨机调用，请在配置中设置 `[node] local_api_token` 并携带 `Authorization: Bearer <token>`（详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §5）。
+此外，节点还提供面向本机或授权自动化流水线的原生写接口：`POST /api/node/submitSegments`（自动幂等去重）、`POST /api/node/vote`、`POST /api/node/profile`。该组接口独立于公网 CORS 挂载，拒绝携带 `Origin` 或跨站 `Sec-Fetch-Site` 的浏览器请求（`403`），并始终要求常量时间 `Authorization: Bearer <token>` 鉴权（`401`，令牌来自 `[node] local_api_token` 或自动生成的 `0600` `local_api.token`；详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §5）。
 
 节点是不是锚点节点，不影响插件的用法，只影响分量（`tests/suite/client_compat.rs` 按插件源码里的请求在两种节点上各走一遍）。在一个不是锚点节点的节点上：用户照常提交、拉取、投票、撤回，也能在“我的贡献”里看到自己经本节点的提交（只有本节点这样显示，全网的片段、票数、排行榜、合计不受影响）；但他们的票按匿名人群计（默认每票 0.3，整个人群合计封顶 1 票），本节点上报的跳过数不计入任何合计。节点成为锚点节点后，这些用户此前的提交和投票自动按完整分量重算。
 

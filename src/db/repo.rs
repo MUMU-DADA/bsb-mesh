@@ -48,6 +48,8 @@ pub struct ViewSegmentRow {
     pub votes: i64,
     pub vote_score: f64,
     pub locked: i64,
+    pub has_genesis_base: i64,
+    pub time_submitted_ms: i64,
 }
 
 impl ViewSegmentRow {
@@ -112,6 +114,7 @@ where
                             network: p.network,
                             epoch: p.epoch,
                             anchors: p.anchors,
+                            rules_version: p.rules_version,
                         });
                     }
                 }
@@ -146,6 +149,7 @@ pub fn load_all_council_records<C: DbConn + ?Sized>(conn: &C) -> Result<Vec<Coun
                                 network: p.network,
                                 epoch: p.epoch,
                                 anchors: p.anchors,
+                                rules_version: p.rules_version,
                             });
                         }
                     }
@@ -160,6 +164,7 @@ pub fn load_all_council_records<C: DbConn + ?Sized>(conn: &C) -> Result<Vec<Coun
                             epoch: p.epoch,
                             add: p.add,
                             remove: p.remove,
+                            rules_version: p.rules_version,
                             reason: p.reason,
                             voting_secs: p.voting_secs,
                         });
@@ -270,6 +275,7 @@ pub fn load_council_wanted<C: DbConn + ?Sized>(
                         network: p.network,
                         epoch: p.epoch,
                         anchors: p.anchors,
+                        rules_version: p.rules_version,
                     });
                 }
             }
@@ -298,6 +304,7 @@ pub fn load_council_wanted<C: DbConn + ?Sized>(
                                 epoch: p.epoch,
                                 add: p.add,
                                 remove: p.remove,
+                                rules_version: p.rules_version,
                                 reason: p.reason,
                                 voting_secs: p.voting_secs,
                             });
@@ -337,6 +344,7 @@ pub fn load_council_wanted<C: DbConn + ?Sized>(
                         epoch: p.epoch,
                         add: p.add,
                         remove: p.remove,
+                        rules_version: p.rules_version,
                         reason: p.reason,
                         voting_secs: p.voting_secs,
                     });
@@ -485,9 +493,9 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
     source: IngestSource,
     reconcile_index: &Arc<RwLock<ScopedReconcileIndex>>,
     trust_snapshot: &Arc<RwLock<TrustSnapshot>>,
-    known_event_ids: &Arc<RwLock<HashSet<String>>>,
+    known_event_ids: &Arc<RwLock<crate::db::EventIdCache>>,
     known_segment_ids: &Arc<RwLock<crate::db::SegmentIdSet>>,
-    known_keys: &Arc<RwLock<HashMap<String, (u8, Vec<u8>)>>>,
+    known_keys: &Arc<RwLock<crate::db::KeyCache>>,
     latest_seq: &Arc<AtomicU64>,
     node_pubkey: &str,
     rules: &MembershipRules,
@@ -582,32 +590,55 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             let payload_json = serde_json::to_string(&ev.payload)?;
             let bucket4 = event_bucket4(&ev.event_id);
 
-            let inserted_seq: Option<i64> = tx.query_opt(
-                "INSERT INTO events (
-                    event_id, v, kind, origin, author, created_at, received_at, bucket4,
-                    payload_json, pow_nonce, sig, target_uuid, video_id, legacy_user_hash, scope
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-                 ON CONFLICT(event_id) DO NOTHING
-                 RETURNING ingest_seq",
-                sql_params![
-                    ev.event_id,
-                    ev.v as i64,
-                    ev.kind.as_str(),
-                    ev.origin.as_str(),
-                    ev.author,
-                    ev.created_at as i64,
-                    now_ms as i64,
-                    bucket4,
-                    payload_json,
-                    ev.pow_nonce as i64,
-                    ev.sig,
-                    target_uuid,
-                    video_id,
-                    legacy_hash_of(&parsed, ev.origin),
-                    scope,
-                ],
-                |r| r.get(0),
-            )?;
+            let legacy_hash = legacy_hash_of(&parsed, ev.origin);
+            let write_res = tx.with_tx(|sp| {
+                let inserted_seq: Option<i64> = sp.query_opt(
+                    "INSERT INTO events (
+                        event_id, v, kind, origin, author, created_at, received_at, bucket4,
+                        payload_json, pow_nonce, sig, target_uuid, video_id, legacy_user_hash, scope
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                     ON CONFLICT(event_id) DO NOTHING
+                     RETURNING ingest_seq",
+                    sql_params![
+                        ev.event_id,
+                        ev.v as i64,
+                        ev.kind.as_str(),
+                        ev.origin.as_str(),
+                        ev.author,
+                        ev.created_at as i64,
+                        now_ms as i64,
+                        bucket4,
+                        payload_json,
+                        ev.pow_nonce as i64,
+                        ev.sig,
+                        target_uuid,
+                        video_id,
+                        legacy_hash,
+                        scope,
+                    ],
+                    |r| r.get(0),
+                )?;
+                if inserted_seq.is_some() {
+                    sp.execute(
+                        "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                        sql_params![ev.author, *suite as i64, pk_bytes.as_slice()],
+                    )?;
+                }
+                Ok(inserted_seq)
+            });
+
+            let inserted_seq = match write_res {
+                Ok(seq) => seq,
+                Err(e) => {
+                    tracing::warn!(
+                        "Declining event {} during batch ingest after isolated savepoint error: {e:#}",
+                        ev.event_id
+                    );
+                    quota_rejected += 1;
+                    quota_errors.push(format!("{}: storage rejected event ({e})", ev.event_id));
+                    continue;
+                }
+            };
 
             let Some(rowid_i64) = inserted_seq else {
                 duplicates += 1;
@@ -617,10 +648,6 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             if rowid > max_seq {
                 max_seq = rowid;
             }
-            tx.execute(
-                "INSERT INTO keys (key_id, suite, pubkey) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                sql_params![ev.author, *suite as i64, pk_bytes.as_slice()],
-            )?;
             new_keys.push((ev.author.clone(), *suite, pk_bytes.clone()));
             if let Some(key) = quota_key {
                 *daily_counts_cache.entry(key).or_insert(0) += 1;
@@ -735,7 +762,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
     if !new_keys.is_empty() {
         let mut kk = known_keys.write().unwrap();
         for (kid, suite, pk) in new_keys {
-            kk.entry(kid).or_insert((suite, pk));
+            kk.insert(kid, (suite, pk));
         }
     }
     if !new_event_scopes.is_empty() {
@@ -745,7 +772,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             if let Ok(arr) = parse_hex_32(eid) {
                 r_idx.insert(scope, &arr);
             }
-            k_ids.insert(eid.clone());
+            k_ids.insert(eid);
         }
         latest_seq.store(max_seq, Ordering::Relaxed);
     }
@@ -1762,7 +1789,8 @@ pub fn query_by_hash_prefix<C: DbConn + ?Sized>(
     let mut by_video: HashMap<String, (String, Vec<ViewSegmentRow>)> = HashMap::new();
     conn.query_each(
         "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked, service
+                category, action_type, description, votes, vote_score, locked, service,
+                has_genesis_base, time_submitted_ms
          FROM segments_view
          WHERE hash_prefix4 = ?1 AND hidden = 0 AND votes > -2",
         sql_params![prefix4],
@@ -1797,6 +1825,8 @@ pub fn query_by_hash_prefix<C: DbConn + ?Sized>(
                 votes: r.get(10)?,
                 vote_score: r.get(11)?,
                 locked: r.get(12)?,
+                has_genesis_base: r.get(14)?,
+                time_submitted_ms: r.get(15)?,
             };
             let entry = by_video
                 .entry(row.video_id.clone())
@@ -1830,7 +1860,8 @@ pub fn query_by_video_id<C: DbConn + ?Sized>(
     let mut segs = Vec::new();
     conn.query_each(
         "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked, service
+                category, action_type, description, votes, vote_score, locked, service,
+                has_genesis_base, time_submitted_ms
          FROM segments_view
          WHERE video_id = ?1 AND hidden = 0 AND votes > -2",
         sql_params![video_id],
@@ -1867,6 +1898,8 @@ pub fn query_by_video_id<C: DbConn + ?Sized>(
                 votes: r.get(10)?,
                 vote_score: r.get(11)?,
                 locked: r.get(12)?,
+                has_genesis_base: r.get(14)?,
+                time_submitted_ms: r.get(15)?,
             });
             Ok(())
         },
@@ -1876,7 +1909,10 @@ pub fn query_by_video_id<C: DbConn + ?Sized>(
 }
 
 /// Deterministic overlap selection: group overlapping segments of the same (cid, category, action_type)
-/// and pick the highest-ranked segment (locked > vote_score > segment_id).
+/// and pick the highest-ranked segment.
+/// Ranking resists Sybil anonymous crowd votes (`<= 0.5` on multi-anchor networks) and `0000...`
+/// PoW `segment_id` grinding:
+/// `locked > truncated_vote_tier > has_genesis_base > earliest time_submitted_ms > exact vote_score > segment_id`.
 /// Like mainline, at most ONE full-video label and ONE highlight are returned per cid scope.
 fn select_best_overlapping(
     mut segs: Vec<ViewSegmentRow>,
@@ -1886,8 +1922,17 @@ fn select_best_overlapping(
         return segs;
     }
     let rank = |a: &ViewSegmentRow, b: &ViewSegmentRow| {
-        b.locked
-            .cmp(&a.locked)
+        let a_tier = a.vote_score.trunc() as i64;
+        let b_tier = b.vote_score.trunc() as i64;
+        let time_ord = match (a.time_submitted_ms > 0, b.time_submitted_ms > 0) {
+            (true, true) => a.time_submitted_ms.cmp(&b.time_submitted_ms),
+            _ => std::cmp::Ordering::Equal,
+        };
+        (b.locked > 0)
+            .cmp(&(a.locked > 0))
+            .then(b_tier.cmp(&a_tier))
+            .then((b.has_genesis_base > 0).cmp(&(a.has_genesis_base > 0)))
+            .then(time_ord)
             .then(
                 b.vote_score
                     .partial_cmp(&a.vote_score)
@@ -2029,7 +2074,8 @@ pub fn query_video_labels_by_video_id<C: DbConn + ?Sized>(
     let mut rows = Vec::new();
     conn.query_each(
         "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked, service
+                category, action_type, description, votes, vote_score, locked, service,
+                has_genesis_base, time_submitted_ms
          FROM segments_view
          WHERE video_id = ?1 AND action_type = 'full' AND hidden = 0 AND votes > -2",
         sql_params![video_id],
@@ -2052,6 +2098,8 @@ pub fn query_video_labels_by_video_id<C: DbConn + ?Sized>(
                 votes: r.get(10)?,
                 vote_score: r.get(11)?,
                 locked: r.get(12)?,
+                has_genesis_base: r.get(14)?,
+                time_submitted_ms: r.get(15)?,
             });
             Ok(())
         },
@@ -2069,7 +2117,8 @@ pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
     let mut by_video: BTreeMap<String, Vec<ViewSegmentRow>> = BTreeMap::new();
     conn.query_each(
         "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked, service
+                category, action_type, description, votes, vote_score, locked, service,
+                has_genesis_base, time_submitted_ms
          FROM segments_view
          WHERE hash_prefix4 = ?1 AND action_type = 'full' AND hidden = 0 AND votes > -2",
         sql_params![prefix4],
@@ -2096,6 +2145,8 @@ pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
                 votes: r.get(10)?,
                 vote_score: r.get(11)?,
                 locked: r.get(12)?,
+                has_genesis_base: r.get(14)?,
+                time_submitted_ms: r.get(15)?,
             };
             by_video.entry(row.video_id.clone()).or_default().push(row);
             Ok(())
@@ -2731,6 +2782,8 @@ mod tests {
             votes: score as i64,
             vote_score: score,
             locked,
+            has_genesis_base: 0,
+            time_submitted_ms: 0,
         }
     }
 

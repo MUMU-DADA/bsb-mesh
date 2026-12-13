@@ -109,6 +109,7 @@ fn propose_at(
             epoch,
             add: keys_of(add),
             remove: keys_of(remove),
+            rules_version: None,
             reason: reason.into(),
             voting_secs,
         })
@@ -162,6 +163,7 @@ fn appoint_at(
             epoch,
             seq: 0,
             anchors: keys_of(anchors),
+            rules_version: None,
         })
         .unwrap(),
         created_at,

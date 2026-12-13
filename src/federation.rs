@@ -10,9 +10,9 @@ use crate::protocol::{
 };
 use crate::state::{is_allowed_peer_url, normalize_peer_url, AppState};
 use anyhow::Result;
-use rand::{rngs::OsRng, seq::SliceRandom, RngCore};
+use rand::{rngs::OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -146,6 +146,98 @@ pub struct FedAnnounceRequest {
     pub latest_seq: u64,
     #[serde(default)]
     pub event_ids: Vec<String>,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub node_pubkey_b64: String,
+    #[serde(default)]
+    pub sig: String,
+}
+
+/// Freshness window for signed `/fed/v1/announce` messages (`±5 minutes`).
+pub const FED_ANNOUNCE_MAX_SKEW_MS: u64 = 300_000;
+
+fn fed_announce_hash(
+    node_pubkey: &str,
+    public_url: &str,
+    latest_seq: u64,
+    event_ids: &[String],
+    timestamp_ms: u64,
+) -> Result<[u8; 32], crate::protocol::ProtocolError> {
+    let canon = crate::crypto::canonical_json(&serde_json::json!({
+        "event_ids": event_ids,
+        "latest_seq": latest_seq,
+        "node_pubkey": node_pubkey,
+        "public_url": public_url,
+        "timestamp_ms": timestamp_ms,
+    }))?;
+    Ok(crate::crypto::sha256_bytes(canon.as_bytes()))
+}
+
+impl FedAnnounceRequest {
+    pub fn build_and_sign(
+        kp: &crate::crypto::NodeKeyPair,
+        public_url: String,
+        latest_seq: u64,
+        event_ids: Vec<String>,
+        timestamp_ms: u64,
+    ) -> Result<Self, crate::protocol::ProtocolError> {
+        let node_pubkey = kp.pubkey_hex();
+        let hash32 = fed_announce_hash(
+            &node_pubkey,
+            &public_url,
+            latest_seq,
+            &event_ids,
+            timestamp_ms,
+        )?;
+        let sig = kp.sign_domain(crate::crypto::DOMAIN_FED_ANNOUNCE_V1, &hash32)?;
+        Ok(Self {
+            node_pubkey,
+            public_url,
+            latest_seq,
+            event_ids,
+            timestamp_ms,
+            node_pubkey_b64: kp.public_key_b64().to_string(),
+            sig,
+        })
+    }
+
+    pub fn verify_signature(&self, now_ms: u64) -> Result<(), crate::protocol::ProtocolError> {
+        if self.event_ids.len() > 64 {
+            return Err(crate::protocol::ProtocolError::InvalidPayload(
+                "fed_announce".into(),
+                "event_ids exceeds 64 entries".into(),
+            ));
+        }
+        if self.node_pubkey_b64.is_empty() || self.sig.is_empty() || self.timestamp_ms == 0 {
+            return Err(crate::protocol::ProtocolError::InvalidPayload(
+                "fed_announce".into(),
+                "missing signature or timestamp_ms".into(),
+            ));
+        }
+        let skew = self.timestamp_ms.abs_diff(now_ms);
+        if skew > FED_ANNOUNCE_MAX_SKEW_MS {
+            return Err(crate::protocol::ProtocolError::InvalidPayload(
+                "fed_announce".into(),
+                format!("announce timestamp outside ±{}ms window", FED_ANNOUNCE_MAX_SKEW_MS),
+            ));
+        }
+        let hash32 = fed_announce_hash(
+            &self.node_pubkey,
+            &self.public_url,
+            self.latest_seq,
+            &self.event_ids,
+            self.timestamp_ms,
+        )?;
+        crate::crypto::verify_hybrid_signature(
+            &self.node_pubkey_b64,
+            &self.node_pubkey,
+            crate::crypto::DOMAIN_FED_ANNOUNCE_V1,
+            &hash32,
+            &self.sig,
+        )?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,6 +611,7 @@ pub fn spawn_background_loops(state: AppState) {
         let every = if notice == 0 { 60 } else { (notice / 4).clamp(1, 60) };
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(every));
+            let backfill_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
@@ -529,6 +622,31 @@ pub fn spawn_background_loops(state: AppState) {
                     Ok(_) => {}
                     // (Attestations stop expiring and the anchor list stops moving while this fails.)
                     Err(e) => warn!("the sweep on the clock failed: {e:#}"),
+                }
+                let missing = st.db.missing_genesis_sites_for_hosted();
+                if !missing.is_empty()
+                    && st.config.federation.enabled
+                    && !st.config.federation.pinned_peers.is_empty()
+                    && !backfill_running.swap(true, Ordering::AcqRel)
+                {
+                    let st_bg = st.clone();
+                    let flag = backfill_running.clone();
+                    tokio::spawn(async move {
+                        let sites: Vec<String> = missing.iter().map(|(s, _)| s.clone()).collect();
+                        info!("Starting automatic online P2P genesis backfill for newly hosted site(s): {sites:?}");
+                        match st_bg
+                            .db
+                            .bootstrap_genesis_sites_online((*st_bg.config).clone(), missing)
+                            .await
+                        {
+                            Ok(done) => {
+                                info!("Completed online P2P genesis backfill: {done:?}");
+                                sync_all_peers_fast(&st_bg).await;
+                            }
+                            Err(e) => warn!("Online P2P genesis backfill failed (will retry): {e:#}"),
+                        }
+                        flag.store(false, Ordering::Release);
+                    });
                 }
             }
         });
@@ -545,11 +663,15 @@ pub fn spawn_background_loops(state: AppState) {
                 ticker.tick().await;
                 match st.db.run_maintenance().await {
                     Ok(rep)
-                        if rep.pruned_skip_drafts > 0 || rep.pruned_witness_drafts > 0 =>
+                        if rep.pruned_skip_drafts > 0
+                            || rep.pruned_witness_drafts > 0
+                            || rep.pruned_non_anchor_rollups > 0 =>
                     {
                         debug!(
-                            "DB maintenance pruned {} skip draft(s) and {} witness draft(s)",
-                            rep.pruned_skip_drafts, rep.pruned_witness_drafts
+                            "DB maintenance pruned {} skip draft(s), {} witness draft(s), and {} non-anchor rollup row(s)",
+                            rep.pruned_skip_drafts,
+                            rep.pruned_witness_drafts,
+                            rep.pruned_non_anchor_rollups
                         );
                     }
                     Ok(_) => {}
@@ -733,6 +855,7 @@ async fn run_for_peers<F, Fut>(
 }
 
 pub async fn sync_all_peers_fast(state: &AppState) {
+    let _ = state.retry_due_deferred_future_events().await;
     let peers = state
         .peers
         .list_active_due(state.now_ms())
@@ -866,8 +989,21 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
     }
 
     if state.config.federation.enable_peer_discovery {
+        let mut verified_candidates = 0usize;
         for discovered in info.known_peers.iter().take(32) {
-            state.peers.add_discovered(discovered);
+            if verified_candidates >= 4 {
+                break;
+            }
+            if let Some(norm_cand) = state.peers.can_accept_discovered(discovered) {
+                verified_candidates += 1;
+                if let Ok(permit) = state.announce_pull_sem.clone().try_acquire_owned() {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _ = handshake_and_add_discovered_peer(&st, &norm_cand).await;
+                    });
+                }
+            }
         }
     }
     state
@@ -1137,12 +1273,15 @@ async fn reconcile_one_scope(
     scope: Option<&str>,
     requests_used: &mut usize,
 ) -> Result<(usize, bool)> {
-    let mut queue: VecDeque<String> = VecDeque::new();
-    queue.push_back(String::new());
+    let scope_key = scope.unwrap_or("*");
+    let resume_prefix = state.peers.reconcile_resume_prefix(peer_url, scope_key);
+    let mut stack: Vec<String> = vec![String::new()];
     let mut total_accepted = 0usize;
+    let mut hit_budget_at: Option<String> = None;
 
-    while let Some(prefix) = queue.pop_front() {
+    while let Some(prefix) = stack.pop() {
         if *requests_used >= MAX_RECONCILE_REQUESTS {
+            hit_budget_at = Some(prefix);
             break;
         }
         *requests_used += 1;
@@ -1165,7 +1304,7 @@ async fn reconcile_one_scope(
             );
             return Ok((total_accepted, true));
         }
-        remote_buckets.shuffle(&mut rand::thread_rng());
+        remote_buckets.sort_by(|a, b| a.prefix.cmp(&b.prefix));
 
         let local_buckets = {
             let idx = state.db.reconcile_index.read().unwrap();
@@ -1176,6 +1315,7 @@ async fn reconcile_one_scope(
         };
 
         let mut seen_children = HashSet::new();
+        let mut children_to_push: Vec<String> = Vec::new();
         for rb in remote_buckets {
             if !is_valid_child_bucket_prefix(&prefix, &rb.prefix)
                 || !seen_children.insert(rb.prefix.clone())
@@ -1186,6 +1326,13 @@ async fn reconcile_one_scope(
                     peer_url, rb.prefix, prefix, bs
                 );
                 return Ok((total_accepted, true));
+            }
+            // Skip subtrees strictly before the persistent lexicographic resume cursor.
+            if !resume_prefix.is_empty()
+                && rb.prefix.as_str() < resume_prefix.as_str()
+                && !resume_prefix.starts_with(rb.prefix.as_str())
+            {
+                continue;
             }
 
             let lb = local_buckets.iter().find(|b| b.prefix == rb.prefix);
@@ -1206,6 +1353,7 @@ async fn reconcile_one_scope(
                 let mut pulled_any_in_leaf = false;
                 loop {
                     if *requests_used >= MAX_RECONCILE_REQUESTS {
+                        hit_budget_at = Some(rb.prefix.clone());
                         break;
                     }
                     *requests_used += 1;
@@ -1276,27 +1424,56 @@ async fn reconcile_one_scope(
                         _ => break,
                     }
                 }
+                if hit_budget_at.is_some() {
+                    break;
+                }
             } else {
-                queue.push_back(rb.prefix);
+                children_to_push.push(rb.prefix);
             }
         }
+        // Push children in reverse lexicographic order so DFS visits them in ascending order.
+        for child in children_to_push.into_iter().rev() {
+            stack.push(child);
+        }
+        if hit_budget_at.is_some() {
+            break;
+        }
+    }
+
+    if let Some(next_prefix) = hit_budget_at.or_else(|| stack.last().cloned()) {
+        state
+            .peers
+            .set_reconcile_resume_prefix(peer_url, scope_key, next_prefix);
+    } else {
+        // Full lexicographic sweep finished: wrap resume cursor back to the beginning.
+        state
+            .peers
+            .set_reconcile_resume_prefix(peer_url, scope_key, String::new());
     }
     Ok((total_accepted, false))
 }
 
-/// Lightweight announce push: sends at most 64 event_ids so peers fetch only missing IDs.
+/// Lightweight signed announce push: sends at most 64 event_ids so peers fetch only missing IDs.
 pub async fn broadcast_announce(state: &AppState, latest_seq: u64, event_ids: Vec<String>) {
     let ids: Vec<String> = event_ids.into_iter().take(64).collect();
     if ids.is_empty() {
         return;
     }
-    let payload = FedAnnounceRequest {
-        node_pubkey: state.node_kp.pubkey_hex(),
-        public_url: state.config.node.public_url.clone(),
-        latest_seq,
-        event_ids: ids,
+    let targets = data_peer_urls(state);
+    if targets.is_empty() {
+        return;
+    }
+    let kp = state.node_kp.clone();
+    let public_url = state.config.node.public_url.clone();
+    let ts = state.now_ms();
+    let Ok(Ok(payload)) = tokio::task::spawn_blocking(move || {
+        FedAnnounceRequest::build_and_sign(&kp, public_url, latest_seq, ids, ts)
+    })
+    .await
+    else {
+        return;
     };
-    for url in data_peer_urls(state) {
+    for url in targets {
         let url = format!("{url}/fed/v1/announce");
         let http = state.http.clone();
         let body = payload.clone();
@@ -1304,6 +1481,33 @@ pub async fn broadcast_announce(state: &AppState, latest_seq: u64, event_ids: Ve
             let _ = http.post(&url).json(&body).send().await;
         });
     }
+}
+
+/// Verify an unknown discovered `peer_url` via `/fed/v1/info` handshake before adding it to
+/// `PeerRegistry`, preventing peer-table poisoning from untrusted `known_peers` gossip.
+pub async fn handshake_and_add_discovered_peer(state: &AppState, peer_url: &str) -> bool {
+    let info_url = format!("{peer_url}/fed/v1/info");
+    let Ok(resp) = state.http.get(&info_url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(info) = read_json_bounded::<FedInfoResponse>(resp, MAX_OUTBOUND_JSON_BYTES).await else {
+        return false;
+    };
+    if info.protocol != "bsb-mesh/v1"
+        || info.node_pubkey.is_empty()
+        || info.node_pubkey == state.node_kp.pubkey_hex()
+    {
+        return false;
+    }
+    if state.config.federation.require_same_network
+        && info.network_id != state.db.network.network_id
+    {
+        return false;
+    }
+    state.peers.add_discovered(peer_url)
 }
 
 /// An announce is unauthenticated, so before an unknown URL becomes a peer it has to answer
@@ -1553,6 +1757,7 @@ pub fn build_fed_info_presence(state: &AppState) -> FedInfoWithPresence {
 pub async fn build_fed_info_with_challenge(
     state: &AppState,
     challenge: String,
+    target_url: Option<String>,
 ) -> Result<FedInfoWithPresence> {
     let mut out = build_fed_info_presence(state);
     let node_kp = state.node_kp.clone();
@@ -1568,6 +1773,7 @@ pub async fn build_fed_info_with_challenge(
             &bridge_pubkey,
             &challenge,
             established,
+            target_url.as_deref(),
         )
     })
     .await
@@ -1588,7 +1794,7 @@ pub enum ProbeWitnessOutcome {
     NotVerified(String),
 }
 
-/// Anchor active liveness + bilateral identity probe (`GET {peer_url}/fed/v1/info?challenge=...`).
+/// Anchor active liveness + bilateral identity probe (`GET {peer_url}/fed/v1/info?challenge=...&target_url=...`).
 pub async fn probe_peer_live_witness(state: &AppState, peer_url: &str) -> ProbeWitnessOutcome {
     let Some(norm_url) = normalize_peer_url(peer_url) else {
         return ProbeWitnessOutcome::NotVerified("invalid peer_url".into());
@@ -1599,20 +1805,26 @@ pub async fn probe_peer_live_witness(state: &AppState, peer_url: &str) -> ProbeW
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     let challenge = hex::encode(nonce);
-    let url = format!("{norm_url}/fed/v1/info?challenge={challenge}");
-    let resp = match state.http.get(&url).send().await {
+    let Ok(mut req_url) = reqwest::Url::parse(&format!("{norm_url}/fed/v1/info")) else {
+        return ProbeWitnessOutcome::NotVerified("invalid peer_url".into());
+    };
+    req_url
+        .query_pairs_mut()
+        .append_pair("challenge", &challenge)
+        .append_pair("target_url", &norm_url);
+    let resp = match state.http.get(req_url).send().await {
         Ok(r) => r,
         Err(e) => return ProbeWitnessOutcome::NotVerified(format!("http error: {e}")),
     };
-    let remote_ip_key = resp
-        .remote_addr()
-        .map(|sa| crate::api::bsb::rate_limit_key_for_ip(sa.ip()))
-        .unwrap_or_else(|| {
-            url::Url::parse(&norm_url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                .unwrap_or_else(|| norm_url.clone())
-        });
+    // Bucket Public census probes by verified registrable domain when probing a domain hostname
+    // (avoiding false rejections when unrelated nodes share Cloudflare/CDN egress IPs), falling
+    // back to coarse IPv4 `/24` / IPv6 `/48` subnet for direct IP peers.
+    let remote_bucket_key = crate::api::bsb::registrable_domain_bucket_for_url(&norm_url)
+        .or_else(|| {
+            resp.remote_addr()
+                .map(|sa| crate::api::bsb::census_subnet_key_for_ip(sa.ip()))
+        })
+        .unwrap_or_else(|| norm_url.clone());
     if !resp.status().is_success() {
         return ProbeWitnessOutcome::NotVerified(format!("http status {}", resp.status()));
     }
@@ -1656,6 +1868,9 @@ pub async fn probe_peer_live_witness(state: &AppState, peer_url: &str) -> ProbeW
     let net_id = info.info.network_id.clone();
     let gen_hash = info.info.genesis_hash.clone();
     let established = info.established;
+    let bridge_pk_b64_v = bridge_pk_b64.clone();
+    let bridge_bind_sig_v = bridge_bind_sig.clone();
+    let norm_url_v = norm_url.clone();
     let verified = tokio::task::spawn_blocking(move || {
         let suite = verify_node_ping_challenge(
             &node_pk_b64,
@@ -1665,9 +1880,16 @@ pub async fn probe_peer_live_witness(state: &AppState, peer_url: &str) -> ProbeW
             &bridge_pk,
             &challenge,
             established,
+            Some(&norm_url_v),
             &challenge_sig,
         )?;
-        verify_node_bridge_bind(&bridge_pk_b64, &bridge_pk, &net_id, &node_pk, &bridge_bind_sig)?;
+        verify_node_bridge_bind(
+            &bridge_pk_b64_v,
+            &bridge_pk,
+            &net_id,
+            &node_pk,
+            &bridge_bind_sig_v,
+        )?;
         Ok::<u8, crate::protocol::ProtocolError>(suite)
     })
     .await;
@@ -1682,7 +1904,7 @@ pub async fn probe_peer_live_witness(state: &AppState, peer_url: &str) -> ProbeW
     let today = unix_ms_to_cst_date(now_ms);
     if !state.admit_census_ip_budget(
         &today,
-        &remote_ip_key,
+        &remote_bucket_key,
         NodeReachability::Public,
         &info.info.node_pubkey,
     ) {
@@ -1708,6 +1930,8 @@ pub async fn probe_peer_live_witness(state: &AppState, peer_url: &str) -> ProbeW
             reachability: NodeReachability::Public,
             public_url: norm_url,
             last_seen_ms: now_ms,
+            bridge_pubkey_b64: bridge_pk_b64,
+            bridge_bind_sig,
         },
     )
 }
@@ -1893,7 +2117,7 @@ async fn sync_profiles_pass(state: &AppState, peer_url: &str) -> Result<(usize, 
 
         if !page.profiles.is_empty() {
             let res = state
-                .verify_and_merge_display_profiles(page.profiles)
+                .verify_and_merge_remote_display_profiles(page.profiles)
                 .await?;
             total_accepted += res.accepted;
             if res.invalid > 0 {
@@ -2174,7 +2398,7 @@ mod tests {
             &kp,
             "2026-12-10".into(),
             1,
-            1_700_000_000_000,
+            1_796_835_600_000,
             vec![DailySkipEntry {
                 segment_id: "seg-1".into(),
                 skips: 5,
