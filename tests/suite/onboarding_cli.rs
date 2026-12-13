@@ -636,6 +636,7 @@ async fn live_manifest_footprints_and_subprocess_preflight_json() {
 fn no_args_non_tty_prints_help_and_exits_cleanly() {
     let bin = env!("CARGO_BIN_EXE_bsb-mesh");
     let out = Command::new(bin)
+        .env("BSB_LANG", "en")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

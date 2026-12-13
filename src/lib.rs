@@ -4,6 +4,7 @@ pub mod council;
 pub mod crypto;
 pub mod db;
 pub mod federation;
+pub mod i18n;
 pub mod network;
 pub mod onboarding;
 pub mod preflight;

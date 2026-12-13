@@ -1,0 +1,176 @@
+# 语言：简体中文 | English: config.example.toml
+# BSB-Mesh 节点配置示例
+
+# ---------------------------------------------------------------------------------------------
+# 网络定义（Network Definition）。本节中的所有项在同一网络的每台节点上必须完全一致：
+# 它与程序内置规则共同决定节点从手里记录算出的唯一结果。本节中只要有任何一项不同，
+# 就属于另一个互不相干的网络，节点之间不会互相同步。可执行 `bsb-mesh network --config config.toml`
+# 打印当前网络定义及其 `network_id`。
+# 本节之外的全部配置只决定“本节点门口收不收、跑多快”，绝不会改变共识计算结果。
+# ---------------------------------------------------------------------------------------------
+[network]
+# 本网络延续自哪份创世数据的指纹（由 `import-genesis` 输出）。
+# 一旦填写，`import-genesis` 会拒绝指纹不符的文件，节点也拒绝在别的数据上启动。
+# 留空表示不锁定指纹（仅适合私有测试网）。
+genesis_hash = ""
+# 可选的按站点独立创世指纹表（默认留空；主网从 Bilibili 创世起步并增量扩展其他内置站点）。
+# [network.genesis_hashes]
+# Bilibili = ""
+# YouTube = ""
+# 本网络的创世母证书公钥列表。持有达到门槛数量私钥的人可在紧急情况下直接重设锚点节点名单、
+# 激活网内规则升级，并授权或吊销日常创世子证书（`bsb-mesh appoint`，详见 docs/ANCHORS.zh-CN.md）：
+# 这是最后的应急兜底，平时不出手；创世密钥不投票、不隐藏、不封禁、也不上报统计。
+# 创世公钥计入 network_id：同一程序换一套创世密钥就是另一个互不相干的网络。
+# 请在非节点的可信离线机器上生成密钥（`bsb-mesh keygen --genesis`），仅把公钥传给
+# `bsb-mesh init --new-network --genesis-key`；任何节点都不会读取其私钥。
+# 留空表示没有任何创世密钥可以覆写锚点节点名单。
+genesis_keys = [
+  # "<64-char lower-hex hybrid key_id>",
+]
+# 一次创世任命需要几把创世母证书密钥签同样的内容（范围：1 到公钥总数）。
+genesis_keys_required = 1
+# 网络启动时的起始锚点节点（节点公钥）：它们的声明、绑定桥与跳过上报在全网算数。
+# 网络启动后由锚点节点自己通过独立决议修改名单（`bsb-mesh council`），紧急情况下也可由创世密钥重新指定。
+# 自建新网络时此处默认填入创建者的节点公钥（`bsb-mesh init` 会自动填写）。
+# 注意：一旦某个节点不再是锚点节点，它历史上签过的一切声明与上报都会同步失效（隐藏恢复、统计清零），
+# 而不仅限于新记录。留空且无创世任命时表示没有锚点节点，所有投票者都按匿名人群计算。
+seed_keys = [
+  # "<64-char lower-hex hybrid key_id>",
+]
+# 对所有人一视同仁的 SHA-256(event_id) 前导零位 PoW 难度要求
+submit_pow_bits = 18
+vote_pow_bits = 14
+# 不属于任何锚点节点单位的未绑定桥背后单个旧用户的票重（1000 = 1 票）
+bridge_crowd_vote_milli = 300
+# 锚点节点单位之外的所有匿名人群投票者在单个片段上的净合计封顶（1000 = 1 票）。
+# 无论该值如何，匿名人群永远无法单独让片段跨过下线阈值（-2000），也无法把已下线片段拉回；
+# 该上限仅约束人群在阈值同一侧可移动的分值幅度。
+# 匿名人群对片段分类的最高话语权仅为 1 票（平票不触发改类）。
+# （存在多个锚点节点时，这两项上限均低于单个锚点节点单位自身上限的一半。）
+crowd_cap_milli = 1000
+# 锚点节点修改自身名单的公示期（单位：秒）：任一条独立决议（`council.propose` / `council.vote`）
+# 达到全体现任锚点节点法定多数（2 节点 2/2、3 节点 2/3、4 节点及以上 > 2/3；单方自主退位 1/1）后
+# 即进入公示期，需公开满该时长且未跌破法定多数后才生效（详见 docs/ANCHORS.zh-CN.md 第 3 节）。默认 3 天。
+# 设为 0 表示不设公示期，此时名单仅由签名记录推导，旧密钥可事后改写历史；
+# 仅适用于测试或所有锚点密钥归同一人掌管的私有网络。
+council_notice_secs = 259200
+
+[node]
+# 本节点可选的人类可读展示名称（仅作界面展示别名，底层核心身份仍为 node_pubkey）。
+# 非空时节点启动会自动签发并向全网同步展示名称档案。
+name = ""
+# 同时提供 BSB 兼容 /api/* 与联邦同步 /fed/v1/* 的 HTTP 监听地址。
+# 设为 "[::]:9876" 可启用原生 IPv4 + IPv6 双栈监听。
+listen = "127.0.0.1:9876"
+# 向联邦对等节点通告的公网访问基地址（可选；生产环境必须为公网 https:// 地址）
+public_url = ""
+# SQLite 数据库文件路径（WAL 模式）
+db_path = "./data/bsb-mesh.db"
+# 节点身份混合密钥对（Ed25519 + ML-DSA-44），由 `bsb-mesh init` 自动生成
+node_key_path = "./data/node.key"
+# 专用的旧插件桥接签名密钥（与节点管理/信任密钥隔离）
+bridge_key_path = "./data/bridge.key"
+# SQLite 只读连接池大小
+read_pool_size = 8
+# 信任其转发头的反向代理 IP 或 CIDR 列表。节点进程仅监听明文 HTTP，生产环境需置于反代之后；
+# 务必在此列出反代地址，否则全部用户会共用反代 IP 的同一个限流桶。
+trusted_proxies = [
+  # "127.0.0.1",
+]
+# 当请求来自受信任反代时用于提取真实客户端 IP 的请求头，例如 "cf-connecting-ip" 或 "x-real-ip"。
+# 留空表示解析 X-Forwarded-For（从右向左读取）。
+client_ip_header = ""
+# 本机/自动化节点直投写接口（/api/node/submitSegments、/api/node/vote、/api/node/profile）的 Bearer 令牌。
+# 这组接口始终强制常量时间 `Authorization: Bearer <token>` 鉴权（不提供免认证回环放行），
+# 并拒绝携带浏览器 `Origin` 或跨站 `Sec-Fetch-Site` 头的请求。`bsb-mesh init` / `join` 会自动生成；
+# 若留空，节点启动时会自动生成 `0600` 权限的 `<node_key_dir>/local_api.token` 供 `bsb-mesh node` CLI 自动读取。
+local_api_token = ""
+# 本社区节点托管的内置视频站点列表（至少包含 1 个支持的站点："Bilibili"、"YouTube"）。
+# 社区节点仅同步与落盘 `global` 域及已选站点的数据。
+# 现任锚点节点——以及在 3 天公示期内被提案增补为锚点的社区节点——会自动扩展为托管并补齐全部内置站点。
+enabled_services = ["Bilibili"]
+
+[storage]
+# 存储后端引擎："sqlite"（默认，单文件 WAL）或 "postgres"（面向高并发公网节点的 MVCC 连接池；
+# 全部文本列使用 COLLATE "C"，保证五项一致性根指纹与 SQLite 逐字节一致）。
+backend = "sqlite"
+# backend = "postgres" 时的 PostgreSQL 连接串（SQLite 模式下忽略，改用 [node] db_path）。
+# 示例："postgres://bsb:secret@127.0.0.1:5432/bsb_mesh"
+url = ""
+# 最大读连接池大小（0 = 自动：SQLite 复用 [node] read_pool_size，PostgreSQL 默认 16）
+max_connections = 0
+# 是否为机械硬盘（HDD）存储节点构建 4-hex 前缀查询覆盖部分索引
+# （默认 false 以在 SSD 上节省约 2.2 GiB 空间；大型机械盘归档/锚点节点可开启）
+hdd_covering_index = false
+
+[bsb_api]
+# 查询无匹配片段时的 HTTP 状态码：200（默认，兼容 BilibiliSponsorBlock）或 404（YouTube SB 风格）
+empty_status = 200
+# /api/skipSegments/* 的短 TTL CDN/浏览器缓存 max-age（秒）
+cache_max_age_secs = 15
+stale_while_revalidate_secs = 60
+# 异步 viewedVideoSponsorTime 跳过计数器的落盘刷新间隔（秒）
+view_flush_interval_secs = 30
+# 可选的本地 JSON 文件路径，用于提供 GET /api/ota 响应（留空则关闭，返回 503）
+ota_file = ""
+# 可选的进程内 /api/skipSegments* 响应 LRU 缓存大小（MiB；0 = 关闭）
+segment_cache_mb = 0
+
+[legacy_bridge]
+# 是否允许现有未签名 BSB 浏览器插件（v0.18 / BiliFlashDrop / LSPosed）经本节点桥接提交与投票
+enabled = true
+# 桥接写入接口的单 IP 令牌桶速率限制（次/分钟）
+max_submits_per_ip_per_min = 60
+max_votes_per_ip_per_min = 120
+# 桥接写入并发 PoW 计算槽位数，以及等待空闲槽位的最长时间（超时返回 503）
+max_pow_concurrency = 4
+pow_wait_timeout_secs = 10
+# 本节点桥接是否启用主线投票规则：普通用户须在同分类已有可见提交，且同一客户端 IP 对同一片段只算一个用户。
+enforce_mainline_vote_rules = true
+
+[pow]
+# （基础 PoW 难度属于网络定义的一部分，请见 [network] 段。）
+# 自适应浪涌 PoW 防护：当本节点直接收到的无权威公钥且已过基础 PoW 的推送事件速率超过此阈值（条/秒）时，
+# 临时将直投 PoW 要求提升 +4 bits（0 表示关闭）
+adaptive_surge_per_sec = 50
+# 单个无权威作者每天可直接推送至本节点（POST /fed/v1/events）的最大事件数。
+# 从对等节点拉取的历史记录不计入此配额，以免不同节点计数不一致而拒收合法历史。
+max_daily_submits_per_untrusted = 50
+max_daily_votes_per_untrusted = 200
+
+[federation]
+enabled = true
+# 静态置顶对等节点列表（绝不会被动态节点发现淘汰）。
+# 它们也是本节点核对锚点节点名单来历的对象（详见 docs/ANCHORS.zh-CN.md 3.4、3.5 节）：
+# 新节点从过半数置顶节点获知锚点链历史，运行中的节点也只在过半数置顶节点回复并达成一致时才跟进名单变更。
+# 请通过 https 置顶至少 3 个由不同运营者维护的节点（锚点节点是自然首选）。
+# 未配置置顶节点的节点只在“名单上仅它自己一个锚点”时自行推进（建网初期的创建者状态）：
+# 一旦名单上出现第二个锚点节点，务必立即在此置顶其他锚点节点。
+pinned_peers = [
+  # "https://peer-a.example.com",
+  # "https://peer-b.example.com",
+]
+# 是否允许通过 /fed/v1/info 的 known_peers 自动发现动态对等节点
+enable_peer_discovery = true
+max_dynamic_peers = 32
+# 拒绝私有/回环地址对等节点（SSRF 防护；仅限本机多节点联调测试时可设为 false）
+reject_private_peers = true
+# 快通道增量游标轮询同步间隔（秒）
+sync_interval_secs = 15
+# 慢通道全量前缀分裂对账间隔（秒）
+reconcile_interval_secs = 300
+# 出站 /fed/v1/events 接口的单 IP 速率限制（次/分钟）
+max_outbound_pulls_per_ip_per_min = 60
+# 仅与同一网络（相同 network_id）的对等节点交换数据。务必保持开启：关闭会把不同网络的记录混在一起，仅供实验。
+require_same_network = true
+# 单轮同步中单个对等节点的超时时间（秒）；各对端并发同步，单个慢节点不会阻塞其他对端
+peer_round_timeout_secs = 60
+
+[stats]
+enabled = true
+# （哪些跳过上报算数属于网络规则：仅采信锚点节点的签名上报，并受固定每日封顶约束。）
+# 同一自然日内两次签发跳过统计汇总之间的最小间隔（秒）
+rollup_sign_interval_secs = 300
+# POST /api/viewedVideoSponsorTime 的单 IP 速率限制与冷却去重窗口（秒）
+max_views_per_ip_per_min = 120
+view_dedup_window_secs = 300

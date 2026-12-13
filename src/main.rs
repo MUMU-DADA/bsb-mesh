@@ -1,8 +1,9 @@
 mod council_cli;
 
 use anyhow::Result;
+use bsb_mesh::i18n::{self, Locale};
 use bsb_mesh::{api, config, crypto, db, federation, onboarding, preflight, protocol, state, tui};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use config::Config;
 use crypto::NodeKeyPair;
 use protocol::{
@@ -21,6 +22,9 @@ use tracing::info;
     about = "Decentralized federated SponsorBlock-compatible node (Bilibili & YouTube)"
 )]
 struct Cli {
+    /// Interface language (`en` or `zh-CN`; overrides `BSB_LANG` and system `LANG`)
+    #[arg(long, global = true, value_name = "LANG")]
+    lang: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -541,7 +545,14 @@ enum NodeCliCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli_lang = i18n::prescan_cli_lang_arg(std::env::args_os())?;
+    let locale = cli_lang.unwrap_or_else(i18n::detect_env_locale);
+    i18n::set_active_locale(locale);
+
+    let mut cmd = localize_clap_command(Cli::command(), locale);
+    let matches = cmd.clone().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    let _ = &cli.lang;
 
     let is_tui = match &cli.command {
         None => {
@@ -563,10 +574,9 @@ async fn main() -> Result<()> {
 
     let Some(command) = cli.command else {
         if is_tui {
-            return tui::run_tui(None, None).await;
+            return tui::run_tui(None, None, cli_lang).await;
         } else {
-            use clap::CommandFactory;
-            Cli::command().print_help()?;
+            cmd.print_help()?;
             println!();
             return Ok(());
         }
@@ -574,7 +584,7 @@ async fn main() -> Result<()> {
 
     match command {
         Commands::Tui { config, url } => {
-            tui::run_tui(config, url).await?;
+            tui::run_tui(config, url, cli_lang).await?;
         }
         Commands::Preflight {
             mainnet,
@@ -763,11 +773,20 @@ async fn main() -> Result<()> {
                     &install_bin,
                 )?;
                 let net_label = if file.name.is_empty() {
-                    net_id.as_deref().unwrap_or("(unpinned)")
+                    net_id
+                        .as_deref()
+                        .unwrap_or(locale.pick("(unpinned)", "（未固定）"))
                 } else {
                     file.name.as_str()
                 };
-                eprintln!("# Preview systemd unit for network {net_label} (no files modified):");
+                match locale {
+                    Locale::En => eprintln!(
+                        "# Preview systemd unit for network {net_label} (no files modified):"
+                    ),
+                    Locale::ZhCn => eprintln!(
+                        "# 网络 {net_label} 的 systemd 服务单元预览（未修改任何文件）："
+                    ),
+                }
                 print!("{unit}");
             } else if foreground {
                 let config_path = config.unwrap_or_else(|| PathBuf::from("config.toml"));
@@ -826,7 +845,7 @@ async fn main() -> Result<()> {
                     source_exe: std::env::current_exe()?,
                 };
                 let outcome = onboarding::install_and_enable_systemd(&req, builtin)?;
-                print_systemd_install_summary(&outcome);
+                print_systemd_install_summary(&outcome, locale);
             }
         }
         Commands::UninstallService {
@@ -851,11 +870,18 @@ async fn main() -> Result<()> {
                 println!("  - {act}");
             }
             if !purge_data {
-                println!(
-                    "Preserved config ({}) and data/keys ({}). Pass --purge-data to delete them.",
-                    config.display(),
-                    data_dir.display()
-                );
+                match locale {
+                    Locale::En => println!(
+                        "Preserved config ({}) and data/keys ({}). Pass --purge-data to delete them.",
+                        config.display(),
+                        data_dir.display()
+                    ),
+                    Locale::ZhCn => println!(
+                        "已保留配置文件（{}）与数据/密钥目录（{}）。如需一并删除请传入 --purge-data。",
+                        config.display(),
+                        data_dir.display()
+                    ),
+                }
             }
         }
         Commands::Init {
@@ -907,7 +933,7 @@ async fn main() -> Result<()> {
                     source_exe: std::env::current_exe()?,
                 };
                 let outcome = onboarding::install_and_enable_systemd(&req, builtin)?;
-                print_systemd_install_summary(&outcome);
+                print_systemd_install_summary(&outcome, locale);
             } else {
                 let config = config.unwrap_or_else(|| PathBuf::from("config.toml"));
                 let data_dir = data_dir.unwrap_or_else(|| PathBuf::from("./data"));
@@ -943,13 +969,18 @@ async fn main() -> Result<()> {
                         force_config,
                         false,
                     )?;
-                    print_join_init_summary(&outcome);
+                    print_join_init_summary(&outcome, locale);
                 } else {
                     if !new_network {
-                        println!(
-                            "This build of the program names no main network (networks/mainnet.toml is a\n\
-                             blank form), so this node starts a network of its own, as with --new-network.\n"
-                        );
+                        match locale {
+                            Locale::En => println!(
+                                "This build of the program names no main network (networks/mainnet.toml is a\n\
+                                 blank form), so this node starts a network of its own, as with --new-network.\n"
+                            ),
+                            Locale::ZhCn => println!(
+                                "当前构建未内置主网定义（networks/mainnet.toml 为空白模板），因此本节点将如同传入 --new-network 一样启动一个全新独立网络。\n"
+                            ),
+                        }
                     }
                     let mut cfg = Config::default();
                     cfg.node.db_path = data_dir.join("bsb-mesh.db");
@@ -997,40 +1028,72 @@ async fn main() -> Result<()> {
                         }
                         Err(e) => eprintln!("WARNING: {e:#}"),
                     }
-                    println!("Initialized config: {}", config.display());
+                    println!(
+                        "{}: {}",
+                        locale.pick("Initialized config", "已初始化配置"),
+                        config.display()
+                    );
                     println!("  node_pubkey    = {}", node_kp.pubkey_hex());
                     println!("  bridge_pubkey  = {}", bridge_kp.pubkey_hex());
                     for k in &cfg.network.genesis_keys {
                         println!("  genesis_pubkey = {k}");
                     }
                     if made_here {
-                        println!(
-                            "\nThis is a network of its own. Its genesis key is {}.\n\
-                             Whoever holds that file can name the anchor nodes of this network\n\
-                             (`bsb-mesh appoint`): move it off this machine and keep it safe. The node does not\n\
-                             need it to run.",
-                            genesis_key_path.display()
-                        );
+                        match locale {
+                            Locale::En => println!(
+                                "\nThis is a network of its own. Its genesis key is {}.\n\
+                                 Whoever holds that file can name the anchor nodes of this network\n\
+                                 (`bsb-mesh appoint`): move it off this machine and keep it safe. The node does not\n\
+                                 need it to run.",
+                                genesis_key_path.display()
+                            ),
+                            Locale::ZhCn => println!(
+                                "\n这是一个全新的独立网络。其创世密钥位于 {}。\n\
+                                 任何持有该文件的人都可以任命该网络的锚点节点（`bsb-mesh appoint`）：\n\
+                                 请立即将其移离本机并离线妥善保管，节点日常运行不需要该文件。",
+                                genesis_key_path.display()
+                            ),
+                        }
                         if node_existed && !genesis_existed {
-                            println!(
-                                "\nNOTE: this data directory already held a node key but no genesis key, so a NEW\n\
-                                 genesis key was made and the config written now describes a NEW network. If this\n\
-                                 node belongs to an existing network, put that network's [network] section back\n\
-                                 and delete the genesis key made here."
-                            );
+                            match locale {
+                                Locale::En => println!(
+                                    "\nNOTE: this data directory already held a node key but no genesis key, so a NEW\n\
+                                     genesis key was made and the config written now describes a NEW network. If this\n\
+                                     node belongs to an existing network, put that network's [network] section back\n\
+                                     and delete the genesis key made here."
+                                ),
+                                Locale::ZhCn => println!(
+                                    "\n注意：该数据目录原有节点密钥但无创世密钥，因此刚生成了一个全新的创世密钥，\n\
+                                     当前写入的配置对应一个全新网络。如果此节点属于既有网络，请恢复原网络的 [network]\n\
+                                     配置段并删除此处新建的创世密钥。"
+                                ),
+                            }
                         }
                     } else {
-                        println!(
-                            "\nThis is a network of its own, under the genesis key(s) you named. No genesis key\n\
-                             was made on this machine."
-                        );
+                        match locale {
+                            Locale::En => println!(
+                                "\nThis is a network of its own, under the genesis key(s) you named. No genesis key\n\
+                                 was made on this machine."
+                            ),
+                            Locale::ZhCn => println!(
+                                "\n这是一个使用您指定创世密钥的独立网络，本机未生成新的创世密钥。"
+                            ),
+                        }
                     }
-                    println!(
-                        "Others join it with a network file: once the genesis data is imported, run\n  \
-                         bsb-mesh network --config {} --export > my-network.toml\n\
-                         and hand that file out (`bsb-mesh join --network-file my-network.toml`).",
-                        config.display()
-                    );
+                    match locale {
+                        Locale::En => println!(
+                            "Others join it with a network file: once the genesis data is imported, run\n  \
+                             bsb-mesh network --config {} --export > my-network.toml\n\
+                             and hand that file out (`bsb-mesh join --network-file my-network.toml`).",
+                            config.display()
+                        ),
+                        Locale::ZhCn => println!(
+                            "其他节点可通过网络定义文件加入：导入创世数据后，运行\n  \
+                             bsb-mesh network --config {} --export > my-network.toml\n\
+                             并将该文件分发给社区节点（`bsb-mesh join --network-file my-network.toml`）。",
+                            config.display()
+                        ),
+                    }
                 }
             }
         }
@@ -1084,28 +1147,53 @@ async fn main() -> Result<()> {
                 expected,
                 site.name,
             )?;
-            println!(
-                "Imported genesis data (service={}):\n  segments    = {}\n  locks       = {}\n  vips        = {}\n  fingerprint = {}",
-                site.name,
-                report.segments_imported,
-                report.locks_imported,
-                report.vips_imported,
-                report.genesis_hash
-            );
+            match locale {
+                Locale::En => println!(
+                    "Imported genesis data (service={}):\n  segments    = {}\n  locks       = {}\n  vips        = {}\n  fingerprint = {}",
+                    site.name,
+                    report.segments_imported,
+                    report.locks_imported,
+                    report.vips_imported,
+                    report.genesis_hash
+                ),
+                Locale::ZhCn => println!(
+                    "已导入创世数据（站点={}）：\n  片段数      = {}\n  锁定数      = {}\n  VIP 数      = {}\n  创世指纹    = {}",
+                    site.name,
+                    report.segments_imported,
+                    report.locks_imported,
+                    report.vips_imported,
+                    report.genesis_hash
+                ),
+            }
             if expected.is_none() {
                 if site.name != bsb_mesh::sites::DEFAULT_SITE || !cfg.network.genesis_hashes.is_empty() {
-                    println!(
-                        "\nThe fingerprint was not checked against anything. To pin per-site genesis data\n\
-                         across anchors and selective community nodes, put into the config of every node:\n\n  \
-                         [network]\n  genesis_hash = \"\"\n\n  [network.genesis_hashes]\n  {} = \"{}\"",
-                        site.name, report.genesis_hash
-                    );
+                    match locale {
+                        Locale::En => println!(
+                            "\nThe fingerprint was not checked against anything. To pin per-site genesis data\n\
+                             across anchors and selective community nodes, put into the config of every node:\n\n  \
+                             [network]\n  genesis_hash = \"\"\n\n  [network.genesis_hashes]\n  {} = \"{}\"",
+                            site.name, report.genesis_hash
+                        ),
+                        Locale::ZhCn => println!(
+                            "\n未对该指纹进行预期比对。如需在锚点节点与按站点同步的社区节点间固定按站点创世数据，\n\
+                             请将以下内容写入每个节点的配置：\n\n  \
+                             [network]\n  genesis_hash = \"\"\n\n  [network.genesis_hashes]\n  {} = \"{}\"",
+                            site.name, report.genesis_hash
+                        ),
+                    }
                 } else {
-                    println!(
-                        "\nThe fingerprint was not checked against anything. To pin this data as the root of your\n\
-                         network, put it into the config of every node:\n\n  [network]\n  genesis_hash = \"{}\"",
-                        report.genesis_hash
-                    );
+                    match locale {
+                        Locale::En => println!(
+                            "\nThe fingerprint was not checked against anything. To pin this data as the root of your\n\
+                             network, put it into the config of every node:\n\n  [network]\n  genesis_hash = \"{}\"",
+                            report.genesis_hash
+                        ),
+                        Locale::ZhCn => println!(
+                            "\n未对该指纹进行预期比对。如需将此数据固定为您网络的创世起点，\n\
+                             请将其写入每个节点的配置：\n\n  [network]\n  genesis_hash = \"{}\"",
+                            report.genesis_hash
+                        ),
+                    }
                 }
             }
         }
@@ -1131,20 +1219,23 @@ async fn main() -> Result<()> {
                         (!p.is_empty() && cfg.network.genesis_hashes.is_empty()).then_some(p)
                     })
                     .unwrap_or_default();
-                println!("service                    : {}", site.name);
-                println!("recomputed from the tables : {}", report.actual);
+                let old_fmt_note = locale.pick(
+                    "   (written by an older version, in another format)",
+                    "   （由旧版本以其他格式写入）",
+                );
+                let not_pinned = locale.pick("(not pinned)", "（未固定）");
+                println!("{}: {}", locale.pick("service                    ", "站点                       "), site.name);
+                println!("{}: {}", locale.pick("recomputed from the tables ", "按数据表重算指纹           "), report.actual);
                 println!(
-                    "stored                     : {}{}",
+                    "{}: {}{}",
+                    locale.pick("stored                     ", "数据库记录指纹             "),
                     report.stored,
-                    if report.stored_is_current_format {
-                        ""
-                    } else {
-                        "   (written by an older version, in another format)"
-                    }
+                    if report.stored_is_current_format { "" } else { old_fmt_note }
                 );
                 println!(
-                    "pinned in the config       : {}",
-                    if pinned.is_empty() { "(not pinned)" } else { pinned.as_str() }
+                    "{}: {}",
+                    locale.pick("pinned in the config       ", "配置文件固定指纹           "),
+                    if pinned.is_empty() { not_pinned } else { pinned.as_str() }
                 );
                 if report.stored_is_current_format && report.actual != report.stored {
                     anyhow::bail!(
@@ -1161,8 +1252,13 @@ async fn main() -> Result<()> {
                 if report.actual == "none" {
                     anyhow::bail!("this database holds no genesis data for '{}'", site.name);
                 }
-                println!("OK");
+                println!("{}", locale.pick("OK", "校验通过 (OK)"));
             } else {
+                let old_fmt_note = locale.pick(
+                    "   (written by an older version, in another format)",
+                    "   （由旧版本以其他格式写入）",
+                );
+                let not_pinned = locale.pick("(not pinned)", "（未固定）");
                 let multi_reports = db::genesis::verify_all_sites_genesis_for_config(&cfg)?;
                 if multi_reports.len() > 1 || !cfg.network.genesis_hashes.is_empty() {
                     if multi_reports.is_empty() {
@@ -1176,19 +1272,17 @@ async fn main() -> Result<()> {
                             .map(|s| s.trim().to_ascii_lowercase())
                             .unwrap_or_default();
                         println!("[{site_name}]");
-                        println!("  recomputed from the tables : {}", report.actual);
+                        println!("  {}: {}", locale.pick("recomputed from the tables ", "按数据表重算指纹           "), report.actual);
                         println!(
-                            "  stored                     : {}{}",
+                            "  {}: {}{}",
+                            locale.pick("stored                     ", "数据库记录指纹             "),
                             report.stored,
-                            if report.stored_is_current_format {
-                                ""
-                            } else {
-                                "   (written by an older version, in another format)"
-                            }
+                            if report.stored_is_current_format { "" } else { old_fmt_note }
                         );
                         println!(
-                            "  pinned in the config       : {}",
-                            if pinned.is_empty() { "(not pinned)" } else { pinned.as_str() }
+                            "  {}: {}",
+                            locale.pick("pinned in the config       ", "配置文件固定指纹           "),
+                            if pinned.is_empty() { not_pinned } else { pinned.as_str() }
                         );
                         if report.stored_is_current_format
                             && report.stored != "none"
@@ -1207,21 +1301,23 @@ async fn main() -> Result<()> {
                             anyhow::bail!("this database holds no genesis data for '{site_name}'");
                         }
                     }
-                    println!("OK");
+                    println!("{}", locale.pick("OK", "校验通过 (OK)"));
                 } else {
                     let report = db::genesis::verify_genesis_for_config(&cfg)?;
                     let actual = report.actual;
                     let stored = report.stored;
                     let stored_is_current_format = report.stored_is_current_format;
                     let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
-                    println!("recomputed from the tables : {actual}");
+                    println!("{}: {actual}", locale.pick("recomputed from the tables ", "按数据表重算指纹           "));
                     println!(
-                        "stored                     : {stored}{}",
-                        if stored_is_current_format { "" } else { "   (written by an older version, in another format)" }
+                        "{}: {stored}{}",
+                        locale.pick("stored                     ", "数据库记录指纹             "),
+                        if stored_is_current_format { "" } else { old_fmt_note }
                     );
                     println!(
-                        "pinned in the config       : {}",
-                        if pinned.is_empty() { "(not pinned)" } else { pinned.as_str() }
+                        "{}: {}",
+                        locale.pick("pinned in the config       ", "配置文件固定指纹           "),
+                        if pinned.is_empty() { not_pinned } else { pinned.as_str() }
                     );
                     if stored_is_current_format && actual != stored {
                         anyhow::bail!("the genesis tables do not match the stored fingerprint: they were changed after the import");
@@ -1232,7 +1328,7 @@ async fn main() -> Result<()> {
                     if actual == "none" {
                         anyhow::bail!("this database holds no genesis data");
                     }
-                    println!("OK");
+                    println!("{}", locale.pick("OK", "校验通过 (OK)"));
                 }
             }
         }
@@ -1286,10 +1382,19 @@ async fn main() -> Result<()> {
             }
             let bootstrapped = db::genesis::bootstrap_genesis_for_config(&cfg)?;
             if bootstrapped.is_empty() {
-                println!("All required pinned genesis snapshots are already present locally.");
+                println!(
+                    "{}",
+                    locale.pick(
+                        "All required pinned genesis snapshots are already present locally.",
+                        "所需固定创世快照均已存在于本地。",
+                    )
+                );
             } else {
                 for (site, fp) in bootstrapped {
-                    println!("Bootstrapped [{site}] genesis verified: {fp}");
+                    match locale {
+                        Locale::En => println!("Bootstrapped [{site}] genesis verified: {fp}"),
+                        Locale::ZhCn => println!("已完成 [{site}] 创世数据引导并校验通过：{fp}"),
+                    }
                 }
             }
         }
@@ -1314,19 +1419,38 @@ async fn main() -> Result<()> {
                 write_sha256,
             };
             let rep = db::export::export_snapshot_for_config(&cfg, &opts)?;
-            println!("Exported upstream-compatible snapshot:");
-            println!("  Output       : {} ({} bytes)", rep.out_path.display(), rep.bytes);
-            println!("  SHA-256      : {}", rep.sha256);
-            if let Some(sp) = &rep.sha256_path {
-                println!("  Checksum file: {}", sp.display());
+            match locale {
+                Locale::En => {
+                    println!("Exported upstream-compatible snapshot:");
+                    println!("  Output       : {} ({} bytes)", rep.out_path.display(), rep.bytes);
+                    println!("  SHA-256      : {}", rep.sha256);
+                    if let Some(sp) = &rep.sha256_path {
+                        println!("  Checksum file: {}", sp.display());
+                    }
+                    println!("  Service      : {} (visible_only={})", rep.service, rep.visible_only);
+                    println!("  Network ID   : {}", rep.network_id);
+                    println!(
+                        "  Rows         : segments={}, locks={}, vips={}, usernames={}",
+                        rep.counts.segments, rep.counts.locks, rep.counts.vips, rep.counts.usernames
+                    );
+                    println!("  Elapsed      : {} ms", rep.elapsed_ms);
+                }
+                Locale::ZhCn => {
+                    println!("已导出上游兼容快照：");
+                    println!("  输出文件     : {}（{} 字节）", rep.out_path.display(), rep.bytes);
+                    println!("  SHA-256      : {}", rep.sha256);
+                    if let Some(sp) = &rep.sha256_path {
+                        println!("  校验文件     : {}", sp.display());
+                    }
+                    println!("  站点范围     : {}（仅可见={}）", rep.service, rep.visible_only);
+                    println!("  网络 ID      : {}", rep.network_id);
+                    println!(
+                        "  导出行数     : 片段={}, 锁定={}, VIP={}, 用户名={}",
+                        rep.counts.segments, rep.counts.locks, rep.counts.vips, rep.counts.usernames
+                    );
+                    println!("  耗时         : {} ms", rep.elapsed_ms);
+                }
             }
-            println!("  Service      : {} (visible_only={})", rep.service, rep.visible_only);
-            println!("  Network ID   : {}", rep.network_id);
-            println!(
-                "  Rows         : segments={}, locks={}, vips={}, usernames={}",
-                rep.counts.segments, rep.counts.locks, rep.counts.vips, rep.counts.usernames
-            );
-            println!("  Elapsed      : {} ms", rep.elapsed_ms);
         }
         Commands::Network { config, export } => {
             use bsb_mesh::network::{main_network, NetworkFile};
@@ -1372,22 +1496,58 @@ async fn main() -> Result<()> {
                 println!("# Join with: bsb-mesh init --network-file <this file>");
                 print!("{}", file.to_toml()?);
                 if genesis == "none" {
-                    eprintln!("NOTE: no genesis data is imported, so the file does not pin any.");
+                    eprintln!(
+                        "{}",
+                        locale.pick(
+                            "NOTE: no genesis data is imported, so the file does not pin any.",
+                            "提示：当前尚未导入创世数据，因此导出的文件未固定任何创世指纹。",
+                        )
+                    );
                 }
                 if file.bootstrap_peers.is_empty() {
-                    eprintln!("NOTE: [node] public_url is empty, so the file names no node to connect to; add one to bootstrap_peers.");
+                    eprintln!(
+                        "{}",
+                        locale.pick(
+                            "NOTE: [node] public_url is empty, so the file names no node to connect to; add one to bootstrap_peers.",
+                            "提示：[node] public_url 为空，因此导出的文件未列出任何引导节点；请在 bootstrap_peers 中手动补充。",
+                        )
+                    );
                 }
             } else {
                 print!("{}", net.canonical_text());
                 println!("\nnetwork id = {}", net.network_id);
-                println!("Nodes exchange data only with nodes that have the same network id.");
+                println!(
+                    "{}",
+                    locale.pick(
+                        "Nodes exchange data only with nodes that have the same network id.",
+                        "节点仅与拥有相同 network id 的对等节点交换数据。",
+                    )
+                );
                 match (&main, is_main) {
-                    (Some(_), true) => println!("This is the main network (the one this program joins by default)."),
-                    (Some(m), false) => println!(
-                        "This is NOT the main network this program joins by default ({}).",
-                        m.network_id().unwrap_or_default()
+                    (Some(_), true) => println!(
+                        "{}",
+                        locale.pick(
+                            "This is the main network (the one this program joins by default).",
+                            "这是当前构建默认加入的主网。",
+                        )
                     ),
-                    (None, _) => println!("(This build of the program names no main network.)"),
+                    (Some(m), false) => match locale {
+                        Locale::En => println!(
+                            "This is NOT the main network this program joins by default ({}).",
+                            m.network_id().unwrap_or_default()
+                        ),
+                        Locale::ZhCn => println!(
+                            "这不是当前构建默认加入的主网（默认主网为 {}）。",
+                            m.network_id().unwrap_or_default()
+                        ),
+                    },
+                    (None, _) => println!(
+                        "{}",
+                        locale.pick(
+                            "(This build of the program names no main network.)",
+                            "（当前构建未内置主网定义。）",
+                        )
+                    ),
                 }
             }
         }
@@ -1464,7 +1624,7 @@ async fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
-                print_pretty_network_status(&v);
+                print_pretty_network_status(&v, locale);
             }
         }
         Commands::Keygen { out, genesis, force } => {
@@ -1488,7 +1648,10 @@ async fn main() -> Result<()> {
             };
             if let Some(p) = out {
                 kp.save_to_file(&p)?;
-                println!("Saved secret key to {}", p.display());
+                match locale {
+                    Locale::En => println!("Saved secret key to {}", p.display()),
+                    Locale::ZhCn => println!("已保存私钥文件至 {}", p.display()),
+                }
                 println!("suite  = {suite_desc}");
                 println!("key_id = {}", kp.key_id());
             } else {
@@ -1661,7 +1824,18 @@ async fn main() -> Result<()> {
             let json = serde_json::to_string_pretty(&ev)?;
             if let Some(p) = out {
                 std::fs::write(&p, &json)?;
-                eprintln!("Wrote signed attestation to {} (author={})", p.display(), ev.author);
+                match locale {
+                    Locale::En => eprintln!(
+                        "Wrote signed attestation to {} (author={})",
+                        p.display(),
+                        ev.author
+                    ),
+                    Locale::ZhCn => eprintln!(
+                        "已将签名背书写入 {}（作者={}）",
+                        p.display(),
+                        ev.author
+                    ),
+                }
             } else {
                 println!("{json}");
             }
@@ -2191,7 +2365,7 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
     Ok(())
 }
 
-fn print_pretty_network_status(v: &serde_json::Value) {
+fn print_pretty_network_status(v: &serde_json::Value, locale: Locale) {
     let sn = &v["self_node"];
     let rec = &v["reconcile"];
     let data = &v["data"];
@@ -2200,110 +2374,224 @@ fn print_pretty_network_status(v: &serde_json::Value) {
     let peers = &v["peers"];
     let trust = &v["trust"];
 
-    println!(
-        "BSB-Mesh Network Status ({} v{})",
-        sn["protocol"].as_str().unwrap_or("?"),
-        sn["version"].as_str().unwrap_or("?")
-    );
-    println!("==============================================================");
-    println!("Node Pubkey  : {}", sn["node_pubkey"].as_str().unwrap_or("?"));
-    if let Some(name) = sn["node_name"].as_str().filter(|s| !s.is_empty()) {
-        println!("Node Name    : {name}");
+    match locale {
+        Locale::En => println!(
+            "BSB-Mesh Network Status ({} v{})",
+            sn["protocol"].as_str().unwrap_or("?"),
+            sn["version"].as_str().unwrap_or("?")
+        ),
+        Locale::ZhCn => println!(
+            "BSB-Mesh 网络状态（{} v{}）",
+            sn["protocol"].as_str().unwrap_or("?"),
+            sn["version"].as_str().unwrap_or("?")
+        ),
     }
-    println!("Genesis Hash : {}", sn["genesis_hash"].as_str().unwrap_or("?"));
-    println!("Network ID   : {}", sn["network_id"].as_str().unwrap_or("?"));
+    println!("==============================================================");
+    println!(
+        "{}: {}",
+        locale.pick("Node Pubkey  ", "节点公钥     "),
+        sn["node_pubkey"].as_str().unwrap_or("?")
+    );
+    if let Some(name) = sn["node_name"].as_str().filter(|s| !s.is_empty()) {
+        println!("{}: {name}", locale.pick("Node Name    ", "节点名称     "));
+    }
+    println!(
+        "{}: {}",
+        locale.pick("Genesis Hash ", "创世指纹     "),
+        sn["genesis_hash"].as_str().unwrap_or("?")
+    );
+    println!(
+        "{}: {}",
+        locale.pick("Network ID   ", "网络 ID      "),
+        sn["network_id"].as_str().unwrap_or("?")
+    );
     if let Some(enabled) = sn["enabled_services"].as_array() {
         let en: Vec<&str> = enabled.iter().filter_map(|x| x.as_str()).collect();
         let sup: Vec<&str> = sn["supported_services"]
             .as_array()
             .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
             .unwrap_or_default();
-        println!(
-            "Sites        : enabled=[{}] | supported=[{}]",
-            en.join(", "),
-            sup.join(", ")
-        );
+        match locale {
+            Locale::En => println!(
+                "Sites        : enabled=[{}] | supported=[{}]",
+                en.join(", "),
+                sup.join(", ")
+            ),
+            Locale::ZhCn => println!(
+                "托管站点     : 已启用=[{}] | 支持=[{}]",
+                en.join(", "),
+                sup.join(", ")
+            ),
+        }
     }
-    println!("Events XOR   : {}", rec["root_xor_hash"].as_str().unwrap_or("?"));
+    println!(
+        "{}: {}",
+        locale.pick("Events XOR   ", "事件集合根   "),
+        rec["root_xor_hash"].as_str().unwrap_or("?")
+    );
     if let Some(g) = rec["global_root_xor"].as_str().filter(|s| !s.is_empty()) {
-        println!("Global XOR   : {g}");
+        println!("{}: {g}", locale.pick("Global XOR   ", "全局事件根   "));
     }
     if let Some(map) = rec["site_roots_xor"].as_object() {
         for (site, root) in map {
-            println!("Site XOR [{site}]: {}", root.as_str().unwrap_or("?"));
+            match locale {
+                Locale::En => println!("Site XOR [{site}]: {}", root.as_str().unwrap_or("?")),
+                Locale::ZhCn => println!("站点根 [{site}] : {}", root.as_str().unwrap_or("?")),
+            }
         }
     }
-    println!("Stats Root   : {}", sf["stats_root_hash"].as_str().unwrap_or("?"));
+    println!(
+        "{}: {}",
+        locale.pick("Stats Root   ", "统计集合根   "),
+        sf["stats_root_hash"].as_str().unwrap_or("?")
+    );
     if let Some(map) = sf["site_stats_roots"].as_object() {
         for (site, root) in map {
-            println!("Stats [{site}]   : {}", root.as_str().unwrap_or("?"));
+            match locale {
+                Locale::En => println!("Stats [{site}]   : {}", root.as_str().unwrap_or("?")),
+                Locale::ZhCn => println!("站点统计 [{site}]: {}", root.as_str().unwrap_or("?")),
+            }
         }
     }
-    println!("Nodes Root   : {}", sf["nodes_root_hash"].as_str().unwrap_or("?"));
-    println!("Profiles Root: {}", sf["profiles_root_hash"].as_str().unwrap_or("?"));
+    println!(
+        "{}: {}",
+        locale.pick("Nodes Root   ", "节点普查根   "),
+        sf["nodes_root_hash"].as_str().unwrap_or("?")
+    );
+    println!(
+        "{}: {}",
+        locale.pick("Profiles Root", "显示名称根   "),
+        sf["profiles_root_hash"].as_str().unwrap_or("?")
+    );
     if let Some(pn) = trust.get("promotion_notice").filter(|x| !x.is_null()) {
         let missing: Vec<&str> = pn["missing_configured_services"]
             .as_array()
             .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
             .unwrap_or_default();
-        println!(
-            "PROMOTION    : WARNING proposed as anchor (resolution={} status={}) -> auto-backfilling missing site(s): [{}]",
-            pn["resolution_id"].as_str().unwrap_or("?"),
-            pn["status"].as_str().unwrap_or("?"),
-            missing.join(", "),
-        );
+        match locale {
+            Locale::En => println!(
+                "PROMOTION    : WARNING proposed as anchor (resolution={} status={}) -> auto-backfilling missing site(s): [{}]",
+                pn["resolution_id"].as_str().unwrap_or("?"),
+                pn["status"].as_str().unwrap_or("?"),
+                missing.join(", "),
+            ),
+            Locale::ZhCn => println!(
+                "晋升提示     : 警告：本节点已被提名为锚点节点（决议={} 状态={}）-> 正在自动补全缺失站点：[{}]",
+                pn["resolution_id"].as_str().unwrap_or("?"),
+                pn["status"].as_str().unwrap_or("?"),
+                missing.join(", "),
+            ),
+        }
     }
-    println!(
-        "Uptime       : {}s | latest_seq={} | buckets={}/{}",
-        sn["uptime_secs"].as_u64().unwrap_or(0),
-        sn["latest_seq"].as_u64().unwrap_or(0),
-        rec["non_empty_buckets"].as_u64().unwrap_or(0),
-        rec["total_buckets"].as_u64().unwrap_or(65536),
-    );
+    match locale {
+        Locale::En => println!(
+            "Uptime       : {}s | latest_seq={} | buckets={}/{}",
+            sn["uptime_secs"].as_u64().unwrap_or(0),
+            sn["latest_seq"].as_u64().unwrap_or(0),
+            rec["non_empty_buckets"].as_u64().unwrap_or(0),
+            rec["total_buckets"].as_u64().unwrap_or(65536),
+        ),
+        Locale::ZhCn => println!(
+            "运行状态     : 已运行={}s | 最新序号={} | 非空桶={}/{}",
+            sn["uptime_secs"].as_u64().unwrap_or(0),
+            sn["latest_seq"].as_u64().unwrap_or(0),
+            rec["non_empty_buckets"].as_u64().unwrap_or(0),
+            rec["total_buckets"].as_u64().unwrap_or(65536),
+        ),
+    }
     let saved_mins = sf["total_saved_ms"].as_u64().unwrap_or(0) as f64 / 60_000.0;
-    println!(
-        "Data         : segments={} (genesis={}, federated={}, hidden={}) | videos={} | contributors={}",
-        data["visible_segments"].as_u64().unwrap_or(0),
-        data["genesis_segments"].as_u64().unwrap_or(0),
-        data["federated_segments"].as_u64().unwrap_or(0),
-        data["hidden_segments"].as_u64().unwrap_or(0),
-        data["unique_videos"].as_u64().unwrap_or(0),
-        sf["total_contributors"].as_u64().unwrap_or(0),
-    );
-    println!(
-        "Stats CRDT   : skips={} (local={}, federated={}) | saved={:.2}m | nodes={} | rollups={} (acc={} dup={} rej={} eq={})",
-        sf["total_skips"].as_u64().unwrap_or(0),
-        sf["local_skips"].as_u64().unwrap_or(0),
-        sf["federated_skips"].as_u64().unwrap_or(0),
-        saved_mins,
-        sf["reporting_nodes"].as_u64().unwrap_or(0),
-        sf["total_rollups"].as_u64().unwrap_or(0),
-        sf["rollups_accepted"].as_u64().unwrap_or(0),
-        sf["rollups_duplicates"].as_u64().unwrap_or(0),
-        sf["rollups_rejected"].as_u64().unwrap_or(0),
-        sf["rollups_equivocations_detected"].as_u64().unwrap_or(0),
-    );
-    println!(
-        "Node Census  : active_today={} lifetime={} reporting_anchors={} rollups={} | profiles={}",
-        sf["today_active_nodes"].as_u64().unwrap_or(0),
-        sf["lifetime_verified_nodes"].as_u64().unwrap_or(0),
-        sf["census_reporting_anchors"].as_u64().unwrap_or(0),
-        sf["census_total_rollups"].as_u64().unwrap_or(0),
-        sf["total_profiles"].as_u64().unwrap_or(0),
-    );
-    println!(
-        "Security     : events(acc={} dup={} rej={}: sig={} pow={} ban={} fut={} quota={}) | views_dedup={} | adaptive_pow={}",
-        sec["ingress_accepted"].as_u64().unwrap_or(0),
-        sec["ingress_duplicates"].as_u64().unwrap_or(0),
-        sec["ingress_rejected"].as_u64().unwrap_or(0),
-        sec["rejected_bad_sig"].as_u64().unwrap_or(0),
-        sec["rejected_low_pow"].as_u64().unwrap_or(0),
-        sec["rejected_banned_author"].as_u64().unwrap_or(0),
-        sec["rejected_future_skew"].as_u64().unwrap_or(0),
-        sec["rejected_quota"].as_u64().unwrap_or(0),
-        sf["views_deduped_or_limited"].as_u64().unwrap_or(0),
-        sec["adaptive_pow_active"].as_bool().unwrap_or(false),
-    );
+    match locale {
+        Locale::En => {
+            println!(
+                "Data         : segments={} (genesis={}, federated={}, hidden={}) | videos={} | contributors={}",
+                data["visible_segments"].as_u64().unwrap_or(0),
+                data["genesis_segments"].as_u64().unwrap_or(0),
+                data["federated_segments"].as_u64().unwrap_or(0),
+                data["hidden_segments"].as_u64().unwrap_or(0),
+                data["unique_videos"].as_u64().unwrap_or(0),
+                sf["total_contributors"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "Stats CRDT   : skips={} (local={}, federated={}) | saved={:.2}m | nodes={} | rollups={} (acc={} dup={} rej={} eq={})",
+                sf["total_skips"].as_u64().unwrap_or(0),
+                sf["local_skips"].as_u64().unwrap_or(0),
+                sf["federated_skips"].as_u64().unwrap_or(0),
+                saved_mins,
+                sf["reporting_nodes"].as_u64().unwrap_or(0),
+                sf["total_rollups"].as_u64().unwrap_or(0),
+                sf["rollups_accepted"].as_u64().unwrap_or(0),
+                sf["rollups_duplicates"].as_u64().unwrap_or(0),
+                sf["rollups_rejected"].as_u64().unwrap_or(0),
+                sf["rollups_equivocations_detected"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "Node Census  : active_today={} lifetime={} reporting_anchors={} rollups={} | profiles={}",
+                sf["today_active_nodes"].as_u64().unwrap_or(0),
+                sf["lifetime_verified_nodes"].as_u64().unwrap_or(0),
+                sf["census_reporting_anchors"].as_u64().unwrap_or(0),
+                sf["census_total_rollups"].as_u64().unwrap_or(0),
+                sf["total_profiles"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "Security     : events(acc={} dup={} rej={}: sig={} pow={} ban={} fut={} quota={}) | views_dedup={} | adaptive_pow={}",
+                sec["ingress_accepted"].as_u64().unwrap_or(0),
+                sec["ingress_duplicates"].as_u64().unwrap_or(0),
+                sec["ingress_rejected"].as_u64().unwrap_or(0),
+                sec["rejected_bad_sig"].as_u64().unwrap_or(0),
+                sec["rejected_low_pow"].as_u64().unwrap_or(0),
+                sec["rejected_banned_author"].as_u64().unwrap_or(0),
+                sec["rejected_future_skew"].as_u64().unwrap_or(0),
+                sec["rejected_quota"].as_u64().unwrap_or(0),
+                sf["views_deduped_or_limited"].as_u64().unwrap_or(0),
+                sec["adaptive_pow_active"].as_bool().unwrap_or(false),
+            );
+        }
+        Locale::ZhCn => {
+            println!(
+                "数据规模     : 可见片段={}（创世={}, 联邦={}, 隐藏={}）| 视频数={} | 贡献者={}",
+                data["visible_segments"].as_u64().unwrap_or(0),
+                data["genesis_segments"].as_u64().unwrap_or(0),
+                data["federated_segments"].as_u64().unwrap_or(0),
+                data["hidden_segments"].as_u64().unwrap_or(0),
+                data["unique_videos"].as_u64().unwrap_or(0),
+                sf["total_contributors"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "统计联邦     : 跳过={}（本地={}, 联邦={}）| 节省={:.2}分钟 | 上报节点={} | 汇总={}（收={} 重={} 拒={} 双花={}）",
+                sf["total_skips"].as_u64().unwrap_or(0),
+                sf["local_skips"].as_u64().unwrap_or(0),
+                sf["federated_skips"].as_u64().unwrap_or(0),
+                saved_mins,
+                sf["reporting_nodes"].as_u64().unwrap_or(0),
+                sf["total_rollups"].as_u64().unwrap_or(0),
+                sf["rollups_accepted"].as_u64().unwrap_or(0),
+                sf["rollups_duplicates"].as_u64().unwrap_or(0),
+                sf["rollups_rejected"].as_u64().unwrap_or(0),
+                sf["rollups_equivocations_detected"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "节点普查     : 今日活跃={} 历史累计={} 上报锚点={} 普查汇总={} | 显示名称={}",
+                sf["today_active_nodes"].as_u64().unwrap_or(0),
+                sf["lifetime_verified_nodes"].as_u64().unwrap_or(0),
+                sf["census_reporting_anchors"].as_u64().unwrap_or(0),
+                sf["census_total_rollups"].as_u64().unwrap_or(0),
+                sf["total_profiles"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "安全防护     : 事件(收={} 重={} 拒={}: 验签={} PoW={} 封禁={} 时间={} 配额={}) | 跳过限流/去重={} | 自适应PoW={}",
+                sec["ingress_accepted"].as_u64().unwrap_or(0),
+                sec["ingress_duplicates"].as_u64().unwrap_or(0),
+                sec["ingress_rejected"].as_u64().unwrap_or(0),
+                sec["rejected_bad_sig"].as_u64().unwrap_or(0),
+                sec["rejected_low_pow"].as_u64().unwrap_or(0),
+                sec["rejected_banned_author"].as_u64().unwrap_or(0),
+                sec["rejected_future_skew"].as_u64().unwrap_or(0),
+                sec["rejected_quota"].as_u64().unwrap_or(0),
+                sf["views_deduped_or_limited"].as_u64().unwrap_or(0),
+                sec["adaptive_pow_active"].as_bool().unwrap_or(false),
+            );
+        }
+    }
     let app_seq = trust["appointment_seq"].as_u64().unwrap_or(0);
     let app_sub = trust["appointment_sub_seq"].as_u64().unwrap_or(0);
     let app_str = if app_sub > 0 {
@@ -2311,28 +2599,56 @@ fn print_pretty_network_status(v: &serde_json::Value) {
     } else {
         app_seq.to_string()
     };
-    println!(
-        "Authority    : established={} alarms={} anchor_nodes={} (appointment no. {}, steps={}) banned_pk={} banned_legacy={} hidden_seg={} | this node is {}an anchor node, its bridge's users {}count in full",
-        trust["established"].as_bool().unwrap_or(false),
-        trust["council_alarms"].as_u64().unwrap_or(0),
-        trust["anchor_nodes"].as_array().map(|a| a.len()).unwrap_or(0),
-        app_str,
-        trust["council_steps"].as_u64().unwrap_or(0),
-        trust["banned_pubkeys"].as_u64().unwrap_or(0),
-        trust["banned_legacy_users"].as_u64().unwrap_or(0),
-        trust["hidden_segments"].as_u64().unwrap_or(0),
-        if trust["self_is_anchor"].as_bool().unwrap_or(false) { "" } else { "not " },
-        if trust["bridge_counts_in_full"].as_bool().unwrap_or(false) { "" } else { "do not " },
-    );
-    println!(
-        "\nPeers        : total={} healthy={} degraded={} quarantined={} (pinned={}, discovered={})",
-        peers["total"].as_u64().unwrap_or(0),
-        peers["healthy"].as_u64().unwrap_or(0),
-        peers["degraded"].as_u64().unwrap_or(0),
-        peers["quarantined"].as_u64().unwrap_or(0),
-        peers["pinned"].as_u64().unwrap_or(0),
-        peers["discovered"].as_u64().unwrap_or(0),
-    );
+    match locale {
+        Locale::En => {
+            println!(
+                "Authority    : established={} alarms={} anchor_nodes={} (appointment no. {}, steps={}) banned_pk={} banned_legacy={} hidden_seg={} | this node is {}an anchor node, its bridge's users {}count in full",
+                trust["established"].as_bool().unwrap_or(false),
+                trust["council_alarms"].as_u64().unwrap_or(0),
+                trust["anchor_nodes"].as_array().map(|a| a.len()).unwrap_or(0),
+                app_str,
+                trust["council_steps"].as_u64().unwrap_or(0),
+                trust["banned_pubkeys"].as_u64().unwrap_or(0),
+                trust["banned_legacy_users"].as_u64().unwrap_or(0),
+                trust["hidden_segments"].as_u64().unwrap_or(0),
+                if trust["self_is_anchor"].as_bool().unwrap_or(false) { "" } else { "not " },
+                if trust["bridge_counts_in_full"].as_bool().unwrap_or(false) { "" } else { "do not " },
+            );
+            println!(
+                "\nPeers        : total={} healthy={} degraded={} quarantined={} (pinned={}, discovered={})",
+                peers["total"].as_u64().unwrap_or(0),
+                peers["healthy"].as_u64().unwrap_or(0),
+                peers["degraded"].as_u64().unwrap_or(0),
+                peers["quarantined"].as_u64().unwrap_or(0),
+                peers["pinned"].as_u64().unwrap_or(0),
+                peers["discovered"].as_u64().unwrap_or(0),
+            );
+        }
+        Locale::ZhCn => {
+            println!(
+                "权威与信任   : 已建立={} 告警={} 锚点节点={}（任命编号 {}，议会步数={}）封禁公钥={} 封禁旧用户={} 隐藏片段={} | 本节点{}锚点节点，绑定桥用户{}",
+                trust["established"].as_bool().unwrap_or(false),
+                trust["council_alarms"].as_u64().unwrap_or(0),
+                trust["anchor_nodes"].as_array().map(|a| a.len()).unwrap_or(0),
+                app_str,
+                trust["council_steps"].as_u64().unwrap_or(0),
+                trust["banned_pubkeys"].as_u64().unwrap_or(0),
+                trust["banned_legacy_users"].as_u64().unwrap_or(0),
+                trust["hidden_segments"].as_u64().unwrap_or(0),
+                if trust["self_is_anchor"].as_bool().unwrap_or(false) { "是" } else { "不是" },
+                if trust["bridge_counts_in_full"].as_bool().unwrap_or(false) { "全权计票" } else { "未获全权计票" },
+            );
+            println!(
+                "\n对等节点     : 总计={} 健康={} 降级={} 隔离={}（固定={}, 发现={}）",
+                peers["total"].as_u64().unwrap_or(0),
+                peers["healthy"].as_u64().unwrap_or(0),
+                peers["degraded"].as_u64().unwrap_or(0),
+                peers["quarantined"].as_u64().unwrap_or(0),
+                peers["pinned"].as_u64().unwrap_or(0),
+                peers["discovered"].as_u64().unwrap_or(0),
+            );
+        }
+    }
     if let Some(list) = peers["list"].as_array() {
         for p in list {
             let rtt = p["rtt_ms"]
@@ -2483,15 +2799,19 @@ async fn run_server(cfg: Config) -> Result<()> {
     Ok(())
 }
 
-fn print_join_init_summary(outcome: &onboarding::JoinOutcome) {
+fn print_join_init_summary(outcome: &onboarding::JoinOutcome, locale: Locale) {
     let verb = if outcome.created_config {
-        "Initialized"
+        locale.pick("Initialized", "已初始化")
     } else if outcome.updated_config {
-        "Updated"
+        locale.pick("Updated", "已更新")
     } else {
-        "Verified existing"
+        locale.pick("Verified existing", "已校验现有")
     };
-    println!("{verb} config: {}", outcome.config_path.display());
+    println!(
+        "{verb}{}: {}",
+        locale.pick(" config", "配置"),
+        outcome.config_path.display()
+    );
     println!("  node_pubkey      = {}", outcome.node_pubkey);
     println!("  bridge_pubkey    = {}", outcome.bridge_pubkey);
     if !outcome.cfg.node.name.is_empty() {
@@ -2506,14 +2826,22 @@ fn print_join_init_summary(outcome: &onboarding::JoinOutcome) {
     } else {
         format!(" \"{}\"", outcome.network_file.name)
     };
-    println!("\nThis node joins {}{name_tag}.", outcome.network_desc);
+    match locale {
+        Locale::En => println!("\nThis node joins {}{name_tag}.", outcome.network_desc),
+        Locale::ZhCn => println!("\n本节点将加入 {}{name_tag}。", outcome.network_desc),
+    }
     if let Some(net_id) = &outcome.network_id {
         println!("  network id       = {net_id}");
     } else {
-        println!(
-            "The network file does not pin its genesis data; the network id follows from\n\
-             what you import (`bsb-mesh network` prints it)."
-        );
+        match locale {
+            Locale::En => println!(
+                "The network file does not pin its genesis data; the network id follows from\n\
+                 what you import (`bsb-mesh network` prints it)."
+            ),
+            Locale::ZhCn => println!(
+                "该网络文件未固定创世指纹；network id 将由导入的创世数据决定（可运行 `bsb-mesh network` 查看）。"
+            ),
+        }
     }
 
     let has_pinned_genesis = !outcome.network_file.network.genesis_hash.trim().is_empty()
@@ -2521,23 +2849,39 @@ fn print_join_init_summary(outcome: &onboarding::JoinOutcome) {
     let has_peers = !outcome.cfg.federation.pinned_peers.is_empty();
 
     if has_pinned_genesis && has_peers {
-        println!(
-            "\nZero-touch P2P genesis bootstrap is ready! Simply start the node and missing\n\
-             pinned genesis data for [{}] will download and SHA-256 verify automatically:\n  \
-             bsb-mesh serve --config {}\n  \
-             (or install & enable a background Linux systemd service: sudo bsb-mesh join)",
-            outcome.cfg.node.enabled_services.join(", "),
-            outcome.config_path.display()
-        );
+        match locale {
+            Locale::En => println!(
+                "\nZero-touch P2P genesis bootstrap is ready! Simply start the node and missing\n\
+                 pinned genesis data for [{}] will download and SHA-256 verify automatically:\n  \
+                 bsb-mesh serve --config {}\n  \
+                 (or install & enable a background Linux systemd service: sudo bsb-mesh join)",
+                outcome.cfg.node.enabled_services.join(", "),
+                outcome.config_path.display()
+            ),
+            Locale::ZhCn => println!(
+                "\n零配置 P2P 创世自动引导已就绪！直接启动节点，缺失的 [{}] 固定创世数据将自动下载并做 SHA-256 校验：\n  \
+                 bsb-mesh serve --config {}\n  \
+                 （或直接安装并启用 Linux systemd 后台服务：sudo bsb-mesh join）",
+                outcome.cfg.node.enabled_services.join(", "),
+                outcome.config_path.display()
+            ),
+        }
         if !outcome.network_file.genesis_data.is_empty() {
             println!(
-                "  (optional offline snapshot: {})",
+                "  ({}: {})",
+                locale.pick("optional offline snapshot", "可选离线快照来源"),
                 outcome.network_file.genesis_data
             );
         }
     } else if has_pinned_genesis {
         if !outcome.network_file.network.genesis_hashes.is_empty() {
-            println!("Next, import the genesis snapshot(s) for each site this node hosts:");
+            println!(
+                "{}",
+                locale.pick(
+                    "Next, import the genesis snapshot(s) for each site this node hosts:",
+                    "接下来，请为本节点托管的每个站点导入创世快照：",
+                )
+            );
             for site in &outcome.cfg.node.enabled_services {
                 if outcome.network_file.network.genesis_hashes.contains_key(site) {
                     println!(
@@ -2549,42 +2893,73 @@ fn print_join_init_summary(outcome: &onboarding::JoinOutcome) {
                 }
             }
         } else {
-            println!(
-                "Next, import the network's genesis data; a file with another fingerprint is refused:\n  \
-                 bsb-mesh import-genesis --config {} /path/to/database.zip",
-                outcome.config_path.display()
-            );
+            match locale {
+                Locale::En => println!(
+                    "Next, import the network's genesis data; a file with another fingerprint is refused:\n  \
+                     bsb-mesh import-genesis --config {} /path/to/database.zip",
+                    outcome.config_path.display()
+                ),
+                Locale::ZhCn => println!(
+                    "接下来，请导入该网络的创世数据（指纹不符的文件会被拒绝）：\n  \
+                     bsb-mesh import-genesis --config {} /path/to/database.zip",
+                    outcome.config_path.display()
+                ),
+            }
         }
         if !outcome.network_file.genesis_data.is_empty() {
-            println!("  (where to get it: {})", outcome.network_file.genesis_data);
+            println!(
+                "  ({}: {})",
+                locale.pick("where to get it", "获取地址"),
+                outcome.network_file.genesis_data
+            );
         }
         println!(
-            "The network file names no bootstrap peer: add one under [federation] pinned_peers (or pass --peer URL)."
+            "{}",
+            locale.pick(
+                "The network file names no bootstrap peer: add one under [federation] pinned_peers (or pass --peer URL).",
+                "该网络文件未指定引导节点：请在 [federation] pinned_peers 中添加（或传入 --peer URL）。",
+            )
         );
     } else if !has_peers {
         println!(
-            "The network file names no node to connect to: add one under [federation] pinned_peers (or pass --peer URL)."
+            "{}",
+            locale.pick(
+                "The network file names no node to connect to: add one under [federation] pinned_peers (or pass --peer URL).",
+                "该网络文件未指定要连接的节点：请在 [federation] pinned_peers 中添加（或传入 --peer URL）。",
+            )
         );
     }
 
-    println!("To start a network of your own instead, run `bsb-mesh init --new-network`.");
+    println!(
+        "{}",
+        locale.pick(
+            "To start a network of your own instead, run `bsb-mesh init --new-network`.",
+            "若要启动您自己的独立网络，请运行 `bsb-mesh init --new-network`。",
+        )
+    );
 }
 
-fn print_systemd_install_summary(outcome: &onboarding::SystemdInstallOutcome) {
+fn print_systemd_install_summary(outcome: &onboarding::SystemdInstallOutcome, locale: Locale) {
     let action = if outcome.restarted_existing {
-        "restarted"
+        locale.pick("restarted", "重启")
     } else {
-        "started"
+        locale.pick("started", "启动")
     };
     let name_tag = if outcome.join.network_file.name.is_empty() {
         String::new()
     } else {
         format!(" \"{}\"", outcome.join.network_file.name)
     };
-    println!(
-        "Enabled and {action} systemd service '{}.service' for {}{name_tag}.",
-        outcome.service_name, outcome.join.network_desc
-    );
+    match locale {
+        Locale::En => println!(
+            "Enabled and {action} systemd service '{}.service' for {}{name_tag}.",
+            outcome.service_name, outcome.join.network_desc
+        ),
+        Locale::ZhCn => println!(
+            "已启用并{action} systemd 服务 '{}.service'（网络：{}{name_tag}）。",
+            outcome.service_name, outcome.join.network_desc
+        ),
+    }
     println!("  binary           = {}", outcome.install_bin.display());
     println!("  config           = {}", outcome.join.config_path.display());
     println!("  data_dir         = {}", outcome.join.data_dir.display());
@@ -2604,19 +2979,324 @@ fn print_systemd_install_summary(outcome: &onboarding::SystemdInstallOutcome) {
         outcome.join.cfg.node.enabled_services.join(", ")
     );
     let local_url = state::local_connect_url_for_listen(&outcome.join.cfg.node.listen);
-    println!(
-        "\nThe node is now running in the background — you may safely close this terminal.\n\
-         Missing pinned genesis data will download, SHA-256 verify, and index automatically over P2P.\n\
-         Useful commands:\n  \
-           journalctl -u {} -f\n  \
-           {} status --url {}\n  \
-           sudo {} uninstall-service --service-name {}",
-        outcome.service_name,
-        outcome.install_bin.display(),
-        local_url,
-        outcome.install_bin.display(),
-        outcome.service_name
+    match locale {
+        Locale::En => println!(
+            "\nThe node is now running in the background — you may safely close this terminal.\n\
+             Missing pinned genesis data will download, SHA-256 verify, and index automatically over P2P.\n\
+             Useful commands:\n  \
+               journalctl -u {} -f\n  \
+               {} status --url {}\n  \
+               sudo {} uninstall-service --service-name {}",
+            outcome.service_name,
+            outcome.install_bin.display(),
+            local_url,
+            outcome.install_bin.display(),
+            outcome.service_name
+        ),
+        Locale::ZhCn => println!(
+            "\n节点已在后台运行——您现在可以安全关闭终端。\n\
+             缺失的固定创世数据将通过 P2P 自动下载、SHA-256 校验并构建索引。\n\
+             常用运维命令：\n  \
+               journalctl -u {} -f\n  \
+               {} status --url {}\n  \
+               sudo {} uninstall-service --service-name {}",
+            outcome.service_name,
+            outcome.install_bin.display(),
+            local_url,
+            outcome.install_bin.display(),
+            outcome.service_name
+        ),
+    }
+}
+
+fn set_arg_help(cmd: clap::Command, id: &str, help: &'static str) -> clap::Command {
+    if cmd.get_arguments().any(|a| a.get_id().as_str() == id) {
+        cmd.mut_arg(id, |a| a.help(help))
+    } else {
+        cmd
+    }
+}
+
+fn localize_sub(
+    cmd: clap::Command,
+    name: &str,
+    f: impl FnOnce(clap::Command) -> clap::Command,
+) -> clap::Command {
+    if cmd.get_subcommands().any(|s| s.get_name() == name) {
+        cmd.mut_subcommand(name, f)
+    } else {
+        cmd
+    }
+}
+
+fn localize_setup_args(cmd: clap::Command) -> clap::Command {
+    let cmd = set_arg_help(cmd, "name", "可选的节点显示名称（[node] name，1..=64 字符）");
+    let cmd = set_arg_help(
+        cmd,
+        "services",
+        "此社区节点托管的视频站点（逗号分隔：Bilibili、YouTube 或 all）",
     );
+    let cmd = set_arg_help(
+        cmd,
+        "public_url",
+        "可选的对外公开 HTTPS 基础地址，用于通告给联邦对等节点（[node] public_url）",
+    );
+    let cmd = set_arg_help(
+        cmd,
+        "extra_peers",
+        "追加到 [federation] pinned_peers 的额外引导对等节点 URL",
+    );
+    let cmd = set_arg_help(
+        cmd,
+        "cache_mb",
+        "可选的进程内 LRU 响应缓存大小，单位 MiB（[bsb_api] segment_cache_mb）",
+    );
+    let cmd = set_arg_help(
+        cmd,
+        "hdd_index",
+        "为机械硬盘（HDD）启用/关闭覆盖部分索引（[storage] hdd_covering_index）",
+    );
+    set_arg_help(
+        cmd,
+        "skip_preflight",
+        "跳过入网前网络数据量预估与本机硬件安全检查",
+    )
+}
+
+fn localize_clap_command(cmd: clap::Command, locale: Locale) -> clap::Command {
+    if locale != Locale::ZhCn {
+        return cmd;
+    }
+    let cmd = cmd.about("去中心化联邦 SponsorBlock 兼容节点（内置 Bilibili / YouTube 多站点）");
+    let cmd = set_arg_help(
+        cmd,
+        "lang",
+        "界面语言（en 或 zh-CN；优先级高于 BSB_LANG 与系统 LANG）",
+    );
+
+    let cmd = localize_sub(cmd, "tui", |s| {
+        let s = s.about("启动全屏交互式终端 TUI 控制台（部署向导与实时监控）；交互式终端无参数运行 bsb-mesh 时也会自动进入");
+        let s = set_arg_help(s, "config", "可选的 config.toml 路径（留空则自动探测）");
+        set_arg_help(s, "url", "可选的节点 HTTP 基础地址覆盖（例如 http://127.0.0.1:9876）")
+    });
+
+    let cmd = localize_sub(cmd, "preflight", |s| {
+        let s = s.about("入网前探测目标网络数据量，并评估本机磁盘、内存与 CPU 是否足以承载创世快照");
+        let s = set_arg_help(s, "mainnet", "显式检查内置主网（networks/mainnet.toml）");
+        let s = set_arg_help(s, "network_file", "按指定网络定义 TOML 文件进行预检");
+        let s = set_arg_help(s, "config", "现有配置文件路径（用于读取默认数据目录、站点范围与固定对等节点）");
+        let s = set_arg_help(s, "data_dir", "待测量可用磁盘空间的目标数据目录（默认 ./data）");
+        let s = set_arg_help(s, "json", "输出机器可读 JSON 报告而非格式化文本摘要");
+        localize_setup_args(s)
+    });
+
+    let cmd = localize_sub(cmd, "join", |s| {
+        let s = s.about("一键加入主网（或 --network-file）并安装/启动节点；Linux systemd 下默认后台运行（可直接关闭终端），传 --foreground 在前台运行");
+        let s = set_arg_help(s, "mainnet", "显式加入内置主网（networks/mainnet.toml）");
+        let s = set_arg_help(s, "network_file", "加入指定 TOML 网络文件描述的网络，而非内置主网");
+        let s = set_arg_help(s, "config", "配置文件路径（systemd 默认 /etc/bsb-mesh/config.toml，--foreground 默认 config.toml）");
+        let s = set_arg_help(s, "data_dir", "数据库与密钥数据目录（systemd 默认 /var/lib/bsb-mesh，--foreground 默认 ./data）");
+        let s = set_arg_help(s, "listen", "HTTP 监听地址（例如 127.0.0.1:9876、0.0.0.0:9876、[::]:9876）");
+        let s = set_arg_help(s, "force_config", "若现有配置文件属于其他网络，强制覆盖其 [network] 配置段");
+        let s = set_arg_help(s, "foreground", "直接在当前终端前台运行，而不安装 systemd 后台服务");
+        let s = set_arg_help(s, "print_unit", "校验参数并打印生成的 systemd .service 单元预览（无需 root、不改磁盘）");
+        let s = set_arg_help(s, "service_name", "systemd 服务名（默认 bsb-mesh）");
+        let s = set_arg_help(s, "service_user", "运行 systemd 服务的 Linux 系统用户（默认 bsb-mesh）");
+        let s = set_arg_help(s, "install_bin", "systemd 单元引用的目标二进制路径（默认 /usr/local/bin/bsb-mesh）");
+        localize_setup_args(s)
+    });
+
+    let cmd = localize_sub(cmd, "uninstall-service", |s| {
+        let s = s.about("停止、禁用并移除已安装的 Linux systemd 服务单元（默认保留密钥与数据库）");
+        let s = set_arg_help(s, "service_name", "systemd 服务名（默认 bsb-mesh）");
+        let s = set_arg_help(s, "install_bin", "传 --remove-bin 时待删除的已安装二进制路径");
+        let s = set_arg_help(s, "remove_bin", "同时删除已安装的二进制文件（--install-bin）");
+        let s = set_arg_help(s, "purge_data", "同时删除 --config 与 --data-dir（警告：将删除节点密钥与数据库）");
+        let s = set_arg_help(s, "config", "传 --purge-data 时待删除的配置文件路径");
+        set_arg_help(s, "data_dir", "传 --purge-data 时待删除的数据目录")
+    });
+
+    let cmd = localize_sub(cmd, "init", |s| {
+        let s = s.about("初始化 config.toml 与混合 Ed25519 + ML-DSA 节点/桥接密钥；默认加入内置主网，传 --enable 可同时安装并启动 systemd 服务");
+        let s = set_arg_help(s, "config", "配置文件路径（默认 config.toml；传 --enable 时默认 /etc/bsb-mesh/config.toml）");
+        let s = set_arg_help(s, "listen", "HTTP 监听地址（默认 127.0.0.1:9876）");
+        let s = set_arg_help(s, "data_dir", "数据库与密钥目录（默认 ./data；传 --enable 时默认 /var/lib/bsb-mesh）");
+        let s = set_arg_help(s, "mainnet", "显式要求加入内置主网（networks/mainnet.toml）");
+        let s = set_arg_help(s, "network_file", "加入指定网络文件描述的网络（格式同 networks/mainnet.toml）");
+        let s = set_arg_help(s, "new_network", "启动一个全新的独立网络：本节点为起始锚点节点并生成创世密钥");
+        let s = set_arg_help(s, "genesis_key", "配合 --new-network：指定离线生成的创世密钥 ID（多个以逗号分隔）");
+        let s = set_arg_help(s, "genesis_keys_required", "多个 --genesis-key 时，签署任命所需的 M-of-N 门限");
+        let s = set_arg_help(s, "enable", "同时安装并启用 Linux systemd 后台服务（systemctl enable --now）");
+        let s = set_arg_help(s, "force_config", "若现有配置文件属于其他网络，强制覆盖其 [network] 配置段");
+        localize_setup_args(s)
+    });
+
+    let cmd = localize_sub(cmd, "import-genesis", |s| {
+        let s = s.about("导入官方 SponsorBlock/BSB database.zip 或解压后的 CSV 目录作为创世数据；指纹不符将拒绝");
+        let s = set_arg_help(s, "config", "配置文件路径（默认 config.toml）");
+        let s = set_arg_help(s, "zip_path", "database.zip 或包含 sponsorTimes.csv 的目录路径");
+        let s = set_arg_help(s, "expect", "期望的创世快照指纹（默认取配置中固定的指纹）");
+        set_arg_help(s, "service", "目标站点范围（默认 Bilibili）")
+    });
+
+    let cmd = localize_sub(cmd, "verify-genesis", |s| {
+        let s = s.about("重新计算数据库中创世数据的指纹，并与已存储值及配置固定值比对");
+        let s = set_arg_help(s, "config", "配置文件路径（默认 config.toml）");
+        set_arg_help(s, "service", "可选：仅校验指定站点（如 Bilibili 或 YouTube）")
+    });
+
+    let cmd = localize_sub(cmd, "bootstrap-genesis", |s| {
+        let s = s.about("从 [federation] pinned_peers 自动 P2P 下载、校验并导入缺失的固定创世数据");
+        let s = set_arg_help(s, "config", "配置文件路径（默认 config.toml）");
+        set_arg_help(s, "skip_preflight", "跳过引导前的网络数据量与硬件预检")
+    });
+
+    let cmd = localize_sub(cmd, "export-snapshot", |s| {
+        let s = s.about("流式导出上游兼容的 database.zip 快照（只读、分片限速，不影响在线服务）");
+        let s = set_arg_help(s, "config", "配置文件路径（默认 config.toml）");
+        let s = set_arg_help(s, "out", "目标 .zip 输出路径（原子写入）");
+        let s = set_arg_help(s, "service", "可选导出站点（Bilibili、YouTube 或 all；默认 all）");
+        let s = set_arg_help(s, "visible_only", "仅导出有效可见片段（hidden = 0 且 votes > -2）");
+        let s = set_arg_help(s, "chunk_size", "每批键集分页读取行数（默认 10000）");
+        let s = set_arg_help(s, "throttle_ms", "批次间休眠毫秒数以让出磁盘/CPU（默认 10，0 为全速）");
+        let s = set_arg_help(s, "compression_level", "ZIP 压缩级别：0=仅存储，1=最快压缩（默认），2..=9");
+        set_arg_help(s, "write_sha256", "同时写出 <out>.sha256 校验文件")
+    });
+
+    let cmd = localize_sub(cmd, "network", |s| {
+        let s = s.about("打印当前配置与数据库所对应的网络定义及其 network_id");
+        let s = set_arg_help(s, "config", "配置文件路径（默认 config.toml）");
+        set_arg_help(s, "export", "导出可供他人通过 `bsb-mesh init --network-file` 加入的网络定义 TOML 文件")
+    });
+
+    let cmd = localize_sub(cmd, "serve", |s| {
+        let s = s.about("运行 BSB-Mesh 联邦节点（兼容 BSB /api/* 与 /fed/v1/*）；配置缺失时可自动初始化并 P2P 引导创世数据");
+        let s = set_arg_help(s, "config", "配置文件路径（默认 config.toml）");
+        let s = set_arg_help(s, "mainnet", "显式指定内置主网（networks/mainnet.toml）");
+        let s = set_arg_help(s, "network_file", "自动初始化缺失配置时使用的网络定义文件（或校验现有配置）");
+        let s = set_arg_help(s, "data_dir", "自动初始化时使用的数据目录（默认 ./data）");
+        let s = set_arg_help(s, "listen", "覆盖 HTTP 监听地址（[node] listen）");
+        let s = set_arg_help(s, "no_auto_init", "配置文件不存在时拒绝自动创建");
+        let s = set_arg_help(s, "save", "将显式传入的 CLI 覆盖项写回现有配置文件");
+        localize_setup_args(s)
+    });
+
+    let cmd = localize_sub(cmd, "status", |s| {
+        let s = s.about("从运行中的节点查询并展示分布式网络拓扑、收敛指纹与安全统计");
+        let s = set_arg_help(s, "url", "目标节点基础 URL（默认 http://127.0.0.1:9876）");
+        set_arg_help(s, "json", "输出原始 JSON 响应")
+    });
+
+    let cmd = localize_sub(cmd, "keygen", |s| {
+        let s = s.about("生成独立混合 Ed25519 + ML-DSA 密钥对（默认套件 1；加 --genesis 生成离线套件 2 创世密钥）");
+        let s = set_arg_help(s, "out", "输出私钥文件路径（留空则打印到标准输出）");
+        let s = set_arg_help(s, "genesis", "生成套件 2（Ed25519 + ML-DSA-87）离线创世密钥对");
+        set_arg_help(s, "force", "允许覆盖已存在的 --out 文件（默认拒绝以保护创世/锚点密钥）")
+    });
+
+    let cmd = localize_sub(cmd, "sign-submit", |s| {
+        let s = s.about("构造并签名一条原生 segment.submit 事件（含 PoW）并输出 JSON");
+        set_arg_help(s, "service", "目标内置站点（Bilibili | YouTube）")
+    });
+
+    let cmd = localize_sub(cmd, "sign-vote", |s| {
+        let s = s.about("构造并签名一条原生 segment.vote 事件（含 PoW）并输出 JSON");
+        let s = set_arg_help(s, "vote_type", "投票类型：up | down | undo | category");
+        set_arg_help(s, "service", "目标内置站点（Bilibili | YouTube）")
+    });
+
+    let cmd = localize_sub(cmd, "sign-attest", |s| {
+        let s = s.about("以锚点节点身份签名 trust.attest 事件（信任绑定桥/隐藏片段/锁定分类/封禁用户/撤销）并输出 JSON");
+        let s = set_arg_help(s, "subject_type", "客体类型：pubkey | legacy_user | segment | video_category");
+        let s = set_arg_help(s, "action", "动作：trust | ban | hide | lock | revoke");
+        let s = set_arg_help(s, "expires_in_days", "多少天后自动失效（默认持续有效直至撤销）");
+        set_arg_help(s, "out", "将签名后的 JSON 写入指定文件")
+    });
+
+    let cmd = localize_sub(cmd, "appoint", |s| {
+        let s = s.about("使用创世母证书或已授权创世子证书签名紧急任命事件（council.appoint），支持离线 M-of-N 签名");
+        let s = set_arg_help(s, "config", "配置文件路径（默认 config.toml）");
+        let s = set_arg_help(s, "network_id", "目标网络 64 位十六进制 network_id（离线机器传入后不读取 --config）");
+        let s = set_arg_help(s, "key", "创世母证书私钥（--sub-number 0）或已授权创世子证书私钥（--sub-number >= 1）");
+        let s = set_arg_help(s, "number", "父纪元编号（严格递增；签发子任命时填写当前生效的父纪元编号）");
+        let s = set_arg_help(s, "sub_number", "父纪元下的子任命序号（0=母证书，>=1=子证书）");
+        let s = set_arg_help(s, "anchors", "锚点节点公钥列表（逗号分隔）");
+        let s = set_arg_help(s, "rules_version", "可选：随本次任命激活的网内规则版本（保持 network_id 不变）");
+        let s = set_arg_help(s, "delegate_keys", "仅母证书：授权的创世子证书公钥列表（逗号分隔，最多 16 个）");
+        let s = set_arg_help(s, "delegates_required", "仅母证书：子证书 M-of-N 门限（默认等于全部子证书数）");
+        let s = set_arg_help(s, "revoke_delegates", "仅母证书：显式吊销所有创世子证书（delegate_keys = []）");
+        let s = set_arg_help(s, "pow_bits", "工作量证明位数（默认取配置网络参数，或 --network-id 时默认 18）");
+        set_arg_help(s, "out", "将签名后的事件 JSON 写入指定文件")
+    });
+
+    let cmd = localize_sub(cmd, "council", |s| {
+        let s = s.about("锚点议会治理：查看锚点节点名单、发起与表决独立决议、主动退位、审计与维护链文件（参见 docs/ANCHORS.zh-CN.md 第 3 节）");
+        let s = localize_sub(s, "status", |c| {
+            c.about("查看当前锚点节点名单、进行中/公示中决议、近期历史、告警与固定对等节点一致性")
+        });
+        let s = localize_sub(s, "propose", |c| {
+            let c = c.about("发起独立议会决议（council.propose），提议新增/移除锚点节点或升级网络规则版本");
+            let c = set_arg_help(c, "add", "提议新增的锚点节点公钥（逗号分隔）");
+            let c = set_arg_help(c, "remove", "提议移除的锚点节点公钥（逗号分隔）");
+            let c = set_arg_help(c, "upgrade_rules_to", "可选：提议升级网内规则版本（须高于当前 active_rules_version，不改变 network_id）");
+            let c = set_arg_help(c, "reason", "人类可读的提案理由/摘要（最多 512 字节）");
+            let c = set_arg_help(c, "voting_days", "自定义投票窗口天数（默认 7 天；主网范围 3..=30 天）");
+            let c = set_arg_help(c, "voting_hours", "自定义投票窗口小时数");
+            set_arg_help(c, "voting_secs", "自定义投票窗口秒数")
+        });
+        let s = localize_sub(s, "resign", |c| {
+            let c = c.about("单方面辞去锚点节点身份（立即进入公示期；最后 1 个锚点节点禁止退位）");
+            let c = set_arg_help(c, "reason", "退位说明（最多 512 字节）");
+            set_arg_help(c, "yes", "确认单方退位（未传 --yes 时仅预览警告并中止）")
+        });
+        let s = localize_sub(s, "vote", |c| {
+            let c = c.about("对指定决议投出或修改明确表决票（approve | reject | abstain）");
+            let c = set_arg_help(c, "resolution", "目标决议 ID（或无歧义十六进制前缀）");
+            let c = set_arg_help(c, "choice", "表决立场：approve（赞成）| reject（反对）| abstain（弃权）");
+            set_arg_help(c, "reason", "可选投票理由（最多 256 字节）")
+        });
+        let s = localize_sub(s, "sign", |c| c.about("`council vote --choice approve` 的快捷别名"));
+        let s = localize_sub(s, "veto", |c| c.about("`council vote --choice reject` 的快捷别名"));
+        let s = localize_sub(s, "list", |c| {
+            let c = c.about("列出独立议会决议（默认仅活跃决议；传 --all 查看完整历史）");
+            set_arg_help(c, "all", "显示全部历史决议（含已生效/已否决/已过期）")
+        });
+        let s = localize_sub(s, "show", |c| {
+            let c = c.about("查看单条决议的完整审计详情与每个锚点节点的表决记录");
+            set_arg_help(c, "resolution", "目标决议 ID（或无歧义十六进制前缀）")
+        });
+        let s = localize_sub(s, "stats", |c| {
+            c.about("展示各锚点节点的治理参与统计（提案、赞成/反对/弃权/缺席）")
+        });
+        let s = localize_sub(s, "adopt", |c| {
+            c.about("从指定节点采纳已生效的历史议会步骤（会与本地记录校验）")
+        });
+        let s = localize_sub(s, "establish", |c| {
+            c.about("声明当前纪元尚无已生效决议（若本地已有纪元记录将拒绝）")
+        });
+        let s = localize_sub(s, "export", |c| c.about("导出本节点的议会链记录文件用于备份"));
+        localize_sub(s, "import", |c| {
+            c.about("用 `council export` 备份文件替换本节点的议会链记录")
+        })
+    });
+
+    let cmd = localize_sub(cmd, "node", |s| {
+        let s = s.about("通过本机自动化 API 以节点自身（node.key）身份提交片段、投票或修改显示名称");
+        let s = localize_sub(s, "submit", |c| {
+            c.about("以本节点身份直接提交一个或多个片段（POST /api/node/submitSegments）")
+        });
+        let s = localize_sub(s, "vote", |c| {
+            c.about("以本节点身份直接对片段投票（POST /api/node/vote）")
+        });
+        localize_sub(s, "set-name", |c| {
+            c.about("在运行时设置或清除（--clear）本节点的可变显示名称（POST /api/node/profile）")
+        })
+    });
+
+    localize_sub(cmd, "sign-profile", |s| {
+        let s = s.about("构造并签名一条独立的可变显示名称配置 JSON（POST /fed/v1/profiles）");
+        set_arg_help(s, "name", "显示名称（1..=64 字符；传空字符串 \"\" 表示清除）")
+    })
 }
 
 async fn shutdown_signal() {

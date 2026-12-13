@@ -15,6 +15,8 @@ mod client_compat;
 mod council_rules;
 #[path = "suite/e2e_federation.rs"]
 mod e2e_federation;
+#[path = "suite/i18n_support.rs"]
+mod i18n_support;
 #[path = "suite/identities_and_node_submit.rs"]
 mod identities_and_node_submit;
 #[path = "suite/ipv6_and_db_hardening.rs"]

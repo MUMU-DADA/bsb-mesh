@@ -1,5 +1,7 @@
 # BSB-Mesh Protocol Specification (`bsb-mesh/v1`)
 
+**English | [简体中文](PROTOCOL.zh-CN.md)**
+
 ## 1. Design Principles
 
 `bsb-mesh/v1` is a leaderless, federated, content-addressed protocol for multi-site video segment skipping (SponsorBlock / BilibiliSponsorBlock compatible, built-in `Bilibili` and `YouTube` site registry under `RULES_VERSION = 8`):

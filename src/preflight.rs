@@ -6,6 +6,7 @@
 use crate::config::Config;
 use crate::db::genesis::{FedGenesisManifestResponse, SiteGenesisFootprint};
 use crate::federation::FedInfoResponse;
+use crate::i18n::{active_locale, Locale};
 use crate::network::{NetworkConfig, NetworkParams};
 use crate::state::{is_allowed_peer_url, normalize_peer_url};
 use anyhow::{bail, Result};
@@ -370,6 +371,15 @@ pub async fn probe_network_footprint(
     peers: &[String],
     reject_private_peers: bool,
 ) -> NetworkFootprintProbe {
+    probe_network_footprint_with_locale(network, peers, reject_private_peers, active_locale()).await
+}
+
+pub async fn probe_network_footprint_with_locale(
+    network: &NetworkConfig,
+    peers: &[String],
+    reject_private_peers: bool,
+    locale: Locale,
+) -> NetworkFootprintProbe {
     let pinned_sites = pinned_sites_of(network);
     let expected_net_id = if !pinned_sites.is_empty() {
         let probe_genesis = if !network.genesis_hash.trim().is_empty() {
@@ -425,12 +435,24 @@ pub async fn probe_network_footprint(
         site_footprints.insert(svc.clone(), offline_baseline_for_site(svc));
     }
     let note = if eligible_peers.is_empty() {
-        "未配置可达引导节点，按网络定义中钉住的站点采用保守基线估算".to_string()
+        match locale {
+            Locale::En => {
+                "No reachable bootstrap peers configured; estimating conservatively from pinned sites"
+                    .to_string()
+            }
+            Locale::ZhCn => "未配置可达引导节点，按网络定义中钉住的站点采用保守基线估算".to_string(),
+        }
     } else {
-        format!(
-            "暂时无法连接引导节点（{}），已按保守基线估算",
-            eligible_peers.join(", ")
-        )
+        match locale {
+            Locale::En => format!(
+                "Could not reach bootstrap peer(s) ({}); estimating conservatively from pinned baseline",
+                eligible_peers.join(", ")
+            ),
+            Locale::ZhCn => format!(
+                "暂时无法连接引导节点（{}），已按保守基线估算",
+                eligible_peers.join(", ")
+            ),
+        }
     };
     NetworkFootprintProbe {
         source: ProbeSource::OfflineBaseline { note },
@@ -555,6 +577,28 @@ pub fn evaluate_preflight(
     is_anchor_or_seed: bool,
     hdd_covering_index: bool,
     segment_cache_mb: usize,
+) -> PreflightReport {
+    evaluate_preflight_with_locale(
+        host,
+        probe,
+        selected_services,
+        is_anchor_or_seed,
+        hdd_covering_index,
+        segment_cache_mb,
+        active_locale(),
+    )
+}
+
+/// Evaluate whether `host` can safely download, index, and run the selected sites from `probe`,
+/// producing human-readable reasons/warnings/recommendations in `locale`.
+pub fn evaluate_preflight_with_locale(
+    host: &HostSpecs,
+    probe: &NetworkFootprintProbe,
+    selected_services: &[String],
+    is_anchor_or_seed: bool,
+    hdd_covering_index: bool,
+    segment_cache_mb: usize,
+    locale: Locale,
 ) -> PreflightReport {
     let mut eff_set: BTreeSet<String> = BTreeSet::new();
     if is_anchor_or_seed {
@@ -725,54 +769,119 @@ pub fn evaluate_preflight(
     if let Some(avail) = host.disk_avail_bytes {
         if avail < required_free_disk_bytes {
             let deficit = required_free_disk_bytes.saturating_sub(avail);
-            reasons.push(format!(
-                "目标磁盘剩余空间不足：{} 仅剩 {}，安装所选站点（[{}]）稳态需 {}、首次引导暂存与排序峰值需 {}（缺口约 {}）",
-                host.disk_mount_probe_path.display(),
-                format_bytes(avail),
-                effective_services.join(", "),
-                format_bytes(steady_total_db_bytes),
-                format_bytes(required_free_disk_bytes),
-                format_bytes(deficit),
-            ));
+            let msg = match locale {
+                Locale::En => format!(
+                    "Insufficient free disk space: {} has only {} free; selected sites ([{}]) need {} steady-state and {} peak during initial P2P staging/sort (short by ~{})",
+                    host.disk_mount_probe_path.display(),
+                    format_bytes(avail),
+                    effective_services.join(", "),
+                    format_bytes(steady_total_db_bytes),
+                    format_bytes(required_free_disk_bytes),
+                    format_bytes(deficit),
+                ),
+                Locale::ZhCn => format!(
+                    "目标磁盘剩余空间不足：{} 仅剩 {}，安装所选站点（[{}]）稳态需 {}、首次引导暂存与排序峰值需 {}（缺口约 {}）",
+                    host.disk_mount_probe_path.display(),
+                    format_bytes(avail),
+                    effective_services.join(", "),
+                    format_bytes(steady_total_db_bytes),
+                    format_bytes(required_free_disk_bytes),
+                    format_bytes(deficit),
+                ),
+            };
+            reasons.push(msg);
         } else if avail < required_free_disk_bytes.saturating_mul(120) / 100 {
-            warnings.push(format!(
-                "磁盘余量较紧：当前剩余 {}，接近首次引导峰值需求 {}（建议清理空间或关闭不必要站点）",
-                format_bytes(avail),
-                format_bytes(required_free_disk_bytes),
-            ));
+            let msg = match locale {
+                Locale::En => format!(
+                    "Tight disk headroom: {} free is close to the {} initial bootstrap peak (consider freeing space or hosting fewer sites)",
+                    format_bytes(avail),
+                    format_bytes(required_free_disk_bytes),
+                ),
+                Locale::ZhCn => format!(
+                    "磁盘余量较紧：当前剩余 {}，接近首次引导峰值需求 {}（建议清理空间或关闭不必要站点）",
+                    format_bytes(avail),
+                    format_bytes(required_free_disk_bytes),
+                ),
+            };
+            warnings.push(msg);
         }
     } else {
-        warnings.push("未能读取目标路径的剩余磁盘空间，请人工确认存储足够".to_string());
+        warnings.push(
+            locale
+                .pick(
+                    "Unable to query free disk space on the target path; please verify storage manually",
+                    "未能读取目标路径的剩余磁盘空间，请人工确认存储足够",
+                )
+                .to_string(),
+        );
     }
 
     if let Some(tot_ram) = host.total_ram_bytes {
         if tot_ram < min_required_total_ram_bytes {
-            reasons.push(format!(
-                "物理/容器内存不足：当前可用总额 {}，低于所选配置的最低安全门槛 {}（稳态约占 {}）",
-                format_bytes(tot_ram),
-                format_bytes(min_required_total_ram_bytes),
-                format_bytes(steady_ram_bytes),
-            ));
+            let msg = match locale {
+                Locale::En => format!(
+                    "Insufficient host/container RAM: {} available total is below the {} safety floor for this configuration (estimated steady RSS ~{})",
+                    format_bytes(tot_ram),
+                    format_bytes(min_required_total_ram_bytes),
+                    format_bytes(steady_ram_bytes),
+                ),
+                Locale::ZhCn => format!(
+                    "物理/容器内存不足：当前可用总额 {}，低于所选配置的最低安全门槛 {}（稳态约占 {}）",
+                    format_bytes(tot_ram),
+                    format_bytes(min_required_total_ram_bytes),
+                    format_bytes(steady_ram_bytes),
+                ),
+            };
+            reasons.push(msg);
         } else if steady_ram_bytes > tot_ram.saturating_mul(85) / 100 {
-            reasons.push(format!(
-                "内存缓存过大：segment_cache_mb = {} MB 使预计稳态内存达到 {}，超过总内存 {} 的 85%",
-                segment_cache_mb,
-                format_bytes(steady_ram_bytes),
-                format_bytes(tot_ram),
-            ));
+            let msg = match locale {
+                Locale::En => format!(
+                    "Response cache too large: segment_cache_mb = {} MB pushes estimated steady RAM to {}, exceeding 85% of total RAM ({})",
+                    segment_cache_mb,
+                    format_bytes(steady_ram_bytes),
+                    format_bytes(tot_ram),
+                ),
+                Locale::ZhCn => format!(
+                    "内存缓存过大：segment_cache_mb = {} MB 使预计稳态内存达到 {}，超过总内存 {} 的 85%",
+                    segment_cache_mb,
+                    format_bytes(steady_ram_bytes),
+                    format_bytes(tot_ram),
+                ),
+            };
+            reasons.push(msg);
         }
     }
 
     if total_missing_segs >= 5_000_000 && (host.cpu_cores <= 1 || low_mem_profile) {
-        warnings.push(format!(
-            "大库冷引导提示：所选待引导站点含约 {:.1}M 条片段，当前主机为 {} 核{}，首次 P2P 下载与建索引预计耗时 {}，强烈建议走 systemd 后台模式避免断开 SSH",
-            total_missing_segs as f64 / 1_000_000.0,
-            host.cpu_cores,
-            host.total_ram_bytes
-                .map(|r| format!(" / {}", format_bytes(r)))
-                .unwrap_or_default(),
-            format_duration_range(estimated_bootstrap_secs_min, estimated_bootstrap_secs_max),
-        ));
+        let msg = match locale {
+            Locale::En => format!(
+                "Large cold bootstrap notice: ~{:.1}M pending segments on a {}-core{} host; initial P2P download & indexing will take ~{} — systemd background mode is strongly recommended so closing SSH will not interrupt it",
+                total_missing_segs as f64 / 1_000_000.0,
+                host.cpu_cores,
+                host.total_ram_bytes
+                    .map(|r| format!(" / {}", format_bytes(r)))
+                    .unwrap_or_default(),
+                format_duration_range_with_locale(
+                    estimated_bootstrap_secs_min,
+                    estimated_bootstrap_secs_max,
+                    locale,
+                ),
+            ),
+            Locale::ZhCn => format!(
+                "大库冷引导提示：所选待引导站点含约 {:.1}M 条片段，当前主机为 {} 核{}，首次 P2P 下载与建索引预计耗时 {}，强烈建议走 systemd 后台模式避免断开 SSH",
+                total_missing_segs as f64 / 1_000_000.0,
+                host.cpu_cores,
+                host.total_ram_bytes
+                    .map(|r| format!(" / {}", format_bytes(r)))
+                    .unwrap_or_default(),
+                format_duration_range_with_locale(
+                    estimated_bootstrap_secs_min,
+                    estimated_bootstrap_secs_max,
+                    locale,
+                ),
+            ),
+        };
+        warnings.push(msg);
     }
 
     if let ProbeSource::OfflineBaseline { note } = &probe.source {
@@ -794,22 +903,42 @@ pub fn evaluate_preflight(
     let mut recommendation = None;
     if verdict == PreflightVerdict::Fail && !is_anchor_or_seed && effective_services.len() > 1 {
         let bili_only = vec![crate::sites::DEFAULT_SITE.to_string()];
-        let alt = evaluate_preflight(host, probe, &bili_only, false, false, 0);
+        let alt = evaluate_preflight_with_locale(host, probe, &bili_only, false, false, 0, locale);
         if alt.verdict != PreflightVerdict::Fail {
             recommended_services = Some(bili_only);
-            recommendation = Some(format!(
-                "推荐方案：本机资源不足以托管全站（[{}]），但可流畅运行单站 Bilibili 社区节点（稳态约 {}，首次峰值仅需 {}）。请改用 `--services Bilibili`（或在 TUI 向导中取消勾选 YouTube）。",
-                effective_services.join(", "),
-                format_bytes(alt.steady_total_db_bytes),
-                format_bytes(alt.required_free_disk_bytes),
-            ));
+            recommendation = Some(match locale {
+                Locale::En => format!(
+                    "Recommendation: this host cannot fit all selected sites ([{}]), but can smoothly run a single-site Bilibili community node (~{} steady, ~{} peak). Use `--services Bilibili` (or uncheck YouTube in the TUI wizard).",
+                    effective_services.join(", "),
+                    format_bytes(alt.steady_total_db_bytes),
+                    format_bytes(alt.required_free_disk_bytes),
+                ),
+                Locale::ZhCn => format!(
+                    "推荐方案：本机资源不足以托管全站（[{}]），但可流畅运行单站 Bilibili 社区节点（稳态约 {}，首次峰值仅需 {}）。请改用 `--services Bilibili`（或在 TUI 向导中取消勾选 YouTube）。",
+                    effective_services.join(", "),
+                    format_bytes(alt.steady_total_db_bytes),
+                    format_bytes(alt.required_free_disk_bytes),
+                ),
+            });
         }
     } else if verdict == PreflightVerdict::Fail && segment_cache_mb > 0 {
-        let alt = evaluate_preflight(host, probe, &effective_services, is_anchor_or_seed, hdd_covering_index, 0);
+        let alt = evaluate_preflight_with_locale(
+            host,
+            probe,
+            &effective_services,
+            is_anchor_or_seed,
+            hdd_covering_index,
+            0,
+            locale,
+        );
         if alt.verdict != PreflightVerdict::Fail {
             recommended_services = Some(effective_services.clone());
             recommendation = Some(
-                "推荐方案：调低或关闭内存片段缓存（`--cache-mb 0`）后即可满足本机内存要求。"
+                locale
+                    .pick(
+                        "Recommendation: lowering or disabling the in-memory segment cache (`--cache-mb 0`) brings RAM usage within host limits.",
+                        "推荐方案：调低或关闭内存片段缓存（`--cache-mb 0`）后即可满足本机内存要求。",
+                    )
                     .to_string(),
             );
         }
@@ -895,97 +1024,204 @@ pub fn check_sqlite_bootstrap_disk_headroom(
 
 impl PreflightReport {
     pub fn format_pretty(&self) -> String {
+        self.format_pretty_with_locale(active_locale())
+    }
+
+    pub fn format_pretty_with_locale(&self, locale: Locale) -> String {
         let mut s = String::new();
-        let badge = match self.verdict {
-            PreflightVerdict::Pass => "[PASS] 本机性能与空间充裕，可安全部署",
-            PreflightVerdict::Warn => "[WARN] 可以部署，但存在性能/空间注意点",
-            PreflightVerdict::Fail => "[FAIL] 本机磁盘或内存不足，已阻止盲目下载",
-        };
-        s.push_str("BSB-Mesh 入网前数据量预估与本机硬件评估\n");
-        s.push_str("==============================================================\n");
-        s.push_str(&format!("评估结论 : {badge}\n"));
-        let src_desc = match &self.probe.source {
-            ProbeSource::LiveManifest { peer } => format!("实时探测引导节点 ({peer})"),
-            ProbeSource::LiveOverviewFallback { peer } => {
-                format!("实时探测旧版 v8 节点 ({peer})")
+        match locale {
+            Locale::En => {
+                let badge = match self.verdict {
+                    PreflightVerdict::Pass => "[PASS] Host disk and RAM have plenty of headroom",
+                    PreflightVerdict::Warn => "[WARN] Deployable with performance/headroom notices",
+                    PreflightVerdict::Fail => {
+                        "[FAIL] Insufficient host disk or RAM; blocked before downloading"
+                    }
+                };
+                s.push_str("BSB-Mesh Pre-Join Network Footprint & Host Hardware Preflight\n");
+                s.push_str("==============================================================\n");
+                s.push_str(&format!("Verdict      : {badge}\n"));
+                let src_desc = match &self.probe.source {
+                    ProbeSource::LiveManifest { peer } => format!("live bootstrap peer ({peer})"),
+                    ProbeSource::LiveOverviewFallback { peer } => {
+                        format!("live legacy v8 peer fallback ({peer})")
+                    }
+                    ProbeSource::OfflineBaseline { note } => format!("offline baseline ({note})"),
+                    ProbeSource::ReferenceProfile => {
+                        "built-in mainnet reference profile (offline)".to_string()
+                    }
+                };
+                s.push_str(&format!("Probe Source : {src_desc}\n"));
+                s.push_str(&format!(
+                    "Host Specs   : {} CPU cores | RAM {} (avail {}) | Disk {} free {} / {}\n",
+                    self.host.cpu_cores,
+                    self.host
+                        .total_ram_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "unknown".into()),
+                    self.host
+                        .avail_ram_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "unknown".into()),
+                    self.host.disk_mount_probe_path.display(),
+                    self.host
+                        .disk_avail_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "unknown".into()),
+                    self.host
+                        .disk_total_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "unknown".into()),
+                ));
+                s.push_str(&format!(
+                    "Hosted Sites : [{}]{} | Cache {} MB | HDD covering index {}\n",
+                    self.effective_services.join(", "),
+                    if self.is_anchor_or_seed {
+                        " (anchor all-sites)"
+                    } else {
+                        ""
+                    },
+                    self.segment_cache_mb,
+                    if self.hdd_covering_index { "on" } else { "off" },
+                ));
+                for site in &self.sites {
+                    let tag = if site.already_imported {
+                        " [already imported]"
+                    } else if !site.pinned {
+                        " [no pinned genesis]"
+                    } else {
+                        ""
+                    };
+                    s.push_str(&format!(
+                        "  - {:8}: {} genesis / {} federated | download ~{} | on-disk ~{}{tag}\n",
+                        site.service,
+                        site.genesis_segments,
+                        site.federated_events,
+                        format_bytes(site.wire_download_bytes),
+                        format_bytes(site.steady_db_bytes),
+                    ));
+                }
+                s.push_str(&format!(
+                    "Total Est.   : download ~{} | steady disk ~{} | bootstrap peak free needed {} | steady RAM ~{}\n",
+                    format_bytes(self.total_wire_download_bytes),
+                    format_bytes(self.steady_total_db_bytes),
+                    format_bytes(self.required_free_disk_bytes),
+                    format_bytes(self.steady_ram_bytes),
+                ));
+                if self.estimated_bootstrap_secs_max > 0 {
+                    s.push_str(&format!(
+                        "Est. Time    : initial P2P download & indexing ~{}\n",
+                        format_duration_range_with_locale(
+                            self.estimated_bootstrap_secs_min,
+                            self.estimated_bootstrap_secs_max,
+                            locale,
+                        ),
+                    ));
+                }
+                for r in &self.reasons {
+                    s.push_str(&format!("  [BLOCK] {r}\n"));
+                }
+                for w in &self.warnings {
+                    s.push_str(&format!("  [WARN]  {w}\n"));
+                }
+                if let Some(rec) = &self.recommendation {
+                    s.push_str(&format!("  [TIP]   {rec}\n"));
+                }
             }
-            ProbeSource::OfflineBaseline { note } => format!("离线保守基线 ({note})"),
-            ProbeSource::ReferenceProfile => "标准主网参考模型（离线评估）".to_string(),
-        };
-        s.push_str(&format!("探测来源 : {src_desc}\n"));
-        s.push_str(&format!(
-            "本机硬件 : {} 核 CPU | 内存 {}（可用 {}）| 磁盘 {} 可用 {} / {}\n",
-            self.host.cpu_cores,
-            self.host
-                .total_ram_bytes
-                .map(format_bytes)
-                .unwrap_or_else(|| "未知".into()),
-            self.host
-                .avail_ram_bytes
-                .map(format_bytes)
-                .unwrap_or_else(|| "未知".into()),
-            self.host.disk_mount_probe_path.display(),
-            self.host
-                .disk_avail_bytes
-                .map(format_bytes)
-                .unwrap_or_else(|| "未知".into()),
-            self.host
-                .disk_total_bytes
-                .map(format_bytes)
-                .unwrap_or_else(|| "未知".into()),
-        ));
-        s.push_str(&format!(
-            "托管站点 : [{}]{} | 缓存 {} MB | HDD 覆盖索引 {}\n",
-            self.effective_services.join(", "),
-            if self.is_anchor_or_seed {
-                "（锚点全站）"
-            } else {
-                ""
-            },
-            self.segment_cache_mb,
-            if self.hdd_covering_index { "开" } else { "关" },
-        ));
-        for site in &self.sites {
-            let tag = if site.already_imported {
-                " [本地已导入]"
-            } else if !site.pinned {
-                " [无创世快照]"
-            } else {
-                ""
-            };
-            s.push_str(&format!(
-                "  - {:8}: 创世 {} 条 / 增量 {} 条 | 下载约 {} | 落盘约 {}{tag}\n",
-                site.service,
-                site.genesis_segments,
-                site.federated_events,
-                format_bytes(site.wire_download_bytes),
-                format_bytes(site.steady_db_bytes),
-            ));
-        }
-        s.push_str(&format!(
-            "合计预估 : 下载流量约 {} | 稳态占盘约 {} | 首次引导峰值需可用空间 {} | 稳态内存约 {}\n",
-            format_bytes(self.total_wire_download_bytes),
-            format_bytes(self.steady_total_db_bytes),
-            format_bytes(self.required_free_disk_bytes),
-            format_bytes(self.steady_ram_bytes),
-        ));
-        if self.estimated_bootstrap_secs_max > 0 {
-            s.push_str(&format!(
-                "预计耗时 : 首次 P2P 拉取与索引构建约 {}\n",
-                format_duration_range(
-                    self.estimated_bootstrap_secs_min,
-                    self.estimated_bootstrap_secs_max
-                ),
-            ));
-        }
-        for r in &self.reasons {
-            s.push_str(&format!("  [阻止] {r}\n"));
-        }
-        for w in &self.warnings {
-            s.push_str(&format!("  [提示] {w}\n"));
-        }
-        if let Some(rec) = &self.recommendation {
-            s.push_str(&format!("  [建议] {rec}\n"));
+            Locale::ZhCn => {
+                let badge = match self.verdict {
+                    PreflightVerdict::Pass => "[PASS] 本机性能与空间充裕，可安全部署",
+                    PreflightVerdict::Warn => "[WARN] 可以部署，但存在性能/空间注意点",
+                    PreflightVerdict::Fail => "[FAIL] 本机磁盘或内存不足，已阻止盲目下载",
+                };
+                s.push_str("BSB-Mesh 入网前数据量预估与本机硬件评估\n");
+                s.push_str("==============================================================\n");
+                s.push_str(&format!("评估结论 : {badge}\n"));
+                let src_desc = match &self.probe.source {
+                    ProbeSource::LiveManifest { peer } => format!("实时探测引导节点 ({peer})"),
+                    ProbeSource::LiveOverviewFallback { peer } => {
+                        format!("实时探测旧版 v8 节点 ({peer})")
+                    }
+                    ProbeSource::OfflineBaseline { note } => format!("离线保守基线 ({note})"),
+                    ProbeSource::ReferenceProfile => "标准主网参考模型（离线评估）".to_string(),
+                };
+                s.push_str(&format!("探测来源 : {src_desc}\n"));
+                s.push_str(&format!(
+                    "本机硬件 : {} 核 CPU | 内存 {}（可用 {}）| 磁盘 {} 可用 {} / {}\n",
+                    self.host.cpu_cores,
+                    self.host
+                        .total_ram_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "未知".into()),
+                    self.host
+                        .avail_ram_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "未知".into()),
+                    self.host.disk_mount_probe_path.display(),
+                    self.host
+                        .disk_avail_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "未知".into()),
+                    self.host
+                        .disk_total_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "未知".into()),
+                ));
+                s.push_str(&format!(
+                    "托管站点 : [{}]{} | 缓存 {} MB | HDD 覆盖索引 {}\n",
+                    self.effective_services.join(", "),
+                    if self.is_anchor_or_seed {
+                        "（锚点全站）"
+                    } else {
+                        ""
+                    },
+                    self.segment_cache_mb,
+                    if self.hdd_covering_index { "开" } else { "关" },
+                ));
+                for site in &self.sites {
+                    let tag = if site.already_imported {
+                        " [本地已导入]"
+                    } else if !site.pinned {
+                        " [无创世快照]"
+                    } else {
+                        ""
+                    };
+                    s.push_str(&format!(
+                        "  - {:8}: 创世 {} 条 / 增量 {} 条 | 下载约 {} | 落盘约 {}{tag}\n",
+                        site.service,
+                        site.genesis_segments,
+                        site.federated_events,
+                        format_bytes(site.wire_download_bytes),
+                        format_bytes(site.steady_db_bytes),
+                    ));
+                }
+                s.push_str(&format!(
+                    "合计预估 : 下载流量约 {} | 稳态占盘约 {} | 首次引导峰值需可用空间 {} | 稳态内存约 {}\n",
+                    format_bytes(self.total_wire_download_bytes),
+                    format_bytes(self.steady_total_db_bytes),
+                    format_bytes(self.required_free_disk_bytes),
+                    format_bytes(self.steady_ram_bytes),
+                ));
+                if self.estimated_bootstrap_secs_max > 0 {
+                    s.push_str(&format!(
+                        "预计耗时 : 首次 P2P 拉取与索引构建约 {}\n",
+                        format_duration_range_with_locale(
+                            self.estimated_bootstrap_secs_min,
+                            self.estimated_bootstrap_secs_max,
+                            locale,
+                        ),
+                    ));
+                }
+                for r in &self.reasons {
+                    s.push_str(&format!("  [阻止] {r}\n"));
+                }
+                for w in &self.warnings {
+                    s.push_str(&format!("  [提示] {w}\n"));
+                }
+                if let Some(rec) = &self.recommendation {
+                    s.push_str(&format!("  [建议] {rec}\n"));
+                }
+            }
         }
         s
     }
@@ -1004,13 +1240,30 @@ pub fn format_bytes(b: u64) -> String {
 }
 
 pub fn format_duration_range(min_s: u64, max_s: u64) -> String {
+    format_duration_range_with_locale(min_s, max_s, active_locale())
+}
+
+pub fn format_duration_range_with_locale(min_s: u64, max_s: u64, locale: Locale) -> String {
     let fmt = |sec: u64| -> String {
-        if sec < 60 {
-            format!("{} 秒", sec.max(1))
-        } else if sec < 3600 {
-            format!("{} 分钟", (sec + 30) / 60)
-        } else {
-            format!("{:.1} 小时", sec as f64 / 3600.0)
+        match locale {
+            Locale::En => {
+                if sec < 60 {
+                    format!("{}s", sec.max(1))
+                } else if sec < 3600 {
+                    format!("{} min", (sec + 30) / 60)
+                } else {
+                    format!("{:.1} hr", sec as f64 / 3600.0)
+                }
+            }
+            Locale::ZhCn => {
+                if sec < 60 {
+                    format!("{} 秒", sec.max(1))
+                } else if sec < 3600 {
+                    format!("{} 分钟", (sec + 30) / 60)
+                } else {
+                    format!("{:.1} 小时", sec as f64 / 3600.0)
+                }
+            }
         }
     };
     if fmt(min_s) == fmt(max_s) {
@@ -1150,8 +1403,37 @@ mod tests {
             existing_db_bytes: 0,
             already_imported_sites: BTreeSet::new(),
         };
-        let rep = evaluate_preflight(&host, &probe, &["Bilibili".into()], false, false, 0);
-        assert_eq!(rep.verdict, PreflightVerdict::Fail);
-        assert!(rep.reasons.iter().any(|r| r.contains("内存不足")));
+        let rep_zh = evaluate_preflight_with_locale(
+            &host,
+            &probe,
+            &["Bilibili".into()],
+            false,
+            false,
+            0,
+            Locale::ZhCn,
+        );
+        assert_eq!(rep_zh.verdict, PreflightVerdict::Fail);
+        assert!(rep_zh.reasons.iter().any(|r| r.contains("内存不足")));
+        assert!(rep_zh
+            .format_pretty_with_locale(Locale::ZhCn)
+            .contains("BSB-Mesh 入网前数据量预估"));
+
+        let rep_en = evaluate_preflight_with_locale(
+            &host,
+            &probe,
+            &["Bilibili".into()],
+            false,
+            false,
+            0,
+            Locale::En,
+        );
+        assert_eq!(rep_en.verdict, PreflightVerdict::Fail);
+        assert!(rep_en
+            .reasons
+            .iter()
+            .any(|r| r.contains("Insufficient host/container RAM")));
+        assert!(rep_en
+            .format_pretty_with_locale(Locale::En)
+            .contains("BSB-Mesh Pre-Join Network Footprint"));
     }
 }

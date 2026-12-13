@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 580" width="960" height="580" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif" role="img" aria-label="锚点名单怎么改（Rule Set 8 独立决议机制）">
-<title>锚点名单怎么改（Rule Set 8 独立决议机制）</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 608" width="960" height="608" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="How the anchor list changes (Rule Set 8 independent resolutions)">
+<title>How the anchor list changes (Rule Set 8 independent resolutions)</title>
 <defs>
 <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
 <marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/></marker>
@@ -8,62 +8,71 @@
 <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
 <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker>
 </defs>
-<rect x="0" y="0" width="960" height="580" rx="14" fill="#ffffff" stroke="#d1d5db"/>
-<text x="480" y="40" font-size="21" fill="#1f2937" font-weight="bold" text-anchor="middle">锚点名单怎么改：独立决议、表决、公示、生效（Rule Set 8）</text>
-<rect x="30" y="70" width="164" height="156" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
-<text x="112.0" y="112.9" font-size="13.5" fill="#1f2937" font-weight="bold" text-anchor="middle">1  发起独立决议</text>
-<text x="112.0" y="132.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="112.0" y="152.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">任一锚点提交增减</text>
-<text x="112.0" y="172.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">council.propose</text>
-<text x="112.0" y="192.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">表决期 3–30 天（默认 7 天）</text>
-<line x1="196" y1="148" x2="212" y2="148" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
-<rect x="214" y="70" width="164" height="156" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
-<text x="296.0" y="112.9" font-size="13.5" fill="#1f2937" font-weight="bold" text-anchor="middle">2  逐案独立表决</text>
-<text x="296.0" y="132.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="296.0" y="152.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">现任锚点按决议 ID</text>
-<text x="296.0" y="172.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">投赞成 / 反对 / 弃权</text>
-<text x="296.0" y="192.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">可改票，并行互不阻塞</text>
-<line x1="380" y1="148" x2="396" y2="148" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
-<rect x="398" y="70" width="164" height="156" rx="10" fill="#f3f4f6" stroke="#1f2937" stroke-width="1.5"/>
-<text x="480.0" y="112.9" font-size="13.5" fill="#1f2937" font-weight="bold" text-anchor="middle">3  提前结案 / 公示</text>
-<text x="480.0" y="132.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="480.0" y="152.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">赞成达标立即进入</text>
-<text x="480.0" y="172.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">3 天公示期；反对+弃权</text>
-<text x="480.0" y="192.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">使达标无望立即否决</text>
-<line x1="564" y1="148" x2="580" y2="148" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
-<rect x="582" y="70" width="164" height="156" rx="10" fill="#f3f4f6" stroke="#1f2937" stroke-width="1.5"/>
-<text x="664.0" y="112.9" font-size="13.5" fill="#1f2937" font-weight="bold" text-anchor="middle">4  核对约 1 小时</text>
-<text x="664.0" y="132.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="664.0" y="152.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">公示期满锁定撤票</text>
-<text x="664.0" y="172.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">与过半数置顶节点</text>
-<text x="664.0" y="192.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">核对决议生效结论</text>
-<line x1="748" y1="148" x2="764" y2="148" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
-<rect x="766" y="70" width="164" height="156" rx="10" fill="#d1fae5" stroke="#047857" stroke-width="1.5"/>
-<text x="848.0" y="112.9" font-size="13.5" fill="#1f2937" font-weight="bold" text-anchor="middle">5  生效，记入档案</text>
-<text x="848.0" y="132.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="848.0" y="152.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">新名单立即开始算数</text>
-<text x="848.0" y="172.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">超时未达标自动过期</text>
-<text x="848.0" y="192.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">缺席计入履职统计</text>
-<text x="480" y="266" font-size="16" fill="#1f2937" font-weight="bold" text-anchor="middle">表决中途与事后可能发生的三件事</text>
-<rect x="30" y="286" width="290" height="172" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
-<text x="175" y="316" font-size="15" fill="#b45309" font-weight="bold" text-anchor="middle">表决期与公示期内改票或退位</text>
-<text x="175" y="348" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">赞成达标立即进公示期，公示期内</text>
-<text x="175" y="373" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">赞成者可改票撤回（期满后锁定）。</text>
-<text x="175" y="398" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">锚点单方自主退位直接进公示期</text>
-<text x="175" y="423" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">（保留“最后 1 人禁退”底线）。</text>
-<rect x="335" y="286" width="290" height="172" rx="12" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.5"/>
-<text x="480" y="316" font-size="15" fill="#b91c1c" font-weight="bold" text-anchor="middle">生效后才冒出旧记录或倒签</text>
-<text x="480" y="348" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">比如很久以后旧密钥被盗，</text>
-<text x="480" y="373" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">或被换下的成员想事后翻案。</text>
-<text x="480" y="398" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">各节点早已记入档案：一律无效，</text>
-<text x="480" y="423" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">并在控制台与状态接口亮出告警。</text>
-<rect x="640" y="286" width="290" height="172" rx="12" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
-<text x="785" y="316" font-size="15" fill="#6d28d9" font-weight="bold" text-anchor="middle">任何时候：创世母/子证书出手</text>
-<text x="785" y="348" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">锚点节点多数串通、名单僵住、</text>
-<text x="785" y="373" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">或密钥大面积被盗时，创世母证书</text>
-<text x="785" y="398" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">或授权子证书签发新纪元任命书，</text>
-<text x="785" y="423" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">立即生效（母证书可吊销子证书）。</text>
-<rect x="30" y="480" width="900" height="74" rx="12" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5"/>
-<text x="480" y="506" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="middle">赞成门槛（全体现任锚点）：1 个里 1 个，2 个里 2 个，3 个里 2 个，4 个里 3 个，5 个里 4 个，6 个里 5 个，7 个里 5 个，9 个里 7 个。</text>
-<text x="480" y="532" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="middle">不投票与弃权均不缩小分母（计票等同反对），但历史与统计单独记录「弃权」与「超时缺席」，便于社区监督锚点履职率。</text>
+<rect x="0" y="0" width="960" height="608" rx="14" fill="#ffffff" stroke="#d1d5db"/>
+<text x="480" y="38" font-size="19.5" fill="#1f2937" font-weight="bold" text-anchor="middle">Changing the Anchor List: Propose, Vote, Notice, Enact (Rule Set 8)</text>
+<rect x="26" y="68" width="166" height="164" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+<text x="109.0" y="111.8" font-size="12" fill="#1f2937" font-weight="bold" text-anchor="middle">1. Propose</text>
+<text x="109.0" y="128.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="109.0" y="145.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Any anchor files</text>
+<text x="109.0" y="162.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">council.propose</text>
+<text x="109.0" y="179.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Add/remove/upgrade</text>
+<text x="109.0" y="196.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">3-30d window (7d)</text>
+<line x1="193" y1="150" x2="209" y2="150" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="211" y="68" width="166" height="164" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+<text x="294.0" y="111.8" font-size="12" fill="#1f2937" font-weight="bold" text-anchor="middle">2. Vote per ID</text>
+<text x="294.0" y="128.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="294.0" y="145.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Current anchors vote</text>
+<text x="294.0" y="162.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">approve / reject /</text>
+<text x="294.0" y="179.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">abstain (changeable)</text>
+<text x="294.0" y="196.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Runs in parallel</text>
+<line x1="378" y1="150" x2="394" y2="150" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="396" y="68" width="166" height="164" rx="10" fill="#f3f4f6" stroke="#1f2937" stroke-width="1.5"/>
+<text x="479.0" y="111.8" font-size="12" fill="#1f2937" font-weight="bold" text-anchor="middle">3. Early Close</text>
+<text x="479.0" y="128.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="479.0" y="145.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Quorum reached →</text>
+<text x="479.0" y="162.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">3-day notice starts</text>
+<text x="479.0" y="179.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">No path to quorum →</text>
+<text x="479.0" y="196.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">rejected at once</text>
+<line x1="563" y1="150" x2="579" y2="150" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="581" y="68" width="166" height="164" rx="10" fill="#f3f4f6" stroke="#1f2937" stroke-width="1.5"/>
+<text x="664.0" y="111.8" font-size="12" fill="#1f2937" font-weight="bold" text-anchor="middle">4. Confirm (~1h)</text>
+<text x="664.0" y="128.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="664.0" y="145.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Notice ends; vote</text>
+<text x="664.0" y="162.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">retraction locks.</text>
+<text x="664.0" y="179.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Verify outcome with</text>
+<text x="664.0" y="196.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">majority of peers</text>
+<line x1="748" y1="150" x2="764" y2="150" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="766" y="68" width="166" height="164" rx="10" fill="#d1fae5" stroke="#047857" stroke-width="1.5"/>
+<text x="849.0" y="111.8" font-size="12" fill="#1f2937" font-weight="bold" text-anchor="middle">5. Enact &amp; Record</text>
+<text x="849.0" y="128.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="849.0" y="145.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">New list goes live</text>
+<text x="849.0" y="162.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Archived on disk</text>
+<text x="849.0" y="179.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">Unmet → expires;</text>
+<text x="849.0" y="196.8" font-size="12" fill="#1f2937" font-weight="normal" text-anchor="middle">non-votes = missed</text>
+<text x="480" y="268" font-size="15.5" fill="#1f2937" font-weight="bold" text-anchor="middle">Three Things That Can Happen During or After a Vote</text>
+<rect x="26" y="288" width="292" height="182" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+<text x="172" y="316" font-size="14" fill="#b45309" font-weight="bold" text-anchor="middle">Vote Change or Self-Resign</text>
+<text x="172" y="344" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Quorum starts 3-day notice right</text>
+<text x="172" y="366" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">away; voters may retract until</text>
+<text x="172" y="388" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">notice ends (locked afterward).</text>
+<text x="172" y="410" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Self-resign enters notice at once</text>
+<text x="172" y="432" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">(last remaining anchor blocked).</text>
+<rect x="334" y="288" width="292" height="182" rx="12" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="480" y="316" font-size="14" fill="#b91c1c" font-weight="bold" text-anchor="middle">Late or Backdated Records</text>
+<text x="480" y="344" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">E.g. old keys stolen later, or</text>
+<text x="480" y="366" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">removed anchors trying to rewrite</text>
+<text x="480" y="388" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">past steps after enactment.</text>
+<text x="480" y="410" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Already archived on every node:</text>
+<text x="480" y="432" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">rejected &amp; triggers council alarm.</text>
+<rect x="642" y="288" width="292" height="182" rx="12" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+<text x="788" y="316" font-size="14" fill="#6d28d9" font-weight="bold" text-anchor="middle">Anytime: Genesis Key Override</text>
+<text x="788" y="344" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">If anchors collude, deadlock, or</text>
+<text x="788" y="366" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">keys are widely compromised, the</text>
+<text x="788" y="388" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">parent or child genesis cert</text>
+<text x="788" y="410" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">issues a new epoch immediately</text>
+<text x="788" y="432" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">(parent can revoke child certs).</text>
+<rect x="26" y="492" width="908" height="86" rx="12" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5"/>
+<text x="480" y="518" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Approval quorum (of all current anchors): 1/1, 2/2, 2/3, 3/4, 4/5, 5/6, 5/7, 7/9 (floor(2n/3)+1 for n &gt;= 4).</text>
+<text x="480" y="542" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Abstentions and non-votes never shrink the denominator (count like rejections),</text>
+<text x="480" y="566" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">but history and stats record 'abstain' and 'missed' separately for anchor accountability.</text>
 </svg>

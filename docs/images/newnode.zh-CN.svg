@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif" role="img" aria-label="新加入的节点怎么知道名单的来历">
+<title>新加入的节点怎么知道名单的来历</title>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
+<marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/></marker>
+<marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b45309"/></marker>
+<marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+<marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
+<marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker>
+</defs>
+<rect x="0" y="0" width="960" height="470" rx="14" fill="#ffffff" stroke="#d1d5db"/>
+<text x="480" y="40" font-size="22" fill="#1f2937" font-weight="bold" text-anchor="middle">新加入的节点，怎么知道名单是怎么来的</text>
+<rect x="30" y="110" width="200" height="130" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+<text x="130.0" y="140.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">新社区节点</text>
+<text x="130.0" y="160.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">（或丢了档案的节点）</text>
+<text x="130.0" y="180.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="130.0" y="200.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">先不认任何名单</text>
+<text x="130.0" y="220.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">先不对外提供片段</text>
+<line x1="232" y1="175" x2="318" y2="175" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+<text x="275" y="163" font-size="12" fill="#6b7280" font-weight="normal" text-anchor="middle">询问</text>
+<rect x="320" y="80" width="290" height="190" rx="14" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="465" y="106" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">它置顶的几个节点（建议至少 3 个）</text>
+<circle cx="385" cy="160" r="26" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
+<text x="385" y="166" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">锚</text>
+<circle cx="465" cy="160" r="26" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
+<text x="465" y="166" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">锚</text>
+<circle cx="545" cy="160" r="26" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
+<text x="545" y="166" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">锚</text>
+<text x="465" y="220" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="middle">各自回答：每条决议的生效结论</text>
+<text x="465" y="240" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="middle">（纪元编号、已生效的决议链……）</text>
+<line x1="612" y1="140" x2="668" y2="120" stroke="#047857" stroke-width="2" marker-end="url(#arrow-green)"/>
+<rect x="670" y="70" width="260" height="96" rx="10" fill="#d1fae5" stroke="#047857" stroke-width="1.5"/>
+<text x="800.0" y="103.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">过半数说法一致，而且自己</text>
+<text x="800.0" y="123.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">手里的签名记录对得上</text>
+<text x="800.0" y="143.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">→ 采纳，开始服务</text>
+<line x1="612" y1="210" x2="668" y2="232" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrow-red)"/>
+<rect x="670" y="186" width="260" height="96" rx="10" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="800.0" y="219.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">不够过半，或记录对不上</text>
+<text x="800.0" y="239.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">→ 继续等，不提供片段</text>
+<text x="800.0" y="259.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">绝不自己猜</text>
+<rect x="30" y="310" width="900" height="136" rx="12" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5"/>
+<text x="60" y="342" font-size="16" fill="#1f2937" font-weight="bold" text-anchor="start">为什么要这样</text>
+<text x="60" y="372" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">· 每条独立决议都是在公示期满当时由各节点记进自己档案（*.council.json）的。后来的节点光看记录</text>
+<text x="60" y="397" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">  分不清旧密钥事后伪造的冲突记录哪条在先，所以要问过半数置顶节点，并用签名记录逐条核对。</text>
+<text x="60" y="422" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">· 置顶节点请选不同人运营的，至少 3 个。过半数置顶节点一起说谎才可能带偏新节点；已入档的决议谁也改不了。</text>
+</svg>

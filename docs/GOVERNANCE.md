@@ -1,189 +1,191 @@
-# bsb-mesh 网络的运营规则
+**English | [简体中文](GOVERNANCE.zh-CN.md)**
 
-这份文档用大白话和图，讲清楚一个 bsb-mesh 网络是怎么运转、由谁说了算的。
-精确到每个数字的完整规则在 [ANCHORS.md](ANCHORS.md)（英文），两份文档不一致时以 ANCHORS.md 为准。
+# How a bsb-mesh Network Is Governed
 
-规则像公开的加密算法一样全部摆在明面上：任何人都可以照着规则把结果重算一遍，核对任何一个节点有没有照规则办事。
+This document explains in plain language and diagrams how a `bsb-mesh` network works and who has authority over what.
+The complete, exact specification with every formula and constant lives in [ANCHORS.md](ANCHORS.md); wherever the two differ, [ANCHORS.md](ANCHORS.md) is authoritative.
 
-## 1. 网络里有谁
+Like an open cryptographic algorithm, every rule is public: anyone can replay the signed records under the same rules and verify whether any node is playing by the book.
 
-![网络里的三种角色](images/overview.svg)
+## 1. Who Is in the Network
 
-- **用户**：用浏览器插件提交片段、投票。连哪个节点都行。
-- **节点**：任何人都可以运行。节点之间互相同步，保存同一份记录，按同一套规则算出同样的结果。
-- **锚点节点**：说话算数的节点。隐藏片段、封禁用户、统计数字，还有“谁是锚点节点”这份名单本身，都由锚点节点**共同**决定，任何一个单独说了不算。
-- **创世密钥（创世母证书 / 创世子证书）**：离线保管的最后保险。用于在紧急情况下重新指定锚点名单（或激活网内规则升级），根**创世母证书**还可以签发、轮换与吊销日常**创世子证书**。平时不用，出了锚点节点自己解决不了的事才用。
+![Three roles in a bsb-mesh network](images/overview.svg)
 
-## 2. 一个网络由什么确定
+- **Users**: submit segments and vote via browser extensions or client apps. They can connect to any node.
+- **Nodes**: anyone can run a node. Nodes sync with one another, hold the same set of signed records, and compute the exact same results under the same rules.
+- **Anchor nodes**: nodes whose authority counts. Hiding segments, banning users, skip/census statistics, and changes to the anchor list itself are all decided **jointly** by anchor nodes — no single anchor node acts alone.
+- **Genesis key (parent genesis certificate / child genesis certificate)**: the offline last-resort backstop. Used only in emergencies to reset the anchor list (or activate an in-network rule upgrade); the root **parent genesis certificate** can also issue, rotate, and revoke day-to-day **child genesis certificates**. It stays unused in normal operation and only steps in when the anchor nodes cannot resolve a crisis on their own.
 
-![一个网络由什么确定](images/networks.svg)
+## 2. What Defines a Network
 
-创世数据、创世公钥、起始的锚点节点、全部规则和参数，合起来叫**网络定义**，由它算出一个网络编号。编号相同的节点才互相同步；只要有一项不同，就是另一个互不相干的网络。
+![What defines a network](images/networks.svg)
 
-- **主网**：项目发起人用自己的创世密钥建立的网络。主网的定义写进程序以后，`bsb-mesh init` 默认加入主网。
-- **社区自建网络**：任何人都可以用自己的创世密钥另建一个（`bsb-mesh init --new-network`），再把导出的网络文件发给别人加入（`bsb-mesh init --network-file 文件`）。程序里不带任何私钥，谁也没有别人网络的特权。
+The genesis data fingerprint, genesis public keys, starting anchor list, and all consensus rules and parameters together form the **network definition**, whose hash is the `network_id`. Only nodes with the same `network_id` sync with each other; changing even one item creates a separate, unrelated network.
 
-> **主网密钥隔离警告**：除议会治理事件外，普通事件与声明不携带 `network_id`。**主网绝不要复用测试网的节点密钥、桥接密钥或创世密钥**，否则测试网中签发过的封禁或投票记录可以被原样重放到主网。
+- **Mainnet**: the network established by the project founders with their genesis key. Once mainnet's definition is compiled into the binary, `bsb-mesh init` joins mainnet by default.
+- **Community networks**: anyone can launch an independent network with their own genesis key (`bsb-mesh init --new-network`) and share the exported network file for others to join (`bsb-mesh init --network-file <file>`). The binary contains no private keys, and nobody holds special privileges over another network.
 
-## 3. 一条提交怎样变成全网相同的结果
+> **Mainnet key isolation warning**: Apart from council governance events, regular events and attestations do not carry `network_id`. **Never reuse testnet node keys, bridge keys, or genesis keys on mainnet** — otherwise bans or votes signed on testnet could be replayed verbatim onto mainnet.
 
-![一条提交怎样变成全网相同的结果](images/records.svg)
+## 3. How a Submission Becomes the Same Result Everywhere
 
-节点没有“自己说了算”的地方：节点的本地设置只决定它收不收、跑多快，不改变计算结果。
+![How a submission becomes the same result everywhere](images/records.svg)
 
-## 4. 谁能决定什么
+Nodes have no local override over consensus: local configuration only controls what a node admits at its door and how fast it runs, never the calculated result.
 
-![谁能决定什么](images/powers.svg)
+## 4. Who Can Decide What
 
-几条要点：
+![Who can decide what](images/powers.svg)
 
-- 有多个锚点节点时，隐藏、封禁、锁定都要**过半数**的锚点节点表态一致才生效。
-- 是不是锚点节点，按“现在”算，对它签过的一切生效：新加入的锚点节点以前签过的声明立即算数；被换下的锚点节点签过的一切同时失效（它隐藏的片段恢复，它上报的统计清零）。所以换掉一个作恶的锚点节点，也就撤销了它做过的事。
-- 匿名的票可以无限刷，所以匿名票合在一起最多算一票，并且永远不能单独让片段下线或恢复。
+Key takeaways:
 
-## 5. 锚点名单怎么改
+- Whenever a network has multiple anchor nodes, hiding a segment, banning a user, or locking a category requires a **majority (> 50%)** of anchor nodes to sign the same attestation.
+- Anchor status applies **retroactively as of today** to everything a node has ever signed: when a new anchor node joins, its earlier attestations take effect immediately; when an anchor node is removed, everything it ever signed loses authority at once (segments it hid are restored, and its skip reports drop to zero). Replacing a rogue anchor node automatically undoes its actions.
+- Anonymous votes can be farmed indefinitely, so all anonymous crowd votes combined are capped at **at most 1 vote** and can never independently take a segment down or restore a removed one.
 
-![锚点名单怎么改](images/listchange.svg)
+## 5. How the Anchor List Changes
 
-日常的“人事”（接纳新的锚点节点、换掉失联或作恶的）由锚点节点通过**独立决议事件**自己决定，**不需要创世密钥**，也不会阻塞其他决议：
+![How the anchor list changes](images/listchange.svg)
 
-1. **发起独立决议（`council.propose`）**：任一现任锚点节点签发一条独立决议，指明要增加（`--add`）和/或移除（`--remove`）哪些节点、或发起网内规则升级（`--upgrade-rules-to <版本号>`）、说明理由，并可自定义投票期限（**默认 7 天**，主网允许范围 **3 天至 30 天**）。每条决议都有独立编号（即它的 `event_id`），多条决议可以并行发起和表决，互不阻塞、也不会互相撞废；发起后命令立即返回，发起人自动带一张隐式赞成票。
-2. **针对具体决议投票（`council.vote`）**：各现任锚点节点在投票截止时间前，按决议编号显式投出 `approve`（赞成）、`reject`（反对）或 `abstain`（弃权），并可附带理由。
-   - **通过门槛严格按全体现任锚点计算**：2 个锚点时需全票（`2/2`），3 个锚点时需 `2/3`（`2` 票，容许 1 个节点离线），4 个及以上锚点时需超过三分之二**全体**现任锚点赞成（`floor(2n/3) + 1`）。**不投票或弃权都不会缩小分母**，计票效果等同于反对（防止恶意拖延或节假日趁人不在线偷袭通过）。
-   - **历史追溯与履职统计单独记录缺席**：表决结束后，超时未投票的节点会被单独记为 **`missed`（超时缺席）**，与主动投反对（`reject`）和弃权（`abstain`）明确区分，并汇总到每个锚点节点的治理参与率统计里（`bsb-mesh council stats`）。
-3. **满票即进公示期**：只要在投票截止前赞成票达到门槛，该决议**立刻**进入 3 天公示期（不必傻等投票期限结束）。这期间全网都能在任何节点看到待生效决议，它还不起任何作用；投票截止前没凑够赞成票的决议会自动过期（`expired`），反对+弃权已使赞成不可能够数的会直接记为否决（`rejected`）。
-4. **确认**：公示期满，各节点再用大约 1 小时和自己置顶的节点核对同一份决议编号；置顶的节点们互相印证了同一个结论，才算最终定下来。
-5. **生效与网内规则升级**：新名单（或新的 `active_rules_version`）开始算数，各节点把这一步记进自己的档案。从此这一步谁也改写不了；若决议或创世任命将 `active_rules_version` 升至超出旧版程序支持的最高规则版本，旧节点会立刻告警（`unsupported_rules_upgrade`）并关闭写/读服务返回 `503`，提示运营者升级二进制，而无需更换 `network_id`。
-6. **锚点单方自主退位（纯自我移除）**：如果某个锚点节点决定主动下线，可以执行 `bsb-mesh council resign --yes`（或发起仅含 `--remove <自己>`、不含新增与规则升级的 `council.propose`）。这类决议**无需其他锚点投票**（本人确认 `1/1` 即刻进入 **3 天公示期 + 确认期**），其他锚点既不能阻拦也不会因此被记为缺席；公示期内本人仍可随时用 `council veto` 撤回退位。但受**“最后 1 人禁退”底线**约束：当名单仅剩 1 个锚点时禁止退位（若最后 2 个锚点同时发起退位，按确定性顺序先执行较早的一条，另一条自动失效作废，确保网络不会退成空名单）。
+Day-to-day membership changes (admitting new anchor nodes or removing offline/malicious ones) are decided by the anchor nodes themselves through **independent resolution events** — **no genesis key needed**, and parallel resolutions never block one another:
 
-为什么要公示期，而不是签够就生效：
+1. **File an independent resolution (`council.propose`)**: any current anchor node signs a resolution specifying nodes to add (`--add`) and/or remove (`--remove`), or an in-network rule upgrade (`--upgrade-rules-to <version>`), with a reason and optional voting window (**default 7 days**; mainnet allows **3 to 30 days**). Each resolution gets its own ID (its `event_id`), so multiple resolutions can be proposed and voted on in parallel without blocking or colliding with one another. The command returns immediately and counts the proposer's implicit `approve` vote.
+2. **Vote per resolution (`council.vote`)**: before the voting deadline, each current anchor node explicitly votes `approve`, `reject`, or `abstain` on a specific resolution ID (with an optional reason).
+   - **Quorum is calculated strictly over all current anchor nodes**: 2 anchors require unanimous `2/2`, 3 anchors require `2/3` (`2` votes, tolerating 1 offline node), and 4 or more anchors require strictly more than two-thirds (`floor(2n/3) + 1`). **Non-votes and abstentions never shrink the denominator** — for tallying they act like rejections (preventing stall tactics or sneaking a vote through while operators are away).
+   - **Missed votes are tracked separately for accountability**: once voting closes, anchors that failed to vote before the deadline are explicitly recorded as **`missed`**, separate from `reject` and `abstain`, and rolled into per-anchor governance participation metrics (`bsb-mesh council stats`).
+3. **Enter notice as soon as quorum is met**: the moment `approve` votes reach quorum before the deadline, the resolution **immediately** enters the 3-day notice period (no need to wait out the remaining voting window). During notice, every node displays the pending resolution publicly while it still has no effect. Resolutions that fail to reach quorum by the deadline automatically become `expired`, and resolutions where `reject + abstain` makes quorum mathematically unreachable close immediately as `rejected`.
+4. **Confirmation**: once the 3-day notice period finishes, each node spends about 1 hour confirming the exact same resolution ID with its pinned peers; the change is finalized only after a majority of pinned peers confirm the same outcome.
+5. **Enactment and in-network rule upgrades**: the new anchor list (or new `active_rules_version`) takes effect and each node archives the step on disk. From that point on, nobody can rewrite that step. If a resolution or genesis appointment raises `active_rules_version` beyond the maximum rule version supported by an older binary, outdated nodes immediately raise an `unsupported_rules_upgrade` alarm and return `503` on read/write APIs to prompt an upgrade — without changing `network_id`.
+6. **Unilateral anchor self-resignation (self-removal only)**: an anchor node choosing to step down cleanly can run `bsb-mesh council resign --yes` (or file a `council.propose` containing only `--remove <self>` with no additions or rule upgrades). Such a resolution **requires no votes from other anchors** (`1/1` self-confirmation enters the **3-day notice + confirmation period** immediately), other anchors can neither block it nor be marked `missed` for it, and the resigning anchor may still withdraw via `council veto` during notice. It is subject to the **last-anchor floor**: resignation is forbidden when only 1 anchor remains (if the last 2 anchors resign concurrently, deterministic ordering enacts the earlier one and automatically voids the second so the network can never collapse to an empty list).
 
-- **防“事后翻案”。** 如果只看签名，将来有人偷到了足够多的旧密钥（或者被换下的成员联合起来），就能给很久以前的某一步补签另一份决议，把之后的历史全部改写。有了公示期，每个节点都是在这一步走完的当时把结果记进自己档案的，后来冒出来的旧名单凑票或超时倒签一律无效，并且会亮出告警。
-- **防“悄悄进行”。** 三天里所有人都看得见，来得及在公示期内改票反悔，也来得及请创世密钥出面。
+Why require a notice period instead of enacting as soon as enough signatures exist?
 
-中途想反悔怎么办：决议在**投票期与 3 天公示期内**（哪怕已经过了原投票截止时间），已投赞成的锚点节点随时可以改投 `reject` 或 `abstain`（`bsb-mesh council vote --resolution <编号> --choice reject` 或 `council veto --proposal <编号>`）；只要有效赞成票跌破门槛，该决议会立刻撤出公示队列，不会生效。**一旦 3 天公示期满并进入定案确认期，撤票即锁定不再作废该步**（避免最后一刻撤票导致全网一部分节点已最终定案、另一部分退回而分裂）。另外，如果多条决议同时走完公示期，全网会按确定性顺序先执行创建时间更早的那一条，其余决议继续按新名单独立评估，不会整步作废。
+- **Prevent retroactive history rewrites.** If signatures alone decided the list, someone who later stole enough old keys (or former anchors colluding after removal) could backdate an alternative resolution for an earlier step and rewrite everything afterward. With a notice period, every node archives each completed step in real time; late or backdated records signed by old lists are rejected and raise an alarm.
+- **Prevent silent takeovers.** Three days gives everyone time to notice, retract votes during notice, or alert the genesis key holders if needed.
 
-## 6. 新节点怎么知道名单的来历
+What if someone changes their mind mid-way? Throughout both the **voting window and the 3-day notice period** (even after the original voting deadline has passed), any approving anchor node can change its vote to `reject` or `abstain` (`bsb-mesh council vote --resolution <id> --choice reject` or `council veto --proposal <id>`). If active approvals drop below quorum, the resolution immediately exits the notice queue and will not take effect. **Once the 3-day notice period ends and confirmation begins, vote retractions lock and can no longer cancel that step** (preventing a last-second retraction from splitting nodes that already finalized from those that rolled back). If multiple resolutions finish notice at the same time, the entire network applies the one with the earlier creation timestamp first in deterministic order and re-evaluates the remaining resolutions independently against the updated list.
 
-![新加入的节点怎么知道名单的来历](images/newnode.svg)
+## 6. How a New Node Learns the Anchor List History
 
-名单的每一步是各节点在当时记下的，所以新节点要向它置顶的节点（配置里的 `pinned_peers`，也就是运营者自己选定信任的节点）询问，并用自己手里的签名记录核对它们的说法。在弄清名单之前，新节点不对外提供片段（否则会把已经被隐藏、封禁的内容放出去）。
+![How a new node learns the anchor list history](images/newnode.svg)
 
-不只是新节点：**每个节点都是和它置顶的节点一起做决定的。** 一份名单要在这个节点上生效，既要它自己的公示期满，也要过半数置顶节点那边同样期满；离线期间错过的变更，回来后听过半数置顶节点的。节点自己碰巧连上的其他节点（没人挑选过的）说什么都不算数。所以：
+Because every enacted step is archived by nodes at the time it finishes, a newly joining node asks its pinned peers (`pinned_peers` in `config.toml` — the nodes its operator explicitly chose to trust) and verifies their answers against the signed records it holds. Until the anchor list is established, the new node refuses to serve segments (avoiding serving content that has already been hidden or banned).
 
-- **多节点的网络里，每个节点都应该置顶至少 3 个不同人运营的节点**，最好就是锚点节点。节点要得到过半数置顶节点的回答才会跟进名单变更；答不上来时，它保持原有名单不动。
-- **没有置顶任何节点的节点**，只有在“名单上只有它自己”的时候才自己做决定（这时别人谁也签不出有效的名单）。这就是一个网络刚建立时创建者节点的状态。**一旦名单上有了第二个锚点节点，创建者就必须置顶其他锚点节点**，否则它不再跟进名单变更，只置顶了它的节点也会跟着停下。节点会在日志、`council status` 和看板上明确提示这一点。
+This applies to running nodes too: **every node decides list transitions together with its pinned peers.** For a change to take effect on a node, both its own notice period and a majority of its pinned peers' notice periods must finish; changes missed while offline are adopted from a majority of pinned peers upon reconnect. Random peers discovered dynamically have no say in governance. Therefore:
 
-每个节点把名单的来历记在数据库旁边的一个小文件里（数据库是 `bsb-mesh.db` 时，它叫 `bsb-mesh.council.json`），同时自动镜像备份到数据库 `meta` 表中（`council_chain_json`）。重建数据库时留着 `*.council.json`，或者容器重建丢失本地小文件但数据库仍在时，节点一启动都能无损恢复名单。
+- **In any multi-node network, every node should pin at least 3 peers operated by different people**, ideally anchor nodes. A node only follows list changes when a majority of its pinned peers respond and agree; when they cannot be reached, it keeps its current list unchanged.
+- **A node with no pinned peers** decides on its own only while it is the sole anchor on the list (when nobody else can sign a valid change — the initial state of a network founder). **As soon as a second anchor node joins the list, the founder must pin other anchor nodes**, otherwise it stops following list changes and any node pinning only the founder stalls as well. The node warns loudly in logs, `council status`, and the dashboard when this happens.
 
-## 7. 创世密钥（创世母证书 / 创世子证书）：只用来救火
+Each node stores its council history in a small sidecar file next to the database (`bsb-mesh.council.json` alongside `bsb-mesh.db`) and automatically mirrors it into the database's `meta` table (`council_chain_json`). Keeping `*.council.json` when rebuilding a database — or keeping the database when a container recreation loses the local sidecar — lets the node recover its anchor list cleanly on startup.
 
-创世密钥用于在紧急情况下**重新指定锚点名单**（以及可选的**网内规则升级**，根**创世母证书**还可授权/吊销日常**创世子证书**），立即生效，压过锚点节点做过的一切。它不投票、不隐藏、不封禁、不上报统计，节点运行也不需要它。
+## 7. Genesis Key (Parent / Child Genesis Certificates): Emergency Backstop Only
 
-它存在的意义是兜底，不是日常管理：
+The genesis key exists to **reset the anchor list** in an emergency (and optionally activate an **in-network rule upgrade**; the root **parent genesis certificate** can also authorize/revoke day-to-day **child genesis certificates**). An appointment takes effect immediately and overrides prior anchor decisions. A genesis key does not vote, hide segments, ban users, or report statistics, and no running node needs it.
 
-| 出了什么事 | 谁来处理 |
+It is a safety net, not day-to-day management:
+
+| Situation | Who handles it |
 | --- | --- |
-| 要接纳新的锚点节点、换掉失联或作恶的少数 | 锚点节点自己（第 5 节） |
-| 某个锚点节点的密钥被盗 | 锚点节点自己：改名单把它换掉 |
-| 很久以前的旧密钥被盗，有人想翻案 | 不用处理：无效，节点会告警 |
-| 达到法定多数的锚点节点串通（3 节点时 2 个，4 节点及以上超三分之二） | **创世密钥（母/子证书）**：公示期内全网可见，持有人重新指定名单 |
-| 名单僵住了（失联的太多凑不够法定多数赞成票） | **创世密钥（母/子证书）** |
-| 等不了三天的紧急情况 | **创世密钥（母/子证书）** |
-| 很多节点丢了自己的档案，搞不清名单了 | **创世密钥（母/子证书）**重新指定一次名单；被别人置顶的那些节点的运营者各执行一次 `council establish`，其余节点自动跟上 |
+| Admitting a new anchor node or replacing an offline/rogue minority | The anchor nodes themselves (Section 5) |
+| One anchor node's key is stolen | The anchor nodes themselves: replace it via resolution |
+| Very old keys are stolen and used to rewrite history | Nobody needs to act: rejected automatically, alarm raised |
+| A quorum of anchor nodes collude (`2/3` at 3 nodes, `> 2/3` at 4+) | **Genesis key (parent / child cert)**: visible during notice; holder resets the list |
+| Deadlock (too many anchors offline to reach quorum) | **Genesis key (parent / child cert)** |
+| Emergency that cannot wait 3 days | **Genesis key (parent / child cert)** |
+| Many nodes lost their archives and cannot establish the list | **Genesis key (parent / child cert)** issues a fresh appointment; operators of widely pinned nodes run `council establish`, and all other nodes follow automatically |
 
-关于这把钥匙：
+Key properties:
 
-- **每次使用全网可见**：是一条公开的签名记录，任何节点上都能看到是第几号、谁签的。
-- **支持“冷存储创世母证书 + 日常创世子证书”双层体系**：建网时的根创世密钥（**创世母证书**，强烈建议配置为如 `2-of-3` 多签并深度离线冷存）除了拥有直接重设锚点名单与升级网内规则版本的最高权力外，还**独家拥有签发、轮换与吊销“创世子证书”（`--delegate-keys`，同样支持 `1-of-1` 或 `M-of-N`）的权力**。日常紧急响应只需使用创世子证书在当前母纪元下签发子任命（`--sub-number 1, 2, ...`），子证书严禁再向下转授（禁止“子生孙”）或降级规则版本；一旦子证书疑似泄露，离线创世母证书只需签发下一期母纪元（`--number <上一期+1> --revoke-delegates` 或换新子证书），即可在不改变 `network_id` 的前提下**一键作废旧子证书并压过其签发的一切记录**。
-- **创世母证书丢了**：日常运转不受影响；若此前已签发创世子证书则子证书仍可在该母纪元内履职，但从此无法再轮换或吊销子证书。
-- **创世母证书若全部被盗**：网络内部无法作废写入 `[network] genesis_keys` 的根创世母证书（这也是母证书建议采用多签冷存 + 日常只动用子证书的原因）；极端情况下运营者们只能一起换一份新的网络定义。
+- **Every use is public across the network**: an appointment is a signed public record showing its epoch number and signers on every node.
+- **Two-tier hierarchy — cold-storage parent genesis certificate + day-to-day child genesis certificates**: the root genesis key baked into the network definition (**parent genesis certificate**, strongly recommended as an offline multisig such as `2-of-3`) holds supreme authority to reset anchor lists and upgrade rule versions, and **exclusively** holds the power to issue, rotate, and revoke **child genesis certificates** (`--delegate-keys`, supporting `1-of-1` or `M-of-N`). Day-to-day emergency response can use child certificates under the current parent epoch (`--sub-number 1, 2, ...`); child certificates cannot delegate further (no grandchildren) and cannot downgrade rule versions. If a child certificate is ever suspected of compromise, the offline parent simply signs the next parent epoch (`--number <prev+1> --revoke-delegates` or rotates in new child keys) to **revoke the old child certificate and supersede all of its appointments without changing `network_id`**.
+- **If the parent genesis certificate is lost**: normal operations continue unaffected; any previously authorized child certificates remain valid within that parent epoch, though child certificates can no longer be rotated or revoked.
+- **If a threshold of parent genesis keys is stolen**: root keys baked into `[network] genesis_keys` cannot be revoked from inside the network (which is why cold multisig + day-to-day child certificates is recommended). In that extreme case, operators must agree out of band to migrate to a fresh network definition.
 
-## 8. 运营者怎么做
+## 8. Operator Playbook
 
-**加入一个网络**
+**Joining a network**
 
 ```bash
-bsb-mesh init                               # 加入主网（主网定义写进程序之后）
-bsb-mesh init --network-file 某网络.toml     # 加入别人的网络
+bsb-mesh init                               # Join mainnet (once mainnet is compiled in)
+bsb-mesh init --network-file network.toml   # Join a community network
 bsb-mesh import-genesis /path/to/database.zip
 bsb-mesh serve
 ```
 
-网络文件里带着最初要连接的节点，`init` 会把它们写成置顶节点；之后请自己补到至少 3 个（配置文件 `[federation] pinned_peers`）。
+The network file ships bootstrap peers that `init` writes into `pinned_peers`; expand `[federation] pinned_peers` to at least 3 peers run by different operators.
 
-**自建一个网络**
+**Creating a new network**
 
 ```bash
-bsb-mesh keygen --genesis --out genesis.key # 在另一台可靠的机器上生成 Suite-2 抗量子创世密钥，离线保管
-bsb-mesh init --new-network --genesis-key <创世公钥>
+bsb-mesh keygen --genesis --out genesis.key # Generate a Suite-2 post-quantum genesis key on a trusted offline machine
+bsb-mesh init --new-network --genesis-key <genesis-key-id>
 bsb-mesh import-genesis /path/to/database.zip
-bsb-mesh network --export > 我的网络.toml     # 发给想加入的人
+bsb-mesh network --export > my-network.toml # Share with anyone who wants to join
 ```
 
-**锚点节点发起决议、投票与查阅历史**
+**Proposing, voting, and inspecting council history (anchor nodes)**
 
 ```bash
-bsb-mesh council status                                # 现在的名单、进行中的决议、投票期限规则、告警
-bsb-mesh council propose --add <节点公钥> --voting-days 7 --reason "接纳社区节点"
-                                                       # 发起独立决议（也支持 --remove、--voting-hours/--voting-secs）
-bsb-mesh council resign --yes --reason "服务器退役"     # 锚点单方自主退位（免他人投票，直接进 3 天公示期；最后 1 人禁退）
-bsb-mesh council vote --resolution <决议编号> --choice approve|reject|abstain --reason "核验通过"
-                                                       # 针对某条决议显式投票或改票
-bsb-mesh council sign --proposal <决议编号>             # 快捷方式：投赞成票（approve）
-bsb-mesh council veto --proposal <决议编号>             # 快捷方式：投反对票（reject，公示期内可撤回赞成）
-bsb-mesh council list --all                            # 列出全部独立决议（含已通过/否决/过期历史）
-bsb-mesh council show <决议编号>                        # 查看单条决议的逐人投票明细与缺席情况
-bsb-mesh council stats                                 # 查看各锚点节点的履职参与率统计（赞成/反对/弃权/缺席）
+bsb-mesh council status                                # Current list, active resolutions, voting rules, alarms
+bsb-mesh council propose --add <node-pubkey> --voting-days 7 --reason "Admit community node"
+                                                       # File an independent resolution (also --remove, --voting-hours/--voting-secs)
+bsb-mesh council resign --yes --reason "Retiring host" # Unilateral self-resignation (no other votes; 3-day notice; blocked if last anchor)
+bsb-mesh council vote --resolution <id> --choice approve|reject|abstain --reason "Verified"
+                                                       # Explicitly vote or update vote on a resolution
+bsb-mesh council sign --proposal <id>                  # Shortcut: vote approve
+bsb-mesh council veto --proposal <id>                  # Shortcut: vote reject (can retract approval during notice)
+bsb-mesh council list --all                            # List all resolutions (including enacted/rejected/expired history)
+bsb-mesh council show <id>                             # Inspect per-anchor votes and missed records for a resolution
+bsb-mesh council stats                                 # Inspect per-anchor governance participation stats (approve/reject/abstain/missed)
 ```
 
-这些命令签发后立即返回，并只通过签名者自己的节点发布（这样自己的节点一定知道自己签过什么）；名单上只有创建者一个节点时，`council propose` 会提醒：新名单生效后要给这个节点配置置顶节点。
+These commands return immediately after publishing through the signer's own node (so the local node always knows what it signed). When the list contains only the founder, `council propose` reminds the operator to configure `pinned_peers` once the new list takes effect.
 
-**创世子母证书救火与轮换**（在保管钥匙的机器上，不需要联网）
+**Emergency appointments & child certificate rotation** (offline on the machine holding the keys)
 
 ```bash
-# 1. 母证书（冷存储）指定锚点名单，并签发 2-of-3 创世子证书（母纪元 1）：
-bsb-mesh appoint --network-id <网络编号> --key /cold/parent.key \
-  --number 1 --anchors <公钥1>,<公钥2> \
-  --delegate-keys <子公钥1>,<子公钥2>,<子公钥3> --delegates-required 2 --out parent-1.json
+# 1. Parent genesis certificate (cold storage) sets the anchor list and authorizes 2-of-3 child certs (parent epoch 1):
+bsb-mesh appoint --network-id <network-id> --key /cold/parent.key \
+  --number 1 --anchors <pubkey1>,<pubkey2> \
+  --delegate-keys <child1>,<child2>,<child3> --delegates-required 2 --out parent-1.json
 
-# 2. 日常紧急救火：由已授权的子证书在母纪元 1 下执行（纪元 1.1），无需触碰冷存储母证书：
-bsb-mesh appoint --network-id <网络编号> --key /warm/child1.key \
-  --number 1 --sub-number 1 --anchors <公钥1>,<公钥3> --out child-1-1a.json
-bsb-mesh appoint --network-id <网络编号> --key /warm/child2.key \
-  --number 1 --sub-number 1 --anchors <公钥1>,<公钥3> --out child-1-1b.json
+# 2. Routine emergency response using authorized child certs under parent epoch 1 (epoch 1.1) without touching cold storage:
+bsb-mesh appoint --network-id <network-id> --key /warm/child1.key \
+  --number 1 --sub-number 1 --anchors <pubkey1>,<pubkey3> --out child-1-1a.json
+bsb-mesh appoint --network-id <network-id> --key /warm/child2.key \
+  --number 1 --sub-number 1 --anchors <pubkey1>,<pubkey3> --out child-1-1b.json
 
-# 3. 子证书泄露时，用离线母证书签发下一期母纪元（--number 2）立即吊销或轮换子证书：
-bsb-mesh appoint --network-id <网络编号> --key /cold/parent.key \
-  --number 2 --anchors <公钥1>,<公钥3> --revoke-delegates --out parent-2.json
-# 把生成的 JSON 交给任意一个节点（POST /fed/v1/events）即可传遍全网
+# 3. If a child cert leaks, issue the next parent epoch (--number 2) from cold storage to revoke or rotate child certs immediately:
+bsb-mesh appoint --network-id <network-id> --key /cold/parent.key \
+  --number 2 --anchors <pubkey1>,<pubkey3> --revoke-delegates --out parent-2.json
+# Submit the resulting JSON to any node (POST /fed/v1/events) to propagate network-wide
 ```
 
-**每个运营者平时要做的三件事**
+**Three routine habits for every operator**
 
-1. 置顶至少 3 个不同人运营的节点（走 https），最好是锚点节点。网络的创建者在名单上有了别的锚点节点之后也一样，而且必须这样做。
-2. 备份并保留 `bsb-mesh.council.json`（很小）。丢了的话，有置顶节点的节点会自己从置顶节点取回；也可以用 `bsb-mesh council adopt --from 某节点` 从指定的节点取回，或用 `bsb-mesh council import 备份文件` 恢复。
-3. 偶尔看一眼看板或 `bsb-mesh council status`：有没有待生效的名单变更，有没有告警，自己和置顶节点是否一致。
+1. Pin at least 3 peers operated by different people over HTTPS, ideally anchor nodes. Network founders must do the same once a second anchor node joins.
+2. Back up and keep `bsb-mesh.council.json` (tiny file). If lost, a node with pinned peers recovers automatically from them; you can also run `bsb-mesh council adopt --from <peer-url>` or `bsb-mesh council import <backup-file>`.
+3. Glance at the dashboard or `bsb-mesh council status` occasionally: check pending list changes, alarms, and agreement with your pinned peers.
 
-## 9. 这套规则做不到什么
+## 9. What These Rules Cannot Prevent
 
-这些都写在明处，是创世密钥要兜的底：
+These limitations are stated openly — they are what the genesis key backstops:
 
-- **达到法定多数的锚点节点串通**（3 节点时 2 个，4 节点及以上超三分之二），可以在公示期满后改成任何名单。公示期给了所有人三天时间看见并请创世密钥出面。
-- **改名单需要三天多**，包括换掉作恶的锚点节点。这期间它在锚点节点里仍有一票（但它一个说了不算）。更快只能靠创世密钥。
-- **节点信任它置顶的节点**。过半数的置顶节点一起说谎，可以把一个新节点带到另一份（用被盗旧密钥补签出来的）名单上；对已经知道名单的节点，它们再加上超过三分之二的锚点密钥，可以让这个节点不等公示期满就生效一份签够的名单，也可以拖住它不让变更生效。它们凭空造不出没人签过的名单，也改不了节点已经记入档案的任何一步。所以置顶节点要选不同人运营的。
-- **置顶的节点要答得上来**。节点要得到过半数置顶节点的回答才会跟进变更：置顶 1 个或 2 个时每个都得在线，置顶 3 个时要 2 个，置顶 5 个时要 3 个。答不上来时节点保持原有名单。
-- **没有置顶节点的节点，只在名单上只有它自己时才跟进变更**。名单上有了第二个锚点节点之后，它必须有置顶节点。
-- **公示期截止瞬间出现迟到撤票**（部分节点在公示期满前收到撤票、少数快节点已抢先定案）且恰好伴随置顶节点说谎或掉线时，如果少数派尚未被置顶节点最终背书会自动退回；在极端对称分裂下，节点会明确标出与置顶节点不一致，由运营者用 `council adopt` 或创世密钥拉齐。
-- **锚点节点不是用户选出来的。** 由用户选举需要用户自己持有密钥，而现在的旧插件没有；按在线率或贡献自动选举的两种设计都被评审否决了（可以刷）。现阶段名单由在名单上的节点自己把关：新成员要达到法定多数的现任成员公开同意（2 节点 `2/2`、3 节点 `2/3`、4 节点及以上超三分之二），靠多开服务器进不来。等客户端重写、用户有了自己的密钥，再用新的规则版本引入选举。
+- **A quorum of anchor nodes colluding** (`2/3` at 3 nodes, `> 2/3` at 4+) can replace the anchor list after the notice period finishes. The 3-day notice window gives everyone time to spot it and invoke the genesis key.
+- **Anchor list changes take slightly over three days**, including removing a malicious anchor node. During that time it retains one vote (which cannot act alone). Faster removal requires the genesis key.
+- **A node trusts its pinned peers.** A lying majority of pinned peers can steer a new node onto an alternative chain signed with stolen old keys; for an already-established node, a lying majority of pinned peers plus more than two-thirds of anchor keys could rush enactment without waiting for notice, or stall a change from enacting. They can never fabricate an unsigned list, nor rewrite a step the node already archived. Always pin peers run by different operators.
+- **Pinned peers must be reachable.** Following a change requires responses from a majority of pinned peers: 1/1 or 2/2 when pinning 1–2, 2/3 when pinning 3, 3/5 when pinning 5. If unreachable, the node holds its existing list.
+- **Unpinned nodes only self-advance while they are the sole anchor.** Once a second anchor node exists, pinning peers is mandatory.
+- **A late retraction right at the notice boundary** (where some nodes received a retraction just before notice ended while fast nodes finalized early), combined with dishonest or offline pinned peers, rolls back automatically if the minority lacks pinned-peer confirmation; in an extreme symmetric split, the node flags disagreement clearly so the operator can align via `council adopt` or a genesis appointment.
+- **Anchor nodes are not elected by end users.** User elections require users to hold their own cryptographic keys, which legacy extensions do not have; two automated election designs (by uptime and by genesis contribution) were rejected in review as gameable. For now, current anchors vet new anchors publicly by supermajority (`2/2` at 2 nodes, `2/3` at 3 nodes, `> 2/3` at 4+), so spinning up extra servers cannot buy seats. User elections can be introduced in a future rule version once clients carry user keys.
 
-## 10. 常见问题
+## 10. FAQ
 
-**创世密钥的权力是不是太大？**
-它只负责紧急重设锚点名单、激活网内规则升级及（仅创世母证书）管理创世子证书，不参与日常投票、隐藏、封禁或统计，而且每次使用都是全网可见的公开记录。平时它完全不参与：锚点节点改名单不需要它同意。不信任某个网络的创世密钥持有人的社区，可以随时用自己的密钥另建一个网络。
+**Does the genesis key have too much power?**
+It can only reset the anchor list in emergencies, activate in-network rule upgrades, and (parent certificate only) manage child genesis certificates. It never participates in voting, hiding, banning, or statistics, and every use is a permanent public record. Day-to-day anchor changes never require it. Any community that does not trust a network's genesis key holders can launch its own network with its own genesis key at any time.
 
-**为什么公示期是 3 天？**
-要长到所有运营者都来得及看见并作出反应（跨时区、过周末），又不能长到正常的人事变动拖得太久。这是网络定义里的参数，自建网络可以选别的值。
+**Why is the notice period 3 days?**
+Long enough for operators across time zones and weekends to notice and react, yet short enough that routine membership updates do not drag on. It is a network-definition parameter, so community networks can choose a different value.
 
-**怎么核对两个节点是否一致？**
-各节点的 `/fed/v1/network-definition` 与 `/fed/v1/network` 会显示锚点名单、名单来历的指纹（`chain_digest`）以及五项一致性根指纹：创世指纹（`genesis_hash`）、事件集合根指纹（`events_root_xor`）、跳过统计根指纹（`stats_root_hash`）、节点普查根指纹（`nodes_root_hash`）与可变展示名称根指纹（`profiles_root_hash`）。两个节点的这些指纹相同，结果就逐字节相同。
+**How do I verify that two nodes agree completely?**
+Check `/fed/v1/network-definition` and `/fed/v1/network` on both nodes: they expose the anchor list, its history digest (`chain_digest`), and all five consistency root fingerprints — `genesis_hash`, `events_root_xor`, `stats_root_hash`, `nodes_root_hash`, and `profiles_root_hash`. When those fingerprints match, both nodes produce byte-identical results.

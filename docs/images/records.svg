@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" width="960" height="450" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif" role="img" aria-label="一条提交怎样变成全网相同的结果">
-<title>一条提交怎样变成全网相同的结果</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="How a submission becomes the same result everywhere">
+<title>How a submission becomes the same result everywhere</title>
 <defs>
 <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
 <marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/></marker>
@@ -8,34 +8,38 @@
 <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
 <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker>
 </defs>
-<rect x="0" y="0" width="960" height="450" rx="14" fill="#ffffff" stroke="#d1d5db"/>
-<text x="480" y="40" font-size="22" fill="#1f2937" font-weight="bold" text-anchor="middle">一条提交怎样变成全网相同的结果</text>
-<rect x="30" y="80" width="195" height="150" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
-<text x="127.5" y="140.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">1  用户提交或投票</text>
-<text x="127.5" y="160.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="127.5" y="180.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">插件发给任意一个节点</text>
-<rect x="265" y="80" width="195" height="150" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
-<text x="362.5" y="130.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">2  变成一条签名记录</text>
-<text x="362.5" y="150.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="362.5" y="170.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">带混合签名和工作量证明</text>
-<text x="362.5" y="190.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">谁也改不了、冒充不了</text>
-<rect x="500" y="80" width="195" height="150" rx="10" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1.5"/>
-<text x="597.5" y="130.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">3  节点之间同步</text>
-<text x="597.5" y="150.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="597.5" y="170.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">所有节点最终保存</text>
-<text x="597.5" y="190.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">同一份记录</text>
-<rect x="735" y="80" width="195" height="150" rx="10" fill="#d1fae5" stroke="#047857" stroke-width="1.5"/>
-<text x="832.5" y="130.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">4  各自按同一规则计算</text>
-<text x="832.5" y="150.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
-<text x="832.5" y="170.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">不看自己是谁、不看先后</text>
-<text x="832.5" y="190.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">同样的记录 → 同样的结果</text>
-<line x1="227" y1="155" x2="263" y2="155" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
-<line x1="462" y1="155" x2="498" y2="155" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
-<line x1="697" y1="155" x2="733" y2="155" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
-<rect x="30" y="268" width="900" height="152" rx="12" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5"/>
-<text x="60" y="300" font-size="16" fill="#1f2937" font-weight="bold" text-anchor="start">为什么可以相信结果</text>
-<text x="60" y="330" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">· 规则是公开的：票怎么算、谁的话算数，都写在 docs/ANCHORS.md，任何人都可以重算核验。</text>
-<text x="60" y="355" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">· 每个节点公开五项一致性指纹：创世 genesis_hash、事件 events_root_xor、跳过 stats_root_hash、</text>
-<text x="60" y="380" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">  节点普查 nodes_root_hash、展示名 profiles_root_hash（及 chain_digest），SQLite / PG 逐字节一致。</text>
-<text x="60" y="405" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="start">· 节点没有“自己说了算”的地方：本地配置只决定门口收不收、跑多快，不改变共识计算结果。</text>
+<rect x="0" y="0" width="960" height="470" rx="14" fill="#ffffff" stroke="#d1d5db"/>
+<text x="480" y="40" font-size="21" fill="#1f2937" font-weight="bold" text-anchor="middle">How a Submission Becomes the Same Result Everywhere</text>
+<rect x="28" y="80" width="198" height="154" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+<text x="127.0" y="134.5" font-size="12.5" fill="#1f2937" font-weight="bold" text-anchor="middle">1. Submit or Vote</text>
+<text x="127.0" y="152.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="127.0" y="170.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Extension sends request</text>
+<text x="127.0" y="188.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">to any node</text>
+<rect x="263" y="80" width="198" height="154" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+<text x="362.0" y="125.5" font-size="12.5" fill="#1f2937" font-weight="bold" text-anchor="middle">2. Signed Record</text>
+<text x="362.0" y="143.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="362.0" y="161.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Hybrid signature + PoW</text>
+<text x="362.0" y="179.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Tamper-proof &amp;</text>
+<text x="362.0" y="197.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">non-forgeable</text>
+<rect x="498" y="80" width="198" height="154" rx="10" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1.5"/>
+<text x="597.0" y="125.5" font-size="12.5" fill="#1f2937" font-weight="bold" text-anchor="middle">3. Peer Sync</text>
+<text x="597.0" y="143.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="597.0" y="161.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">All nodes eventually</text>
+<text x="597.0" y="179.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">hold the exact same</text>
+<text x="597.0" y="197.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">set of records</text>
+<rect x="733" y="80" width="198" height="154" rx="10" fill="#d1fae5" stroke="#047857" stroke-width="1.5"/>
+<text x="832.0" y="125.5" font-size="12.5" fill="#1f2937" font-weight="bold" text-anchor="middle">4. Deterministic Calc</text>
+<text x="832.0" y="143.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle"></text>
+<text x="832.0" y="161.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Same rules, regardless</text>
+<text x="832.0" y="179.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">of identity or order</text>
+<text x="832.0" y="197.5" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Same data → same result</text>
+<line x1="228" y1="157" x2="261" y2="157" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<line x1="463" y1="157" x2="496" y2="157" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<line x1="698" y1="157" x2="731" y2="157" stroke="#6b7280" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="28" y="268" width="904" height="172" rx="12" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5"/>
+<text x="54" y="298" font-size="16" fill="#1f2937" font-weight="bold" text-anchor="start">Why You Can Verify Every Result</text>
+<text x="54" y="326" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">• All rules are public in docs/ANCHORS.md: anyone can replay records and audit any node.</text>
+<text x="54" y="351" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">• Every node publishes five root fingerprints: genesis_hash, events_root_xor, stats_root_hash,</text>
+<text x="54" y="376" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">  nodes_root_hash, and profiles_root_hash (plus chain_digest) — byte-identical on SQLite &amp; PG.</text>
+<text x="54" y="401" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">• Nodes have no local override over consensus: local config only controls admission &amp; speed.</text>
 </svg>

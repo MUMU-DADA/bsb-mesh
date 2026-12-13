@@ -506,9 +506,15 @@ async fn cli_council_propose_vote_list_show_and_stats_e2e() {
     async fn run_cli(bin: &str, args: &[&str]) -> Output {
         let bin = bin.to_string();
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        tokio::task::spawn_blocking(move || Command::new(bin).args(args).output().unwrap())
-            .await
-            .unwrap()
+        tokio::task::spawn_blocking(move || {
+            Command::new(bin)
+                .env("BSB_LANG", "en")
+                .args(args)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap()
     }
 
     // 1. node_a runs `bsb-mesh council propose --add <kp_c> --voting-days 5 --reason "add c"`
@@ -645,9 +651,15 @@ async fn unilateral_self_resignation_cli_and_notice_lifecycle() {
     async fn run_cli(bin: &str, args: &[&str]) -> Output {
         let bin = bin.to_string();
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        tokio::task::spawn_blocking(move || Command::new(bin).args(args).output().unwrap())
-            .await
-            .unwrap()
+        tokio::task::spawn_blocking(move || {
+            Command::new(bin)
+                .env("BSB_LANG", "en")
+                .args(args)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap()
     }
 
     // 1. `council resign` without `--yes` aborts with a preview/warning.
@@ -867,9 +879,15 @@ async fn parent_child_certificates_e2e_cli_out_of_order_sync_and_revocation() {
     async fn run_cli(bin: &str, args: &[&str]) -> Output {
         let bin = bin.to_string();
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        tokio::task::spawn_blocking(move || Command::new(bin).args(args).output().unwrap())
-            .await
-            .unwrap()
+        tokio::task::spawn_blocking(move || {
+            Command::new(bin)
+                .env("BSB_LANG", "en")
+                .args(args)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap()
     }
     fn parse_signed(out: &Output) -> SignedEvent {
         assert!(

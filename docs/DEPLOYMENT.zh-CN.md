@@ -1,0 +1,408 @@
+**[English](DEPLOYMENT.md) | 简体中文**
+
+# bsb-mesh 生产环境部署指南
+
+本文覆盖 `bsb-mesh` 从单机轻量社区节点（1C1G VPS）到高并发 PostgreSQL 节点与 Cloudflare 边缘缓存的完整生产部署实践。
+
+---
+
+## 1. 存储引擎选择（`[storage]`：SQLite vs PostgreSQL）
+
+`bsb-mesh` 通过抽象数据库执行层（`DbConn`）和 7 组领域仓储接口（含 `ProfileStore`）支持多种底层数据库，目前内置 **SQLite（默认，零外置依赖）** 与 **PostgreSQL（默认启用 `postgres` Cargo feature，纯 Rust 驱动，零 OpenSSL 依赖）**。
+
+### 1.1 配置方式
+
+```toml
+[storage]
+# "sqlite"（默认，使用 [node] db_path）或 "postgres"
+backend = "sqlite"
+# backend = "postgres" 时必填（标准 PostgreSQL 连接串）
+url = ""
+# 读连接池大小；0 表示自动（SQLite 复用 [node] read_pool_size，PostgreSQL 默认 16）
+max_connections = 0
+```
+
+如需将某节点切换到 PostgreSQL：
+
+```toml
+[storage]
+backend = "postgres"
+url = "postgres://bsb_mesh:YOUR_PASSWORD@127.0.0.1:5432/bsb_mesh"
+max_connections = 16
+```
+
+> **仅需 SQLite 的极简编译**：若希望移除 `postgres` 驱动依赖以进一步缩减二进制体积，可使用 `cargo build --release --no-default-features`。
+
+PostgreSQL 后端内置以下生产级加固能力：
+- **断线自动重连自愈**：`PgConn` 自动识别连接关闭、SQLSTATE `08xxx` / `57P01–57P03` 与底层 I/O 断开，在查询与事务 `BEGIN` 阶段自动重连恢复（服务端重启或连接超时不断服）。
+- **单连接语句缓存与批量写入**：每条连接维护上限 256 条的 Prepared Statement 缓存（重连时自动清空），高频跳过汇总与节点普查写入采用 300–400 行批量 `VALUES` 落盘。
+
+### 1.2 跨引擎共识一致性的关键保证（`TEXT COLLATE "C"`）
+
+无论节点运行在 SQLite 还是 PostgreSQL 上，全网必须算出逐字节相同的五项一致性根指纹：
+
+1. `genesis_hash`（不可变创世数据指纹）
+2. `events_root_xor`（签名事件集合指纹）
+3. `stats_root_hash`（每日跳过统计汇总根指纹）
+4. `nodes_root_hash`（全网节点普查根指纹）
+5. `profiles_root_hash`（可变展示名称叠加层根指纹）
+
+PostgreSQL 默认可能受操作系统 locale（如 `en_US.UTF-8` / `zh_CN.UTF-8`）影响文本排序顺序；`bsb-mesh` 在初始化 PostgreSQL 表结构时为全部 `TEXT` 列显式声明 `COLLATE "C"`（UTF-8 二进制字节序），与 SQLite 的默认 `BINARY` 排序完全一致，因此跨引擎混合组网可直接互相同步，无需对数据库实例的全局 locale 做特殊要求。
+
+> **议会链双重持久化（`council.json` + 数据库 `meta` 镜像）**：议会决议链档案默认保存在 `<db_path>.council.json`，同时会在启动与决议推进时**自动镜像写入数据库 `meta.council_chain_json`**（四张创世表零改动）。当容器重建或切换无状态节点丢失本地 `.council.json` 时，节点会**先用本地已验证的事件日志与网络定义核验该镜像的每一步是否都有同时期法定票数支撑（`verify_mirrored_chain`）**，通过后才自动恢复 `established = true`；生产环境仍建议将 `node.key`、`bridge.key` 与 `.council.json` 纳入离线备份。
+>
+> **主网密钥隔离与启动防误建保护**：
+> - **主网绝不要复用测试网的 `node.key`、`bridge.key` 或 `genesis.key`**（非议会记录不绑定 `network_id`）。
+> - 当 `config.toml` 已存在但 `node.key` 或 `bridge.key` 缺失时（例如数据卷未挂载），`bsb-mesh serve` 会**直接拒绝启动**而不会静默生成一套新密钥。
+> - `bsb-mesh keygen --out <路径>` 默认拒绝覆盖已存在文件，防止误覆盖创世或锚点密钥（需显式加 `--force`）。
+> - `serve`、`import-genesis`、`bootstrap-genesis` 在 SQLite 模式下共用 `<db_path>.active.lock` 排他锁，禁止在节点运行期间用离线工具覆盖正在写入的数据库文件。
+
+### 1.3 SQLite ↔ PostgreSQL 迁移方式
+
+`bsb-mesh` 的状态由**不可变创世快照** + **可联邦同步的签名日志、CRDT 汇总与展示名称档案**构成，切换存储引擎无需停服导库或手写 SQL 转换脚本：
+
+1. 备份原有 `node.key`、`bridge.key` 以及 `<db_path>.council.json`。
+2. 在新配置中设置目标 `[storage]`（保留原密钥与 `council.json` 路径）。
+3. 执行 `bsb-mesh import-genesis --config config.toml /path/to/database.zip` 导入创世数据，并用 `bsb-mesh verify-genesis --config config.toml` 核验指纹。
+4. 启动节点后，快通道游标同步、65,536 桶前缀对账、跳过统计汇总、节点普查汇总与展示名称（`/fed/v1/profiles`）会在数秒内自动从对端追平至五项根指纹完全一致。
+
+### 1.4 多站点单库逻辑分域、按需选站与 L1/L2 无损升级（`RULES_VERSION = 8`）
+
+- **单库逻辑分域**：无论托管 1 个还是全部内置站点（当前内置 `Bilibili`、`YouTube`），节点始终只使用单一物理 SQLite 文件（`bsb-mesh.db`）或单一 PostgreSQL Database；数据库逻辑划分为全网共享的 **`global` 域**与按站隔离的 **`site` 域**。
+- **社区节点按需选站（`[node] enabled_services`）**：
+  ```toml
+  [node]
+  # 社区节点可按硬件与业务按需选择托管站点（至少 1 个，缺省 ["Bilibili"]）
+  # 锚点节点无论此处如何配置，均自动强制托管二进制内置的全部站点（["Bilibili", "YouTube"]）
+  enabled_services = ["Bilibili"]
+  ```
+  - 社区节点仅同步与落盘 `global` + 已选站点的事件与统计汇总；对未启用或不支持站点的 `/api/*` 请求返回 `400` + `Cache-Control: no-store` 结构化 JSON（`service_not_enabled` / `unsupported_service`），不会被 Cloudflare 误缓存。
+  - 当单站社区节点被议会提案增补为锚点并进入表决/3 天公示期时，节点自动在日志、`/fed/v1/network`、`bsb-mesh status`、`/api/capabilities` 与 Web 控制台顶部发出 **`promotion_notice`** 告警，自动扩展有效站点至全站、回卷 peer 游标，并在后台在线执行 P2P 创世补齐；缺失站点的创世快照完成 SHA-256 校验前，该站点的 `/api/*` 请求会返回 `503 service_backfilling`（不向外提供不完整的片段数据）。
+- **无损存储瘦身与旧库自动升级**：L1（删除冗余 64-hex 用户索引）+ L2（单表合并 `genesis_segments` 至 `segments_view` 只读 `base_*` 基准列）使磁盘占用下降约 51%，`genesis_hash` v2 逐字节不变；从 pre-v8 升级启动时，SQLite 与 PostgreSQL 均在事务/Savepoint 内自动补全 `events.scope`、规范化 B 站创世行活 `service` 并为统计表迁移前导 `service` 主键，无需手动重建库。
+
+---
+
+## 2. 1C1G 低内存主机调优与极速 `import-genesis`
+
+### 2.1 低内存自动适配
+
+当宿主机总内存 `<= 1536 MB` 时，`bsb-mesh` 启动时自动启用低内存档位：
+
+- SQLite 只读连接池采用 `mmap_size = 0`、`temp_store = FILE`、`cache_size = -2048`（约 2 MB/连接），单写者 `cache_size = -4096`。
+- 480,000+ 片段 ID 内存查重集使用紧凑 128-bit 截断哈希表（`SegmentIdSet`，仅约 ~9 MB RAM）。
+- 1C1G 实测稳态常驻内存（RSS）约 **70 MB**，可同时承载全量 48 万条创世数据、联邦同步与 6 页 Web 控制台。
+
+### 2.2 原子暂存极速创世导入（零 2x WAL 磁盘峰值）
+
+对全新的 SQLite 数据库执行 `bsb-mesh import-genesis` 时，程序自动启用**原子暂存构建路径**：
+
+1. 在同目录创建 `<db_path>.importing.<pid>` 临时文件，开启 `PRAGMA journal_mode = OFF; synchronous = OFF; locking_mode = EXCLUSIVE;`。
+2. 仅建基础表与主键，先流式导入 48 万条创世数据并校验 `genesis_hash`（若 `--expect` 或配置中 `genesis_hash` 不匹配，自动删除临时文件，目标路径不留任何残留）。
+3. 数据落盘后顺序构建 11 个二级索引与部分索引（利用 SQLite 排序 B-Tree 构建，大幅减少随机 I/O）。
+4. 切回 `PRAGMA journal_mode = WAL; synchronous = NORMAL; wal_checkpoint(TRUNCATE);`，对临时文件执行 `fsync`，原子 `rename` 至目标路径后再对父目录 `fsync`。
+> 注意：运行 `import-genesis` 或 `bootstrap-genesis` 前请先停止 `bsb-mesh serve`（两者共用 `<db_path>.active.lock` 排他锁，运行期不会覆盖活跃库）。
+
+该机制将 1C1G 主机全量导入的峰值磁盘占用从 ~2.0x（曾产生 >600 MB `-wal` 峰值）压降至 **~1.0x**，且导入耗时缩短数倍。
+
+### 2.3 运行期自动维护（防草稿膨胀与 SQLite WAL 清理）
+
+节点每 **30 分钟**（启动 60 秒后执行首轮）自动运行一次轻量后台维护：
+
+- 仅清理早于 **7 个 `Asia/Shanghai` 自然日** 且已在 `stats_rollups` / `node_census_rollups` 完成签名归档的本机草稿行（未签名草稿与全网长期历史统计表 100% 保留）。
+- 在 SQLite 模式下额外执行非阻塞 `PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;`，防止长期运行下 `-wal` 文件持续增长并保持查询规划器统计新鲜。
+
+### 2.4 一键注册启用 `systemd` 后台服务（推荐）与参考单元
+
+在 Linux 主机上可直接用一条命令完成二进制安装（原子替换，避免运行期 `ETXTBSY`）、系统用户创建、配置与密钥初始化，并自动 `systemctl enable --now`（敲完即可关闭终端，节点在后台自动完成 P2P 创世拉取与上线）：
+
+```bash
+# 一键加入内置主网并后台启用（若使用外部网络文件可附加 --network-file <FILE>）
+sudo ./bsb-mesh join --name "社区志愿节点" --services Bilibili --cache-mb 32
+# 机械盘大存储节点可顺手开启覆盖索引：
+# sudo ./bsb-mesh join --name "存储节点" --services all --hdd-index --cache-mb 64
+
+# 仅预览生成的 systemd 单元文件（无需 root，不修改磁盘）
+./bsb-mesh join --network-file networks/testnet.toml --print-unit
+
+# 停止并卸载 systemd 服务（默认保留 /etc/bsb-mesh/config.toml 与 /var/lib/bsb-mesh 密钥和数据）
+sudo bsb-mesh uninstall-service
+```
+
+参考 `systemd` 服务单元（`bsb-mesh join` 自动生成；务必保留 `SQLITE_TMPDIR=/var/lib/bsb-mesh` 防止小内存 VPS 的 `tmpfs` `/tmp` 在千万行排序时空间耗尽）：
+
+```ini
+[Unit]
+Description=bsb-mesh decentralized SponsorBlock node (bsb-mesh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bsb-mesh
+Group=bsb-mesh
+WorkingDirectory="/var/lib/bsb-mesh"
+Environment="RUST_LOG=bsb_mesh=info,tower_http=info"
+Environment="SQLITE_TMPDIR=/var/lib/bsb-mesh"
+ExecStart="/usr/local/bin/bsb-mesh" serve --config "/etc/bsb-mesh/config.toml"
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths="/var/lib/bsb-mesh"
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 2.5 交互式终端 TUI 向导、控制台、硬件预检与内置双语（`bsb-mesh tui` / `preflight`）
+
+为了避免社区志愿者在磁盘或内存不足的 VPS 上白白下载数 GB 创世快照后启动失败，`bsb-mesh` 内置了**两道入网前硬件预检闸门**和**全屏 SSH 终端控制台**：
+
+- **无参数自动启动全屏 TUI**：在交互式 SSH 终端中直接执行 `./bsb-mesh`（需安装/控制 `systemd` 服务时执行 `sudo ./bsb-mesh`，或显式运行 `bsb-mesh tui` / `bsb-mesh setup`）：
+  - 未检测到现有配置时自动落在 **`[4 部署与配置向导]`**：实时探测目标主网引导节点的数据量，展示稳态库大小、首次 P2P 暂存归并排序峰值磁盘与宿主机/容器 cgroup 内存余量；支持上下键切换托管站点、反代预设（Cloudflare / Nginx / 直连）、缓存与 HDD 索引，一键注册并启用 `systemd` 后台服务。
+  - 已部署节点自动落在 **`[1 实时总览]`**，可在纯 SSH 终端内实时查看节点健康状态、五项一致性根指纹、**首次后台 P2P 创世下载进度条**、`[2 节点与流量]` 近 60 分钟请求柱图与安全漏斗、`[3 议会治理]` 纪元/子证书与决议详情，以及在线改名与服务热重启；按 `q` 退出控制台不会停止后台节点。
+- **内置中英双语（i18n）**：
+  - **CLI 与 TUI 语言**：可通过全局参数 `--lang en|zh-CN` 或环境变量 `BSB_LANG=en|zh-CN` 显式指定（未指定时自动按终端 locale 检测，回退英文）；在全屏 TUI 内可随时按 **`L`** 键实时切换中英文界面。
+  - **Web 控制台**：6 页内置控制台顶部导航栏均提供一键语言切换器（English / 简体中文），自动记忆浏览器偏好，无需修改服务端配置。
+- **独立预检与双闸门保护**：
+  ```bash
+  # 仅评估本机是否适合承载单站或全站（不改盘；加 --json 输出结构化报告）
+  ./bsb-mesh preflight --services Bilibili
+  ./bsb-mesh preflight --network-file networks/testnet.toml --services Bilibili,YouTube --json
+
+  # join / init(入网) / bootstrap-genesis 与 serve(P2P 创世下载前) 均会自动执行预检；
+  # 若磁盘不足以承载全站（含 YouTube 2270 万条首次归并排序峰值约 25 GiB），将提前拦截并推荐单站 Bilibili（峰值 < 1 GiB）。
+  # 如已确认存储扩展或用于特殊测试，可显式放行：
+  sudo ./bsb-mesh join --services all --skip-preflight
+  # 或通过环境变量：BSB_SKIP_PREFLIGHT=1 bsb-mesh serve --config /etc/bsb-mesh/config.toml
+  ```
+
+---
+
+## 3. 原生 IPv6 双栈、反向代理、Cloudflare 橙色云与抗量子 TLS
+
+`bsb-mesh` 进程本身仅监听明文 HTTP（建议监听 `127.0.0.1:9876`、`[::1]:9876` 或双栈 `[::]:9876` 并配合防火墙仅对回源 IP 放行）。生产环境务必前置 HTTPS 反向代理或 Cloudflare 橙色云。
+
+### 3.1 原生 IPv6 双栈监听与 SSRF 防护
+
+- **双栈单监听套接字**：在 `[node]` 中配置 `listen = "[::]:9876"` 时，程序通过 `socket2` 显式设置 `IPV6_V6ONLY = false`，在 Linux 与 macOS 上均可用同一套接字同时接受 IPv4 与 IPv6 连接。
+- **CLI 通配符自动映射**：当 `[node] listen` 为 `0.0.0.0:9876` 或 `[::]:9876` 时，`bsb-mesh council` 与 `bsb-mesh node` 子命令会自动连接本机回环地址（`http://127.0.0.1:9876` / `http://[::1]:9876`），无需手动指定 `--url`。
+- **IPv6 SSRF 与限流分桶**：`[federation] reject_private_peers = true`（默认）除拦截私有 IPv4 外，同时拦截全部 IPv6 私有/链路本地/过渡与保留段（含 `::x.y.z.w`、`64:ff9b:1::/48`、6to4 `2002::/16`、Teredo `2001:0000::/32`、`100::/64`、`2001:2::/48`、`2001:db8::/32`、ORCHID/ORCHIDv2）；客户端短窗口 IPv6 限流与单 IP 投票去重按 `/64` 分桶，每日跳过视图配额（`2,000`/日）与 NAT 节点普查准入按更粗的 **IPv4 `/24` 与 IPv6 `/48`** 分桶（防止单个 `/48` 网段刷出上万假节点或刷满锚点跳过配额）；对使用域名的 `Public` 节点探活改按可注册域名（`dom:<eTLD+1>`）分桶，避免经过 Cloudflare/CDN 共享出口 IP 的诚实节点互相误伤。
+
+### 3.2 真实客户端 IP 与限流配置
+
+务必在 `config.toml` 中正确配置代理信任链，否则全部客户端会共享代理 IP 的限流桶：
+
+```toml
+[node]
+# 仅信任本机反代或 Cloudflare 回源网段；切勿在公网直连时放开 0.0.0.0/0
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# 经 Cloudflare 橙色云代理时使用 cf-connecting-ip；纯 Nginx/Caddy 反代用 x-forwarded-for 或 x-real-ip
+client_ip_header = "cf-connecting-ip"
+```
+
+### 3.3 抗量子混合 TLS（`X25519MLKEM768`）
+
+- **Cloudflare 橙色云**：默认边缘 TLS 1.3 已原生支持 `X25519MLKEM768` 后量子混合密钥交换，无需额外配置；源站若无法占用 443 端口（例如共享 VPS），可通过 Cloudflare **Origin Rules** 将指定子域名回源路由至源站高位端口（或使用 **Cloudflare Tunnel** 实现零公网端口暴露）。
+- **自建 Nginx / Caddy**：建议使用 OpenSSL 3.5+ 或 Go 1.24+（Caddy 2.9+），启用 `TLSv1.3` 并开启 `X25519MLKEM768:X25519` 密钥交换组。
+
+### 3.4 防火墙最小权限
+
+- 仅放行反向代理或 Cloudflare 回源网段访问源站 HTTP 端口（推荐启用 Cloudflare Authenticated Origin Pulls 或源站 IP 白名单）。
+- 数据库端口（如 PostgreSQL `5432/tcp`）只监听 `127.0.0.1` 或内网私有网卡，严禁暴露公网。
+
+---
+
+## 4. Cloudflare 边缘缓存规则（Edge Cache Rule）模板
+
+`bsb-mesh` 已为全部幂等公开读接口（`/api/skipSegments*`、`/api/videoLabels*`、`/api/lockCategories*`、`/api/lockReason`、`/api/overview`、`/api/leaderboard`、`/api/communityStats`、`/api/nodeStats`、`/api/nodeContribution` 等）设置短 TTL `Cache-Control: public, max-age=...` 响应头，同时为能力探测、实时监控与联邦接口设置 `Cache-Control: no-store`（`/api/ota` 在未配置 `[bsb_api] ota_file` 时返回 `503` + `no-store`，配置后返回 `200` + `public, max-age=300`）。
+
+由于 Cloudflare 默认仅缓存静态文件扩展名，不会缓存无后缀的 JSON API，推荐在 Cloudflare **Rules → Cache Rules**（阶段 `http_request_cache_settings`）中配置一条精准白名单规则，只缓存指定域名的幂等 `GET /api/*` 读接口，**严禁缓存 `/fed/v1/*`、`/api/capabilities`、`/api/localMonitor`、`/api/ready`、`/api/status*`、`/metrics` 以及任何 `POST` 写请求**：
+
+### 4.1 规则表达式（Expression）
+
+```text
+(
+  http.host in {"node1.example.com" "node2.example.com"}
+  and http.request.method eq "GET"
+  and (
+    starts_with(http.request.uri.path, "/api/skipSegments")
+    or starts_with(http.request.uri.path, "/api/videoLabels")
+    or starts_with(http.request.uri.path, "/api/lockCategories")
+    or http.request.uri.path in {
+      "/api/lockReason"
+      "/api/overview"
+      "/api/leaderboard"
+      "/api/communityStats"
+      "/api/nodeStats"
+      "/api/nodeContribution"
+      "/api/getTotalStats"
+      "/api/getDaysSavedFormatted"
+      "/api/getTopUsers"
+      "/api/getTopCategoryUsers"
+      "/api/segmentInfo"
+      "/api/segmentID"
+      "/api/chapterNames"
+      "/api/userInfo"
+      "/api/getUserInfo"
+      "/api/userStats"
+      "/api/contributionStats"
+    }
+  )
+)
+```
+
+### 4.2 规则动作（Action Parameters）
+
+- **Cache eligibility**: `Eligible for cache`（`"cache": true`）
+- **Edge TTL**: `Use cache-control header if present, bypass cache if not`（`"edge_ttl": {"mode": "respect_origin"}`）
+- **Browser TTL**: **务必设为 `Respect origin TTL`**（`"browser_ttl": {"mode": "respect_origin"}`）——Cloudflare Free 计划默认将浏览器缓存 TTL 改写为 4 小时（`max-age=14400`），若不显式尊重源站头，浏览器插件会长时间缓存旧的 `/api/skipSegments/*` 响应，导致新提交片段或投票变动无法及时可见。
+
+完整的 Ruleset `action_parameters` JSON 示例：
+
+```json
+{
+  "cache": true,
+  "edge_ttl": { "mode": "respect_origin" },
+  "browser_ttl": { "mode": "respect_origin" }
+}
+```
+
+### 4.3 上线后验证清单
+
+1. 对公开读接口连续请求两次，确认第二次响应头包含 `cf-cache-status: HIT`：
+   ```bash
+   curl -sI "https://node1.example.com/api/overview" | grep -iE 'cache-control|cf-cache-status'
+   curl -sI "https://node1.example.com/api/overview" | grep -iE 'cache-control|cf-cache-status'
+   ```
+2. 确认联邦同步、健康检查与本机监控接口始终返回 `cf-cache-status: DYNAMIC`（绝不被边缘缓存）：
+   ```bash
+   for p in /fed/v1/info /fed/v1/network /api/localMonitor /api/ready; do
+     echo "=== $p ==="
+     curl -sI "https://node1.example.com$p" | grep -iE 'cache-control|cf-cache-status'
+   done
+   ```
+3. 核验全网一致性根指纹（含全局事件根与分站点事件/统计根）在同站点节点间逐字节一致且无告警：
+   ```bash
+   curl -s "https://node1.example.com/fed/v1/network" | jq '{
+     node_name: .self_node.node_name,
+     enabled_services: .self_node.enabled_services,
+     established: .trust.established,
+     promotion_notice: .trust.promotion_notice,
+     appointment_seq: .trust.appointment_seq,
+     council_steps: .trust.council_steps,
+     alarms: .trust.council_alarms,
+     genesis_hash: .self_node.genesis_hash,
+     global_root: .reconcile.global_root_xor,
+     site_roots: .reconcile.site_roots_xor,
+     events_root: .reconcile.root_xor_hash,
+     stats_root: .stats_federation.stats_root_hash,
+     site_stats_roots: .stats_federation.site_stats_roots,
+     nodes_root: .stats_federation.nodes_root_hash,
+     profiles_root: .stats_federation.profiles_root_hash
+   }'
+   ```
+4. 确认公网经反向代理无法越权调用本机节点直投接口（未携带有效 Bearer 令牌必须返回 `401`，浏览器跨站 `Origin` / `Sec-Fetch-Site` 请求返回 `403`）：
+   ```bash
+   curl -s -o /dev/null -w "%{http_code}\n" -X POST "https://node1.example.com/api/node/submitSegments" \
+     -H 'Content-Type: application/json' -d '{}'
+   ```
+
+> **关于 `/api/localMonitor` 与 `/monitor` 的访问控制**：`/api/localMonitor` 统计的是**仅本机的流量与进程指标**（不向全网同步），接口本身默认对外只读开放以方便看板展示；如果运营者不希望公开本机流量与内存数据，请在 Nginx / Caddy 或 Cloudflare Access 中对 `/api/localMonitor` 与 `/monitor` 配置访问限制。
+
+---
+
+## 5. 节点展示名称与本机自动化直投（`/api/node/*`）
+
+### 5.1 配置与修改节点可读名称
+
+展示名称仅用于控制台和排行榜的可读呈现，不影响底层唯一标识符 `node_pubkey`：
+
+- **启动自动签发**：在 `config.toml` 的 `[node]` 段写入 `name = "社区节点-北京"`（≤ 64 字符 / ≤ 128 字节），节点启动后会自动签发并向全网广播 `SignedDisplayProfile`；若重启时名称未变则自动跳过，不浪费版本与 PoW。
+- **运行期改名或清空**：
+  ```bash
+  bsb-mesh node set-name --config /etc/bsb-mesh/config.toml --name "社区节点-上海"
+  bsb-mesh node set-name --config /etc/bsb-mesh/config.toml --clear
+  ```
+
+### 5.2 本机自动化直投安全边界与调用方式
+
+`POST /api/node/submitSegments`、`POST /api/node/vote`、`POST /api/node/profile` 使用本节点的 `node.key`（`origin = "native"`）直接签名入库并广播全网，自动完成批内与库内幂等去重（返回 `duplicate: true/false`），适合作为无人值守视频分析流水线的入库出口。
+
+- **强制常量时间 Bearer 鉴权 + 禁 CORS + 禁跨站浏览请求**：
+  - `/api/node/*` 挂载在独立无 CORS 路由上；任何携带 `Origin` 头或非 `none` `Sec-Fetch-Site` 头的请求直接返回 **`403 Forbidden`**（阻断浏览器跨站与 DNS Rebinding 攻击）。
+  - **不再提供免认证的本机回环放行**（避免不添加转发头的反向代理导致公网绕过）：每次调用都必须携带 `Authorization: Bearer <token>`（未带或错误一律返回 **`401 Unauthorized`**）。
+  - 通过 `bsb-mesh init` / `bsb-mesh join` 初始化配置时会自动生成高熵随机 `[node] local_api_token`（并以 `0600` 权限落盘 `config.toml`）；若旧配置留空，节点启动时会自动在 `<node_key_dir>/local_api.token`（`0600`）生成并读取令牌，`bsb-mesh node ...` CLI 会自动加载该令牌，无需手工复制。
+- **跨机授权调用**：如需让另一台机器上的自动化 Worker 调用本节点直投接口，请将高熵随机密钥写入 `[node] local_api_token`（仅经 HTTPS 访问）：
+  ```toml
+  [node]
+  local_api_token = "replace-with-64-hex-random-secret"
+  ```
+  调用时携带 `Authorization: Bearer <local_api_token>`：
+  ```bash
+  # 使用 CLI 直投单个片段（默认读取 config.toml 或 local_api.token 中的令牌）
+  bsb-mesh node submit --config /etc/bsb-mesh/config.toml \
+    --video-id BV14741127BN --cid 168885122 \
+    --start-sec 177.0 --end-sec 226.0 --category sponsor
+
+  # 或通过 HTTP API 批量直投（单次最多 25 条，支持幂等重试）
+  curl -sS -X POST "http://127.0.0.1:9876/api/node/submitSegments" \
+    -H "Authorization: Bearer $(cat /var/lib/bsb-mesh/local_api.token)" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "videoID": "BV14741127BN",
+      "cid": "168885122",
+      "videoDuration": 952.8,
+      "segments": [
+        {"segment": [177.0, 226.0], "category": "sponsor", "actionType": "skip"}
+      ]
+    }'
+  ```
+
+---
+
+## 6. 容器部署（Docker / Compose）与多架构预编译包
+
+对于 1C1G 低配 VPS，**裸机单二进制 + `systemd` 仍是内存最省、链路最直接的首选**。若需在 NAS、容器面板或需要快速编排 PostgreSQL / Cloudflare Tunnel 的环境部署，仓库内置了精简多阶段 [Dockerfile](../Dockerfile) 与 [docker-compose.yml](../docker-compose.yml)。
+
+### 6.1 Docker Compose 快速部署
+
+```bash
+# 方式 A：正式主网发布镜像（一条命令自动初始化 /data/config.toml 与密钥并 P2P 拉取创世数据）
+docker compose up -d
+
+# 方式 B：使用自定义网络文件（或开发版镜像的 networks/mainnet.toml 尚未填入时）
+mkdir -p ./data
+docker compose run --rm bsb-mesh init --network-file /data/network.toml \
+  --config /data/config.toml --listen 0.0.0.0:9876 --data-dir /data
+# （可选：若有本地离线 database.zip 可手动导入，否则直接 up -d 自动 P2P 引导）
+# docker compose run --rm bsb-mesh import-genesis --config /data/config.toml /data/database.zip
+docker compose up -d
+```
+
+可选组合 Profile：
+- **高并发 PostgreSQL 16 组合**：在 `./data/config.toml` 中设置 `[storage] backend = "postgres"` 与 `url = "postgres://bsb_mesh:<密码>@postgres:5432/bsb_mesh"` 后启动：
+  ```bash
+  BSB_PG_PASSWORD='replace-with-strong-password' docker compose --profile postgres up -d
+  ```
+- **零公网端口 Cloudflare Tunnel 组合**：在 Cloudflare Zero Trust 中将 Public Hostname 指向 `http://bsb-mesh:9876`，并在 `config.toml` 的 `[node] trusted_proxies` 中加入 Docker 桥接网段（如 `172.16.0.0/12`）与 `client_ip_header = "cf-connecting-ip"`：
+  ```bash
+  CLOUDFLARE_TUNNEL_TOKEN='<tunnel-token>' docker compose --profile tunnel up -d
+  ```
+- **纯 SQLite 极简镜像构建**（移除 PostgreSQL 驱动）：
+  ```bash
+  docker build --build-arg CARGO_NO_DEFAULT_FEATURES=1 -t bsb-mesh:sqlite-only .
+  ```
+
+> **容器健康检查说明**：镜像内置 `HEALTHCHECK` 探测 `GET /api/status`（进程存活），避免新加入节点在等待置顶节点确立锚点链期间被编排器误杀；外部反向代理或负载均衡请使用 `GET /api/ready` 作为业务就绪探针。
+
+### 6.2 CI 与多平台预编译发布（`.github/workflows/`）
+
+- **[ci.yml](../.github/workflows/ci.yml)**：自动校验 `src/db/` 外零 `rusqlite` 引用、`--no-default-features` 纯 SQLite 零警告编译、全量单元/集成测试、真实 PostgreSQL 16 跨引擎对等/断线重连/展示名测试，以及 `Dockerfile` 构建验证。
+- **[release.yml](../.github/workflows/release.yml)**：所有第三方 GitHub Action 均锁定到完整 commit SHA；推送 `v*` 标签（或手动 `workflow_dispatch` 预演）时，在全量测试通过后自动交叉编译并打包 5 份单二进制发行包、`SHA256SUMS.txt` 以及 GitHub Sigstore **Build Provenance Attestation**（可通过 `gh attestation verify` 校验）：
+  - `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`（全静态链接，跨发行版零 `glibc` 依赖）
+  - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`（基于 `glibc 2.31` 目标的高吞吐发行版，兼容 Debian 11+ / Ubuntu 20.04+ / RHEL 9+）
+  - `aarch64-apple-darwin`（macOS Apple Silicon 原生构建）
+  - 如需同时向 GHCR 推送 `linux/amd64` + `linux/arm64` 多架构容器镜像，可在仓库 Variables 中设置 `ENABLE_GHCR_PUBLISH = true`。

@@ -1,18 +1,40 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="light dark" />
-<title>BSB-Mesh · 分布式空降助手网络</title>
+<title>BSB-Mesh · Decentralized SponsorBlock Network</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 26'%3E%3Cpath d='M13 4.5 5 18.5h16zM13 4.5v9.3M5 18.5l8-4.7 8 4.7' fill='none' stroke='%23257de0' stroke-width='1.6' stroke-linejoin='round' opacity='.55'/%3E%3Cg fill='%23257de0'%3E%3Ccircle cx='13' cy='4.5' r='3'/%3E%3Ccircle cx='5' cy='18.5' r='3'/%3E%3Ccircle cx='21' cy='18.5' r='3'/%3E%3Ccircle cx='13' cy='13.8' r='2.4'/%3E%3C/g%3E%3C/svg%3E" />
 <script>
-  // Resolve the colour theme before first paint: a stored choice wins, otherwise follow the system.
+  // Resolve colour theme and display language before first paint.
   (function () {
     var t = null;
     try { t = localStorage.getItem('bsb-theme'); } catch (_) {}
     var dark = t === 'dark' || (t !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+
+    function normLang(v) {
+      if (!v) return null;
+      var s = String(v).trim().toLowerCase();
+      if (s === 'en' || s.indexOf('en-') === 0) return 'en';
+      if (s === 'zh' || s === 'zh-cn' || s.indexOf('zh-') === 0) return 'zh-CN';
+      return null;
+    }
+    var ql = null;
+    try { ql = normLang(new URLSearchParams(location.search).get('lang')); } catch (_) {}
+    var lang = ql;
+    if (ql) {
+      try { localStorage.setItem('bsb-lang', ql); } catch (_) {}
+    } else {
+      try { lang = normLang(localStorage.getItem('bsb-lang')); } catch (_) {}
+    }
+    if (!lang) {
+      var nav = (navigator.languages && navigator.languages.length ? navigator.languages[0] : navigator.language) || '';
+      lang = String(nav).toLowerCase().indexOf('zh') === 0 ? 'zh-CN' : 'en';
+    }
+    document.documentElement.lang = lang;
+    window.__BSB_LANG = lang;
   })();
 </script>
 <style>
@@ -141,7 +163,7 @@
   .btn { border: 1px solid var(--line2); background: var(--card); color: var(--ink); font-size: 13px; padding: 5px 12px; border-radius: 8px; cursor: pointer; }
   .btn:hover:not(:disabled) { border-color: var(--accent); }
   .btn:disabled { opacity: .4; cursor: default; }
-  .tgl { border: 1px solid var(--line); background: transparent; color: var(--ink3); font-size: 12.5px; padding: 4px 10px; border-radius: 8px; cursor: pointer; }
+  .tgl { border: 1px solid var(--line); background: transparent; color: var(--ink3); font-size: 12.5px; padding: 4px 10px; border-radius: 8px; cursor: pointer; white-space: nowrap; flex: none; }
   .tgl:hover { color: var(--ink); } .tgl[aria-pressed="true"] { color: var(--ink); background: var(--card2); border-color: var(--line2); }
 
   /* ---- tables ---- */
@@ -348,25 +370,26 @@
 </style>
 </head>
 <body>
-<a class="skip" href="#main">跳到正文</a>
+<a class="skip" href="#main" data-i18n="skip">Skip to content</a>
 
 <header class="top">
   <div class="wrap top-in">
-    <a class="brand" href="/dashboard" data-nav="network" aria-label="BSB-Mesh 首页">
+    <a class="brand" href="/dashboard" data-nav="network" data-i18n-aria="brand.home" aria-label="BSB-Mesh Home">
       <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 4.5 5 18.5h16zM13 4.5v9.3M5 18.5l8-4.7 8 4.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" opacity=".55"/><circle cx="13" cy="4.5" r="2.6" fill="currentColor"/><circle cx="5" cy="18.5" r="2.6" fill="currentColor"/><circle cx="21" cy="18.5" r="2.6" fill="currentColor"/><circle cx="13" cy="13.8" r="2.2" fill="var(--page)" stroke="currentColor" stroke-width="1.6"/></svg>
-      <span>BSB-Mesh</span><small>分布式空降助手网络</small>
+      <span>BSB-Mesh</span><small data-i18n="brand.sub">Decentralized SponsorBlock Network</small>
     </a>
-    <nav class="nav" aria-label="页面">
-      <a href="/dashboard" data-nav="network">本节点</a>
-      <a href="/stats/overview" data-nav="overview">全网总览</a>
-      <a href="/stats" data-nav="community">社区</a>
-      <a href="/stats/nodes" data-nav="nodes">节点</a>
-      <a href="/council" data-nav="council">治理</a>
-      <a href="/monitor" data-nav="monitor">本机流量</a>
+    <nav class="nav" data-i18n-aria="nav.aria" aria-label="Pages">
+      <a href="/dashboard" data-nav="network" data-i18n="nav.network">This Node</a>
+      <a href="/stats/overview" data-nav="overview" data-i18n="nav.overview">Overview</a>
+      <a href="/stats" data-nav="community" data-i18n="nav.community">Community</a>
+      <a href="/stats/nodes" data-nav="nodes" data-i18n="nav.nodes">Nodes</a>
+      <a href="/council" data-nav="council" data-i18n="nav.council">Governance</a>
+      <a href="/monitor" data-nav="monitor" data-i18n="nav.monitor">Local Traffic</a>
     </nav>
     <div class="top-r">
-      <span class="live" id="live"><span class="dot"></span><b>连接中</b></span>
-      <button class="ibtn" id="theme" data-act="theme" aria-label="切换配色"></button>
+      <span class="live" id="live"><span class="dot"></span><b data-i18n="live.connecting">Connecting</b></span>
+      <button class="tgl" id="lang-btn" data-act="lang" type="button" aria-label="Switch language">中文</button>
+      <button class="ibtn" id="theme" data-act="theme" type="button" data-i18n-aria="theme.toggle" aria-label="Toggle theme"></button>
     </div>
   </div>
 </header>
@@ -377,67 +400,67 @@
 
   <!-- 1. this node (/dashboard) -->
   <section id="view-network" class="view" aria-labelledby="h-network">
-    <div class="ph"><div><h1 id="h-network">本节点</h1><p>这台节点自己的运行状况，以及它和全网是否保持一致。</p></div></div>
+    <div class="ph"><div><h1 id="h-network" data-i18n="nw.h1">This Node</h1><p data-i18n="nw.sub">Health of this node and whether its state agrees with the rest of the network.</p></div></div>
     <div class="card" id="nw-hero"></div>
     <div class="g g4" id="nw-tiles"></div>
     <div class="card">
-      <div class="card-h"><h2>对等节点<span class="hint" id="nw-peers-hint"></span></h2></div>
+      <div class="card-h"><h2><span data-i18n="nw.peers.h">Peer Nodes</span><span class="hint" id="nw-peers-hint"></span></h2></div>
       <div id="nw-peers"></div>
     </div>
     <div class="card">
-      <div class="card-h"><h2>一致性指纹</h2></div>
-      <p class="lead">每个节点都会从自己的数据算出下面这些指纹。拿它们和别的节点对比，指纹一样，就说明两边的数据一字不差。</p>
+      <div class="card-h"><h2 data-i18n="nw.fps.h">Consistency Fingerprints</h2></div>
+      <p class="lead" data-i18n="nw.fps.lead">Every node derives these fingerprints from its own data. Compare them with another node: identical fingerprints mean both sides hold the exact same data.</p>
       <div id="nw-fps"></div>
     </div>
     <div class="g g2">
-      <div class="card"><div class="card-h"><h2>入站事件检查</h2></div><div id="nw-sec"></div></div>
-      <div class="card"><div class="card-h"><h2>统计上报检查</h2></div><div id="nw-ssec"></div></div>
+      <div class="card"><div class="card-h"><h2 data-i18n="nw.sec.h">Inbound Event Checks</h2></div><div id="nw-sec"></div></div>
+      <div class="card"><div class="card-h"><h2 data-i18n="nw.ssec.h">Stats Rollup Checks</h2></div><div id="nw-ssec"></div></div>
     </div>
   </section>
 
   <!-- 2. network-wide overview (/stats/overview) -->
   <section id="view-overview" class="view" aria-labelledby="h-overview">
-    <div class="ph"><div><h1 id="h-overview">全网总览</h1><p>整个网络共同维护的数据。每个节点按同一套规则计算，得到的结果相同。</p></div><div class="seg" id="ov-sites" role="group" aria-label="站点"></div></div>
+    <div class="ph"><div><h1 id="h-overview" data-i18n="ov.h1">Network Overview</h1><p data-i18n="ov.sub">Data maintained collectively by the network. Every node computes the same result under the same rules.</p></div><div class="seg" id="ov-sites" role="group" data-i18n-aria="filter.site" aria-label="Site"></div></div>
     <div class="card" id="ov-hero"></div>
     <div class="card">
       <div class="card-h">
-        <h2>近 14 天<span class="hint" id="ov-unit"></span></h2>
+        <h2><span data-i18n="ov.14d">Last 14 Days</span><span class="hint" id="ov-unit"></span></h2>
         <div class="ctl">
-          <div class="seg" role="group" aria-label="指标">
-            <button data-act="ovMetric" data-val="submissions">新提交</button>
-            <button data-act="ovMetric" data-val="skips">跳过次数</button>
-            <button data-act="ovMetric" data-val="savedMs">节省时间</button>
+          <div class="seg" role="group" data-i18n-aria="filter.metric" aria-label="Metric">
+            <button data-act="ovMetric" data-val="submissions" data-i18n="metric.submissions">New Submissions</button>
+            <button data-act="ovMetric" data-val="skips" data-i18n="metric.skips">Skips</button>
+            <button data-act="ovMetric" data-val="savedMs" data-i18n="metric.savedMs">Time Saved</button>
           </div>
-          <button class="tgl" data-act="table" data-val="ov-chart">表格</button>
+          <button class="tgl" data-act="table" data-val="ov-chart" data-i18n="btn.table">Table</button>
         </div>
       </div>
       <div class="chart" id="ov-chart"></div>
       <p class="note" id="ov-note"></p>
     </div>
     <div class="g g32">
-      <div class="card"><div class="card-h"><h2>片段分类<span class="hint">按有效片段数</span></h2></div><div id="ov-cats"></div></div>
-      <div class="card"><div class="card-h"><h2>这些数字从哪来</h2></div><div id="ov-src"></div></div>
+      <div class="card"><div class="card-h"><h2><span data-i18n="ov.cats.h">Segment Categories</span><span class="hint" data-i18n="ov.cats.hint">by valid segments</span></h2></div><div id="ov-cats"></div></div>
+      <div class="card"><div class="card-h"><h2 data-i18n="ov.src.h">Where These Numbers Come From</h2></div><div id="ov-src"></div></div>
     </div>
   </section>
 
   <!-- 3. community (/stats) -->
   <section id="view-community" class="view" aria-labelledby="h-community">
-    <div class="ph"><div><h1 id="h-community">社区</h1><p>今天谁在贡献，以及从创世数据算起的贡献总榜。</p></div><div class="seg" id="cm-sites" role="group" aria-label="站点"></div></div>
+    <div class="ph"><div><h1 id="h-community" data-i18n="cm.h1">Community</h1><p data-i18n="cm.sub">Who is contributing today, and the all-time leaderboard since genesis.</p></div><div class="seg" id="cm-sites" role="group" data-i18n-aria="filter.site" aria-label="Site"></div></div>
     <div class="g g3" id="cm-tiles"></div>
     <div id="cm-today"></div>
     <div class="card">
       <div class="card-h">
-        <h2>贡献总榜<span class="hint hs">点名字看详情</span></h2>
+        <h2><span data-i18n="cm.lb.h">All-Time Leaderboard</span><span class="hint hs" data-i18n="cm.lb.hint">Click a name for details</span></h2>
         <div class="ctl">
-          <div class="seg" role="group" aria-label="范围">
-            <button data-act="lbFilter" data-val="all">全部</button>
-            <button data-act="lbFilter" data-val="users">用户</button>
-            <button data-act="lbFilter" data-val="nodes">节点</button>
+          <div class="seg" role="group" data-i18n-aria="filter.scope" aria-label="Scope">
+            <button data-act="lbFilter" data-val="all" data-i18n="lb.filter.all">All</button>
+            <button data-act="lbFilter" data-val="users" data-i18n="lb.filter.users">Users</button>
+            <button data-act="lbFilter" data-val="nodes" data-i18n="lb.filter.nodes">Nodes</button>
           </div>
-          <div class="seg" role="group" aria-label="排序">
-            <button data-act="lbSort" data-val="submissions">按提交</button>
-            <button data-act="lbSort" data-val="saved">按省时</button>
-            <button data-act="lbSort" data-val="skips">按跳过</button>
+          <div class="seg" role="group" data-i18n-aria="filter.sort" aria-label="Sort">
+            <button data-act="lbSort" data-val="submissions" data-i18n="sort.submissions">By Submissions</button>
+            <button data-act="lbSort" data-val="saved" data-i18n="sort.saved">By Time Saved</button>
+            <button data-act="lbSort" data-val="skips" data-i18n="sort.skips">By Skips</button>
           </div>
         </div>
       </div>
@@ -448,31 +471,31 @@
 
   <!-- 4. nodes (/stats/nodes) -->
   <section id="view-nodes" class="view" aria-labelledby="h-nodes">
-    <div class="ph"><div><h1 id="h-nodes">节点</h1><p>所有被锚点节点实际探测、确认在线过的节点，以及它们各自的贡献。</p></div></div>
+    <div class="ph"><div><h1 id="h-nodes" data-i18n="nd.h1">Nodes</h1><p data-i18n="nd.sub">All nodes actively probed and witnessed online by anchor nodes, along with their contributions.</p></div></div>
     <div class="card" id="nd-hero"></div>
     <div class="card">
       <div class="card-h">
-        <h2>近 14 天在线节点</h2>
+        <h2 data-i18n="nd.14d">Online Nodes (Last 14 Days)</h2>
         <div class="ctl">
-          <div class="lg"><span><i class="c1"></i>锚点节点</span><span><i class="c2"></i>公网社区节点</span><span><i class="c3"></i>NAT 社区节点</span></div>
-          <button class="tgl" data-act="table" data-val="nd-chart">表格</button>
+          <div class="lg"><span><i class="c1"></i><span data-i18n="role.anchor">Anchor Node</span></span><span><i class="c2"></i><span data-i18n="nd.pubComm">Public Community Node</span></span><span><i class="c3"></i><span data-i18n="nd.natComm">NAT Community Node</span></span></div>
+          <button class="tgl" data-act="table" data-val="nd-chart" data-i18n="btn.table">Table</button>
         </div>
       </div>
       <div class="chart" id="nd-chart"></div>
       <p class="note" id="nd-note"></p>
     </div>
     <div class="g g32">
-      <div class="card"><div class="card-h"><h2>今天在线<span class="hint hs">点节点看 30 天记录</span></h2></div><div id="nd-today"></div></div>
-      <div class="card"><div class="card-h"><h2>版本与签名套件</h2></div><div id="nd-dist"></div></div>
+      <div class="card"><div class="card-h"><h2><span data-i18n="nd.today.h">Online Today</span><span class="hint hs" data-i18n="nd.today.hint">Click a node for 30-day history</span></h2></div><div id="nd-today"></div></div>
+      <div class="card"><div class="card-h"><h2 data-i18n="nd.dist.h">Versions &amp; Signature Suites</h2></div><div id="nd-dist"></div></div>
     </div>
     <div class="card">
       <div class="card-h">
-        <h2>节点贡献榜</h2>
-        <div class="seg" role="group" aria-label="排序">
-          <button data-act="ndSort" data-val="skips">按跳过</button>
-          <button data-act="ndSort" data-val="saved">按省时</button>
-          <button data-act="ndSort" data-val="submissions">按提交</button>
-          <button data-act="ndSort" data-val="active_days">按在线天数</button>
+        <h2 data-i18n="nd.lb.h">Node Contributions</h2>
+        <div class="seg" role="group" data-i18n-aria="filter.sort" aria-label="Sort">
+          <button data-act="ndSort" data-val="skips" data-i18n="sort.skips">By Skips</button>
+          <button data-act="ndSort" data-val="saved" data-i18n="sort.saved">By Time Saved</button>
+          <button data-act="ndSort" data-val="submissions" data-i18n="sort.submissions">By Submissions</button>
+          <button data-act="ndSort" data-val="active_days" data-i18n="sort.activeDays">By Online Days</button>
         </div>
       </div>
       <div id="nd-lb"></div>
@@ -482,36 +505,36 @@
 
   <!-- 5. council (/council) -->
   <section id="view-council" class="view" aria-labelledby="h-council">
-    <div class="ph"><div><h1 id="h-council">治理</h1><p>锚点节点名单现在是谁、由谁决定、每一次变更是怎么表决的。</p></div></div>
+    <div class="ph"><div><h1 id="h-council" data-i18n="cn.h1">Governance</h1><p data-i18n="cn.sub">Who is on the current anchor node roster, how it is decided, and how every change was voted on.</p></div></div>
     <div class="card" id="cn-hero"></div>
-    <div class="sec"><h2>锚点节点</h2><span id="cn-members-hint"></span></div>
+    <div class="sec"><h2 data-i18n="cn.members.h">Anchor Nodes</h2><span id="cn-members-hint"></span></div>
     <div class="g g2" id="cn-members"></div>
-    <div class="sec"><h2>管理动作</h2><span>由锚点节点多数签署后全网生效</span></div>
+    <div class="sec"><h2 data-i18n="cn.mod.h">Moderation Actions</h2><span data-i18n="cn.mod.hint">Take effect network-wide once signed by an anchor majority</span></div>
     <div class="card" id="cn-mod"></div>
-    <div class="sec"><h2>决议记录</h2><span id="cn-sum"></span></div>
+    <div class="sec"><h2 data-i18n="cn.res.h">Resolutions</h2><span id="cn-sum"></span></div>
     <div id="cn-res"></div>
   </section>
 
   <!-- 6. local traffic (/monitor) -->
   <section id="view-monitor" class="view" aria-labelledby="h-monitor">
-    <div class="ph"><div><h1 id="h-monitor">本机流量</h1><p>只统计这一台节点自己收到的请求，不同步给别的节点，也不代表全网。</p></div><span class="muted" id="mon-meta" style="font-size:13px"></span></div>
+    <div class="ph"><div><h1 id="h-monitor" data-i18n="mon.h1">Local Traffic</h1><p data-i18n="mon.sub">Requests received by this node alone — not synced to other nodes and not network-wide.</p></div><span class="muted" id="mon-meta" style="font-size:13px"></span></div>
     <div class="g g4" id="mon-tiles"></div>
     <div class="g g32">
       <div class="card">
         <div class="card-h">
-          <h2>近 60 分钟请求<span class="hint">每分钟</span></h2>
+          <h2><span data-i18n="mon.60m.h">Last 60 Minutes</span><span class="hint" data-i18n="mon.60m.hint">per minute</span></h2>
           <div class="ctl">
-            <div class="lg"><span><i class="c1"></i>读取</span><span><i class="c2"></i>写入</span><span><i class="c3"></i>节点间同步</span></div>
-            <button class="tgl" data-act="table" data-val="mon-chart">表格</button>
+            <div class="lg"><span><i class="c1"></i><span data-i18n="mon.lg.read">Read</span></span><span><i class="c2"></i><span data-i18n="mon.lg.write">Write</span></span><span><i class="c3"></i><span data-i18n="mon.lg.fed">Peer Sync</span></span></div>
+            <button class="tgl" data-act="table" data-val="mon-chart" data-i18n="btn.table">Table</button>
           </div>
         </div>
         <div class="chart" id="mon-chart"></div>
         <p class="note" id="mon-note"></p>
       </div>
-      <div class="card"><div class="card-h"><h2>请求类型<span class="hint">启动以来累计</span></h2></div><div id="mon-cats"></div></div>
+      <div class="card"><div class="card-h"><h2><span data-i18n="mon.cats.h">Request Types</span><span class="hint" data-i18n="mon.cats.hint">since startup</span></h2></div><div id="mon-cats"></div></div>
     </div>
     <div class="card">
-      <div class="card-h"><h2>最新签名事件<span class="hint">本机最近入库的 40 条</span></h2></div>
+      <div class="card-h"><h2><span data-i18n="mon.ev.h">Latest Signed Events</span><span class="hint" data-i18n="mon.ev.hint">last 40 ingested locally</span></h2></div>
       <div id="mon-events"></div>
     </div>
   </section>
@@ -519,7 +542,7 @@
 
 <footer class="foot wrap">
   <span id="ft-meta">BSB-Mesh</span>
-  <span class="api" aria-label="开放接口">
+  <span class="api" data-i18n-aria="footer.api" aria-label="Open API">
     <a href="/api/overview" target="_blank" rel="noopener">/api/overview</a>
     <a href="/api/communityStats" target="_blank" rel="noopener">/api/communityStats</a>
     <a href="/api/leaderboard" target="_blank" rel="noopener">/api/leaderboard</a>
@@ -532,8 +555,8 @@
 </footer>
 
 <div class="scrim" id="scrim" data-act="closeDrawer"></div>
-<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="详情" tabindex="-1">
-  <div class="drawer-h"><span class="ttl" id="drawer-ttl"></span><button class="btn" data-act="closeDrawer">关闭</button></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" data-i18n-aria="drawer.aria" aria-label="Details" tabindex="-1">
+  <div class="drawer-h"><span class="ttl" id="drawer-ttl"></span><button class="btn" data-act="closeDrawer" data-i18n="btn.close">Close</button></div>
   <div class="drawer-b" id="drawer-b"></div>
 </aside>
 <div class="tip" id="tip" role="tooltip"></div>
@@ -542,6 +565,1063 @@
 (() => {
 'use strict';
 
+// ---------------------------------------------------------------- i18n
+const SUPPORTED_LANGS = ['en', 'zh-CN'];
+const I18N = {
+  en: {
+    'page.title': 'BSB-Mesh · Decentralized SponsorBlock Network',
+    'skip': 'Skip to content',
+    'brand.home': 'BSB-Mesh Home',
+    'brand.sub': 'Decentralized SponsorBlock Network',
+    'nav.aria': 'Pages',
+    'nav.network': 'This Node',
+    'nav.overview': 'Overview',
+    'nav.community': 'Community',
+    'nav.nodes': 'Nodes',
+    'nav.council': 'Governance',
+    'nav.monitor': 'Local Traffic',
+    'live.connecting': 'Connecting',
+    'live.disconnected': 'Disconnected',
+    'live.retrying': 'Retrying',
+    'live.tip': '{title}: {text}\nUpdated at {clock}',
+    'theme.toggle': 'Toggle theme',
+    'footer.api': 'Open API',
+    'footer.meta': 'BSB-Mesh v{ver} · Ruleset {rules} · Network {net} · Auto-refresh every 5s · Updated at {clock}',
+    'drawer.aria': 'Details',
+    'btn.close': 'Close',
+    'btn.copy': 'Copy',
+    'btn.table': 'Table',
+    'btn.prev': 'Prev',
+    'btn.next': 'Next',
+    'btn.collapse': 'Collapse',
+    'btn.showAll': 'Show All',
+    'filter.site': 'Site',
+    'filter.metric': 'Metric',
+    'filter.scope': 'Scope',
+    'filter.sort': 'Sort',
+    'lb.filter.all': 'All',
+    'lb.filter.users': 'Users',
+    'lb.filter.nodes': 'Nodes',
+    'sort.submissions': 'By Submissions',
+    'sort.saved': 'By Time Saved',
+    'sort.skips': 'By Skips',
+    'sort.activeDays': 'By Online Days',
+    'today': 'Today',
+    'chart.date': 'Date',
+    'chart.time': 'Time',
+    'chart.empty': 'No data for this period.',
+    'ledger.allDetails': 'All details',
+
+    // lookup maps
+    'role.anchor': 'Anchor Node',
+    'role.former_anchor': 'Former Anchor',
+    'role.community': 'Community Node',
+    'role.seed': 'Initial Roster',
+    'reach.public': 'Public',
+    'reach.nat': 'NAT Outbound',
+    'origin.bridge': 'Bridged',
+    'origin.genesis': 'Genesis',
+    'origin.native': 'Native Signed',
+    'peer.healthy': 'Healthy',
+    'peer.degraded': 'Degraded',
+    'peer.pending': 'Pending',
+    'peer.quarantined': 'Quarantined',
+    'peer.network_mismatch': 'Network Mismatch',
+    'seg.visible': 'Visible',
+    'seg.downvoted': 'Downvoted',
+    'seg.hidden': 'Hidden',
+    'cat.sponsor': 'Sponsor',
+    'cat.selfpromo': 'Unpaid/Self Promotion',
+    'cat.exclusive_access': 'Exclusive Access',
+    'cat.interaction': 'Interaction Reminder',
+    'cat.intro': 'Intermission/Intro Animation',
+    'cat.outro': 'Endcards/Credits',
+    'cat.preview': 'Preview/Recap',
+    'cat.filler': 'Filler Tangent/Jokes',
+    'cat.music_offtopic': 'Music: Non-Music Section',
+    'cat.poi_highlight': 'Highlight',
+    'cat.padding': 'Padding / Black Screen',
+    'cat.jumpscare': 'Jumpscare',
+    'cat.aigc_voiceover': 'AIGC Voiceover',
+    'cat.aigc_script': 'AIGC Script',
+    'cat.aigc_video': 'AIGC Video',
+    'cat.aigc_overall': 'AIGC Overall',
+    'cat.chapter': 'Chapter',
+    'cat.hook': 'Hook/Greetings',
+    'kind.segment.submit': 'Submit Segment',
+    'kind.segment.vote': 'Segment Vote',
+    'kind.segment.cid_migrate': 'Part Migration',
+    'kind.trust.attest': 'Trust Attestation',
+    'kind.council.propose': 'Propose Resolution',
+    'kind.council.vote': 'Resolution Vote',
+    'kind.council.appoint': 'Genesis Appointment',
+    'site.all': 'All Sites',
+    'site.Bilibili': 'Bilibili',
+    'site.YouTube': 'YouTube',
+    'metric.submissions': 'New Submissions',
+    'metric.skips': 'Skips',
+    'metric.savedMs': 'Time Saved',
+    'res.voting': 'Voting',
+    'res.notice': 'Notice Period',
+    'res.settling': 'Settling',
+    'res.passed': 'Passed',
+    'res.rejected': 'Rejected',
+    'res.expired': 'Expired',
+    'res.moot': 'Moot',
+    'ballot.approve': 'Approve',
+    'ballot.reject': 'Reject',
+    'ballot.abstain': 'Abstain',
+    'ballot.pending': 'Pending',
+    'ballot.missed': 'Missed',
+    'alarm.expired_backdated_quorum': 'An expired resolution later collected a backdated quorum of signatures',
+    'alarm.former_roster_quorum': 'A roster signed by former roster members reached quorum',
+    'alarm.unsupported_rules_upgrade': 'The network has activated a newer ruleset version — please upgrade this node',
+
+    // who / errors / notices / health
+    'who.unnamed': 'Unnamed',
+    'who.nodeTip': 'This contributor is a node — click to view node record',
+    'err.503.b': 'This page is temporarily unavailable.',
+    'err.503.d': 'Network-wide data is withheld until this node establishes the anchor roster, and will appear automatically once ready.',
+    'err.429.b': 'Too many requests — rate limited by this node.',
+    'err.429.d': 'Retrying automatically.',
+    'err.other.b': 'Failed to load this page{code}.',
+    'err.other.d': 'Retrying automatically.',
+    'health.est.t': 'Establishing Roster',
+    'health.est.d': 'Verifying roster with pinned peers; segments are withheld until established.',
+    'health.alarm.t': 'Roster Alarm',
+    'health.alarm.d': '{n} roster {unit} recorded — operator inspection required.',
+    'health.solo.t': 'Standalone',
+    'health.solo.d': 'No peer nodes configured or discovered yet.',
+    'health.offline.t': 'Disconnected from Network',
+    'health.offline.d': 'All {n} {unit} currently unreachable.',
+    'health.partial.t': 'Partial Connectivity',
+    'health.partial.d': '{bad} of {total} {unit} unhealthy.',
+    'health.lag.t': 'Catching Up',
+    'health.lag.d': 'Behind peers by up to {n} {unit} — syncing.',
+    'health.ok.t': 'Healthy',
+    'health.ok.d': 'In sync with all {n} {unit}.',
+    'notice.est.b': 'This node has not established the anchor roster yet.',
+    'notice.est.d': 'Verifying with pinned peers; segments are withheld until established.',
+    'notice.alarm.b': '{n} roster {unit}.',
+    'notice.alarm.d': 'See the Governance tab for details.',
+    'notice.promo.b': 'This node is being promoted to an anchor node.',
+    'notice.promo.fill': ' Backfilling sites: {sites}.',
+    'notice.promo.res': 'Resolution {id}',
+
+    // 1. this node
+    'nw.h1': 'This Node',
+    'nw.sub': 'Health of this node and whether its state agrees with the rest of the network.',
+    'nw.peers.h': 'Peer Nodes',
+    'nw.fps.h': 'Consistency Fingerprints',
+    'nw.fps.lead': 'Every node derives these fingerprints from its own data. Compare them with another node: identical fingerprints mean both sides hold the exact same data.',
+    'nw.sec.h': 'Inbound Event Checks',
+    'nw.ssec.h': 'Stats Rollup Checks',
+    'nw.appt.sub': 'Epoch {seq}.{sub} genesis delegate appointment',
+    'nw.appt.root': 'Epoch {seq} genesis root appointment',
+    'nw.appt.seed': 'Initial roster',
+    'nw.chk.estFail': 'Anchor roster not yet established',
+    'nw.chk.estWait': 'Verifying with pinned peers',
+    'nw.chk.estOk': 'Anchor roster established',
+    'nw.chk.estSub': '{src}{steps} · {n} {unit}',
+    'nw.chk.estSteps': ', followed by {n} {unit}',
+    'nw.chk.noPeer': 'No peer nodes',
+    'nw.chk.solo': 'Running standalone',
+    'nw.chk.peers': '{ok} / {total} healthy peers',
+    'nw.chk.peersSub': 'Pinned {pinned} · Discovered {disc}',
+    'nw.chk.degraded': ' · Degraded {n}',
+    'nw.chk.quarantined': ' · Quarantined {n}',
+    'nw.chk.lag': 'Behind by {n} {unit}',
+    'nw.chk.lagSub': 'Pulling from peers',
+    'nw.chk.caughtUp': 'Events fully caught up',
+    'nw.chk.localSeq': 'Local seq {n}',
+    'nw.chk.gDiff': '{n} {unit} different genesis data',
+    'nw.chk.gDiffSub': 'They belong to a different starting snapshot and will not sync',
+    'nw.chk.gOk': 'Genesis data matches peers',
+    'nw.chk.alarm': '{n} roster {unit}',
+    'nw.chk.alarmSub': 'See Governance tab',
+    'nw.chk.noAlarm': 'No roster alarms',
+    'nw.site.anchor': 'Anchor nodes host all sites',
+    'nw.site.promo': 'In promotion notice period — backfilling all sites',
+    'nw.site.comm': 'Community nodes host configured sites',
+    'nw.unnamedNode': 'Unnamed Node',
+    'nw.meta': 'Version v{ver} · Uptime {up} · Ruleset {rules}',
+    'nw.meta.nameHint': ' · Set [node] name in config to name this node',
+    'nw.tile.segs': 'Local Segments',
+    'nw.tile.segsSub': 'Hidden {hidden} · Federated {fed}',
+    'nw.tile.saved': 'Time Saved',
+    'nw.tile.savedSub': '{skips} total skips',
+    'nw.tile.savedTitle': '{skips} skips',
+    'nw.tile.events': 'Signed Events',
+    'nw.tile.eventsSub': 'Native {native} · Bridged {bridge}',
+    'nw.tile.peers': 'Peer Nodes',
+    'nw.tile.peersUnit': '/ {total} healthy',
+    'nw.tile.peersSub': 'Online today {today} · Verified total {lifetime}',
+    'nw.peers.hint': '{n}',
+    'nw.peers.col.node': 'Node',
+    'nw.peers.col.src': 'Source',
+    'nw.peers.col.status': 'Status',
+    'nw.peers.col.rtt': 'Latency',
+    'nw.peers.col.sync': 'Sync',
+    'nw.peers.col.fail': 'Failures / Penalty',
+    'nw.peers.noPubkey': 'Node pubkey not yet received',
+    'nw.peers.pinned': 'Pinned',
+    'nw.peers.discovered': 'Discovered',
+    'nw.peers.genesisDiff': 'Genesis Mismatch',
+    'nw.peers.synced': 'Synced',
+    'nw.peers.behind': 'Behind {n}',
+    'nw.peers.empty': 'This node is running standalone — no peer nodes configured or discovered yet.',
+    'nw.fp.empty': 'No data yet',
+    'nw.fp.none': 'Not available',
+    'nw.fp.genesis': 'Genesis Data',
+    'nw.fp.genesisTip': 'Database snapshot at network origin. A different hash means a different network.',
+    'nw.fp.genesisNone': 'Genesis data not imported yet',
+    'nw.fp.netId': 'Network ID',
+    'nw.fp.netIdTip': 'Derived jointly from genesis data, genesis public key, and rules parameters.',
+    'nw.fp.events': 'Event Set',
+    'nw.fp.eventsTip': 'All signed events held by this node.',
+    'nw.fp.stats': 'Skip Stats',
+    'nw.fp.statsTip': 'Daily skip rollups signed and reported by anchor nodes.',
+    'nw.fp.nodes': 'Node Census',
+    'nw.fp.nodesTip': 'Online node records witnessed by anchor nodes.',
+    'nw.fp.profiles': 'Display Profiles',
+    'nw.fp.profilesTip': 'Self-signed display name profiles for users and nodes.',
+    'nw.fp.details': 'Per-site fingerprints & reconciliation details',
+    'nw.fp.global': 'Global events (governance, trust, profiles)',
+    'nw.fp.siteEvents': '{site} · Events',
+    'nw.fp.siteStats': '{site} · Skip Stats',
+    'nw.fp.note': 'Reconcile buckets {ne} / {tb} non-empty · Queries served {qs} · Skip rollups {sr} · Census rollups {cr} · Profiles {pr}',
+    'nw.sec.acc': 'Accepted',
+    'nw.sec.dup': 'Duplicates',
+    'nw.sec.rej': 'Rejected',
+    'nw.sec.badSig': 'Invalid signature',
+    'nw.sec.lowPow': 'Insufficient PoW',
+    'nw.sec.banned': 'Banned author',
+    'nw.sec.future': 'Timestamp too far ahead',
+    'nw.sec.badPayload': 'Invalid payload or hash',
+    'nw.sec.quota': 'Unknown pubkey daily quota exceeded',
+    'nw.sec.bridgePol': 'Rejected by bridge policy',
+    'nw.sec.bridgeRl': 'Bridge submission rate-limited',
+    'nw.sec.grpOut': 'Outbound Sync',
+    'nw.sec.pulls': 'Pulls served',
+    'nw.sec.pullsRl': 'Pulls rate-limited',
+    'nw.sec.announces': 'Event announces received',
+    'nw.sec.calm': 'No events rejected since startup.',
+    'nw.sec.pow': 'PoW difficulty: Submit {sub} bits · Vote {vote} bits',
+    'nw.sec.powOn': 'Submission surge — temporarily raised',
+    'nw.sec.powOff': 'Not elevated',
+    'nw.ssec.acc': 'Rollups Accepted',
+    'nw.ssec.badStruct': 'Invalid structure',
+    'nw.ssec.bannedNode': 'Banned reporter',
+    'nw.ssec.notAnchor': 'Reporter is not an anchor node',
+    'nw.ssec.cap': 'Exceeded anti-abuse cap',
+    'nw.ssec.dateSkew': 'Invalid date or clock skew',
+    'nw.ssec.equiv': 'Equivocation detected',
+    'nw.ssec.dedup': 'Duplicate views deduped / limited',
+    'nw.ssec.grpCensus': 'Node Census',
+    'nw.ssec.cAcc': 'Census rollups accepted',
+    'nw.ssec.cDup': 'Census rollups duplicate',
+    'nw.ssec.cRej': 'Census rollups rejected',
+    'nw.ssec.hbAcc': 'Node heartbeats accepted',
+    'nw.ssec.hbRej': 'Node heartbeats rejected',
+    'nw.ssec.calm': 'No rollups rejected since startup.',
+    'nw.ssec.note': 'Skip counts and node census only accept signed rollups from anchor nodes.',
+
+    // 2. overview
+    'ov.h1': 'Network Overview',
+    'ov.sub': 'Data maintained collectively by the network. Every node computes the same result under the same rules.',
+    'ov.14d': 'Last 14 Days',
+    'ov.cats.h': 'Segment Categories',
+    'ov.cats.hint': 'by valid segments',
+    'ov.src.h': 'Where These Numbers Come From',
+    'ov.hero.saved': 'Time Saved for Everyone',
+    'ov.hero.skipsAfter': ' total skips',
+    'ov.hero.segs': 'Valid Segments',
+    'ov.hero.segsSub': 'Not hidden or downvoted',
+    'ov.hero.videos': 'Videos Covered',
+    'ov.hero.videosSub': 'With at least one segment',
+    'ov.hero.contrib': 'Contributors',
+    'ov.hero.contribSub': 'Submitted at least one segment',
+    'ov.unit.d': 'days',
+    'ov.unit.h': 'hours',
+    'ov.unit.m': 'min',
+    'ov.unit.s': 'sec',
+    'ov.unitWrap': '{metric} ({unit})',
+    'ov.chart.label': 'Daily {metric} (last 14 days)',
+    'ov.chart.noneSub': 'No new submissions in the last 14 days.',
+    'ov.chart.noneSkip': 'No skip records in the last 14 days.',
+    'ov.note.disabled': 'Skip stats collection is disabled on this node, so daily data is only available for New Submissions.',
+    'ov.note.gaps': 'Daily skip and time-saved stats started on {date}; earlier days only have cumulative totals (marked with a dash). Today\'s bar is still growing.',
+    'ov.note.ok': 'Today\'s bar is still growing. Dates are in UTC+8 (Beijing Time).',
+    'ov.cat.tip': '{raw}\n{n} {unit} · {pct}%',
+    'ov.cat.tail': '{n} more {unit}, {sum} segments total',
+    'ov.cat.empty': 'No segments yet.',
+    'ov.src.1t': 'Segments, videos, and contributors',
+    'ov.src.1d': 'Computed from genesis data plus network-wide signed events — any node can independently recompute the exact same numbers.',
+    'ov.src.2t': 'Skip counts',
+    'ov.src.2d': 'Only signed daily rollups from anchor nodes are accepted. {n} anchor {unit} reported so far.',
+    'ov.src.3t': 'Time saved',
+    'ov.src.3d': 'Computed locally by multiplying each segment\'s duration by its skip count — cannot be inflated remotely.',
+    'ov.src.fp': 'Skip stats fingerprint',
+    'ov.src.link': 'View all consistency fingerprints',
+
+    // 3. community
+    'cm.h1': 'Community',
+    'cm.sub': 'Who is contributing today, and the all-time leaderboard since genesis.',
+    'cm.lb.h': 'All-Time Leaderboard',
+    'cm.lb.hint': 'Click a name for details',
+    'cm.tile.skips': 'Skips Today',
+    'cm.tile.skipsSub': '{day} · UTC+8',
+    'cm.tile.saved': 'Time Saved Today',
+    'cm.tile.savedSub': 'Computed locally from segment duration',
+    'cm.tile.contrib': 'Active Contributors Today',
+    'cm.tile.contribSub': '{n} anchor {unit} reported',
+    'cm.noneSince': 'No skip records today yet. Daily stats collection started on {since}.',
+    'cm.none': 'No skip records today yet.',
+    'cm.noneFull': '{none} Once data arrives, today\'s top segments, top time-savers, and top submitters will appear here.',
+    'cm.miniEmpty': 'No data today yet.',
+    'cm.topSegs': 'Top Segments Today',
+    'cm.topSaved': 'Top Time Saved Today',
+    'cm.topSubs': 'Top Submitters Today',
+    'cm.skipsCount': '{n} {unit}',
+    'cm.videosCount': '{n} {unit}',
+    'lb.col.who': 'Contributor',
+    'lb.col.subs': 'Submissions',
+    'lb.col.skips': 'Skips',
+    'lb.col.saved': 'Time Saved',
+    'lb.emptyNodes': 'No nodes have submitted segments under their own identity yet.',
+    'lb.emptyAll': 'No contributors in this filter yet.',
+    'lb.pager': 'Page {page} / {tp} · {total} {unit}',
+
+    // 4. nodes
+    'nd.h1': 'Nodes',
+    'nd.sub': 'All nodes actively probed and witnessed online by anchor nodes, along with their contributions.',
+    'nd.14d': 'Online Nodes (Last 14 Days)',
+    'nd.pubComm': 'Public Community Node',
+    'nd.natComm': 'NAT Community Node',
+    'nd.today.h': 'Online Today',
+    'nd.today.hint': 'Click a node for 30-day history',
+    'nd.dist.h': 'Versions & Signature Suites',
+    'nd.lb.h': 'Node Contributions',
+    'nd.hero.l': 'Nodes Online Today',
+    'nd.hero.tip': '{name}: {n}',
+    'nd.tile.verified': 'Verified Nodes (All-Time)',
+    'nd.tile.verifiedSub': '{n} active {unit}',
+    'nd.tile.written': 'Segments Written via Nodes',
+    'nd.tile.writtenSub': '{n} votes relayed',
+    'nd.tile.skips': 'Skips Reported by Nodes',
+    'nd.tile.skipsSub': 'Saved {dur}',
+    'nd.chart.label': 'Daily Online Nodes (last 14 days)',
+    'nd.chart.total': 'Total',
+    'nd.chart.writing': 'Writing Nodes',
+    'nd.note': 'To count as "online", a node must be actively probed and witnessed by an anchor node that day. Records are synthesized from {rollups} census {rUnit} signed by {anchors} anchor {aUnit} and kept permanently across the network.',
+    'nd.chip.tip': '{name}\n{role} · {reach} · v{ver}\nWitnessed by {w} anchor {wUnit}\nToday: {skips} {sUnit} · saved {dur}\nSubmitted {subs} · votes {votes}',
+    'nd.today.dotNote': 'Blue dot indicates an anchor node',
+    'nd.today.empty': 'No nodes have been witnessed online today yet.',
+    'nd.dist.ver': 'Software Versions',
+    'nd.dist.suite': 'Signature Suites',
+    'nd.dist.tip': '{label}\n{n} {unit} · {pct}%',
+    'nd.dist.empty': 'No data yet.',
+    'nd.col.node': 'Node',
+    'nd.col.id': 'Identity',
+    'nd.col.online': 'Online',
+    'nd.col.written': 'Segments Written',
+    'nd.col.served': 'Users / Videos',
+    'nd.col.skips': 'Skips Reported',
+    'nd.noPublicUrl': 'NAT outbound — no public URL',
+    'nd.idSub': '{reach} · v{ver} · Suite {suite}',
+    'nd.witYes': 'Witnessed online today by {n} anchor {unit}',
+    'nd.witNo': 'Not yet witnessed online today',
+    'nd.seenTip': 'First witnessed: {first}\nLast seen: {last}',
+    'nd.since': 'Since {date}',
+    'nd.subDetail': 'Bridged {b} · Native {n} · Votes {v}',
+    'nd.servedUsers': '{n} {unit}',
+    'nd.servedVideos': '{n} {unit}',
+    'nd.skipsSub': 'Saved {dur} · Today +{today}',
+    'nd.empty': 'No verified nodes yet.',
+    'nd.pager': 'Page {page} / {tp} · {total} {unit}',
+
+    // 5. council
+    'cn.h1': 'Governance',
+    'cn.sub': 'Who is on the current anchor node roster, how it is decided, and how every change was voted on.',
+    'cn.members.h': 'Anchor Nodes',
+    'cn.mod.h': 'Moderation Actions',
+    'cn.mod.hint': 'Take effect network-wide once signed by an anchor majority',
+    'cn.res.h': 'Resolutions',
+    'cn.st.est': 'Establishing roster',
+    'cn.st.estD': 'Verifying with pinned peers.',
+    'cn.st.alarm': '{n} roster {unit}',
+    'cn.st.alarmD': 'Operator inspection required below.',
+    'cn.st.ok': 'Roster established, no alarms',
+    'cn.st.okPeers': '{agree} / {pinned} pinned peers agree with this node\'s roster.',
+    'cn.st.okSolo': 'No pinned peers configured; established from local records.',
+    'cn.hero.multi': 'Governed by {n} Anchor Nodes',
+    'cn.hero.one': 'Governed by 1 Anchor Node',
+    'cn.hero.zero': 'No Anchor Nodes Configured',
+    'cn.hero.dOne': 'It can update the roster unilaterally. ',
+    'cn.hero.dZero': 'All votes are counted anonymously. ',
+    'cn.fact.src': 'Roster Source',
+    'cn.fact.del': 'Genesis Delegates',
+    'cn.fact.delTip': 'Active delegate pubkeys: {keys}',
+    'cn.fact.delVal': '{req} / {total} threshold',
+    'cn.fact.delNone': 'Unissued / Revoked',
+    'cn.fact.steps': 'Finalized Changes',
+    'cn.fact.stepsVal': '{n}',
+    'cn.fact.voting': 'Voting Period',
+    'cn.fact.votingTip': 'Proposer may choose between {min} and {max}',
+    'cn.fact.votingVal': 'Default {v}',
+    'cn.fact.noticeGrace': 'Notice / Grace Period',
+    'cn.fact.digest': 'Roster Chain Digest',
+    'cn.alarm.sub': 'Step {seq} · Resolution ',
+    'cn.alarm.seen': ' · Detected {when}',
+    'cn.members.hint': 'Each anchor node pairs with a bound bridge that relays legacy extension submissions',
+    'cn.selfBadge': 'This Node',
+    'cn.mem.none': 'No eligible resolutions voted on yet',
+    'cn.mem.proposed': ' · Proposed {n}',
+    'cn.mem.pending': '{n} pending',
+    'cn.bridge': 'Bound Bridge',
+    'cn.selfBridge': 'This Node\'s Bridge',
+    'cn.members.empty': 'Initial roster is empty and no genesis appointment exists — this network has no anchor nodes.',
+    'cn.mod.bannedPk': 'Banned Pubkeys',
+    'cn.mod.bannedLegacy': 'Banned Legacy Users',
+    'cn.mod.hiddenSegs': 'Hidden Segments',
+    'cn.mod.lockedCats': 'Locked Categories',
+    'cn.sum': '{total} total · Voting {v} · Notice {n} · Passed {p} · Not passed {np}',
+    'cn.res.selfTitle': 'Anchor Self-Resignation',
+    'cn.res.addRm': 'Add {add} & Remove {rm} Anchor {unit}',
+    'cn.res.add': 'Add {add} Anchor {unit}',
+    'cn.res.rm': 'Remove {rm} Anchor {unit}',
+    'cn.res.rules': 'Upgrade Network Ruleset to v{v}',
+    'cn.res.noChange': 'No Roster Change',
+    'cn.res.selfBadge': 'Unilateral Resignation',
+    'cn.res.votingLeft': 'Ends in {dur}',
+    'cn.res.noticeLeft': 'Notice ends in {dur}',
+    'cn.res.passedAt': 'Finalized {when} (change #{seq})',
+    'cn.res.endedAt': 'Ended {when}',
+    'cn.res.capRightSelf': 'Only notice period required; no other votes needed · Roster size {sz}',
+    'cn.res.capRightNorm': '{counts} · Roster size {sz}',
+    'cn.res.barAria': 'Vote breakdown',
+    'cn.res.barTip': '{label}: {n}',
+    'cn.res.needTip': 'Threshold: {n} {unit}',
+    'cn.res.proposerSelf': 'Resigning',
+    'cn.res.proposer': 'Proposer',
+    'cn.res.revised': '\nVote revised (rev {rev})',
+    'cn.res.ft': 'Proposed by {who} at {when}',
+    'cn.res.ftSelf': ' · Unilateral resignation',
+    'cn.res.ftVoting': ' · Voting {win}',
+    'cn.res.empty': 'No roster change resolutions yet.',
+
+    // 6. local traffic
+    'mon.h1': 'Local Traffic',
+    'mon.sub': 'Requests received by this node alone — not synced to other nodes and not network-wide.',
+    'mon.60m.h': 'Last 60 Minutes',
+    'mon.60m.hint': 'per minute',
+    'mon.lg.read': 'Read',
+    'mon.lg.write': 'Write',
+    'mon.lg.fed': 'Peer Sync',
+    'mon.cats.h': 'Request Types',
+    'mon.cats.hint': 'since startup',
+    'mon.ev.h': 'Latest Signed Events',
+    'mon.ev.hint': 'last 40 ingested locally',
+    'mon.meta': '{name} · v{ver} · Uptime {up}',
+    'mon.tile.rateAvg': 'Request Rate (avg since startup)',
+    'mon.tile.rate': 'Request Rate',
+    'mon.tile.rps': 'req/s',
+    'mon.tile.rateSub': 'Outbound {bps}<br>Total {reqs} reqs · {out}',
+    'mon.tile.bpsUnit': '/s',
+    'mon.tile.ok': 'Success Rate',
+    'mon.tile.okSub': '4xx {s4} ({s429} rate-limited) · 5xx {s5}',
+    'mon.tile.cache': 'Stats Cache Hit Rate',
+    'mon.tile.cacheSub': 'Hits {h} · Misses {m} · {e} {unit}',
+    'mon.tile.mem': 'Memory Usage',
+    'mon.tile.memSub': 'DB {db} · WAL {wal}',
+    'mon.tile.noRss': ' · RSS unavailable on this OS',
+    'mon.chart.label': 'Requests per Minute (last 60 min)',
+    'mon.chart.none': 'No requests received in the last 60 minutes.',
+    'mon.chart.total': 'Total',
+    'mon.chart.rl': 'Rate-Limited',
+    'mon.chart.out': 'Outbound',
+    'mon.note': '{sum} {unit} in the last 60 min, {out} outbound{lim}.',
+    'mon.note.lim': ', {n} rate-limited',
+    'mon.note.noLim': ', none rate-limited',
+    'mon.cat.prefix': 'Prefix-hash segment reads',
+    'mon.cat.direct': 'Direct segment reads',
+    'mon.cat.ui': 'Stats & dashboard pages',
+    'mon.cat.submit': 'Segment submissions',
+    'mon.cat.vote': 'Segment votes',
+    'mon.cat.view': 'Skip reports',
+    'mon.cat.fed': 'Peer sync RPC',
+    'mon.cat.tip': '{name}: {n}',
+    'mon.ev.col.seq': 'Seq',
+    'mon.ev.col.time': 'Ingested',
+    'mon.ev.col.kind': 'Type',
+    'mon.ev.col.origin': 'Origin',
+    'mon.ev.col.author': 'Author',
+    'mon.ev.col.target': 'Target',
+    'mon.ev.col.id': 'Event ID',
+    'mon.ev.all': 'All {n}',
+    'mon.ev.recent': 'Latest 12 of {n}',
+    'mon.ev.empty': 'No signed events received by this node yet.',
+
+    // drawer
+    'dr.user': 'Contributor',
+    'dr.node': 'Node',
+    'dr.loading': 'Loading…',
+    'dr.failUser': 'No record found for this contributor.',
+    'dr.failNode': 'This node has not been witnessed by an anchor node yet — no record available.',
+    'dr.viewNode': 'View Node Record',
+    'dr.segSkips': '{n} {unit}',
+    'dr.u.subs': 'Segments Submitted',
+    'dr.u.subsSub': '{used} used · {today} today',
+    'dr.u.saved': 'Time Saved',
+    'dr.u.savedSub': 'Skipped {skips} times',
+    'dr.u.recent': 'Recent Submissions',
+    'dr.u.recentEmpty': 'No recent submissions.',
+    'dr.n.suite': 'Suite {suite}',
+    'dr.n.days': 'Online Days',
+    'dr.n.daysSub': 'Since {first} · {w}/{tot} anchors today',
+    'dr.n.written': 'Segments Written',
+    'dr.n.writtenSub': 'Bridged {b} · Native {n}',
+    'dr.n.skips': 'Skips Reported',
+    'dr.n.skipsSub': 'Saved {dur}',
+    'dr.n.votes': 'Votes Relayed',
+    'dr.n.votesSub': '{c} {cUnit} · {v} {vUnit}',
+    'dr.n.stripH': 'Online (Last 30 Days)',
+    'dr.n.stripL': '30d ago',
+    'dr.n.stripOn': 'Online · {reach} · witnessed by {w} anchor {unit}',
+    'dr.n.stripOff': 'Not witnessed online',
+    'dr.n.stripTip': '{date}\n{state}\nSubmitted {sub} · Votes {vt}\nSkips {sk} · Saved {dur}',
+    'dr.n.bridges': 'Bound Bridges',
+    'dr.n.recent': 'Recent Segments Written',
+    'dr.n.recentEmpty': 'This node has not written any segments yet.',
+  },
+  'zh-CN': {
+    'page.title': 'BSB-Mesh · 分布式空降助手网络',
+    'skip': '跳到正文',
+    'brand.home': 'BSB-Mesh 首页',
+    'brand.sub': '分布式空降助手网络',
+    'nav.aria': '页面',
+    'nav.network': '本节点',
+    'nav.overview': '全网总览',
+    'nav.community': '社区',
+    'nav.nodes': '节点',
+    'nav.council': '治理',
+    'nav.monitor': '本机流量',
+    'live.connecting': '连接中',
+    'live.disconnected': '连接中断',
+    'live.retrying': '正在重试',
+    'live.tip': '{title}：{text}\n更新于 {clock}',
+    'theme.toggle': '切换配色',
+    'footer.api': '开放接口',
+    'footer.meta': 'BSB-Mesh v{ver} · 规则集 {rules} · 网络 {net} · 每 5 秒自动刷新 · 更新于 {clock}',
+    'drawer.aria': '详情',
+    'btn.close': '关闭',
+    'btn.copy': '复制',
+    'btn.table': '表格',
+    'btn.prev': '上一页',
+    'btn.next': '下一页',
+    'btn.collapse': '收起',
+    'btn.showAll': '显示全部',
+    'filter.site': '站点',
+    'filter.metric': '指标',
+    'filter.scope': '范围',
+    'filter.sort': '排序',
+    'lb.filter.all': '全部',
+    'lb.filter.users': '用户',
+    'lb.filter.nodes': '节点',
+    'sort.submissions': '按提交',
+    'sort.saved': '按省时',
+    'sort.skips': '按跳过',
+    'sort.activeDays': '按在线天数',
+    'today': '今天',
+    'chart.date': '日期',
+    'chart.time': '时间',
+    'chart.empty': '这段时间还没有数据。',
+    'ledger.allDetails': '全部明细',
+
+    // lookup maps
+    'role.anchor': '锚点节点',
+    'role.former_anchor': '曾任锚点',
+    'role.community': '社区节点',
+    'role.seed': '起始名单',
+    'reach.public': '公网可达',
+    'reach.nat': 'NAT 出站',
+    'origin.bridge': '桥接转发',
+    'origin.genesis': '创世数据',
+    'origin.native': '原生签名',
+    'peer.healthy': '健康',
+    'peer.degraded': '降级',
+    'peer.pending': '待连接',
+    'peer.quarantined': '已隔离',
+    'peer.network_mismatch': '网络不匹配',
+    'seg.visible': '正常',
+    'seg.downvoted': '已踩下线',
+    'seg.hidden': '已隐藏',
+    'cat.sponsor': '赞助/恰饭',
+    'cat.selfpromo': '无偿/自我推广',
+    'cat.exclusive_access': '独家访问/抢先体验',
+    'cat.interaction': '三连/互动提醒',
+    'cat.intro': '过场/开场动画',
+    'cat.outro': '鸣谢/结束画面',
+    'cat.preview': '回顾/概要',
+    'cat.filler': '离题闲聊/玩笑',
+    'cat.music_offtopic': '音乐:非音乐部分',
+    'cat.poi_highlight': '精彩时刻/重点',
+    'cat.padding': '填充内容/前黑/后黑',
+    'cat.jumpscare': '惊吓片段',
+    'cat.aigc_voiceover': 'AIGC 配音',
+    'cat.aigc_script': 'AIGC 文案',
+    'cat.aigc_video': 'AIGC 视频',
+    'cat.aigc_overall': 'AIGC 整体',
+    'cat.chapter': '章节',
+    'cat.hook': '开场钩子',
+    'kind.segment.submit': '提交片段',
+    'kind.segment.vote': '片段投票',
+    'kind.segment.cid_migrate': '分 P 迁移',
+    'kind.trust.attest': '信任声明',
+    'kind.council.propose': '发起决议',
+    'kind.council.vote': '决议投票',
+    'kind.council.appoint': '创世任命',
+    'site.all': '全部站点',
+    'site.Bilibili': '哔哩哔哩',
+    'site.YouTube': 'YouTube',
+    'metric.submissions': '新提交',
+    'metric.skips': '跳过次数',
+    'metric.savedMs': '节省时间',
+    'res.voting': '投票中',
+    'res.notice': '公示中',
+    'res.settling': '确认中',
+    'res.passed': '已通过',
+    'res.rejected': '已否决',
+    'res.expired': '超时未通过',
+    'res.moot': '已失效',
+    'ballot.approve': '赞成',
+    'ballot.reject': '反对',
+    'ballot.abstain': '弃权',
+    'ballot.pending': '未投',
+    'ballot.missed': '缺席',
+    'alarm.expired_backdated_quorum': '一项已过期的决议后来凑够了倒填日期的签名',
+    'alarm.former_roster_quorum': '一份由旧名单成员签署的名单凑够了签名',
+    'alarm.unsupported_rules_upgrade': '网络已启用更高版本的规则集，请升级本节点程序',
+
+    // who / errors / notices / health
+    'who.unnamed': '还没有起名',
+    'who.nodeTip': '这个贡献者是一个节点，点开看节点记录',
+    'err.503.b': '这一页的数据暂时不提供。',
+    'err.503.d': '节点确立锚点名单之前不对外提供全网数据，确立后会自动出现。',
+    'err.429.b': '请求太频繁，被这个节点限流了。',
+    'err.429.d': '稍后会自动重试。',
+    'err.other.b': '这一页的数据没取到{code}。',
+    'err.other.d': '稍后会自动重试。',
+    'health.est.t': '正在确立锚点名单',
+    'health.est.d': '正在向置顶节点核对名单，确立之前暂不对外提供片段。',
+    'health.alarm.t': '有名单告警',
+    'health.alarm.d': '记录到 {n} 条名单告警，需要运营者核查。',
+    'health.solo.t': '单机运行',
+    'health.solo.d': '还没有配置或发现任何对等节点。',
+    'health.offline.t': '与全网失联',
+    'health.offline.d': '{n} 个对等节点目前都连不上。',
+    'health.partial.t': '部分节点连不上',
+    'health.partial.d': '{total} 个对等节点里有 {bad} 个不健康。',
+    'health.lag.t': '正在追赶',
+    'health.lag.d': '比对等节点最多落后 {n} 条事件，正在同步。',
+    'health.ok.t': '运行正常',
+    'health.ok.d': '已与 {n} 个对等节点全部同步。',
+    'notice.est.b': '这个节点还没有确立锚点名单。',
+    'notice.est.d': '正在向置顶节点核对，确立之前暂不对外提供片段。',
+    'notice.alarm.b': '名单告警 {n} 条。',
+    'notice.alarm.d': '详情见“治理”页。',
+    'notice.promo.b': '这个节点即将成为锚点节点。',
+    'notice.promo.fill': ' 正在补齐站点：{sites}。',
+    'notice.promo.res': '决议 {id}',
+
+    // 1. this node
+    'nw.h1': '本节点',
+    'nw.sub': '这台节点自己的运行状况，以及它和全网是否保持一致。',
+    'nw.peers.h': '对等节点',
+    'nw.fps.h': '一致性指纹',
+    'nw.fps.lead': '每个节点都会从自己的数据算出下面这些指纹。拿它们和别的节点对比，指纹一样，就说明两边的数据一字不差。',
+    'nw.sec.h': '入站事件检查',
+    'nw.ssec.h': '统计上报检查',
+    'nw.appt.sub': '第 {seq}.{sub} 期创世子证书任命',
+    'nw.appt.root': '第 {seq} 期创世母证书任命',
+    'nw.appt.seed': '起始名单',
+    'nw.chk.estFail': '锚点名单尚未确立',
+    'nw.chk.estWait': '正在向置顶节点核对',
+    'nw.chk.estOk': '锚点名单已确立',
+    'nw.chk.estSub': '{src}{steps} · 共 {n} 个锚点节点',
+    'nw.chk.estSteps': '，之后经过 {n} 次决议变更',
+    'nw.chk.noPeer': '没有对等节点',
+    'nw.chk.solo': '单机独立运行',
+    'nw.chk.peers': '{ok} / {total} 个对等节点健康',
+    'nw.chk.peersSub': '置顶 {pinned} · 自动发现 {disc}',
+    'nw.chk.degraded': ' · 降级 {n}',
+    'nw.chk.quarantined': ' · 已隔离 {n}',
+    'nw.chk.lag': '落后 {n} 条事件',
+    'nw.chk.lagSub': '正在从对等节点拉取',
+    'nw.chk.caughtUp': '事件已全部追平',
+    'nw.chk.localSeq': '本机序号 {n}',
+    'nw.chk.gDiff': '{n} 个对等节点的创世数据不同',
+    'nw.chk.gDiffSub': '它们属于另一份起点数据，不会互相同步',
+    'nw.chk.gOk': '创世数据与对等节点一致',
+    'nw.chk.alarm': '{n} 条名单告警',
+    'nw.chk.alarmSub': '详情见“治理”页',
+    'nw.chk.noAlarm': '没有名单告警',
+    'nw.site.anchor': '锚点节点托管全部站点',
+    'nw.site.promo': '晋升公示期，正在补齐全部站点',
+    'nw.site.comm': '社区节点按配置托管',
+    'nw.unnamedNode': '未命名节点',
+    'nw.meta': '版本 v{ver} · 已运行 {up} · 规则集 {rules}',
+    'nw.meta.nameHint': ' · 可在配置里设置 [node] name 给节点起名',
+    'nw.tile.segs': '本机持有片段',
+    'nw.tile.segsSub': '其中已隐藏 {hidden} · 联邦新增 {fed}',
+    'nw.tile.saved': '已为大家节省',
+    'nw.tile.savedSub': '累计跳过 {skips} 次',
+    'nw.tile.savedTitle': '{skips} 次跳过',
+    'nw.tile.events': '签名事件',
+    'nw.tile.eventsSub': '原生签名 {native} · 桥接转发 {bridge}',
+    'nw.tile.peers': '对等节点',
+    'nw.tile.peersUnit': '/ {total} 健康',
+    'nw.tile.peersSub': '今日在线节点 {today} 个 · 累计验证 {lifetime} 个',
+    'nw.peers.hint': '{n} 个',
+    'nw.peers.col.node': '节点',
+    'nw.peers.col.src': '来源',
+    'nw.peers.col.status': '状态',
+    'nw.peers.col.rtt': '延迟',
+    'nw.peers.col.sync': '同步',
+    'nw.peers.col.fail': '失败 / 惩罚分',
+    'nw.peers.noPubkey': '尚未取得节点公钥',
+    'nw.peers.pinned': '置顶',
+    'nw.peers.discovered': '自动发现',
+    'nw.peers.genesisDiff': '创世数据不同',
+    'nw.peers.synced': '已追平',
+    'nw.peers.behind': '落后 {n}',
+    'nw.peers.empty': '这个节点目前单机运行，还没有配置或发现对等节点。',
+    'nw.fp.empty': '尚无数据',
+    'nw.fp.none': '还没有',
+    'nw.fp.genesis': '创世数据',
+    'nw.fp.genesisTip': '网络起点的那份数据库快照。它不同，就不是同一个网络。',
+    'nw.fp.genesisNone': '还没有导入创世数据',
+    'nw.fp.netId': '网络标识',
+    'nw.fp.netIdTip': '由创世数据、创世公钥和规则参数共同决定。',
+    'nw.fp.events': '事件集合',
+    'nw.fp.eventsTip': '本机持有的全部签名事件。',
+    'nw.fp.stats': '跳过统计',
+    'nw.fp.statsTip': '各锚点节点签名上报的每日跳过汇总。',
+    'nw.fp.nodes': '节点普查',
+    'nw.fp.nodesTip': '各锚点节点见证过的在线节点记录。',
+    'nw.fp.profiles': '展示名称',
+    'nw.fp.profilesTip': '用户和节点自己签名的名称档案。',
+    'nw.fp.details': '分站点指纹与对账详情',
+    'nw.fp.global': '全局事件（治理、信任、名称）',
+    'nw.fp.siteEvents': '{site} · 事件',
+    'nw.fp.siteStats': '{site} · 跳过统计',
+    'nw.fp.note': '对账桶 {ne} / {tb} 非空 · 已应答对账 {qs} 次 · 跳过统计汇总 {sr} 份 · 节点普查汇总 {cr} 份 · 名称档案 {pr} 条',
+    'nw.sec.acc': '通过',
+    'nw.sec.dup': '重复（已有）',
+    'nw.sec.rej': '拒绝',
+    'nw.sec.badSig': '签名无效',
+    'nw.sec.lowPow': '工作量证明不足',
+    'nw.sec.banned': '作者已被封禁',
+    'nw.sec.future': '时间戳超前',
+    'nw.sec.badPayload': '格式或哈希不对',
+    'nw.sec.quota': '陌生公钥超出每日配额',
+    'nw.sec.bridgePol': '桥接策略拒绝',
+    'nw.sec.bridgeRl': '桥接提交被限流',
+    'nw.sec.grpOut': '对外同步',
+    'nw.sec.pulls': '应答拉取',
+    'nw.sec.pullsRl': '拉取被限流',
+    'nw.sec.announces': '收到的新事件通知',
+    'nw.sec.calm': '启动以来没有拒绝过任何事件。',
+    'nw.sec.pow': '工作量证明门槛：提交 {sub} 位 · 投票 {vote} 位',
+    'nw.sec.powOn': '提交激增，已临时抬高',
+    'nw.sec.powOff': '未触发临时抬高',
+    'nw.ssec.acc': '汇总通过',
+    'nw.ssec.badStruct': '结构不对',
+    'nw.ssec.bannedNode': '上报者已被封禁',
+    'nw.ssec.notAnchor': '上报者不是锚点节点',
+    'nw.ssec.cap': '超出刷量封顶',
+    'nw.ssec.dateSkew': '日期不对',
+    'nw.ssec.equiv': '发现前后矛盾的上报',
+    'nw.ssec.dedup': '同一来源短时间重复跳过',
+    'nw.ssec.grpCensus': '节点普查',
+    'nw.ssec.cAcc': '普查汇总通过',
+    'nw.ssec.cDup': '普查汇总重复',
+    'nw.ssec.cRej': '普查汇总拒绝',
+    'nw.ssec.hbAcc': '节点心跳通过',
+    'nw.ssec.hbRej': '节点心跳拒绝',
+    'nw.ssec.calm': '启动以来没有拒绝过任何上报。',
+    'nw.ssec.note': '跳过次数和节点普查只采信锚点节点的签名上报。',
+
+    // 2. overview
+    'ov.h1': '全网总览',
+    'ov.sub': '整个网络共同维护的数据。每个节点按同一套规则计算，得到的结果相同。',
+    'ov.14d': '近 14 天',
+    'ov.cats.h': '片段分类',
+    'ov.cats.hint': '按有效片段数',
+    'ov.src.h': '这些数字从哪来',
+    'ov.hero.saved': '已为大家节省',
+    'ov.hero.skipsAfter': ' 次',
+    'ov.hero.segs': '有效片段',
+    'ov.hero.segsSub': '未隐藏且未被踩下线',
+    'ov.hero.videos': '覆盖视频',
+    'ov.hero.videosSub': '至少有一个片段',
+    'ov.hero.contrib': '贡献者',
+    'ov.hero.contribSub': '提交过片段的人',
+    'ov.unit.d': '天',
+    'ov.unit.h': '小时',
+    'ov.unit.m': '分钟',
+    'ov.unit.s': '秒',
+    'ov.unitWrap': '{metric}（{unit}）',
+    'ov.chart.label': '近 14 天每日{metric}',
+    'ov.chart.noneSub': '这 14 天还没有新提交。',
+    'ov.chart.noneSkip': '这 14 天还没有跳过记录。',
+    'ov.note.disabled': '这个节点没有开启跳过统计收集，所以只有“新提交”有每日数据。',
+    'ov.note.gaps': '跳过次数和节省时间从 {date} 开始按天收集，更早的日期只有累计值（图上用短横表示）。今天的柱子还在增长。',
+    'ov.note.ok': '今天的柱子还在增长。时区为北京时间。',
+    'ov.cat.tip': '{raw}\n{n} 个片段 · 占 {pct}%',
+    'ov.cat.tail': '其余 {n} 类，共 {sum} 个片段',
+    'ov.cat.empty': '还没有片段。',
+    'ov.src.1t': '片段、视频和贡献者数',
+    'ov.src.1d': '由创世数据加上全网同步的签名事件算出，任何节点都能独立重算。',
+    'ov.src.2t': '跳过次数',
+    'ov.src.2d': '只采信锚点节点签名上报的每日汇总。目前有 {n} 个锚点节点上报过。',
+    'ov.src.3t': '节省时间',
+    'ov.src.3d': '用每个片段自己的时长乘以跳过次数，在本机算出，别人无法虚报。',
+    'ov.src.fp': '跳过统计指纹',
+    'ov.src.link': '查看全部一致性指纹',
+
+    // 3. community
+    'cm.h1': '社区',
+    'cm.sub': '今天谁在贡献，以及从创世数据算起的贡献总榜。',
+    'cm.lb.h': '贡献总榜',
+    'cm.lb.hint': '点名字看详情',
+    'cm.tile.skips': '今日跳过',
+    'cm.tile.skipsSub': '{day} · 北京时间',
+    'cm.tile.saved': '今日为大家节省',
+    'cm.tile.savedSub': '按片段时长在本机算出',
+    'cm.tile.contrib': '今日活跃贡献者',
+    'cm.tile.contribSub': '{n} 个锚点节点已上报',
+    'cm.noneSince': '今天还没有跳过记录。每日统计从 {since} 开始收集。',
+    'cm.none': '今天还没有跳过记录。',
+    'cm.noneFull': '{none}有了数据，这里会列出今日热门片段、省时榜和提交榜。',
+    'cm.miniEmpty': '今天还没有数据。',
+    'cm.topSegs': '今日热门片段',
+    'cm.topSaved': '今日省时榜',
+    'cm.topSubs': '今日提交榜',
+    'cm.skipsCount': '{n} 次跳过',
+    'cm.videosCount': '{n} 个视频',
+    'lb.col.who': '贡献者',
+    'lb.col.subs': '提交片段',
+    'lb.col.skips': '被跳过',
+    'lb.col.saved': '为大家节省',
+    'lb.emptyNodes': '还没有节点以自己的身份提交过片段。',
+    'lb.emptyAll': '这个范围里还没有贡献者。',
+    'lb.pager': '第 {page} / {tp} 页 · 共 {total} {unit}',
+
+    // 4. nodes
+    'nd.h1': '节点',
+    'nd.sub': '所有被锚点节点实际探测、确认在线过的节点，以及它们各自的贡献。',
+    'nd.14d': '近 14 天在线节点',
+    'nd.pubComm': '公网社区节点',
+    'nd.natComm': 'NAT 社区节点',
+    'nd.today.h': '今天在线',
+    'nd.today.hint': '点节点看 30 天记录',
+    'nd.dist.h': '版本与签名套件',
+    'nd.lb.h': '节点贡献榜',
+    'nd.hero.l': '今天在线的节点',
+    'nd.hero.tip': '{name}：{n} 个',
+    'nd.tile.verified': '累计验证过的节点',
+    'nd.tile.verifiedSub': '当前锚点节点 {n} 个',
+    'nd.tile.written': '经节点写入的片段',
+    'nd.tile.writtenSub': '转发投票 {n} 次',
+    'nd.tile.skips': '节点上报的跳过',
+    'nd.tile.skipsSub': '节省 {dur}',
+    'nd.chart.label': '近 14 天每日在线节点数',
+    'nd.chart.total': '合计',
+    'nd.chart.writing': '其中有写入的',
+    'nd.note': '一个节点要算“在线”，必须当天被锚点节点实际探测到并签名见证。记录由 {anchors} 个锚点节点的 {rollups} 份普查汇总合成，全网永久留存。',
+    'nd.chip.tip': '{name}\n{role} · {reach} · v{ver}\n{w} 个锚点节点见证\n今日跳过 {skips} 次 · 节省 {dur}\n今日提交 {subs} · 投票 {votes}',
+    'nd.today.dotNote': '蓝点表示锚点节点',
+    'nd.today.empty': '今天还没有节点被见证在线。',
+    'nd.dist.ver': '软件版本',
+    'nd.dist.suite': '签名套件',
+    'nd.dist.tip': '{label}\n{n} 个节点 · 占 {pct}%',
+    'nd.dist.empty': '还没有数据。',
+    'nd.col.node': '节点',
+    'nd.col.id': '身份',
+    'nd.col.online': '在线',
+    'nd.col.written': '写入片段',
+    'nd.col.served': '服务的人 / 视频',
+    'nd.col.skips': '上报跳过',
+    'nd.noPublicUrl': 'NAT 出站，没有公开地址',
+    'nd.idSub': '{reach} · v{ver} · 套件 {suite}',
+    'nd.witYes': '今天有 {n} 个锚点节点见证它在线',
+    'nd.witNo': '今天还没有被见证在线',
+    'nd.seenTip': '首次被见证在线：{first}\n最近一次：{last}',
+    'nd.since': '{date} 起',
+    'nd.subDetail': '桥接 {b} · 原生 {n} · 投票 {v}',
+    'nd.servedUsers': '{n} 人',
+    'nd.servedVideos': '{n} 个视频',
+    'nd.skipsSub': '节省 {dur} · 今日 +{today}',
+    'nd.empty': '还没有被验证过的节点。',
+    'nd.pager': '第 {page} / {tp} 页 · 共 {total} 个节点',
+
+    // 5. council
+    'cn.h1': '治理',
+    'cn.sub': '锚点节点名单现在是谁、由谁决定、每一次变更是怎么表决的。',
+    'cn.members.h': '锚点节点',
+    'cn.mod.h': '管理动作',
+    'cn.mod.hint': '由锚点节点多数签署后全网生效',
+    'cn.res.h': '决议记录',
+    'cn.st.est': '正在确立名单',
+    'cn.st.estD': '正在向置顶节点核对。',
+    'cn.st.alarm': '有 {n} 条名单告警',
+    'cn.st.alarmD': '请运营者核查下面的告警。',
+    'cn.st.ok': '名单已确立，没有告警',
+    'cn.st.okPeers': '{agree} / {pinned} 个置顶节点报告的名单与本机一致。',
+    'cn.st.okSolo': '本机没有置顶节点，按自己的记录确立。',
+    'cn.hero.multi': '{n} 个锚点节点共同治理',
+    'cn.hero.one': '由 1 个锚点节点治理',
+    'cn.hero.zero': '这个网络目前没有锚点节点',
+    'cn.hero.dOne': '它自己就能修改名单。',
+    'cn.hero.dZero': '所有投票按匿名人群计。',
+    'cn.fact.src': '名单来源',
+    'cn.fact.del': '创世子证书',
+    'cn.fact.delTip': '活跃子证书公钥：{keys}',
+    'cn.fact.delVal': '{req} / {total} 授权',
+    'cn.fact.delNone': '未签发 / 已吊销',
+    'cn.fact.steps': '已定案的变更',
+    'cn.fact.stepsVal': '{n} 次',
+    'cn.fact.voting': '表决期',
+    'cn.fact.votingTip': '发起人可在 {min} 到 {max} 之间选择',
+    'cn.fact.votingVal': '默认 {v}',
+    'cn.fact.noticeGrace': '公示期 / 宽限期',
+    'cn.fact.digest': '名单链指纹',
+    'cn.alarm.sub': '第 {seq} 步 · 决议 ',
+    'cn.alarm.seen': ' · 发现于 {when}',
+    'cn.members.hint': '每个锚点节点带一个绑定桥，转发老插件用户的提交',
+    'cn.selfBadge': '本节点',
+    'cn.mem.none': '还没有轮到它表决的决议',
+    'cn.mem.proposed': ' · 发起 {n} 项',
+    'cn.mem.pending': '{n} 项待投',
+    'cn.bridge': '绑定桥',
+    'cn.selfBridge': '本节点的桥',
+    'cn.members.empty': '起始名单为空，也没有创世任命：这个网络目前没有锚点节点。',
+    'cn.mod.bannedPk': '封禁的公钥',
+    'cn.mod.bannedLegacy': '封禁的老用户',
+    'cn.mod.hiddenSegs': '隐藏的片段',
+    'cn.mod.lockedCats': '锁定的分类',
+    'cn.sum': '共 {total} 项 · 投票中 {v} · 公示中 {n} · 已通过 {p} · 未通过 {np}',
+    'cn.res.selfTitle': '锚点自主退位',
+    'cn.res.addRm': '增补 {add} 个、移除 {rm} 个锚点节点',
+    'cn.res.add': '增补 {add} 个锚点节点',
+    'cn.res.rm': '移除 {rm} 个锚点节点',
+    'cn.res.rules': '网内规则升级至 v{v}',
+    'cn.res.noChange': '名单不变',
+    'cn.res.selfBadge': '单方退位',
+    'cn.res.votingLeft': '还剩 {dur}截止',
+    'cn.res.noticeLeft': '公示还剩 {dur}',
+    'cn.res.passedAt': '{when} 定案，成为第 {seq} 次变更',
+    'cn.res.endedAt': '{when} 结束',
+    'cn.res.capRightSelf': '仅需走完公示期，其余锚点无需表决 · 当时名单 {sz} 个',
+    'cn.res.capRightNorm': '{counts} · 当时名单 {sz} 个',
+    'cn.res.barAria': '表决结果',
+    'cn.res.barTip': '{label} {n} 票',
+    'cn.res.needTip': '通过线：{n} 票',
+    'cn.res.proposerSelf': '退位本人',
+    'cn.res.proposer': '发起人',
+    'cn.res.revised': '\n改过票，这是第 {rev} 版',
+    'cn.res.ft': '{who} 发起于 {when}',
+    'cn.res.ftSelf': ' · 单方自主退位',
+    'cn.res.ftVoting': ' · 表决期 {win}',
+    'cn.res.empty': '还没有任何名单变更决议。',
+
+    // 6. local traffic
+    'mon.h1': '本机流量',
+    'mon.sub': '只统计这一台节点自己收到的请求，不同步给别的节点，也不代表全网。',
+    'mon.60m.h': '近 60 分钟请求',
+    'mon.60m.hint': '每分钟',
+    'mon.lg.read': '读取',
+    'mon.lg.write': '写入',
+    'mon.lg.fed': '节点间同步',
+    'mon.cats.h': '请求类型',
+    'mon.cats.hint': '启动以来累计',
+    'mon.ev.h': '最新签名事件',
+    'mon.ev.hint': '本机最近入库的 40 条',
+    'mon.meta': '{name} · v{ver} · 已运行 {up}',
+    'mon.tile.rateAvg': '请求速率（启动以来平均）',
+    'mon.tile.rate': '请求速率',
+    'mon.tile.rps': '次/秒',
+    'mon.tile.rateSub': '出站 {bps}<br>累计 {reqs} 次 · {out}',
+    'mon.tile.bpsUnit': '/秒',
+    'mon.tile.ok': '成功响应',
+    'mon.tile.okSub': '4xx {s4}（其中限流 {s429}）· 5xx {s5}',
+    'mon.tile.cache': '统计缓存命中率',
+    'mon.tile.cacheSub': '命中 {h} · 未命中 {m} · 缓存 {e} 项',
+    'mon.tile.mem': '内存占用',
+    'mon.tile.memSub': '数据库 {db} · 预写日志 {wal}',
+    'mon.tile.noRss': ' · 这个系统读不到内存占用',
+    'mon.chart.label': '近 60 分钟每分钟请求数',
+    'mon.chart.none': '这 60 分钟没有收到请求。',
+    'mon.chart.total': '合计',
+    'mon.chart.rl': '被限流',
+    'mon.chart.out': '出站流量',
+    'mon.note': '这 60 分钟共 {sum} 次请求，出站 {out}{lim}。',
+    'mon.note.lim': '，其中 {n} 次被限流',
+    'mon.note.noLim': '，没有请求被限流',
+    'mon.cat.prefix': '按哈希前缀查片段',
+    'mon.cat.direct': '直接查片段',
+    'mon.cat.ui': '统计和面板页面',
+    'mon.cat.submit': '提交片段',
+    'mon.cat.vote': '片段投票',
+    'mon.cat.view': '跳过上报',
+    'mon.cat.fed': '节点间同步',
+    'mon.cat.tip': '{name}：{n} 次',
+    'mon.ev.col.seq': '序号',
+    'mon.ev.col.time': '入库时间',
+    'mon.ev.col.kind': '类型',
+    'mon.ev.col.origin': '来源',
+    'mon.ev.col.author': '作者',
+    'mon.ev.col.target': '对象',
+    'mon.ev.col.id': '事件 ID',
+    'mon.ev.all': '全部 {n} 条',
+    'mon.ev.recent': '最近 12 条，共 {n} 条',
+    'mon.ev.empty': '这个节点还没有收到签名事件。',
+
+    // drawer
+    'dr.user': '贡献者',
+    'dr.node': '节点',
+    'dr.loading': '加载中…',
+    'dr.failUser': '没有找到这个贡献者的记录。',
+    'dr.failNode': '这个节点还没有被锚点节点见证过，暂时没有记录。',
+    'dr.viewNode': '查看节点记录',
+    'dr.segSkips': '被跳过 {n} 次',
+    'dr.u.subs': '提交的片段',
+    'dr.u.subsSub': '其中 {used} 个被用上过 · 今天 {today} 个',
+    'dr.u.saved': '为大家节省',
+    'dr.u.savedSub': '片段被跳过 {skips} 次',
+    'dr.u.recent': '最近提交',
+    'dr.u.recentEmpty': '没有最近的提交。',
+    'dr.n.suite': '套件 {suite}',
+    'dr.n.days': '在线天数',
+    'dr.n.daysSub': '{first} 起 · 今天 {w} / {tot} 个锚点见证',
+    'dr.n.written': '写入的片段',
+    'dr.n.writtenSub': '桥接转发 {b} · 原生签名 {n}',
+    'dr.n.skips': '上报的跳过',
+    'dr.n.skipsSub': '节省 {dur}',
+    'dr.n.votes': '转发的投票',
+    'dr.n.votesSub': '服务 {c} 人 · {v} 个视频',
+    'dr.n.stripH': '近 30 天在线',
+    'dr.n.stripL': '30 天前',
+    'dr.n.stripOn': '在线 · {reach} · {w} 个锚点节点见证',
+    'dr.n.stripOff': '未被见证在线',
+    'dr.n.stripTip': '{date}\n{state}\n提交 {sub} · 投票 {vt}\n跳过 {sk} 次 · 节省 {dur}',
+    'dr.n.bridges': '绑定桥',
+    'dr.n.recent': '最近写入的片段',
+    'dr.n.recentEmpty': '这个节点还没有写入过片段。',
+  },
+};
+
 // ---------------------------------------------------------------- basics
 const $ = id => document.getElementById(id);
 const ROUTES = { network: '/dashboard', overview: '/stats/overview', community: '/stats', nodes: '/stats/nodes', council: '/council', monitor: '/monitor' };
@@ -549,60 +1629,110 @@ const PATHS = { '/': 'network', '/dashboard': 'network', '/stats/overview': 'ove
 const EMPTY_SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 const S = {
+  lang: SUPPORTED_LANGS.includes(window.__BSB_LANG) ? window.__BSB_LANG : 'en',
   tab: 'network', site: 'all', sites: [],
   net: null, ov: null, cm: null, lb: null, nd: null, cn: null, mon: null, rate: null, prevMon: null,
   ovMetric: 'submissions', lbSort: 'submissions', lbFilter: 'all', lbPage: 1, ndSort: 'skips', ndPage: 1,
   tables: {}, open: {}, busy: false, again: false, drawer: null,
+  onlineState: null, lastClock: '', tabErr: null,
 };
+
+const isZh = () => S.lang === 'zh-CN';
+const localeTag = () => isZh() ? 'zh-CN' : 'en-US';
+const pl = (n, one, many) => num(n) === 1 ? one : (many || one + 's');
+function t(key, vars) {
+  const dict = I18N[S.lang] || I18N.en;
+  let str = Object.prototype.hasOwnProperty.call(dict, key) ? dict[key]
+    : (Object.prototype.hasOwnProperty.call(I18N.en, key) ? I18N.en[key] : key);
+  if (vars) str = str.replace(/\{(\w+)\}/g, (_, k) => (vars[k] != null ? String(vars[k]) : ''));
+  return str;
+}
 
 // Everything that reaches the page from the network (names, reasons, URLs, IDs) is untrusted text:
 // it goes through esc() into markup, or through textContent, and is never spliced into script.
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-const nf = new Intl.NumberFormat('zh-CN');
+const nfCache = { en: new Intl.NumberFormat('en-US'), 'zh-CN': new Intl.NumberFormat('zh-CN') };
+const getNf = () => nfCache[S.lang] || nfCache.en;
 const num = v => Number(v) || 0;
-const int = v => nf.format(Math.round(num(v)));
-const fix1 = v => { const r = Math.round(v * 10) / 10; return r % 1 === 0 ? nf.format(r) : nf.format(Math.floor(r)) + '.' + String(Math.round((r % 1) * 10)); };
+const int = v => getNf().format(Math.round(num(v)));
+const fix1 = v => {
+  const r = Math.round(v * 10) / 10;
+  if (r % 1 === 0) return getNf().format(r);
+  const sign = r < 0 ? '-' : '', abs = Math.abs(r);
+  return sign + getNf().format(Math.floor(abs)) + '.' + String(Math.round((abs % 1) * 10));
+};
 function compactParts(v) {
   const n = num(v), a = Math.abs(n);
-  if (a >= 1e8) return [a >= 1e10 ? fix1(n / 1e8) : (n / 1e8).toFixed(2), '亿'];
-  if (a >= 1e4) return [a >= 1e6 ? int(n / 1e4) : fix1(n / 1e4), '万'];
+  if (isZh()) {
+    if (a >= 1e8) return [a >= 1e10 ? fix1(n / 1e8) : (n / 1e8).toFixed(2), '亿'];
+    if (a >= 1e4) return [a >= 1e6 ? int(n / 1e4) : fix1(n / 1e4), '万'];
+    return [int(n), ''];
+  }
+  if (a >= 1e9) return [a >= 1e11 ? fix1(n / 1e9) : (n / 1e9).toFixed(2), 'B'];
+  if (a >= 1e6) return [a >= 1e8 ? int(n / 1e6) : fix1(n / 1e6), 'M'];
+  if (a >= 1e3) return [a >= 1e5 ? int(n / 1e3) : fix1(n / 1e3), 'K'];
   return [int(n), ''];
 }
 function axisNum(v, top) {
   if (!v) return '0';
-  if (top >= 1e8) return fix1(v / 1e8) + ' 亿';
-  if (top >= 1e4) return fix1(v / 1e4) + ' 万';
+  if (isZh()) {
+    if (top >= 1e8) return fix1(v / 1e8) + ' 亿';
+    if (top >= 1e4) return fix1(v / 1e4) + ' 万';
+    return int(v);
+  }
+  if (top >= 1e9) return fix1(v / 1e9) + 'B';
+  if (top >= 1e6) return fix1(v / 1e6) + 'M';
+  if (top >= 1e3) return fix1(v / 1e3) + 'K';
   return int(v);
 }
-const compact = v => { const p = compactParts(v); return p[1] ? p[0] + ' ' + p[1] : p[0]; };
-const big = v => { const p = compactParts(v); return esc(p[0]) + (p[1] ? `<small>${p[1]}</small>` : ''); };
+const compact = v => { const p = compactParts(v); return p[1] ? (isZh() ? p[0] + ' ' + p[1] : p[0] + p[1]) : p[0]; };
+const big = v => { const p = compactParts(v); return esc(p[0]) + (p[1] ? `<small>${esc(p[1])}</small>` : ''); };
 function durParts(ms) {
   if (ms == null) return ['—', ''];
   const s = num(ms) / 1000;
-  if (s < 60) return [String(Math.round(s)), '秒'];
-  const m = s / 60; if (m < 60) return [fix1(m), '分钟'];
-  const h = m / 60; if (h < 48) return [fix1(h), '小时'];
-  const d = h / 24; if (d < 730) return [d < 100 ? fix1(d) : int(d), '天'];
-  const y = d / 365.25; return [y < 100 ? fix1(y) : int(y), '年'];
+  if (isZh()) {
+    if (s < 60) return [String(Math.round(s)), '秒'];
+    const m = s / 60; if (m < 60) return [fix1(m), '分钟'];
+    const h = m / 60; if (h < 48) return [fix1(h), '小时'];
+    const d = h / 24; if (d < 730) return [d < 100 ? fix1(d) : int(d), '天'];
+    const y = d / 365.25; return [y < 100 ? fix1(y) : int(y), '年'];
+  }
+  if (s < 60) return [String(Math.round(s)), 'sec'];
+  const m = s / 60; if (m < 60) return [fix1(m), 'min'];
+  const h = m / 60; if (h < 48) { const txt = fix1(h); return [txt, txt === '1' ? 'hr' : 'hrs']; }
+  const d = h / 24; if (d < 730) { const txt = d < 100 ? fix1(d) : int(d); return [txt, txt === '1' ? 'day' : 'days']; }
+  const y = d / 365.25; const txt = y < 100 ? fix1(y) : int(y); return [txt, txt === '1' ? 'yr' : 'yrs'];
 }
 const dur = ms => durParts(ms).join(' ').trim();
-const bigDur = ms => { const p = durParts(ms); return esc(p[0]) + (p[1] ? `<small>${p[1]}</small>` : ''); };
+const bigDur = ms => { const p = durParts(ms); return esc(p[0]) + (p[1] ? `<small>${esc(p[1])}</small>` : ''); };
 function span(secs) {
   const s = Math.max(0, Math.floor(num(secs)));
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-  if (d) return `${d} 天 ${h} 小时`;
-  if (h) return `${h} 小时 ${m} 分`;
-  if (m) return `${m} 分钟`;
-  return `${s} 秒`;
+  if (isZh()) {
+    if (d) return `${d} 天 ${h} 小时`;
+    if (h) return `${h} 小时 ${m} 分`;
+    if (m) return `${m} 分钟`;
+    return `${s} 秒`;
+  }
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m`;
+  return `${s}s`;
 }
 function win(secs) {
   const s = num(secs);
-  if (s < 60) return `${s} 秒`;
-  if (s < 3600) return `${fix1(s / 60)} 分钟`;
-  if (s < 86400) return `${fix1(s / 3600)} 小时`;
-  return `${fix1(s / 86400)} 天`;
+  if (isZh()) {
+    if (s < 60) return `${s} 秒`;
+    if (s < 3600) return `${fix1(s / 60)} 分钟`;
+    if (s < 86400) return `${fix1(s / 3600)} 小时`;
+    return `${fix1(s / 86400)} 天`;
+  }
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${fix1(s / 60)} min`;
+  if (s < 86400) { const v = fix1(s / 3600); return `${v} ${v === '1' ? 'hr' : 'hrs'}`; }
+  const v = fix1(s / 86400); return `${v} ${v === '1' ? 'day' : 'days'}`;
 }
 function bytes(b) {
   if (b == null) return '—';
@@ -622,17 +1752,23 @@ function ago(ms) {
   if (!ms) return '—';
   const s = (Date.now() - num(ms)) / 1000;
   if (s < 0) return when(ms);
-  if (s < 60) return '刚刚';
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
-  if (s < 172800) return `${Math.floor(s / 3600)} 小时前`;
-  return `${Math.floor(s / 86400)} 天前`;
+  if (isZh()) {
+    if (s < 60) return '刚刚';
+    if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+    if (s < 172800) return `${Math.floor(s / 3600)} 小时前`;
+    return `${Math.floor(s / 86400)} 天前`;
+  }
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 172800) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
 }
 const clock = () => { const d = new Date(); return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`; };
 function range(a, b) {
   const f = v => { const n = Math.max(0, num(v)), m = Math.floor(n / 60); return `${m}:${(n % 60).toFixed(1).padStart(4, '0')}`; };
   return `${f(a)} – ${f(b)}`;
 }
-function shortId(s) { const t = String(s || ''); return t.length > 18 ? t.slice(0, 8) + '…' + t.slice(-6) : t; }
+function shortId(s) { const str = String(s || ''); return str.length > 18 ? str.slice(0, 8) + '…' + str.slice(-6) : str; }
 function groupHash(h) {
   const g = String(h).match(/.{1,4}/g) || [String(h)];
   let out = '';
@@ -656,28 +1792,37 @@ const I = {
   moon: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
 };
 const badge = (cls, text, icon) => `<span class="b ${cls}">${icon ? I[icon] : ''}${esc(text)}</span>`;
+const roleLabel = r => r === 'anchor' ? t('role.anchor') : r === 'former_anchor' ? t('role.former_anchor') : t('role.community');
 function roleBadge(role, seed) {
-  const main = role === 'anchor' ? badge('acc', '锚点节点') : role === 'former_anchor' ? badge('', '曾任锚点') : badge('', '社区节点');
-  return main + (seed ? ' ' + badge('', '起始名单') : '');
+  const main = role === 'anchor' ? badge('acc', t('role.anchor')) : role === 'former_anchor' ? badge('', t('role.former_anchor')) : badge('', t('role.community'));
+  return main + (seed ? ' ' + badge('', t('role.seed')) : '');
 }
-const reachBadge = r => r === 'public' ? badge('', '公网可达') : badge('', 'NAT 出站');
-const ORIGIN = { bridge: '桥接转发', genesis: '创世数据', native: '原生签名' };
-const originBadge = o => badge('', ORIGIN[o] || String(o || '—'));
-const PEER = { healthy: ['good', '健康', 'ok'], degraded: ['warn', '降级', 'warn'], pending: ['', '待连接', 'wait'], quarantined: ['bad', '已隔离', 'bad'], network_mismatch: ['bad', '网络不匹配', 'bad'] };
-const SEG = { visible: ['good', '正常', 'ok'], downvoted: ['warn', '已踩下线', 'warn'], hidden: ['bad', '已隐藏', 'bad'] };
-const stateBadge = (map, st) => { const h = map[st]; return h ? badge(h[0], h[1], h[2]) : badge('', String(st || '—')); };
-// Category names as the extension shows them (its zh_CN locale); the last two exist only on YouTube.
+const reachLabel = r => r === 'public' ? t('reach.public') : t('reach.nat');
+const reachBadge = r => badge('', reachLabel(r));
+const ORIGIN = { bridge: 'origin.bridge', genesis: 'origin.genesis', native: 'origin.native' };
+const originBadge = o => badge('', ORIGIN[o] ? t(ORIGIN[o]) : String(o || '—'));
+const PEER = { healthy: ['good', 'peer.healthy', 'ok'], degraded: ['warn', 'peer.degraded', 'warn'], pending: ['', 'peer.pending', 'wait'], quarantined: ['bad', 'peer.quarantined', 'bad'], network_mismatch: ['bad', 'peer.network_mismatch', 'bad'] };
+const SEG = { visible: ['good', 'seg.visible', 'ok'], downvoted: ['warn', 'seg.downvoted', 'warn'], hidden: ['bad', 'seg.hidden', 'bad'] };
+const stateBadge = (map, st) => { const h = map[st]; return h ? badge(h[0], t(h[1]), h[2]) : badge('', String(st || '—')); };
 const CAT = {
-  sponsor: '赞助/恰饭', selfpromo: '无偿/自我推广', exclusive_access: '独家访问/抢先体验', interaction: '三连/互动提醒',
-  intro: '过场/开场动画', outro: '鸣谢/结束画面', preview: '回顾/概要', filler: '离题闲聊/玩笑', music_offtopic: '音乐:非音乐部分',
-  poi_highlight: '精彩时刻/重点', padding: '填充内容/前黑/后黑', jumpscare: '惊吓片段',
-  aigc_voiceover: 'AIGC 配音', aigc_script: 'AIGC 文案', aigc_video: 'AIGC 视频', aigc_overall: 'AIGC 整体',
-  chapter: '章节', hook: '开场钩子',
+  sponsor: 'cat.sponsor', selfpromo: 'cat.selfpromo', exclusive_access: 'cat.exclusive_access', interaction: 'cat.interaction',
+  intro: 'cat.intro', outro: 'cat.outro', preview: 'cat.preview', filler: 'cat.filler', music_offtopic: 'cat.music_offtopic',
+  poi_highlight: 'cat.poi_highlight', padding: 'cat.padding', jumpscare: 'cat.jumpscare',
+  aigc_voiceover: 'cat.aigc_voiceover', aigc_script: 'cat.aigc_script', aigc_video: 'cat.aigc_video', aigc_overall: 'cat.aigc_overall',
+  chapter: 'cat.chapter', hook: 'cat.hook',
 };
-const catName = c => CAT[c] || String(c || '—');
+const catName = c => CAT[c] ? t(CAT[c]) : String(c || '—');
 const catChip = c => `<span class="b" data-tip="${esc(c)}">${esc(catName(c))}</span>`;
-const KIND = { 'segment.submit': '提交片段', 'segment.vote': '片段投票', 'segment.cid_migrate': '分 P 迁移', 'trust.attest': '信任声明', 'council.propose': '发起决议', 'council.vote': '决议投票', 'council.appoint': '创世任命' };
-const SITE = { all: '全部站点', Bilibili: '哔哩哔哩', YouTube: 'YouTube' };
+const KIND = { 'segment.submit': 'kind.segment.submit', 'segment.vote': 'kind.segment.vote', 'segment.cid_migrate': 'kind.segment.cid_migrate', 'trust.attest': 'kind.trust.attest', 'council.propose': 'kind.council.propose', 'council.vote': 'kind.council.vote', 'council.appoint': 'kind.council.appoint' };
+const kindName = k => KIND[k] ? t(KIND[k]) : String(k || '—');
+const SITE = { all: 'site.all', Bilibili: 'site.Bilibili', YouTube: 'site.YouTube' };
+const siteName = s => SITE[s] ? t(SITE[s]) : String(s || '');
+const METRIC = { submissions: 'metric.submissions', skips: 'metric.skips', savedMs: 'metric.savedMs' };
+const metricName = m => METRIC[m] ? t(METRIC[m]) : String(m || '');
+const RES = { voting: ['acc', 'res.voting', 'wait'], notice: ['warn', 'res.notice', 'wait'], settling: ['warn', 'res.settling', 'wait'], passed: ['good', 'res.passed', 'ok'], rejected: ['bad', 'res.rejected', 'bad'], expired: ['', 'res.expired', ''], moot: ['', 'res.moot', ''] };
+const BALLOT = { approve: ['good', 'ballot.approve', 'ok'], reject: ['bad', 'ballot.reject', 'bad'], abstain: ['', 'ballot.abstain', ''], pending: ['', 'ballot.pending', 'wait'], missed: ['', 'ballot.missed', ''] };
+const ALARM = { expired_backdated_quorum: 'alarm.expired_backdated_quorum', former_roster_quorum: 'alarm.former_roster_quorum', unsupported_rules_upgrade: 'alarm.unsupported_rules_upgrade' };
+const alarmText = k => ALARM[k] ? t(ALARM[k]) : String(k || '');
 
 function hashHex(s) {
   s = String(s || '');
@@ -707,26 +1852,26 @@ function avatar(key, size, round) {
   avCache.set(ck, out);
   return out;
 }
-const copyBtn = text => `<button class="ibtn" data-copy="${esc(text)}" aria-label="复制" data-tip="复制">${I.copy}</button>`;
+const copyBtn = text => `<button class="ibtn" data-copy="${esc(text)}" aria-label="${esc(t('btn.copy'))}" data-tip="${esc(t('btn.copy'))}">${I.copy}</button>`;
 const empty = text => `<div class="empty">${I.box}${esc(text)}</div>`;
 
 function nodeWho(pk, name, sub, size) {
   const key = String(pk || '');
   const nm = String(name || '').trim();
-  return `<button class="who" data-node="${esc(key)}">${avatar(key, size || 28, false)}<span class="wt"><span class="nm${nm ? '' : ' mono'}">${esc(nm || shortId(key))}</span><span class="id">${esc(sub != null && sub !== shortId(key) ? sub : (nm ? shortId(key) : '还没有起名'))}</span></span></button>`;
+  return `<button class="who" data-node="${esc(key)}">${avatar(key, size || 28, false)}<span class="wt"><span class="nm${nm ? '' : ' mono'}">${esc(nm || shortId(key))}</span><span class="id">${esc(sub != null && sub !== shortId(key) ? sub : (nm ? shortId(key) : t('who.unnamed')))}</span></span></button>`;
 }
 function userWho(u) {
   const uid = String(u.publicUserID || '');
   const named = Boolean(u.hasCustomName) && Boolean(u.userName) && u.userName !== uid;
   let h = `<button class="who" data-user="${esc(uid)}">${avatar(uid, 28, true)}<span class="wt"><span class="nm${named ? '' : ' mono'}">${esc(named ? u.userName : shortId(uid))}</span>${named ? `<span class="id">${esc(shortId(uid))}</span>` : ''}</span></button>`;
-  if (u.isNode) h += `<button class="bbtn" data-node="${esc(uid)}" data-tip="这个贡献者是一个节点，点开看节点记录">${roleBadge(u.nodeRole || 'community', u.isSeed)}</button>`;
+  if (u.isNode) h += `<button class="bbtn" data-node="${esc(uid)}" data-tip="${esc(t('who.nodeTip'))}">${roleBadge(u.nodeRole || 'community', u.isSeed)}</button>`;
   return `<div class="whoc">${h}</div>`;
 }
 function videoLink(id, start) {
   const s = String(id || '');
-  const t = start != null ? Math.floor(num(start)) : null;
-  if (/^BV[0-9A-Za-z]{10}$/.test(s)) return `<a class="mono link" href="https://www.bilibili.com/video/${s}${t != null ? '?t=' + t : ''}" target="_blank" rel="noopener noreferrer">${s}</a>`;
-  if (/^[0-9A-Za-z_-]{11}$/.test(s)) return `<a class="mono link" href="https://www.youtube.com/watch?v=${s}${t != null ? '&t=' + t + 's' : ''}" target="_blank" rel="noopener noreferrer">${s}</a>`;
+  const sec = start != null ? Math.floor(num(start)) : null;
+  if (/^BV[0-9A-Za-z]{10}$/.test(s)) return `<a class="mono link" href="https://www.bilibili.com/video/${s}${sec != null ? '?t=' + sec : ''}" target="_blank" rel="noopener noreferrer">${s}</a>`;
+  if (/^[0-9A-Za-z_-]{11}$/.test(s)) return `<a class="mono link" href="https://www.youtube.com/watch?v=${s}${sec != null ? '&t=' + sec + 's' : ''}" target="_blank" rel="noopener noreferrer">${s}</a>`;
   return `<span class="mono">${esc(s || '—')}</span>`;
 }
 
@@ -746,7 +1891,7 @@ function ledger(rows) {
 function ledgerSmart(key, rows, calm) {
   const nz = rows.filter(r => r.length === 2 && num(r[1]) !== 0);
   return (nz.length ? ledger(nz) : `<p class="calm"><span class="ic good">${I.ok}</span>${esc(calm)}</p>`)
-    + `<details data-keep="${key}"${S.open[key] ? ' open' : ''}><summary>全部明细</summary><div style="height:12px"></div>${ledger(rows)}</details>`;
+    + `<details data-keep="${key}"${S.open[key] ? ' open' : ''}><summary>${esc(t('ledger.allDetails'))}</summary><div style="height:12px"></div>${ledger(rows)}</details>`;
 }
 const trio = items => '<div class="trio">' + items.map(([l, v]) => `<div><div class="l">${esc(l)}</div><div class="v">${int(v)}</div></div>`).join('') + '</div>';
 function rankedBars(items, unit) {
@@ -767,20 +1912,20 @@ function ticks(max, integer) {
   for (let v = 0; v <= top + step * 1e-6; v += step) out.push(v);
   return out;
 }
-// cfg: { label, fmt(v), integer, cols: [{ x, full, v: [numbers] | null, dim, tip: [[name, text, seriesIndex]] }] }
+// cfg: { label, xHeader, fmt(v), integer, cols: [{ x, full, v: [numbers] | null, dim, tip: [[name, text, seriesIndex]] }] }
 function drawChart(id, cfg) {
   const host = $(id); if (!host) return;
   if (cfg) charts.set(id, cfg); else cfg = charts.get(id);
   if (!cfg) return;
   const W = Math.max(260, Math.floor(host.clientWidth || 640));
-  const sig = W + '|' + (S.tables[id] ? 't' : 'c') + '|' + JSON.stringify(cfg.cols) + '|' + (cfg.unit || '');
+  const sig = S.lang + '|' + W + '|' + (S.tables[id] ? 't' : 'c') + '|' + JSON.stringify(cfg.cols) + '|' + (cfg.unit || '');
   if (host.dataset.sig === sig) return;
   host.dataset.sig = sig;
-  if (!cfg.cols.length || (!S.tables[id] && !cfg.cols.some(c => c.v && c.v.some(v => num(v) > 0)))) { host.innerHTML = empty(cfg.none || '这段时间还没有数据。'); return; }
+  if (!cfg.cols.length || (!S.tables[id] && !cfg.cols.some(c => c.v && c.v.some(v => num(v) > 0)))) { host.innerHTML = empty(cfg.none || t('chart.empty')); return; }
   if (S.tables[id]) {
-    const head = ['日期'].concat(cfg.cols[0].tip.map(t => t[0]));
+    const head = [cfg.xHeader || t('chart.date')].concat(cfg.cols[0].tip.map(row => row[0]));
     host.innerHTML = '<div class="tw"><table><thead><tr>' + head.map((h, i) => `<th${i ? ' class="n"' : ''}>${esc(h)}</th>`).join('') + '</tr></thead><tbody>'
-      + cfg.cols.map(c => `<tr><td>${esc(c.full || c.x)}</td>` + c.tip.map(t => `<td class="n">${esc(t[1])}</td>`).join('') + '</tr>').join('') + '</tbody></table></div>';
+      + cfg.cols.map(c => `<tr><td>${esc(c.full || c.x)}</td>` + c.tip.map(row => `<td class="n">${esc(row[1])}</td>`).join('') + '</tr>').join('') + '</tbody></table></div>';
     return;
   }
   const H = cfg.h || 220, ml = 46, mr = 8, mt = 22, mb = 26, iw = W - ml - mr, ih = H - mt - mb;
@@ -789,13 +1934,13 @@ function drawChart(id, cfg) {
   const tk = ticks(Math.max(0, ...totals), cfg.integer), top = tk[tk.length - 1] || 1;
   const y = v => mt + ih - (v / top) * ih;
   let imax = -1;
-  totals.forEach((t, i) => { if (cfg.cols[i].v && t > 0 && (imax < 0 || t > totals[imax])) imax = i; });
+  totals.forEach((tot, i) => { if (cfg.cols[i].v && tot > 0 && (imax < 0 || tot > totals[imax])) imax = i; });
   const labelLast = band >= 34 && totals[n - 1] > 0 && cfg.cols[n - 1].v && (n - 1 - imax) >= 2;
   const step = Math.max(1, Math.ceil(46 / band));
   let s = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(cfg.label || '')}">`;
-  for (const t of tk) {
-    const yy = Math.round(y(t)) + .5;
-    s += `<line class="${t === 0 ? 'axis' : 'grid'}" x1="${ml}" x2="${W - mr}" y1="${yy}" y2="${yy}"/><text x="${ml - 8}" y="${yy + 4}" text-anchor="end">${esc(cfg.fmt(t, top))}</text>`;
+  for (const tv of tk) {
+    const yy = Math.round(y(tv)) + .5;
+    s += `<line class="${tv === 0 ? 'axis' : 'grid'}" x1="${ml}" x2="${W - mr}" y1="${yy}" y2="${yy}"/><text x="${ml - 8}" y="${yy + 4}" text-anchor="end">${esc(cfg.fmt(tv, top))}</text>`;
   }
   cfg.cols.forEach((c, i) => {
     const cx = ml + band * i + band / 2, x0 = cx - bw / 2;
@@ -854,13 +1999,13 @@ function showTip(x, y, title, rows, text) {
 }
 const hideTip = () => tipEl.classList.remove('on');
 function tipFrom(e) {
-  const t = e.target instanceof Element ? e.target.closest('[data-ci], [data-tip]') : null;
-  if (!t) { hideTip(); return; }
-  if (t.dataset.ci != null) {
-    const cfg = charts.get(t.dataset.chart), c = cfg && cfg.cols[Number(t.dataset.ci)];
+  const el = e.target instanceof Element ? e.target.closest('[data-ci], [data-tip]') : null;
+  if (!el) { hideTip(); return; }
+  if (el.dataset.ci != null) {
+    const cfg = charts.get(el.dataset.chart), c = cfg && cfg.cols[Number(el.dataset.ci)];
     if (c) showTip(e.clientX, e.clientY, c.full || c.x, c.tip);
   } else {
-    showTip(e.clientX, e.clientY, null, null, t.dataset.tip);
+    showTip(e.clientX, e.clientY, null, null, el.dataset.tip);
   }
 }
 document.addEventListener('pointermove', tipFrom);
@@ -900,6 +2045,19 @@ const LOAD = {
   },
 };
 
+function renderTabErr() {
+  const err = S.tabErr;
+  if (!err) { put('tab-err', ''); return; }
+  let body;
+  if (err.status === 503) body = `<b>${esc(t('err.503.b'))}</b> ${esc(t('err.503.d'))}`;
+  else if (err.status === 429) body = `<b>${esc(t('err.429.b'))}</b> ${esc(t('err.429.d'))}`;
+  else {
+    const code = err.status ? (isZh() ? `（HTTP ${int(err.status)}）` : ` (HTTP ${int(err.status)})`) : '';
+    body = `<b>${esc(t('err.other.b', { code }))}</b> ${esc(t('err.other.d'))}`;
+  }
+  put('tab-err', `<div class="nt warn"><span class="ic warn">${I.warn}</span><div>${body}</div></div>`);
+}
+
 async function refresh() {
   if (S.busy) { S.again = true; return; }
   S.busy = true;
@@ -914,10 +2072,8 @@ async function refresh() {
       }
     } catch (e) { tabErr = e; }
     // The node itself answers, only this page's data did not come: say why instead of "disconnected".
-    put('tab-err', !tabErr ? '' : `<div class="nt warn"><span class="ic warn">${I.warn}</span><div>${
-      tabErr.status === 503 ? '<b>这一页的数据暂时不提供。</b> 节点确立锚点名单之前不对外提供全网数据，确立后会自动出现。'
-      : tabErr.status === 429 ? '<b>请求太频繁，被这个节点限流了。</b> 稍后会自动重试。'
-      : `<b>这一页的数据没取到${tabErr.status ? `（HTTP ${int(tabErr.status)}）` : ''}。</b> 稍后会自动重试。`}</div></div>`);
+    S.tabErr = tabErr;
+    renderTabErr();
     $('view-' + S.tab).classList.toggle('dimmed', Boolean(tabErr));
     online(true);
   } catch (e) {
@@ -928,47 +2084,90 @@ async function refresh() {
   }
 }
 
-function online(ok) {
+function renderFooterMeta() {
+  const d = S.net; if (!d) return;
+  const ts = S.lastClock || clock();
+  $('ft-meta').textContent = t('footer.meta', {
+    ver: d.self_node.version,
+    rules: d.trust && d.trust.rules_version != null ? d.trust.rules_version : '—',
+    net: shortId(d.self_node.network_id),
+    clock: ts,
+  });
+}
+
+function online(ok, keepClock) {
+  S.onlineState = ok;
   $('main').classList.toggle('stale', !ok);
-  if (!ok) { put('live', `<span class="dot bad"></span><b>连接中断</b><span class="hs">正在重试</span>`); return; }
-  const d = S.net, h = health(d), name = (d.self_node.node_name || '').trim() || shortId(d.self_node.node_pubkey);
+  if (!ok) {
+    put('live', `<span class="dot bad"></span><b>${esc(t('live.disconnected'))}</b><span class="hs">${esc(t('live.retrying'))}</span>`);
+    $('live').removeAttribute('data-tip');
+    renderFooterMeta();
+    return;
+  }
+  const d = S.net; if (!d) return;
+  if (!keepClock || !S.lastClock) S.lastClock = clock();
+  const h = health(d), name = (d.self_node.node_name || '').trim() || shortId(d.self_node.node_pubkey);
   const live = $('live');
-  live.innerHTML = `<span class="dot ${h.lvl} pulse"></span><b>${esc(name)}</b><span class="hs">${esc(h.title)}</span>`;
-  live.dataset.tip = `${h.title}：${h.text}\n更新于 ${clock()}`;
+  live.innerHTML = `<span class="dot ${h.lvl}${keepClock ? '' : ' pulse'}"></span><b>${esc(name)}</b><span class="hs">${esc(h.title)}</span>`;
+  live.dataset.tip = t('live.tip', { title: h.title, text: h.text, clock: S.lastClock });
   last.delete('live');
-  $('ft-meta').textContent = `BSB-Mesh v${d.self_node.version} · 规则集 ${d.trust.rules_version != null ? d.trust.rules_version : '—'} · 网络 ${shortId(d.self_node.network_id)} · 每 5 秒自动刷新 · 更新于 ${clock()}`;
+  renderFooterMeta();
 }
 
 function health(d) {
-  const t = d.trust || {}, p = d.peers || {}, list = p.list || [];
+  const tr = d.trust || {}, p = d.peers || {}, list = p.list || [];
   const lag = Math.max(0, ...list.map(x => num(x.lag_events)));
-  if (t.established === false) return { lvl: 'warn', icon: 'wait', title: '正在确立锚点名单', text: t.council_waiting || '正在向置顶节点核对名单，确立之前暂不对外提供片段。' };
-  if (num(t.council_alarms) > 0) return { lvl: 'bad', icon: 'bad', title: '有名单告警', text: `记录到 ${int(t.council_alarms)} 条名单告警，需要运营者核查。` };
-  if (!num(p.total)) return { lvl: 'info', icon: 'ok', title: '单机运行', text: '还没有配置或发现任何对等节点。' };
-  if (!num(p.healthy)) return { lvl: 'bad', icon: 'bad', title: '与全网失联', text: `${int(p.total)} 个对等节点目前都连不上。` };
-  if (num(p.healthy) < num(p.total)) return { lvl: 'warn', icon: 'warn', title: '部分节点连不上', text: `${int(p.total)} 个对等节点里有 ${int(num(p.total) - num(p.healthy))} 个不健康。` };
-  if (lag > 0) return { lvl: 'warn', icon: 'wait', title: '正在追赶', text: `比对等节点最多落后 ${int(lag)} 条事件，正在同步。` };
-  return { lvl: 'good', icon: 'ok', title: '运行正常', text: `已与 ${int(p.total)} 个对等节点全部同步。` };
+  if (tr.established === false) return { lvl: 'warn', icon: 'wait', title: t('health.est.t'), text: tr.council_waiting || t('health.est.d') };
+  if (num(tr.council_alarms) > 0) return { lvl: 'bad', icon: 'bad', title: t('health.alarm.t'), text: t('health.alarm.d', { n: int(tr.council_alarms), unit: pl(tr.council_alarms, 'alarm') }) };
+  if (!num(p.total)) return { lvl: 'info', icon: 'ok', title: t('health.solo.t'), text: t('health.solo.d') };
+  if (!num(p.healthy)) return { lvl: 'bad', icon: 'bad', title: t('health.offline.t'), text: t('health.offline.d', { n: int(p.total), unit: pl(p.total, 'peer is', 'peers are') }) };
+  if (num(p.healthy) < num(p.total)) {
+    const bad = num(p.total) - num(p.healthy);
+    return { lvl: 'warn', icon: 'warn', title: t('health.partial.t'), text: t('health.partial.d', { bad: int(bad), total: int(p.total), unit: pl(p.total, 'peer is', 'peers are') }) };
+  }
+  if (lag > 0) return { lvl: 'warn', icon: 'wait', title: t('health.lag.t'), text: t('health.lag.d', { n: int(lag), unit: pl(lag, 'event') }) };
+  return { lvl: 'good', icon: 'ok', title: t('health.ok.t'), text: t('health.ok.d', { n: int(p.total), unit: pl(p.total, 'peer') }) };
 }
 
-// ---------------------------------------------------------------- shell: notices, site filter, controls
+// ---------------------------------------------------------------- shell: notices, site filter, controls, i18n
+function applyStaticI18n() {
+  document.documentElement.lang = S.lang;
+  document.title = t('page.title');
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    el.textContent = t(el.dataset.i18n);
+  });
+  document.querySelectorAll('[data-i18n-aria]').forEach(el => {
+    el.setAttribute('aria-label', t(el.dataset.i18nAria));
+  });
+  const lb = $('lang-btn');
+  if (lb) {
+    const label = isZh() ? 'EN' : '中文';
+    const tip = isZh() ? 'Switch to English' : '切换到简体中文';
+    lb.textContent = label;
+    lb.dataset.tip = tip;
+    lb.setAttribute('aria-label', tip);
+  }
+  const tb = $('theme');
+  if (tb) tb.dataset.tip = t('theme.toggle');
+}
+
 function renderShell() {
-  const d = S.net, t = d.trust || {};
+  const d = S.net, tr = d.trust || {};
   const sites = d.self_node.enabled_services && d.self_node.enabled_services.length ? d.self_node.enabled_services : ['Bilibili'];
   S.sites = sites;
   if (S.site !== 'all' && !sites.includes(S.site)) S.site = 'all';
   const segHtml = sites.length > 1
-    ? ['all'].concat(sites).map(s => `<button data-act="site" data-val="${esc(s)}" aria-pressed="${S.site === s}">${esc(SITE[s] || s)}</button>`).join('')
+    ? ['all'].concat(sites).map(s => `<button data-act="site" data-val="${esc(s)}" aria-pressed="${S.site === s}">${esc(siteName(s))}</button>`).join('')
     : '';
   for (const id of ['ov-sites', 'cm-sites']) { put(id, segHtml); $(id).style.display = segHtml ? '' : 'none'; }
 
   let n = '';
-  if (t.established === false) n += `<div class="nt warn"><span class="ic warn">${I.wait}</span><div><b>这个节点还没有确立锚点名单。</b> ${esc(t.council_waiting || '正在向置顶节点核对，确立之前暂不对外提供片段。')}</div></div>`;
-  if (num(t.council_alarms) > 0) n += `<div class="nt bad"><span class="ic bad">${I.bad}</span><div><b>名单告警 ${int(t.council_alarms)} 条。</b> 详情见“治理”页。</div></div>`;
-  const promo = t.promotion_notice;
+  if (tr.established === false) n += `<div class="nt warn"><span class="ic warn">${I.wait}</span><div><b>${esc(t('notice.est.b'))}</b> ${esc(tr.council_waiting || t('notice.est.d'))}</div></div>`;
+  if (num(tr.council_alarms) > 0) n += `<div class="nt bad"><span class="ic bad">${I.bad}</span><div><b>${esc(t('notice.alarm.b', { n: int(tr.council_alarms), unit: pl(tr.council_alarms, 'alarm') }))}</b> ${esc(t('notice.alarm.d'))}</div></div>`;
+  const promo = tr.promotion_notice;
   if (promo) {
-    const fill = (promo.backfilling_services || []).join('、');
-    n += `<div class="nt info"><span class="ic">${I.wait}</span><div><b>这个节点即将成为锚点节点。</b> ${esc(promo.message || '')}${fill ? ` 正在补齐站点：${esc(fill)}。` : ''} <span class="muted mono">决议 ${esc(shortId(promo.resolution_id))}</span></div></div>`;
+    const fill = (promo.backfilling_services || []).map(siteName).join(isZh() ? '、' : ', ');
+    n += `<div class="nt info"><span class="ic">${I.wait}</span><div><b>${esc(t('notice.promo.b'))}</b> ${esc(promo.message || '')}${fill ? esc(t('notice.promo.fill', { sites: fill })) : ''} <span class="muted mono">${esc(t('notice.promo.res', { id: shortId(promo.resolution_id) }))}</span></div></div>`;
   }
   put('notices', n);
   syncControls();
@@ -991,416 +2190,461 @@ function syncControls() {
 // ---------------------------------------------------------------- 1. this node
 function renderNetwork() {
   const d = S.net; if (!d) return;
-  const me = d.self_node, t = d.trust || {}, p = d.peers || {}, list = p.list || [], sf = d.stats_federation || {}, rec = d.reconcile || {}, data = d.data || {}, sec = d.security || {};
+  const me = d.self_node, tr = d.trust || {}, p = d.peers || {}, list = p.list || [], sf = d.stats_federation || {}, rec = d.reconcile || {}, data = d.data || {}, sec = d.security || {};
   const h = health(d);
-  const anchors = t.anchor_nodes || [];
+  const anchors = tr.anchor_nodes || [];
   const selfAnchor = anchors.find(a => a.pubkey === me.node_pubkey);
   const lag = Math.max(0, ...list.map(x => num(x.lag_events)));
   const gDiff = list.filter(x => x.genesis_match === false).length;
   const sites = S.sites;
-  const listText = t.appointment_seq
-    ? (num(t.appointment_sub_seq)
-        ? `第 ${int(t.appointment_seq)}.${int(t.appointment_sub_seq)} 期创世子证书任命`
-        : `第 ${int(t.appointment_seq)} 期创世母证书任命`)
-    : '起始名单';
-  const item = (lvl, icon, text, sub) => `<li><span class="ic ${lvl}">${I[icon]}</span><div>${text}${sub ? `<div class="sub">${sub}</div>` : ''}</div></li>`;
+  const listText = tr.appointment_seq
+    ? (num(tr.appointment_sub_seq)
+        ? t('nw.appt.sub', { seq: int(tr.appointment_seq), sub: int(tr.appointment_sub_seq) })
+        : t('nw.appt.root', { seq: int(tr.appointment_seq) }))
+    : t('nw.appt.seed');
+  const item = (lvl, icon, text, sub) => `<li><span class="ic ${lvl}">${I[icon]}</span><div>${esc(text)}${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div></li>`;
+  const stepsPart = num(tr.council_steps) ? t('nw.chk.estSteps', { n: int(tr.council_steps), unit: pl(tr.council_steps, 'resolution') }) : '';
+  const peersSub = t('nw.chk.peersSub', { pinned: int(p.pinned), disc: int(p.discovered) })
+    + (num(p.degraded) ? t('nw.chk.degraded', { n: int(p.degraded) }) : '')
+    + (num(p.quarantined) ? t('nw.chk.quarantined', { n: int(p.quarantined) }) : '');
   const checks = [
-    t.established === false
-      ? item('warn', 'wait', '锚点名单尚未确立', esc(t.council_waiting || '正在向置顶节点核对'))
-      : item('good', 'ok', '锚点名单已确立', `${listText}${num(t.council_steps) ? `，之后经过 ${int(t.council_steps)} 次决议变更` : ''} · 共 ${anchors.length} 个锚点节点`),
+    tr.established === false
+      ? item('warn', 'wait', t('nw.chk.estFail'), tr.council_waiting || t('nw.chk.estWait'))
+      : item('good', 'ok', t('nw.chk.estOk'), t('nw.chk.estSub', { src: listText, steps: stepsPart, n: int(anchors.length), unit: pl(anchors.length, 'anchor node') })),
     !num(p.total)
-      ? item('', 'wait', '没有对等节点', '单机独立运行')
-      : item(num(p.healthy) === num(p.total) ? 'good' : (num(p.healthy) ? 'warn' : 'bad'), num(p.healthy) === num(p.total) ? 'ok' : 'warn', `${int(p.healthy)} / ${int(p.total)} 个对等节点健康`, `置顶 ${int(p.pinned)} · 自动发现 ${int(p.discovered)}${num(p.degraded) ? ` · 降级 ${int(p.degraded)}` : ''}${num(p.quarantined) ? ` · 已隔离 ${int(p.quarantined)}` : ''}`),
-    num(p.total) ? (lag > 0 ? item('warn', 'wait', `落后 ${int(lag)} 条事件`, '正在从对等节点拉取') : item('good', 'ok', '事件已全部追平', `本机序号 ${int(me.latest_seq)}`)) : '',
-    num(p.total) ? (gDiff ? item('bad', 'bad', `${gDiff} 个对等节点的创世数据不同`, '它们属于另一份起点数据，不会互相同步') : item('good', 'ok', '创世数据与对等节点一致', '')) : '',
-    num(t.council_alarms) ? item('bad', 'bad', `${int(t.council_alarms)} 条名单告警`, '详情见“治理”页') : item('good', 'ok', '没有名单告警', ''),
+      ? item('', 'wait', t('nw.chk.noPeer'), t('nw.chk.solo'))
+      : item(num(p.healthy) === num(p.total) ? 'good' : (num(p.healthy) ? 'warn' : 'bad'), num(p.healthy) === num(p.total) ? 'ok' : 'warn', t('nw.chk.peers', { ok: int(p.healthy), total: int(p.total) }), peersSub),
+    num(p.total) ? (lag > 0 ? item('warn', 'wait', t('nw.chk.lag', { n: int(lag), unit: pl(lag, 'event') }), t('nw.chk.lagSub')) : item('good', 'ok', t('nw.chk.caughtUp'), t('nw.chk.localSeq', { n: int(me.latest_seq) }))) : '',
+    num(p.total) ? (gDiff ? item('bad', 'bad', t('nw.chk.gDiff', { n: int(gDiff), unit: pl(gDiff, 'peer has', 'peers have') }), t('nw.chk.gDiffSub')) : item('good', 'ok', t('nw.chk.gOk'), '')) : '',
+    num(tr.council_alarms) ? item('bad', 'bad', t('nw.chk.alarm', { n: int(tr.council_alarms), unit: pl(tr.council_alarms, 'alarm') }), t('nw.chk.alarmSub')) : item('good', 'ok', t('nw.chk.noAlarm'), ''),
   ].join('');
-  const siteNote = t.self_is_anchor ? '锚点节点托管全部站点' : (t.promotion_notice ? '晋升公示期，正在补齐全部站点' : '社区节点按配置托管');
+  const siteNote = tr.self_is_anchor ? t('nw.site.anchor') : (tr.promotion_notice ? t('nw.site.promo') : t('nw.site.comm'));
   put('nw-hero', `<div class="nh"><div>
       <div class="st ${h.lvl}"><div class="st-ic">${I[h.icon]}</div><div><div class="st-t">${esc(h.title)}</div><div class="st-d">${esc(h.text)}</div></div></div>
       <div class="idl">
-        <span class="who">${avatar(me.node_pubkey, 40, false)}<span class="wt"><span class="nm" style="font-size:16px">${esc((me.node_name || '').trim() || '未命名节点')}</span><span class="id">${esc(shortId(me.node_pubkey))}</span></span></span>
+        <span class="who">${avatar(me.node_pubkey, 40, false)}<span class="wt"><span class="nm" style="font-size:16px">${esc((me.node_name || '').trim() || t('nw.unnamedNode'))}</span><span class="id">${esc(shortId(me.node_pubkey))}</span></span></span>
         ${copyBtn(me.node_pubkey)}
-        <span class="badges">${roleBadge(t.self_is_anchor ? 'anchor' : 'community', selfAnchor && selfAnchor.seed)}${sites.map(s => ' ' + `<span class="b" data-tip="${esc(siteNote)}">${esc(SITE[s] || s)}</span>`).join('')}</span>
+        <span class="badges">${roleBadge(tr.self_is_anchor ? 'anchor' : 'community', selfAnchor && selfAnchor.seed)}${sites.map(s => ' ' + `<span class="b" data-tip="${esc(siteNote)}">${esc(siteName(s))}</span>`).join('')}</span>
       </div>
-      <div class="meta">版本 v${esc(me.version)} · 已运行 ${span(me.uptime_secs)} · 规则集 ${esc(t.rules_version)}${me.public_url ? ` · <span class="mono">${esc(me.public_url)}</span>` : ''}${(me.node_name || '').trim() ? '' : ' · 可在配置里设置 [node] name 给节点起名'}</div>
+      <div class="meta">${esc(t('nw.meta', { ver: me.version, up: span(me.uptime_secs), rules: tr.rules_version }))}${me.public_url ? ` · <span class="mono">${esc(me.public_url)}</span>` : ''}${(me.node_name || '').trim() ? '' : esc(t('nw.meta.nameHint'))}</div>
     </div><ul class="chk">${checks}</ul></div>`);
 
   const o = data.events_by_origin || {};
+  const totalSegs = num(data.genesis_segments) + num(data.federated_segments);
   put('nw-tiles',
-    tile('本机持有片段', big(num(data.genesis_segments) + num(data.federated_segments)), `其中已隐藏 ${compact(data.hidden_segments)} · 联邦新增 ${compact(data.federated_segments)}`, int(num(data.genesis_segments) + num(data.federated_segments)))
-    + tile('已为大家节省', bigDur(sf.total_saved_ms), `累计跳过 ${compact(sf.total_skips)} 次`, `${int(sf.total_skips)} 次跳过`)
-    + tile('签名事件', big(me.total_events), `原生签名 ${int(o.native)} · 桥接转发 ${int(o.bridge)}`, int(me.total_events))
-    + tile('对等节点', `${int(p.healthy)}<small>/ ${int(p.total)} 健康</small>`, `今日在线节点 ${int(sf.today_active_nodes)} 个 · 累计验证 ${int(sf.lifetime_verified_nodes)} 个`));
+    tile(t('nw.tile.segs'), big(totalSegs), esc(t('nw.tile.segsSub', { hidden: compact(data.hidden_segments), fed: compact(data.federated_segments) })), int(totalSegs))
+    + tile(t('nw.tile.saved'), bigDur(sf.total_saved_ms), esc(t('nw.tile.savedSub', { skips: compact(sf.total_skips) })), t('nw.tile.savedTitle', { skips: int(sf.total_skips) }))
+    + tile(t('nw.tile.events'), big(me.total_events), esc(t('nw.tile.eventsSub', { native: int(o.native), bridge: int(o.bridge) })), int(me.total_events))
+    + tile(t('nw.tile.peers'), `${int(p.healthy)}<small>${esc(t('nw.tile.peersUnit', { total: int(p.total) }))}</small>`, esc(t('nw.tile.peersSub', { today: int(sf.today_active_nodes), lifetime: int(sf.lifetime_verified_nodes) }))));
 
-  $('nw-peers-hint').textContent = list.length ? `${list.length} 个` : '';
-  put('nw-peers', list.length ? '<div class="tw"><table><thead><tr><th>节点</th><th>来源</th><th>状态</th><th class="n">延迟</th><th class="n">同步</th><th class="n hs">失败 / 惩罚分</th></tr></thead><tbody>'
+  $('nw-peers-hint').textContent = list.length ? t('nw.peers.hint', { n: int(list.length) }) : '';
+  put('nw-peers', list.length ? `<div class="tw"><table><thead><tr><th>${esc(t('nw.peers.col.node'))}</th><th>${esc(t('nw.peers.col.src'))}</th><th>${esc(t('nw.peers.col.status'))}</th><th class="n">${esc(t('nw.peers.col.rtt'))}</th><th class="n">${esc(t('nw.peers.col.sync'))}</th><th class="n hs">${esc(t('nw.peers.col.fail'))}</th></tr></thead><tbody>`
     + list.map(x => {
       const rtt = x.rtt_ms == null ? '—' : (num(x.rtt_ms) >= 1000 ? (num(x.rtt_ms) / 1000).toFixed(1) + ' s' : int(x.rtt_ms) + ' ms');
-      const who = x.node_pubkey ? nodeWho(x.node_pubkey, x.node_name, x.url) : `<span class="who">${avatar(x.url, 28, false)}<span class="wt"><span class="nm mono">${esc(x.url)}</span><span class="id">尚未取得节点公钥</span></span></span>`;
+      const who = x.node_pubkey ? nodeWho(x.node_pubkey, x.node_name, x.url) : `<span class="who">${avatar(x.url, 28, false)}<span class="wt"><span class="nm mono">${esc(x.url)}</span><span class="id">${esc(t('nw.peers.noPubkey'))}</span></span></span>`;
       return `<tr><td>${who}</td>
-        <td>${x.pinned ? badge('', '置顶') : badge('', '自动发现')}</td>
-        <td>${stateBadge(PEER, x.state)}${x.genesis_match === false ? ' ' + badge('warn', '创世数据不同', 'warn') : ''}</td>
+        <td>${x.pinned ? badge('', t('nw.peers.pinned')) : badge('', t('nw.peers.discovered'))}</td>
+        <td>${stateBadge(PEER, x.state)}${x.genesis_match === false ? ' ' + badge('warn', t('nw.peers.genesisDiff'), 'warn') : ''}</td>
         <td class="n">${rtt}</td>
-        <td class="n">${x.state !== 'healthy' && x.state !== 'degraded' ? '<span class="muted">—</span>' : num(x.lag_events) === 0 ? '<span class="muted">已追平</span>' : `落后 ${int(x.lag_events)}`}</td>
+        <td class="n">${x.state !== 'healthy' && x.state !== 'degraded' ? '<span class="muted">—</span>' : num(x.lag_events) === 0 ? `<span class="muted">${esc(t('nw.peers.synced'))}</span>` : esc(t('nw.peers.behind', { n: int(x.lag_events) }))}</td>
         <td class="n hs${num(x.fail_count) + num(x.bad_score) ? '' : ' muted'}">${int(x.fail_count)} / ${int(x.bad_score)}</td></tr>`;
-    }).join('') + '</tbody></table></div>' : empty('这个节点目前单机运行，还没有配置或发现对等节点。'));
+    }).join('') + '</tbody></table></div>' : empty(t('nw.peers.empty')));
 
   const fp = (label, hint, hash, none) => {
     const hx = /^[0-9a-f]{16,}$/i.test(String(hash || '')) ? String(hash) : '';
-    return `<div class="fp">${avatar(hx || label, 34, false)}<div><div class="t"><span data-tip="${esc(hint)}">${esc(label)}</span>${hx && isEmptyRoot(hx) ? badge('', '尚无数据') : ''}</div><code>${hx ? groupHash(hx) : `<span class="muted">${esc(none || '还没有')}</span>`}</code></div>${hx ? copyBtn(hx) : '<span></span>'}</div>`;
+    return `<div class="fp">${avatar(hx || label, 34, false)}<div><div class="t"><span data-tip="${esc(hint)}">${esc(label)}</span>${hx && isEmptyRoot(hx) ? badge('', t('nw.fp.empty')) : ''}</div><code>${hx ? groupHash(hx) : `<span class="muted">${esc(none || t('nw.fp.none'))}</span>`}</code></div>${hx ? copyBtn(hx) : '<span></span>'}</div>`;
   };
   const row = (k, v) => `<span class="k">${esc(k)}</span><span class="mono" style="overflow-wrap:anywhere">${esc(v || '—')}</span>${v ? copyBtn(v) : '<span></span>'}`;
-  const siteRoots = Object.entries(rec.site_roots_xor || {}).map(([k, v]) => row(`${SITE[k] || k} · 事件`, v)).join('')
-    + Object.entries(sf.site_stats_roots || {}).map(([k, v]) => row(`${SITE[k] || k} · 跳过统计`, v)).join('');
+  const siteRoots = Object.entries(rec.site_roots_xor || {}).map(([k, v]) => row(t('nw.fp.siteEvents', { site: siteName(k) }), v)).join('')
+    + Object.entries(sf.site_stats_roots || {}).map(([k, v]) => row(t('nw.fp.siteStats', { site: siteName(k) }), v)).join('');
   put('nw-fps', `<div class="fps">
-      ${fp('创世数据', '网络起点的那份数据库快照。它不同，就不是同一个网络。', me.genesis_hash, '还没有导入创世数据')}
-      ${fp('网络标识', '由创世数据、创世公钥和规则参数共同决定。', me.network_id)}
-      ${fp('事件集合', '本机持有的全部签名事件。', rec.root_xor_hash)}
-      ${fp('跳过统计', '各锚点节点签名上报的每日跳过汇总。', sf.stats_root_hash)}
-      ${fp('节点普查', '各锚点节点见证过的在线节点记录。', sf.nodes_root_hash)}
-      ${fp('展示名称', '用户和节点自己签名的名称档案。', sf.profiles_root_hash)}
+      ${fp(t('nw.fp.genesis'), t('nw.fp.genesisTip'), me.genesis_hash, t('nw.fp.genesisNone'))}
+      ${fp(t('nw.fp.netId'), t('nw.fp.netIdTip'), me.network_id)}
+      ${fp(t('nw.fp.events'), t('nw.fp.eventsTip'), rec.root_xor_hash)}
+      ${fp(t('nw.fp.stats'), t('nw.fp.statsTip'), sf.stats_root_hash)}
+      ${fp(t('nw.fp.nodes'), t('nw.fp.nodesTip'), sf.nodes_root_hash)}
+      ${fp(t('nw.fp.profiles'), t('nw.fp.profilesTip'), sf.profiles_root_hash)}
     </div>
-    <details data-keep="fps"${S.open.fps ? ' open' : ''}><summary>分站点指纹与对账详情</summary><div class="kv">
-      ${row('全局事件（治理、信任、名称）', rec.global_root_xor)}${siteRoots}
+    <details data-keep="fps"${S.open.fps ? ' open' : ''}><summary>${esc(t('nw.fp.details'))}</summary><div class="kv">
+      ${row(t('nw.fp.global'), rec.global_root_xor)}${siteRoots}
     </div>
-    <p class="note">对账桶 ${int(rec.non_empty_buckets)} / ${int(rec.total_buckets)} 非空 · 已应答对账 ${int(rec.queries_served)} 次 · 跳过统计汇总 ${int(sf.total_rollups)} 份 · 节点普查汇总 ${int(sf.census_total_rollups)} 份 · 名称档案 ${int(sf.total_profiles)} 条</p></details>`);
+    <p class="note">${esc(t('nw.fp.note', { ne: int(rec.non_empty_buckets), tb: int(rec.total_buckets), qs: int(rec.queries_served), sr: int(sf.total_rollups), cr: int(sf.census_total_rollups), pr: int(sf.total_profiles) }))}</p></details>`);
 
-  put('nw-sec', trio([['通过', sec.ingress_accepted], ['重复（已有）', sec.ingress_duplicates], ['拒绝', sec.ingress_rejected]]) + ledgerSmart('sec', [
-    ['签名无效', num(sec.rejected_bad_sig)], ['工作量证明不足', num(sec.rejected_low_pow)], ['作者已被封禁', num(sec.rejected_banned_author)],
-    ['时间戳超前', num(sec.rejected_future_skew)], ['格式或哈希不对', num(sec.rejected_bad_payload_or_hash)], ['陌生公钥超出每日配额', num(sec.rejected_quota)],
-    ['桥接策略拒绝', num(sec.rejected_bridge_policy)], ['桥接提交被限流', num(sec.bridge_rate_limited)],
-    ['对外同步'], ['应答拉取', num(sec.egress_pulls_served)], ['拉取被限流', num(sec.egress_rate_limited)], ['收到的新事件通知', num(sec.announces_received)],
-  ], '启动以来没有拒绝过任何事件。') + `<p class="note">工作量证明门槛：提交 ${esc(sec.effective_submit_pow_bits)} 位 · 投票 ${esc(sec.effective_vote_pow_bits)} 位${sec.adaptive_pow_active ? ' · <b>提交激增，已临时抬高</b>' : ' · 未触发临时抬高'}</p>`);
-  put('nw-ssec', trio([['汇总通过', sf.rollups_accepted], ['重复（已有）', sf.rollups_duplicates], ['拒绝', sf.rollups_rejected]]) + ledgerSmart('ssec', [
-    ['签名无效', num(sf.rollups_rejected_bad_sig)], ['结构不对', num(sf.rollups_rejected_bad_structure)], ['工作量证明不足', num(sf.rollups_rejected_low_pow)],
-    ['上报者已被封禁', num(sf.rollups_rejected_banned_node)], ['上报者不是锚点节点', num(sf.rollups_rejected_untrusted_policy)],
-    ['超出刷量封顶', num(sf.rollups_rejected_cap_exceeded)], ['日期不对', num(sf.rollups_rejected_date_or_skew)],
-    ['发现前后矛盾的上报', num(sf.rollups_equivocations_detected)], ['同一来源短时间重复跳过', num(sf.views_deduped_or_limited)],
-    ['节点普查'], ['普查汇总通过', num(sf.census_rollups_accepted)], ['普查汇总重复', num(sf.census_rollups_duplicates)], ['普查汇总拒绝', num(sf.census_rollups_rejected)],
-    ['节点心跳通过', num(sf.node_heartbeats_accepted)], ['节点心跳拒绝', num(sf.node_heartbeats_rejected)],
-  ], '启动以来没有拒绝过任何上报。') + `<p class="note">跳过次数和节点普查只采信锚点节点的签名上报。</p>`);
+  put('nw-sec', trio([[t('nw.sec.acc'), sec.ingress_accepted], [t('nw.sec.dup'), sec.ingress_duplicates], [t('nw.sec.rej'), sec.ingress_rejected]]) + ledgerSmart('sec', [
+    [t('nw.sec.badSig'), num(sec.rejected_bad_sig)], [t('nw.sec.lowPow'), num(sec.rejected_low_pow)], [t('nw.sec.banned'), num(sec.rejected_banned_author)],
+    [t('nw.sec.future'), num(sec.rejected_future_skew)], [t('nw.sec.badPayload'), num(sec.rejected_bad_payload_or_hash)], [t('nw.sec.quota'), num(sec.rejected_quota)],
+    [t('nw.sec.bridgePol'), num(sec.rejected_bridge_policy)], [t('nw.sec.bridgeRl'), num(sec.bridge_rate_limited)],
+    [t('nw.sec.grpOut')], [t('nw.sec.pulls'), num(sec.egress_pulls_served)], [t('nw.sec.pullsRl'), num(sec.egress_rate_limited)], [t('nw.sec.announces'), num(sec.announces_received)],
+  ], t('nw.sec.calm')) + `<p class="note">${esc(t('nw.sec.pow', { sub: sec.effective_submit_pow_bits, vote: sec.effective_vote_pow_bits }))} · ${sec.adaptive_pow_active ? `<b>${esc(t('nw.sec.powOn'))}</b>` : esc(t('nw.sec.powOff'))}</p>`);
+
+  put('nw-ssec', trio([[t('nw.ssec.acc'), sf.rollups_accepted], [t('nw.sec.dup'), sf.rollups_duplicates], [t('nw.sec.rej'), sf.rollups_rejected]]) + ledgerSmart('ssec', [
+    [t('nw.sec.badSig'), num(sf.rollups_rejected_bad_sig)], [t('nw.ssec.badStruct'), num(sf.rollups_rejected_bad_structure)], [t('nw.sec.lowPow'), num(sf.rollups_rejected_low_pow)],
+    [t('nw.ssec.bannedNode'), num(sf.rollups_rejected_banned_node)], [t('nw.ssec.notAnchor'), num(sf.rollups_rejected_untrusted_policy)],
+    [t('nw.ssec.cap'), num(sf.rollups_rejected_cap_exceeded)], [t('nw.ssec.dateSkew'), num(sf.rollups_rejected_date_or_skew)],
+    [t('nw.ssec.equiv'), num(sf.rollups_equivocations_detected)], [t('nw.ssec.dedup'), num(sf.views_deduped_or_limited)],
+    [t('nw.ssec.grpCensus')], [t('nw.ssec.cAcc'), num(sf.census_rollups_accepted)], [t('nw.ssec.cDup'), num(sf.census_rollups_duplicates)], [t('nw.ssec.cRej'), num(sf.census_rollups_rejected)],
+    [t('nw.ssec.hbAcc'), num(sf.node_heartbeats_accepted)], [t('nw.ssec.hbRej'), num(sf.node_heartbeats_rejected)],
+  ], t('nw.ssec.calm')) + `<p class="note">${esc(t('nw.ssec.note'))}</p>`);
 }
 
 // ---------------------------------------------------------------- 2. overview
-const METRIC = { submissions: '新提交', skips: '跳过次数', savedMs: '节省时间' };
 function renderOverview() {
   const d = S.ov; if (!d) return;
-  const t = d.totals || {}, f = d.federation || {}, hist = d.history || [];
-  const scope = S.site === 'all' ? (S.sites.length > 1 ? '全部站点' : (SITE[S.sites[0]] || S.sites[0] || '')) : (SITE[S.site] || S.site);
+  const tot = d.totals || {}, f = d.federation || {}, hist = d.history || [];
+  const scope = S.site === 'all' ? (S.sites.length > 1 ? siteName('all') : siteName(S.sites[0] || '')) : siteName(S.site);
+  const skipsLine = isZh()
+    ? `累计跳过 <b title="${int(tot.skips)}">${esc(compact(tot.skips))}</b>${esc(t('ov.hero.skipsAfter'))}`
+    : `<b title="${int(tot.skips)}">${esc(compact(tot.skips))}</b>${esc(t('ov.hero.skipsAfter'))}`;
   put('ov-hero', `<div class="hero"><div>
-      <div class="l">已为大家节省</div>
-      <div class="big" title="${esc(dur(t.savedMs))}">${bigDur(t.savedMs)}</div>
-      <div class="s">累计跳过 <b title="${int(t.skips)}">${compact(t.skips)}</b> 次${scope ? ' · ' + esc(scope) : ''}</div>
+      <div class="l">${esc(t('ov.hero.saved'))}</div>
+      <div class="big" title="${esc(dur(tot.savedMs))}">${bigDur(tot.savedMs)}</div>
+      <div class="s">${skipsLine}${scope ? ' · ' + esc(scope) : ''}</div>
     </div><div class="hero-t">
-      <div class="tile"><div class="l">有效片段</div><div class="v" title="${int(t.segments)}">${big(t.segments)}</div><div class="s">未隐藏且未被踩下线</div></div>
-      <div class="tile"><div class="l">覆盖视频</div><div class="v" title="${int(t.videos)}">${big(t.videos)}</div><div class="s">至少有一个片段</div></div>
-      <div class="tile"><div class="l">贡献者</div><div class="v" title="${int(t.contributors)}">${big(t.contributors)}</div><div class="s">提交过片段的人</div></div>
+      <div class="tile"><div class="l">${esc(t('ov.hero.segs'))}</div><div class="v" title="${int(tot.segments)}">${big(tot.segments)}</div><div class="s">${esc(t('ov.hero.segsSub'))}</div></div>
+      <div class="tile"><div class="l">${esc(t('ov.hero.videos'))}</div><div class="v" title="${int(tot.videos)}">${big(tot.videos)}</div><div class="s">${esc(t('ov.hero.videosSub'))}</div></div>
+      <div class="tile"><div class="l">${esc(t('ov.hero.contrib'))}</div><div class="v" title="${int(tot.contributors)}">${big(tot.contributors)}</div><div class="s">${esc(t('ov.hero.contribSub'))}</div></div>
     </div></div>`);
 
   const m = S.ovMetric, isTime = m === 'savedMs';
   const mx = Math.max(0, ...hist.map(x => num(x[m])));
-  const unit = !isTime ? null : mx >= 172800000 ? [86400000, '天'] : mx >= 7200000 ? [3600000, '小时'] : mx >= 120000 ? [60000, '分钟'] : [1000, '秒'];
-  $('ov-unit').textContent = METRIC[m] + (unit ? `（${unit[1]}）` : '');
+  const unit = !isTime ? null : mx >= 172800000 ? [86400000, t('ov.unit.d')] : mx >= 7200000 ? [3600000, t('ov.unit.h')] : mx >= 120000 ? [60000, t('ov.unit.m')] : [1000, t('ov.unit.s')];
+  $('ov-unit').textContent = unit ? t('ov.unitWrap', { metric: metricName(m), unit: unit[1] }) : metricName(m);
   const today = hist.length ? hist[hist.length - 1].date : '';
   drawChart('ov-chart', {
-    label: `近 14 天每日${METRIC[m]}`, unit: m, none: m === 'submissions' ? '这 14 天还没有新提交。' : '这 14 天还没有跳过记录。',
+    label: t('ov.chart.label', { metric: metricName(m) }), unit: m,
+    none: m === 'submissions' ? t('ov.chart.noneSub') : t('ov.chart.noneSkip'),
     integer: !isTime,
     fmt: (v, top) => isTime ? fix1(v) : axisNum(v, top),
     fmtLabel: v => isTime ? fix1(v) : int(v),
     cols: hist.map(x => ({
-      x: x.date === today ? '今天' : String(x.date || '').slice(5), full: x.date, dim: x.date === today,
+      x: x.date === today ? t('today') : String(x.date || '').slice(5), full: x.date, dim: x.date === today,
       v: x[m] == null ? null : [isTime ? num(x[m]) / unit[0] : num(x[m])],
-      tip: [['新提交', x.submissions == null ? '—' : int(x.submissions)], ['跳过次数', x.skips == null ? '—' : int(x.skips)], ['节省时间', x.savedMs == null ? '—' : dur(x.savedMs)]],
+      tip: [[metricName('submissions'), x.submissions == null ? '—' : int(x.submissions)], [metricName('skips'), x.skips == null ? '—' : int(x.skips)], [metricName('savedMs'), x.savedMs == null ? '—' : dur(x.savedMs)]],
     })),
   });
   const gaps = hist.some(x => x.skips == null);
   const c = d.collection || {};
-  $('ov-note').textContent = !c.enabled ? '这个节点没有开启跳过统计收集，所以只有“新提交”有每日数据。'
-    : (gaps ? `跳过次数和节省时间从 ${String(c.startedAt || '').slice(0, 10)} 开始按天收集，更早的日期只有累计值（图上用短横表示）。今天的柱子还在增长。` : '今天的柱子还在增长。时区为北京时间。');
+  $('ov-note').textContent = !c.enabled ? t('ov.note.disabled')
+    : (gaps ? t('ov.note.gaps', { date: String(c.startedAt || '').slice(0, 10) }) : t('ov.note.ok'));
 
   const cats = (d.categories || []).slice().sort((a, b) => num(b.segments) - num(a.segments));
   const total = cats.reduce((a, x) => a + num(x.segments), 0);
-  const catRow = x => [catName(x.category), x.segments, `${x.category}\n${int(x.segments)} 个片段 · 占 ${pct(num(x.segments), total).toFixed(1)}%`];
+  const catRow = x => [catName(x.category), x.segments, t('ov.cat.tip', { raw: x.category, n: int(x.segments), unit: pl(x.segments, 'segment'), pct: pct(num(x.segments), total).toFixed(1) })];
   const headCats = cats.slice(0, 10), tailCats = cats.slice(10);
   put('ov-cats', cats.length ? rankedBars(headCats.map(catRow))
-    + (tailCats.length ? `<details data-keep="cats"${S.open.cats ? ' open' : ''}><summary>其余 ${tailCats.length} 类，共 ${compact(tailCats.reduce((a, x) => a + num(x.segments), 0))} 个片段</summary><div style="height:12px"></div>${rankedBars(tailCats.map(catRow))}</details>` : '') : empty('还没有片段。'));
+    + (tailCats.length ? `<details data-keep="cats"${S.open.cats ? ' open' : ''}><summary>${esc(t('ov.cat.tail', { n: int(tailCats.length), unit: pl(tailCats.length, 'category', 'categories'), sum: compact(tailCats.reduce((a, x) => a + num(x.segments), 0)) }))}</summary><div style="height:12px"></div>${rankedBars(tailCats.map(catRow))}</details>` : '') : empty(t('ov.cat.empty')));
 
   put('ov-src', `<ul class="chk">
-      <li><span class="ic good">${I.ok}</span><div>片段、视频和贡献者数<div class="sub">由创世数据加上全网同步的签名事件算出，任何节点都能独立重算。</div></div></li>
-      <li><span class="ic good">${I.ok}</span><div>跳过次数<div class="sub">只采信锚点节点签名上报的每日汇总。目前有 ${int(f.reportingNodes)} 个锚点节点上报过。</div></div></li>
-      <li><span class="ic good">${I.ok}</span><div>节省时间<div class="sub">用每个片段自己的时长乘以跳过次数，在本机算出，别人无法虚报。</div></div></li>
+      <li><span class="ic good">${I.ok}</span><div>${esc(t('ov.src.1t'))}<div class="sub">${esc(t('ov.src.1d'))}</div></div></li>
+      <li><span class="ic good">${I.ok}</span><div>${esc(t('ov.src.2t'))}<div class="sub">${esc(t('ov.src.2d', { n: int(f.reportingNodes), unit: pl(f.reportingNodes, 'node has', 'nodes have') }))}</div></div></li>
+      <li><span class="ic good">${I.ok}</span><div>${esc(t('ov.src.3t'))}<div class="sub">${esc(t('ov.src.3d'))}</div></div></li>
     </ul>
-    <p class="note">跳过统计指纹 <span class="mono" data-tip="${esc(f.statsRootHash || '')}">${esc(shortId(f.statsRootHash))}</span> · <a class="link" href="/dashboard" data-nav="network">查看全部一致性指纹</a></p>`);
+    <p class="note">${esc(t('ov.src.fp'))} <span class="mono" data-tip="${esc(f.statsRootHash || '')}">${esc(shortId(f.statsRootHash))}</span> · <a class="link" href="/dashboard" data-nav="network">${esc(t('ov.src.link'))}</a></p>`);
 }
 
 // ---------------------------------------------------------------- 3. community
 function renderCommunity() {
   const d = S.cm; if (!d) return;
-  const t = d.totals || {}, day = String(d.today || '');
+  const tot = d.totals || {}, day = String(d.today || '');
   const since = String(d.collectionStartedAt || '').slice(0, 10);
+  const repNodes = (d.federation || {}).reportingNodes;
   put('cm-tiles',
-    tile('今日跳过', big(t.skips), `${esc(day)} · 北京时间`, int(t.skips))
-    + tile('今日为大家节省', bigDur(t.savedMs), '按片段时长在本机算出')
-    + tile('今日活跃贡献者', big(t.contributors), `${int((d.federation || {}).reportingNodes)} 个锚点节点已上报`, int(t.contributors)));
-  const none = since && since >= day ? `今天还没有跳过记录。每日统计从 ${since} 开始收集。` : '今天还没有跳过记录。';
+    tile(t('cm.tile.skips'), big(tot.skips), esc(t('cm.tile.skipsSub', { day })), int(tot.skips))
+    + tile(t('cm.tile.saved'), bigDur(tot.savedMs), esc(t('cm.tile.savedSub')))
+    + tile(t('cm.tile.contrib'), big(tot.contributors), esc(t('cm.tile.contribSub', { n: int(repNodes), unit: pl(repNodes, 'node') })), int(tot.contributors)));
+  const none = since && since >= day ? t('cm.noneSince', { since }) : t('cm.none');
   const segs = d.topSegments || [], saved = d.topSaved || [], subs = d.topSubmissions || [];
   if (!segs.length && !saved.length && !subs.length) {
-    put('cm-today', `<div class="card">${empty(none + '有了数据，这里会列出今日热门片段、省时榜和提交榜。')}</div>`);
+    put('cm-today', `<div class="card">${empty(t('cm.noneFull', { none }))}</div>`);
     return;
   }
-  const mini = (rows, right) => rows.length ? '<ol class="list">' + rows.map((u, i) => `<li><span class="no">${i + 1}</span><div class="grow">${userWho(u)}</div><div class="r">${right(u)}</div></li>`).join('') + '</ol>' : empty('今天还没有数据。');
+  const mini = (rows, right) => rows.length ? '<ol class="list">' + rows.map((u, i) => `<li><span class="no">${i + 1}</span><div class="grow">${userWho(u)}</div><div class="r">${right(u)}</div></li>`).join('') + '</ol>' : empty(t('cm.miniEmpty'));
   put('cm-today', `<div class="g g32">
-      <div class="card"><div class="card-h"><h2>今日热门片段</h2></div>${segs.length ? '<ol class="list">' + segs.map((x, i) => `<li><span class="no">${i + 1}</span><div class="grow"><div>${videoLink(x.videoID, x.startTime)} ${catChip(x.category)}</div><div class="sub muted mono" style="margin-top:3px">${range(x.startTime, x.endTime)}</div></div><div class="r"><div><b>${int(x.skips)}</b> 次</div><div class="muted" style="font-size:12.5px">${dur(x.savedMs)}</div></div></li>`).join('') + '</ol>' : empty(none)}</div>
+      <div class="card"><div class="card-h"><h2>${esc(t('cm.topSegs'))}</h2></div>${segs.length ? '<ol class="list">' + segs.map((x, i) => `<li><span class="no">${i + 1}</span><div class="grow"><div>${videoLink(x.videoID, x.startTime)} ${catChip(x.category)}</div><div class="sub muted mono" style="margin-top:3px">${range(x.startTime, x.endTime)}</div></div><div class="r"><div><b>${int(x.skips)}</b> ${esc(isZh() ? '次' : pl(x.skips, 'skip'))}</div><div class="muted" style="font-size:12.5px">${esc(dur(x.savedMs))}</div></div></li>`).join('') + '</ol>' : empty(none)}</div>
       <div class="stack">
-        <div class="card"><div class="card-h"><h2>今日省时榜</h2></div>${mini(saved, u => `<div><b>${dur(u.savedMs)}</b></div><div class="muted" style="font-size:12.5px">${int(u.skips)} 次跳过</div>`)}</div>
-        <div class="card"><div class="card-h"><h2>今日提交榜</h2></div>${mini(subs, u => `<div><b>${int(u.submissions)}</b> 个片段</div><div class="muted" style="font-size:12.5px">${int(u.videos)} 个视频</div>`)}</div>
+        <div class="card"><div class="card-h"><h2>${esc(t('cm.topSaved'))}</h2></div>${mini(saved, u => `<div><b>${esc(dur(u.savedMs))}</b></div><div class="muted" style="font-size:12.5px">${esc(t('cm.skipsCount', { n: int(u.skips), unit: pl(u.skips, 'skip') }))}</div>`)}</div>
+        <div class="card"><div class="card-h"><h2>${esc(t('cm.topSubs'))}</h2></div>${mini(subs, u => `<div><b>${int(u.submissions)}</b> ${esc(isZh() ? '个片段' : pl(u.submissions, 'segment'))}</div><div class="muted" style="font-size:12.5px">${esc(t('cm.videosCount', { n: int(u.videos), unit: pl(u.videos, 'video') }))}</div>`)}</div>
       </div></div>`);
 }
 
 function renderLeaderboard() {
   const d = S.lb; if (!d) return;
   const rows = d.rows || [], key = S.lbSort === 'saved' ? 'savedMs' : S.lbSort;
-  const cell = (r, k, text) => `<td class="n${k === key ? ' key' : ' dimn'}">${text}</td>`;
-  put('lb-body', rows.length ? '<div class="tw"><table><thead><tr><th class="rk">#</th><th>贡献者</th><th class="n">提交片段</th><th class="n">被跳过</th><th class="n">为大家节省</th></tr></thead><tbody>'
+  const cell = (r, k, text) => `<td class="n${k === key ? ' key' : ' dimn'}">${esc(text)}</td>`;
+  put('lb-body', rows.length ? `<div class="tw"><table><thead><tr><th class="rk">#</th><th>${esc(t('lb.col.who'))}</th><th class="n">${esc(t('lb.col.subs'))}</th><th class="n">${esc(t('lb.col.skips'))}</th><th class="n">${esc(t('lb.col.saved'))}</th></tr></thead><tbody>`
     + rows.map(r => `<tr><td class="rk">${num(r.rank) <= 3 ? `<b>${int(r.rank)}</b>` : int(r.rank)}</td><td>${userWho(r)}</td>${cell(r, 'submissions', int(r.submissions))}${cell(r, 'skips', int(r.skips))}${cell(r, 'savedMs', dur(r.savedMs))}</tr>`).join('')
-    + '</tbody></table></div>' : empty(S.lbFilter === 'nodes' ? '还没有节点以自己的身份提交过片段。' : '这个范围里还没有贡献者。'));
+    + '</tbody></table></div>' : empty(S.lbFilter === 'nodes' ? t('lb.emptyNodes') : t('lb.emptyAll')));
   const p = d.pagination || {}, tp = Math.max(1, num(p.totalPages));
-  put('lb-pager', `<span>第 ${int(p.page || 1)} / ${int(tp)} 页 · 共 ${int(p.total)} ${S.lbFilter === 'nodes' ? '个节点' : '位贡献者'}</span><span class="pg"><button class="btn" data-act="lbPage" data-val="-1"${S.lbPage <= 1 ? ' disabled' : ''}>上一页</button><button class="btn" data-act="lbPage" data-val="1"${S.lbPage >= tp ? ' disabled' : ''}>下一页</button></span>`);
+  const unit = S.lbFilter === 'nodes' ? (isZh() ? '个节点' : pl(p.total, 'node')) : (isZh() ? '位贡献者' : pl(p.total, 'contributor'));
+  put('lb-pager', `<span>${esc(t('lb.pager', { page: int(p.page || 1), tp: int(tp), total: int(p.total), unit }))}</span><span class="pg"><button class="btn" data-act="lbPage" data-val="-1"${S.lbPage <= 1 ? ' disabled' : ''}>${esc(t('btn.prev'))}</button><button class="btn" data-act="lbPage" data-val="1"${S.lbPage >= tp ? ' disabled' : ''}>${esc(t('btn.next'))}</button></span>`);
   S.lbPages = tp;
 }
 
 // ---------------------------------------------------------------- 4. nodes
 function renderNodes() {
   const d = S.nd; if (!d) return;
-  const t = d.totals || {}, f = d.federation || {}, hist = d.history || [];
-  const parts = [['锚点节点', num(t.todayAnchorNodes), 1], ['公网社区节点', num(t.todayPublicCommunityNodes), 2], ['NAT 社区节点', num(t.todayNatCommunityNodes), 3]];
-  const tot = num(t.todayActiveNodes);
+  const totObj = d.totals || {}, f = d.federation || {}, hist = d.history || [];
+  const parts = [[t('role.anchor'), num(totObj.todayAnchorNodes), 1], [t('nd.pubComm'), num(totObj.todayPublicCommunityNodes), 2], [t('nd.natComm'), num(totObj.todayNatCommunityNodes), 3]];
+  const tot = num(totObj.todayActiveNodes);
   put('nd-hero', `<div class="hero"><div>
-      <div class="l">今天在线的节点</div>
-      <div class="big">${int(tot)}<small>个</small></div>
-      <div class="sbar" style="margin-top:14px;max-width:340px" role="img" aria-label="${esc(parts.map(x => x[0] + ' ' + x[1]).join('，'))}">${parts.filter(x => x[1] > 0).map(x => `<i class="c${x[2]}" style="flex:${x[1]}" data-tip="${esc(x[0])}：${x[1]} 个"></i>`).join('')}</div>
+      <div class="l">${esc(t('nd.hero.l'))}</div>
+      <div class="big">${int(tot)}<small>${esc(isZh() ? '个' : pl(tot, 'node'))}</small></div>
+      <div class="sbar" style="margin-top:14px;max-width:340px" role="img" aria-label="${esc(parts.map(x => t('nd.hero.tip', { name: x[0], n: int(x[1]) })).join(isZh() ? '，' : ', '))}">${parts.filter(x => x[1] > 0).map(x => `<i class="c${x[2]}" style="flex:${x[1]}" data-tip="${esc(t('nd.hero.tip', { name: x[0], n: int(x[1]) }))}"></i>`).join('')}</div>
       <div class="lg" style="margin-top:10px">${parts.map(x => `<span><i class="c${x[2]}"></i>${esc(x[0])} <b style="color:var(--ink)">${int(x[1])}</b></span>`).join('')}</div>
     </div><div class="hero-t">
-      <div class="tile"><div class="l">累计验证过的节点</div><div class="v">${big(t.lifetimeVerifiedNodes)}</div><div class="s">当前锚点节点 ${int(t.activeAnchors)} 个</div></div>
-      <div class="tile"><div class="l">经节点写入的片段</div><div class="v" title="${int(t.totalValidSubmissions)}">${big(t.totalValidSubmissions)}</div><div class="s">转发投票 ${compact(t.totalVotesRelayed)} 次</div></div>
-      <div class="tile"><div class="l">节点上报的跳过</div><div class="v" title="${int(t.totalSkipsReported)}">${big(t.totalSkipsReported)}</div><div class="s">节省 ${dur(t.totalSavedMsReported)}</div></div>
+      <div class="tile"><div class="l">${esc(t('nd.tile.verified'))}</div><div class="v">${big(totObj.lifetimeVerifiedNodes)}</div><div class="s">${esc(t('nd.tile.verifiedSub', { n: int(totObj.activeAnchors), unit: pl(totObj.activeAnchors, 'anchor') }))}</div></div>
+      <div class="tile"><div class="l">${esc(t('nd.tile.written'))}</div><div class="v" title="${int(totObj.totalValidSubmissions)}">${big(totObj.totalValidSubmissions)}</div><div class="s">${esc(t('nd.tile.writtenSub', { n: compact(totObj.totalVotesRelayed) }))}</div></div>
+      <div class="tile"><div class="l">${esc(t('nd.tile.skips'))}</div><div class="v" title="${int(totObj.totalSkipsReported)}">${big(totObj.totalSkipsReported)}</div><div class="s">${esc(t('nd.tile.skipsSub', { dur: dur(totObj.totalSavedMsReported) }))}</div></div>
     </div></div>`);
 
   const today = String(d.today || '');
   drawChart('nd-chart', {
-    label: '近 14 天每日在线节点数', integer: true, fmt: axisNum, fmtLabel: int,
+    label: t('nd.chart.label'), integer: true, fmt: axisNum, fmtLabel: int,
     cols: hist.map(x => ({
-      x: x.date === today ? '今天' : String(x.date || '').slice(5), full: x.date,
+      x: x.date === today ? t('today') : String(x.date || '').slice(5), full: x.date,
       v: [num(x.anchorNodes), num(x.publicCommunityNodes), num(x.natCommunityNodes)],
-      tip: [['锚点节点', int(x.anchorNodes), 1], ['公网社区节点', int(x.publicCommunityNodes), 2], ['NAT 社区节点', int(x.natCommunityNodes), 3], ['合计', int(x.totalActiveNodes)], ['其中有写入的', int(x.writingNodes)]],
+      tip: [[t('role.anchor'), int(x.anchorNodes), 1], [t('nd.pubComm'), int(x.publicCommunityNodes), 2], [t('nd.natComm'), int(x.natCommunityNodes), 3], [t('nd.chart.total'), int(x.totalActiveNodes)], [t('nd.chart.writing'), int(x.writingNodes)]],
     })),
   });
-  $('nd-note').textContent = `一个节点要算“在线”，必须当天被锚点节点实际探测到并签名见证。记录由 ${int(f.reportingAnchors)} 个锚点节点的 ${int(f.totalCensusRollups)} 份普查汇总合成，全网永久留存。`;
+  $('nd-note').textContent = t('nd.note', {
+    anchors: int(f.reportingAnchors), aUnit: pl(f.reportingAnchors, 'node'),
+    rollups: int(f.totalCensusRollups), rUnit: pl(f.totalCensusRollups, 'rollup'),
+  });
 
   const tl = d.todayActiveList || [];
-  put('nd-today', tl.length ? '<div class="chips">' + tl.map(x => `<button class="chip" data-node="${esc(x.nodePubkey)}" data-tip="${esc(`${(x.nodeName || '').trim() || shortId(x.nodePubkey)}\n${x.role === 'anchor' ? '锚点节点' : x.role === 'former_anchor' ? '曾任锚点' : '社区节点'} · ${x.reachability === 'public' ? '公网可达' : 'NAT 出站'} · v${x.version}\n${int(x.witnessAnchors)} 个锚点节点见证\n今日跳过 ${int(x.todaySkips)} 次 · 节省 ${dur(x.todaySavedMs)}\n今日提交 ${int(x.todaySubmissions)} · 投票 ${int(x.todayVotes)}`)}">${avatar(x.nodePubkey, 22, false)}<span>${esc((x.nodeName || '').trim() || shortId(x.nodePubkey))}</span>${x.role === 'anchor' ? '<i class="dot info" data-tip="锚点节点"></i>' : ''}</button>`).join('') + '</div><p class="note"><i class="dot info" style="display:inline-block;margin-right:6px"></i>蓝点表示锚点节点</p>' : empty('今天还没有节点被见证在线。'));
+  put('nd-today', tl.length ? '<div class="chips">' + tl.map(x => `<button class="chip" data-node="${esc(x.nodePubkey)}" data-tip="${esc(t('nd.chip.tip', {
+    name: (x.nodeName || '').trim() || shortId(x.nodePubkey),
+    role: roleLabel(x.role), reach: reachLabel(x.reachability), ver: x.version,
+    w: int(x.witnessAnchors), wUnit: pl(x.witnessAnchors, 'node'),
+    skips: int(x.todaySkips), sUnit: pl(x.todaySkips, 'skip'), dur: dur(x.todaySavedMs),
+    subs: int(x.todaySubmissions), votes: int(x.todayVotes),
+  }))}">${avatar(x.nodePubkey, 22, false)}<span>${esc((x.nodeName || '').trim() || shortId(x.nodePubkey))}</span>${x.role === 'anchor' ? `<i class="dot info" data-tip="${esc(t('role.anchor'))}"></i>` : ''}</button>`).join('') + `</div><p class="note"><i class="dot info" style="display:inline-block;margin-right:6px"></i>${esc(t('nd.today.dotNote'))}</p>` : empty(t('nd.today.empty')));
 
   const dist = (title, items) => {
     if (!items || !items.length) return '';
     const sum = items.reduce((a, x) => a + num(x.count), 0);
-    return `<div class="muted" style="font-size:12.5px;margin-bottom:10px">${esc(title)}</div>` + rankedBars(items.map(x => [x.label, x.count, `${x.label}\n${int(x.count)} 个节点 · 占 ${pct(num(x.count), sum).toFixed(0)}%`]), ' 个');
+    return `<div class="muted" style="font-size:12.5px;margin-bottom:10px">${esc(title)}</div>` + rankedBars(items.map(x => [x.label, x.count, t('nd.dist.tip', { label: x.label, n: int(x.count), unit: pl(x.count, 'node'), pct: pct(num(x.count), sum).toFixed(0) })]), isZh() ? ' 个' : '');
   };
-  const dv = dist('软件版本', d.versions), ds = dist('签名套件', d.suites);
-  put('nd-dist', dv || ds ? dv + (dv && ds ? '<div style="height:18px"></div>' : '') + ds : empty('还没有数据。'));
+  const dv = dist(t('nd.dist.ver'), d.versions), ds = dist(t('nd.dist.suite'), d.suites);
+  put('nd-dist', dv || ds ? dv + (dv && ds ? '<div style="height:18px"></div>' : '') + ds : empty(t('nd.dist.empty')));
 
   const rows = d.rows || [];
-  put('nd-lb', rows.length ? '<div class="tw"><table><thead><tr><th class="rk">#</th><th>节点</th><th>身份</th><th>在线</th><th class="n">写入片段</th><th class="n hs">服务的人 / 视频</th><th class="n">上报跳过</th></tr></thead><tbody>'
+  put('nd-lb', rows.length ? `<div class="tw"><table><thead><tr><th class="rk">#</th><th>${esc(t('nd.col.node'))}</th><th>${esc(t('nd.col.id'))}</th><th>${esc(t('nd.col.online'))}</th><th class="n">${esc(t('nd.col.written'))}</th><th class="n hs">${esc(t('nd.col.served'))}</th><th class="n">${esc(t('nd.col.skips'))}</th></tr></thead><tbody>`
     + rows.map(r => `<tr><td class="rk">${int(r.rank)}</td>
-        <td>${nodeWho(r.nodePubkey, r.nodeName, r.publicUrl || 'NAT 出站，没有公开地址')}</td>
-        <td style="white-space:nowrap">${roleBadge(r.role, r.isSeed)}<div class="sub">${r.reachability === 'public' ? '公网可达' : 'NAT 出站'} · v${esc(r.version)} · 套件 ${esc(r.suite)}</div></td>
-        <td><b>${int(r.activeDays)}</b> 天 ${num(r.witnessAnchorsToday) > 0 ? `<span class="dot good" style="display:inline-block;margin-left:4px" data-tip="今天有 ${int(r.witnessAnchorsToday)} 个锚点节点见证它在线"></span>` : `<span class="dot" style="display:inline-block;margin-left:4px" data-tip="今天还没有被见证在线"></span>`}<div class="sub" style="white-space:nowrap" data-tip="首次被见证在线：${esc(r.firstSeenDate)}\n最近一次：${esc(r.lastSeenDate)}">${esc(String(r.firstSeenDate || '').slice(5))} 起</div></td>
-        <td class="n"><b>${int(r.validSubmissions)}</b><div class="sub">桥接 ${int(r.bridgedSubmissions)} · 原生 ${int(r.nativeSubmissions)} · 投票 ${int(r.votesRelayed)}</div></td>
-        <td class="n hs">${int(r.contributorsServed)} 人<div class="sub">${int(r.videosCovered)} 个视频</div></td>
-        <td class="n"><b>${compact(r.skipsReported)}</b><div class="sub">节省 ${dur(r.savedMsReported)} · 今日 +${int(r.todaySkips)}</div></td></tr>`).join('')
-    + '</tbody></table></div>' : empty('还没有被验证过的节点。'));
+        <td>${nodeWho(r.nodePubkey, r.nodeName, r.publicUrl || t('nd.noPublicUrl'))}</td>
+        <td style="white-space:nowrap">${roleBadge(r.role, r.isSeed)}<div class="sub">${esc(t('nd.idSub', { reach: reachLabel(r.reachability), ver: r.version, suite: r.suite }))}</div></td>
+        <td><b>${int(r.activeDays)}</b> ${esc(isZh() ? '天' : pl(r.activeDays, 'day'))} ${num(r.witnessAnchorsToday) > 0 ? `<span class="dot good" style="display:inline-block;margin-left:4px" data-tip="${esc(t('nd.witYes', { n: int(r.witnessAnchorsToday), unit: pl(r.witnessAnchorsToday, 'node') }))}"></span>` : `<span class="dot" style="display:inline-block;margin-left:4px" data-tip="${esc(t('nd.witNo'))}"></span>`}<div class="sub" style="white-space:nowrap" data-tip="${esc(t('nd.seenTip', { first: r.firstSeenDate, last: r.lastSeenDate }))}">${esc(t('nd.since', { date: String(r.firstSeenDate || '').slice(5) }))}</div></td>
+        <td class="n"><b>${int(r.validSubmissions)}</b><div class="sub">${esc(t('nd.subDetail', { b: int(r.bridgedSubmissions), n: int(r.nativeSubmissions), v: int(r.votesRelayed) }))}</div></td>
+        <td class="n hs">${esc(t('nd.servedUsers', { n: int(r.contributorsServed), unit: pl(r.contributorsServed, 'user') }))}<div class="sub">${esc(t('nd.servedVideos', { n: int(r.videosCovered), unit: pl(r.videosCovered, 'video') }))}</div></td>
+        <td class="n"><b>${esc(compact(r.skipsReported))}</b><div class="sub">${esc(t('nd.skipsSub', { dur: dur(r.savedMsReported), today: int(r.todaySkips) }))}</div></td></tr>`).join('')
+    + '</tbody></table></div>' : empty(t('nd.empty')));
   const p = d.pagination || {}, tp = Math.max(1, num(p.totalPages));
-  put('nd-pager', `<span>第 ${int(p.page || 1)} / ${int(tp)} 页 · 共 ${int(p.total)} 个节点</span><span class="pg"><button class="btn" data-act="ndPage" data-val="-1"${S.ndPage <= 1 ? ' disabled' : ''}>上一页</button><button class="btn" data-act="ndPage" data-val="1"${S.ndPage >= tp ? ' disabled' : ''}>下一页</button></span>`);
+  put('nd-pager', `<span>${esc(t('nd.pager', { page: int(p.page || 1), tp: int(tp), total: int(p.total), unit: pl(p.total, 'node') }))}</span><span class="pg"><button class="btn" data-act="ndPage" data-val="-1"${S.ndPage <= 1 ? ' disabled' : ''}>${esc(t('btn.prev'))}</button><button class="btn" data-act="ndPage" data-val="1"${S.ndPage >= tp ? ' disabled' : ''}>${esc(t('btn.next'))}</button></span>`);
   S.ndPages = tp;
 }
 
 // ---------------------------------------------------------------- 5. council
-const RES = { voting: ['acc', '投票中', 'wait'], notice: ['warn', '公示中', 'wait'], settling: ['warn', '确认中', 'wait'], passed: ['good', '已通过', 'ok'], rejected: ['bad', '已否决', 'bad'], expired: ['', '超时未通过', ''], moot: ['', '已失效', ''] };
-const BALLOT = { approve: ['good', '赞成', 'ok'], reject: ['bad', '反对', 'bad'], abstain: ['', '弃权', ''], pending: ['', '未投', 'wait'], missed: ['', '缺席', ''] };
-const ALARM = { expired_backdated_quorum: '一项已过期的决议后来凑够了倒填日期的签名', former_roster_quorum: '一份由旧名单成员签署的名单凑够了签名', unsupported_rules_upgrade: '网络已启用更高版本的规则集，请升级本节点程序' };
 function renderCouncil() {
   const d = S.net, cd = S.cn; if (!d || !cd) return;
-  const t = d.trust || {}, me = d.self_node;
+  const tr = d.trust || {}, me = d.self_node;
   const roster = cd.list || [], names = cd.member_names || {}, alarms = cd.alarms || [], tot = cd.totals || {};
   const nm = pk => (names[pk] || '').trim() || shortId(pk);
   const steps = Math.max(0, num(cd.step_in_progress) - 1);
   const pp = cd.pinned_peers || {};
-  const st = !cd.established ? ['warn', 'wait', '正在确立名单', cd.waiting || '正在向置顶节点核对。']
-    : alarms.length ? ['bad', 'bad', `有 ${alarms.length} 条名单告警`, '请运营者核查下面的告警。']
-    : ['good', 'ok', '名单已确立，没有告警', num(pp.pinned) ? `${int(pp.agree)} / ${int(pp.pinned)} 个置顶节点报告的名单与本机一致。` : '本机没有置顶节点，按自己的记录确立。'];
+  const st = !cd.established ? ['warn', 'wait', t('cn.st.est'), cd.waiting || t('cn.st.estD')]
+    : alarms.length ? ['bad', 'bad', t('cn.st.alarm', { n: int(alarms.length), unit: pl(alarms.length, 'alarm') }), t('cn.st.alarmD')]
+    : ['good', 'ok', t('cn.st.ok'), num(pp.pinned) ? t('cn.st.okPeers', { agree: int(pp.agree), pinned: int(pp.pinned) }) : t('cn.st.okSolo')];
   const delKeys = cd.delegate_keys || [];
   const srcText = num(cd.epoch)
     ? (num(cd.sub_epoch)
-        ? `第 ${int(cd.epoch)}.${int(cd.sub_epoch)} 期创世子证书任命`
-        : `第 ${int(cd.epoch)} 期创世母证书任命`)
-    : '起始名单';
+        ? t('nw.appt.sub', { seq: int(cd.epoch), sub: int(cd.sub_epoch) })
+        : t('nw.appt.root', { seq: int(cd.epoch) }))
+    : t('nw.appt.seed');
   const delFact = delKeys.length
-    ? `<div><div class="l">创世子证书</div><div class="v" data-tip="活跃子证书公钥：${esc(delKeys.map(shortId).join(', '))}">${int(cd.delegates_required || delKeys.length)} / ${int(delKeys.length)} 授权</div></div>`
-    : (num(cd.epoch) ? `<div><div class="l">创世子证书</div><div class="v">未签发 / 已吊销</div></div>` : '');
+    ? `<div><div class="l">${esc(t('cn.fact.del'))}</div><div class="v" data-tip="${esc(t('cn.fact.delTip', { keys: delKeys.map(shortId).join(', ') }))}">${esc(t('cn.fact.delVal', { req: int(cd.delegates_required || delKeys.length), total: int(delKeys.length) }))}</div></div>`
+    : (num(cd.epoch) ? `<div><div class="l">${esc(t('cn.fact.del'))}</div><div class="v">${esc(t('cn.fact.delNone'))}</div></div>` : '');
+  const heroTitle = roster.length > 1 ? t('cn.hero.multi', { n: int(roster.length) }) : roster.length ? t('cn.hero.one') : t('cn.hero.zero');
+  const heroDescLead = roster.length > 1
+    ? (isZh() ? `修改锚点名单需要其中 <b>${int(cd.needed)}</b> 个同意。` : `Changing the anchor roster requires <b>${int(cd.needed)}</b> ${esc(pl(cd.needed, 'approval'))}. `)
+    : esc(roster.length ? t('cn.hero.dOne') : t('cn.hero.dZero'));
   put('cn-hero', `<div class="st ${st[0]}"><div class="st-ic">${I[st[1]]}</div><div>
-      <div class="st-t">${roster.length > 1 ? `${roster.length} 个锚点节点共同治理` : roster.length ? '由 1 个锚点节点治理' : '这个网络目前没有锚点节点'}</div>
-      <div class="st-d">${roster.length > 1 ? `修改锚点名单需要其中 <b>${int(cd.needed)}</b> 个同意。` : roster.length ? '它自己就能修改名单。' : '所有投票按匿名人群计。'}${esc(st[2])}。${esc(st[3])}</div>
+      <div class="st-t">${esc(heroTitle)}</div>
+      <div class="st-d">${heroDescLead}${esc(st[2])}${isZh() ? '。' : '. '}${esc(st[3])}</div>
     </div></div>
     <div class="facts">
-      <div><div class="l">名单来源</div><div class="v">${srcText}</div></div>
+      <div><div class="l">${esc(t('cn.fact.src'))}</div><div class="v">${esc(srcText)}</div></div>
       ${delFact}
-      <div><div class="l">已定案的变更</div><div class="v">${int(steps)} 次</div></div>
-      <div><div class="l">表决期</div><div class="v" data-tip="发起人可在 ${win(cd.min_voting_secs)} 到 ${win(cd.max_voting_secs)} 之间选择">默认 ${win(cd.default_voting_secs)}</div></div>
-      <div><div class="l">公示期 / 宽限期</div><div class="v">${win(cd.notice_secs)} / ${win(cd.grace_secs)}</div></div>
-      <div><div class="l">名单链指纹</div><div class="v mono" data-tip="${esc(cd.chain_digest || '')}">${esc(shortId(cd.chain_digest) || '—')}</div></div>
+      <div><div class="l">${esc(t('cn.fact.steps'))}</div><div class="v">${esc(t('cn.fact.stepsVal', { n: int(steps) }))}</div></div>
+      <div><div class="l">${esc(t('cn.fact.voting'))}</div><div class="v" data-tip="${esc(t('cn.fact.votingTip', { min: win(cd.min_voting_secs), max: win(cd.max_voting_secs) }))}">${esc(t('cn.fact.votingVal', { v: win(cd.default_voting_secs) }))}</div></div>
+      <div><div class="l">${esc(t('cn.fact.noticeGrace'))}</div><div class="v">${esc(win(cd.notice_secs))} / ${esc(win(cd.grace_secs))}</div></div>
+      <div><div class="l">${esc(t('cn.fact.digest'))}</div><div class="v mono" data-tip="${esc(cd.chain_digest || '')}">${esc(shortId(cd.chain_digest) || '—')}</div></div>
     </div>`
-    + alarms.map(a => `<div class="nt bad"><span class="ic bad">${I.bad}</span><div><b>${esc(ALARM[a.kind] || a.kind)}</b><div class="muted" style="font-size:12.5px">第 ${int(a.seq)} 步 · 决议 <span class="mono">${esc(shortId(a.resolution_id))}</span> · 发现于 ${when(a.seen_at_ms)}</div></div></div>`).join(''));
+    + alarms.map(a => `<div class="nt bad"><span class="ic bad">${I.bad}</span><div><b>${esc(alarmText(a.kind))}</b><div class="muted" style="font-size:12.5px">${esc(t('cn.alarm.sub', { seq: int(a.seq) }))}<span class="mono">${esc(shortId(a.resolution_id))}</span>${esc(t('cn.alarm.seen', { when: when(a.seen_at_ms) }))}</div></div></div>`).join(''));
 
   const stats = {}; (cd.member_stats || []).forEach(m => { stats[m.member] = m; });
-  const anchors = t.anchor_nodes || [];
-  $('cn-members-hint').textContent = anchors.length ? `每个锚点节点带一个绑定桥，转发老插件用户的提交` : '';
+  const anchors = tr.anchor_nodes || [];
+  $('cn-members-hint').textContent = anchors.length ? t('cn.members.hint') : '';
   put('cn-members', anchors.length ? anchors.map(a => {
     const m = stats[a.pubkey] || {}, elig = num(m.closed_eligible);
+    const rate = (num(m.participation_rate_milli) / 10).toFixed(0);
+    const statMain = elig
+      ? (isZh()
+          ? `表决参与率 <b>${rate}%</b> · 赞成 ${int(m.approved)} · 反对 ${int(m.rejected)} · 弃权 ${int(m.abstained)} · 缺席 ${int(m.missed)}`
+          : `Participation <b>${rate}%</b> · Approve ${int(m.approved)} · Reject ${int(m.rejected)} · Abstain ${int(m.abstained)} · Missed ${int(m.missed)}`)
+      : esc(t('cn.mem.none'));
     return `<div class="card mc">
-      <div class="row">${nodeWho(a.pubkey, a.node_name, shortId(a.pubkey), 36)}<span>${a.seed ? badge('', '起始名单') : ''} ${a.pubkey === me.node_pubkey ? badge('acc', '本节点') : ''}</span></div>
-      <div class="stat">${elig ? `表决参与率 <b>${(num(m.participation_rate_milli) / 10).toFixed(0)}%</b> · 赞成 ${int(m.approved)} · 反对 ${int(m.rejected)} · 弃权 ${int(m.abstained)} · 缺席 ${int(m.missed)}` : '还没有轮到它表决的决议'}${num(m.proposals_created) ? ` · 发起 ${int(m.proposals_created)} 项` : ''}${num(m.pending_open) ? ` · <b>${int(m.pending_open)} 项待投</b>` : ''}</div>
-      ${(a.bridges || []).map(b => `<div class="br">绑定桥 <span class="mono">${esc(shortId(b))}</span>${b === me.bridge_pubkey ? ' ' + badge('acc', '本节点的桥') : ''}${copyBtn(b)}</div>`).join('')}
+      <div class="row">${nodeWho(a.pubkey, a.node_name, shortId(a.pubkey), 36)}<span>${a.seed ? badge('', t('role.seed')) : ''} ${a.pubkey === me.node_pubkey ? badge('acc', t('cn.selfBadge')) : ''}</span></div>
+      <div class="stat">${statMain}${num(m.proposals_created) ? esc(t('cn.mem.proposed', { n: int(m.proposals_created) })) : ''}${num(m.pending_open) ? ` · <b>${esc(t('cn.mem.pending', { n: int(m.pending_open) }))}</b>` : ''}</div>
+      ${(a.bridges || []).map(b => `<div class="br">${esc(t('cn.bridge'))} <span class="mono">${esc(shortId(b))}</span>${b === me.bridge_pubkey ? ' ' + badge('acc', t('cn.selfBridge')) : ''}${copyBtn(b)}</div>`).join('')}
     </div>`;
-  }).join('') : `<div class="card" style="grid-column:1/-1">${empty('起始名单为空，也没有创世任命：这个网络目前没有锚点节点。')}</div>`);
+  }).join('') : `<div class="card" style="grid-column:1/-1">${empty(t('cn.members.empty'))}</div>`);
 
-  put('cn-mod', '<div class="facts four">' + [['封禁的公钥', t.banned_pubkeys], ['封禁的老用户', t.banned_legacy_users], ['隐藏的片段', t.hidden_segments], ['锁定的分类', t.locked_categories]].map(x => `<div><div class="l">${x[0]}</div><div class="v" style="font-size:20px">${int(x[1])}</div></div>`).join('') + '</div>');
+  put('cn-mod', '<div class="facts four">' + [[t('cn.mod.bannedPk'), tr.banned_pubkeys], [t('cn.mod.bannedLegacy'), tr.banned_legacy_users], [t('cn.mod.hiddenSegs'), tr.hidden_segments], [t('cn.mod.lockedCats'), tr.locked_categories]].map(x => `<div><div class="l">${esc(x[0])}</div><div class="v" style="font-size:20px">${int(x[1])}</div></div>`).join('') + '</div>');
 
   const res = cd.resolutions || [];
-  $('cn-sum').textContent = res.length ? `共 ${int(tot.total_resolutions != null ? tot.total_resolutions : res.length)} 项 · 投票中 ${int(tot.voting)} · 公示中 ${int(num(tot.notice) + num(tot.settling))} · 已通过 ${int(tot.passed)} · 未通过 ${int(num(tot.rejected) + num(tot.expired))}` : '';
+  $('cn-sum').textContent = res.length ? t('cn.sum', {
+    total: int(tot.total_resolutions != null ? tot.total_resolutions : res.length),
+    v: int(tot.voting), n: int(num(tot.notice) + num(tot.settling)),
+    p: int(tot.passed), np: int(num(tot.rejected) + num(tot.expired)),
+  }) : '';
   const now = num(cd.now_ms) || Date.now();
   put('cn-res', res.length ? res.slice(0, 50).map(x => {
     const add = x.add || [], rm = x.remove || [];
     const isSelfResign = Boolean(x.is_self_resignation) || (!add.length && !x.rules_version && rm.length === 1 && rm[0] === x.proposer);
-    const title = isSelfResign ? '锚点自主退位'
-      : add.length && rm.length ? `增补 ${add.length} 个、移除 ${rm.length} 个锚点节点`
-      : add.length ? `增补 ${add.length} 个锚点节点`
-      : rm.length ? `移除 ${rm.length} 个锚点节点`
-      : x.rules_version ? `网内规则升级至 v${int(x.rules_version)}` : '名单不变';
-    const s = RES[x.status] || ['', String(x.status), ''];
-    const counts = [['v-yes', num(x.approves_count), '赞成'], ['v-no', num(x.rejects_count), '反对'], ['v-abs', num(x.abstains_count), '弃权'], ['v-wait', num(x.pending_count) + num(x.missed_count), x.status === 'voting' ? '未投' : '缺席']];
+    const title = isSelfResign ? t('cn.res.selfTitle')
+      : add.length && rm.length ? t('cn.res.addRm', { add: int(add.length), rm: int(rm.length), unit: pl(add.length + rm.length, 'Node') })
+      : add.length ? t('cn.res.add', { add: int(add.length), unit: pl(add.length, 'Node') })
+      : rm.length ? t('cn.res.rm', { rm: int(rm.length), unit: pl(rm.length, 'Node') })
+      : x.rules_version ? t('cn.res.rules', { v: int(x.rules_version) }) : t('cn.res.noChange');
+    const counts = [
+      ['v-yes', num(x.approves_count), t('ballot.approve')],
+      ['v-no', num(x.rejects_count), t('ballot.reject')],
+      ['v-abs', num(x.abstains_count), t('ballot.abstain')],
+      ['v-wait', num(x.pending_count) + num(x.missed_count), t(x.status === 'voting' ? 'ballot.pending' : 'ballot.missed')],
+    ];
     const size = Math.max(1, num(x.roster_size) || counts.reduce((a, c) => a + c[1], 0));
     const barSize = isSelfResign ? 1 : size;
-    const timing = x.status === 'voting' ? `还剩 ${dur(Math.max(0, num(x.deadline_ms) - now))}截止`
-      : x.status === 'notice' ? `公示还剩 ${dur(Math.max(0, num(x.ripe_at_ms) - now))}`
-      : x.decided_at_ms ? (x.status === 'passed' && x.decided_seq ? `${when(x.decided_at_ms)} 定案，成为第 ${int(x.decided_seq)} 次变更` : `${when(x.decided_at_ms)} 结束`) : '';
+    const timing = x.status === 'voting' ? t('cn.res.votingLeft', { dur: dur(Math.max(0, num(x.deadline_ms) - now)) })
+      : x.status === 'notice' ? t('cn.res.noticeLeft', { dur: dur(Math.max(0, num(x.ripe_at_ms) - now)) })
+      : x.decided_at_ms ? (x.status === 'passed' && x.decided_seq ? t('cn.res.passedAt', { when: when(x.decided_at_ms), seq: int(x.decided_seq) }) : t('cn.res.endedAt', { when: when(x.decided_at_ms) })) : '';
     const capLeft = isSelfResign
-      ? `单方退位 · 本人确认 <b>${int(x.approves_count)}</b>/1`
-      : `<b>${int(x.approves_count)}</b> 票赞成，需要 <b>${int(x.needed)}</b> 票`;
+      ? (isZh() ? `单方退位 · 本人确认 <b>${int(x.approves_count)}</b>/1` : `Unilateral resignation · Self-confirmed <b>${int(x.approves_count)}</b>/1`)
+      : (isZh() ? `<b>${int(x.approves_count)}</b> 票赞成，需要 <b>${int(x.needed)}</b> 票` : `<b>${int(x.approves_count)}</b> ${esc(pl(x.approves_count, 'approval'))}, <b>${int(x.needed)}</b> needed`);
     const capRight = isSelfResign
-      ? `仅需走完公示期，其余锚点无需表决 · 当时名单 ${int(size)} 个`
-      : `${counts.slice(1).map(c => `${c[2]} ${int(c[1])}`).join(' · ')} · 当时名单 ${int(size)} 个`;
+      ? t('cn.res.capRightSelf', { sz: int(size) })
+      : t('cn.res.capRightNorm', { counts: counts.slice(1).map(c => `${c[2]} ${int(c[1])}`).join(' · '), sz: int(size) });
     return `<article class="card res">
-      <div class="top2">${badge(s[0], s[1], s[2])}${isSelfResign ? badge('', '单方退位') : ''}<h3>${esc(title)}</h3><span class="rid mono" data-tip="${esc(x.resolution_id || '')}">${esc(shortId(x.resolution_id))}</span></div>
+      <div class="top2">${stateBadge(RES, x.status)}${isSelfResign ? badge('', t('cn.res.selfBadge')) : ''}<h3>${esc(title)}</h3><span class="rid mono" data-tip="${esc(x.resolution_id || '')}">${esc(shortId(x.resolution_id))}</span></div>
       <div class="delta">${add.map(k => `<span class="dc" data-tip="${esc(k)}"><b>+</b>${avatar(k, 20, false)}${esc(nm(k))}</span>`).join('')}${rm.map(k => `<span class="dc rm" data-tip="${esc(k)}"><b>−</b>${avatar(k, 20, false)}${esc(nm(k))}</span>`).join('')}</div>
       ${x.reason ? `<p class="why">${esc(x.reason)}</p>` : ''}
-      <div class="vt"><div class="cap"><span>${capLeft}</span><span>${capRight}</span></div>
-        <div class="sbar vote" role="img" aria-label="表决结果">${counts.filter(c => c[1] > 0).map(c => `<i class="${c[0]}" style="flex:${c[1]}" data-tip="${c[2]} ${c[1]} 票"></i>`).join('')}<span class="need" style="left:calc(${(Math.min(barSize, num(x.needed)) / barSize * 100).toFixed(2)}% - 1px)" data-tip="通过线：${int(x.needed)} 票"></span></div></div>
-      <ul class="ballots">${(x.ballots || []).map(b => { const v = BALLOT[b.status] || ['', String(b.status), '']; return `<li><span class="who">${avatar(b.member, 22, false)}<span class="nm" style="font-weight:560">${esc(nm(b.member))}</span></span>${badge(v[0], v[1], v[2])}${b.is_proposer ? badge('', isSelfResign ? '退位本人' : '发起人') : ''}<span class="rs">${esc(b.reason || '')}</span><span class="muted" style="font-size:12.5px" data-tip="${b.voted_at_ms ? esc(new Date(num(b.voted_at_ms)).toLocaleString('zh-CN')) : ''}${num(b.rev) > 1 ? `\n改过票，这是第 ${int(b.rev)} 版` : ''}">${b.voted_at_ms ? when(b.voted_at_ms) : ''}</span></li>`; }).join('')}</ul>
-      <div class="ft">${esc(nm(x.proposer))} 发起于 ${when(x.created_at_ms)}${isSelfResign ? ' · 单方自主退位' : ` · 表决期 ${win(x.voting_secs)}`}${timing ? ' · ' + esc(timing) : ''}</div>
+      <div class="vt"><div class="cap"><span>${capLeft}</span><span>${esc(capRight)}</span></div>
+        <div class="sbar vote" role="img" aria-label="${esc(t('cn.res.barAria'))}">${counts.filter(c => c[1] > 0).map(c => `<i class="${c[0]}" style="flex:${c[1]}" data-tip="${esc(t('cn.res.barTip', { label: c[2], n: int(c[1]) }))}"></i>`).join('')}<span class="need" style="left:calc(${(Math.min(barSize, num(x.needed)) / barSize * 100).toFixed(2)}% - 1px)" data-tip="${esc(t('cn.res.needTip', { n: int(x.needed), unit: pl(x.needed, 'vote') }))}"></span></div></div>
+      <ul class="ballots">${(x.ballots || []).map(b => `<li><span class="who">${avatar(b.member, 22, false)}<span class="nm" style="font-weight:560">${esc(nm(b.member))}</span></span>${stateBadge(BALLOT, b.status)}${b.is_proposer ? badge('', t(isSelfResign ? 'cn.res.proposerSelf' : 'cn.res.proposer')) : ''}<span class="rs">${esc(b.reason || '')}</span><span class="muted" style="font-size:12.5px" data-tip="${b.voted_at_ms ? esc(new Date(num(b.voted_at_ms)).toLocaleString(localeTag())) : ''}${num(b.rev) > 1 ? esc(t('cn.res.revised', { rev: int(b.rev) })) : ''}">${b.voted_at_ms ? when(b.voted_at_ms) : ''}</span></li>`).join('')}</ul>
+      <div class="ft">${esc(t('cn.res.ft', { who: nm(x.proposer), when: when(x.created_at_ms) }))}${esc(isSelfResign ? t('cn.res.ftSelf') : t('cn.res.ftVoting', { win: win(x.voting_secs) }))}${timing ? ' · ' + esc(timing) : ''}</div>
     </article>`;
-  }).join('') : `<div class="card">${empty('还没有任何名单变更决议。')}</div>`);
+  }).join('') : `<div class="card">${empty(t('cn.res.empty'))}</div>`);
 }
 
 // ---------------------------------------------------------------- 6. local traffic
 function renderMonitor() {
   const d = S.mon; if (!d) return;
   const tr = d.traffic || {}, cats = tr.categories || {}, st = tr.statuses || {}, c = d.cache || {}, res = d.resources || {}, r = S.rate;
-  $('mon-meta').textContent = `${(d.node_name || '').trim() || shortId(d.node_pubkey)} · v${d.version} · 已运行 ${span(d.uptime_secs)}`;
+  $('mon-meta').textContent = t('mon.meta', { name: (d.node_name || '').trim() || shortId(d.node_pubkey), ver: d.version, up: span(d.uptime_secs) });
   const all = num(st.s2xx) + num(st.s4xx) + num(st.s5xx), okPct = pct(num(st.s2xx), all);
   const hit = num(c.hit_rate_pct);
   put('mon-tiles',
-    tile(r && r.avg ? '请求速率（启动以来平均）' : '请求速率', r ? `${r.rps >= 100 ? int(r.rps) : r.rps.toFixed(r.rps >= 10 ? 1 : 2)}<small>次/秒</small>` : '—', `出站 ${r ? bytes(r.bps) + '/秒' : '—'}<br>累计 ${compact(tr.total_requests)} 次 · ${bytes(tr.total_bytes_out)}`)
-    + tile('成功响应', `${all ? okPct.toFixed(okPct >= 99.95 || okPct < 10 ? 1 : 1) : '—'}<small>%</small>`, `<div class="meter"><i style="width:${okPct.toFixed(1)}%"></i></div><div style="margin-top:8px">4xx ${int(st.s4xx)}（其中限流 ${int(st.s429)}）· 5xx ${int(st.s5xx)}</div>`)
-    + tile('统计缓存命中率', `${hit.toFixed(1)}<small>%</small>`, `<div class="meter"><i style="width:${Math.min(100, hit).toFixed(1)}%"></i></div><div style="margin-top:8px">命中 ${int(c.hits)} · 未命中 ${int(c.misses)} · 缓存 ${int(c.entries)} 项</div>`)
-    + tile('内存占用', res.rss_bytes != null ? bigBytes(res.rss_bytes) : '—', `数据库 ${bytes(res.db_file_bytes)} · 预写日志 ${bytes(res.wal_file_bytes || 0)}${res.rss_bytes == null ? ' · 这个系统读不到内存占用' : ''}`));
+    tile(t(r && r.avg ? 'mon.tile.rateAvg' : 'mon.tile.rate'), r ? `${r.rps >= 100 ? int(r.rps) : r.rps.toFixed(r.rps >= 10 ? 1 : 2)}<small>${esc(t('mon.tile.rps'))}</small>` : '—', t('mon.tile.rateSub', { bps: esc(r ? bytes(r.bps) + t('mon.tile.bpsUnit') : '—'), reqs: esc(compact(tr.total_requests)), out: esc(bytes(tr.total_bytes_out)) }))
+    + tile(t('mon.tile.ok'), `${all ? okPct.toFixed(1) : '—'}<small>%</small>`, `<div class="meter"><i style="width:${okPct.toFixed(1)}%"></i></div><div style="margin-top:8px">${esc(t('mon.tile.okSub', { s4: int(st.s4xx), s429: int(st.s429), s5: int(st.s5xx) }))}</div>`)
+    + tile(t('mon.tile.cache'), `${hit.toFixed(1)}<small>%</small>`, `<div class="meter"><i style="width:${Math.min(100, hit).toFixed(1)}%"></i></div><div style="margin-top:8px">${esc(t('mon.tile.cacheSub', { h: int(c.hits), m: int(c.misses), e: int(c.entries), unit: pl(c.entries, 'entry', 'entries') }))}</div>`)
+    + tile(t('mon.tile.mem'), res.rss_bytes != null ? bigBytes(res.rss_bytes) : '—', esc(t('mon.tile.memSub', { db: bytes(res.db_file_bytes), wal: bytes(res.wal_file_bytes || 0) }) + (res.rss_bytes == null ? t('mon.tile.noRss') : ''))));
 
   const series = tr.minute_series || [];
-  const hm = e => { const t = new Date(num(e) * 60000); return `${p2(t.getHours())}:${p2(t.getMinutes())}`; };
+  const hm = e => { const dt = new Date(num(e) * 60000); return `${p2(dt.getHours())}:${p2(dt.getMinutes())}`; };
   drawChart('mon-chart', {
-    label: '近 60 分钟每分钟请求数', none: '这 60 分钟没有收到请求。', integer: true, fmt: axisNum, fmtLabel: int,
+    label: t('mon.chart.label'), xHeader: t('chart.time'), none: t('mon.chart.none'), integer: true, fmt: axisNum, fmtLabel: int,
     cols: series.map(x => ({
       x: hm(x.minute_epoch), full: hm(x.minute_epoch),
       v: [num(x.read_reqs), num(x.write_reqs), num(x.fed_reqs)],
-      tip: [['读取', int(x.read_reqs), 1], ['写入', int(x.write_reqs), 2], ['节点间同步', int(x.fed_reqs), 3], ['合计', int(x.total_reqs)], ['被限流', int(x.rate_limited_429)], ['出站流量', bytes(x.bytes_out)]],
+      tip: [[t('mon.lg.read'), int(x.read_reqs), 1], [t('mon.lg.write'), int(x.write_reqs), 2], [t('mon.lg.fed'), int(x.fed_reqs), 3], [t('mon.chart.total'), int(x.total_reqs)], [t('mon.chart.rl'), int(x.rate_limited_429)], [t('mon.chart.out'), bytes(x.bytes_out)]],
     })),
   });
   const sum = series.reduce((a, x) => a + num(x.total_reqs), 0), out = series.reduce((a, x) => a + num(x.bytes_out), 0), lim = series.reduce((a, x) => a + num(x.rate_limited_429), 0);
-  $('mon-note').textContent = `这 60 分钟共 ${int(sum)} 次请求，出站 ${bytes(out)}${lim ? `，其中 ${int(lim)} 次被限流` : '，没有请求被限流'}。`;
+  $('mon-note').textContent = t('mon.note', { sum: int(sum), unit: pl(sum, 'request'), out: bytes(out), lim: lim ? t('mon.note.lim', { n: int(lim) }) : t('mon.note.noLim') });
 
   put('mon-cats', rankedBars([
-    ['按哈希前缀查片段', cats.bsb_prefix_reads], ['直接查片段', cats.bsb_direct_reads], ['统计和面板页面', cats.stats_and_ui_reads],
-    ['提交片段', cats.bridge_submits], ['片段投票', cats.bridge_votes], ['跳过上报', cats.view_pings], ['节点间同步', cats.federation_rpc],
-  ].map(x => [x[0], num(x[1]), `${x[0]}：${int(x[1])} 次`])));
+    [t('mon.cat.prefix'), cats.bsb_prefix_reads], [t('mon.cat.direct'), cats.bsb_direct_reads], [t('mon.cat.ui'), cats.stats_and_ui_reads],
+    [t('mon.cat.submit'), cats.bridge_submits], [t('mon.cat.vote'), cats.bridge_votes], [t('mon.cat.view'), cats.view_pings], [t('mon.cat.fed'), cats.federation_rpc],
+  ].map(x => [x[0], num(x[1]), t('mon.cat.tip', { name: x[0], n: int(x[1]) })])));
 
   const evs = d.recent_events || [];
-  put('mon-events', evs.length ? '<div class="tw"><table><thead><tr><th class="n" style="text-align:left">序号</th><th>入库时间</th><th>类型</th><th>来源</th><th>作者</th><th class="hs">对象</th><th class="hs">事件 ID</th></tr></thead><tbody>'
+  put('mon-events', evs.length ? `<div class="tw"><table><thead><tr><th class="n" style="text-align:left">${esc(t('mon.ev.col.seq'))}</th><th>${esc(t('mon.ev.col.time'))}</th><th>${esc(t('mon.ev.col.kind'))}</th><th>${esc(t('mon.ev.col.origin'))}</th><th>${esc(t('mon.ev.col.author'))}</th><th class="hs">${esc(t('mon.ev.col.target'))}</th><th class="hs">${esc(t('mon.ev.col.id'))}</th></tr></thead><tbody>`
     + evs.slice(0, S.open.events ? evs.length : 12).map(e => `<tr><td class="mono muted">#${int(e.ingest_seq)}</td>
-        <td data-tip="${esc(new Date(num(e.received_at || e.created_at)).toLocaleString('zh-CN'))}">${ago(e.received_at || e.created_at)}</td>
-        <td><span data-tip="${esc(e.kind)}">${esc(KIND[e.kind] || e.kind)}</span></td>
+        <td data-tip="${esc(new Date(num(e.received_at || e.created_at)).toLocaleString(localeTag()))}">${esc(ago(e.received_at || e.created_at))}</td>
+        <td><span data-tip="${esc(e.kind)}">${esc(kindName(e.kind))}</span></td>
         <td>${originBadge(e.origin)}</td>
         <td><span class="who">${avatar(e.author, 22, false)}<span class="nm${e.author_name ? '' : ' mono'}" data-tip="${esc(e.author)}"${e.author_name ? ' style="font-weight:560"' : ''}>${esc((e.author_name || '').trim() || shortId(e.author))}</span></span></td>
         <td class="hs">${e.video_id ? videoLink(e.video_id) : (e.target_uuid ? `<span class="mono muted">${esc(shortId(e.target_uuid))}</span>` : '<span class="muted">—</span>')}</td>
         <td class="hs mono muted" data-tip="${esc(e.event_id)}">${esc(shortId(e.event_id))}</td></tr>`).join('')
-    + '</tbody></table></div>' + (evs.length > 12 ? `<div class="pager"><span>${S.open.events ? `全部 ${evs.length} 条` : `最近 12 条，共 ${evs.length} 条`}</span><button class="btn" data-act="more" data-val="events">${S.open.events ? '收起' : '显示全部'}</button></div>` : '') : empty('这个节点还没有收到签名事件。'));
+    + '</tbody></table></div>' + (evs.length > 12 ? `<div class="pager"><span>${esc(t(S.open.events ? 'mon.ev.all' : 'mon.ev.recent', { n: int(evs.length) }))}</span><button class="btn" data-act="more" data-val="events">${esc(t(S.open.events ? 'btn.collapse' : 'btn.showAll'))}</button></div>` : '') : empty(t('mon.ev.empty')));
 }
 function bigBytes(b) { const s = bytes(b).split(' '); return `${esc(s[0])}<small>${esc(s[1] || '')}</small>`; }
 
 // ---------------------------------------------------------------- drawer (one person / one node)
+function renderDrawer() {
+  const dr = S.drawer; if (!dr) return;
+  $('drawer-ttl').textContent = t(dr.kind === 'user' ? 'dr.user' : 'dr.node');
+  if (dr.state === 'loading') { $('drawer-b').innerHTML = `<div class="empty">${esc(t('dr.loading'))}</div>`; return; }
+  if (dr.state === 'error') { $('drawer-b').innerHTML = empty(t(dr.kind === 'user' ? 'dr.failUser' : 'dr.failNode')); return; }
+  $('drawer-b').innerHTML = dr.kind === 'user' ? userDrawer(dr.id, dr.data) : nodeDrawer(dr.data);
+}
 function openDrawer(kind, id) {
-  S.drawer = { kind, id };
-  $('drawer-ttl').textContent = kind === 'user' ? '贡献者' : '节点';
-  $('drawer-b').innerHTML = '<div class="empty">加载中…</div>';
+  S.drawer = { kind, id, state: 'loading', data: null };
+  renderDrawer();
   hideTip();
   $('scrim').classList.add('on'); $('drawer').classList.add('on');
   $('drawer').focus({ preventScroll: true });
-  const done = html => { if (S.drawer && S.drawer.kind === kind && S.drawer.id === id) $('drawer-b').innerHTML = html; };
-  const fail = () => done(empty(kind === 'user' ? '没有找到这个贡献者的记录。' : '这个节点还没有被锚点节点见证过，暂时没有记录。'));
-  if (kind === 'user') api(`/api/contributionStats?publicUserID=${encodeURIComponent(id)}`).then(d => done(userDrawer(id, d)), fail);
-  else api(`/api/nodeContribution?nodePubkey=${encodeURIComponent(id)}&days=30`).then(d => done(nodeDrawer(d)), fail);
+  const done = data => { if (S.drawer && S.drawer.kind === kind && S.drawer.id === id) { S.drawer.state = 'ready'; S.drawer.data = data; renderDrawer(); } };
+  const fail = () => { if (S.drawer && S.drawer.kind === kind && S.drawer.id === id) { S.drawer.state = 'error'; renderDrawer(); } };
+  if (kind === 'user') api(`/api/contributionStats?publicUserID=${encodeURIComponent(id)}`).then(done, fail);
+  else api(`/api/nodeContribution?nodePubkey=${encodeURIComponent(id)}&days=30`).then(done, fail);
 }
 function closeDrawer() { S.drawer = null; $('scrim').classList.remove('on'); $('drawer').classList.remove('on'); }
-const segList = (segs, withOrigin) => '<ol class="list">' + segs.map(s => `<li><div class="grow"><div>${videoLink(s.videoID, s.startTime)} ${catChip(s.category)} ${withOrigin ? originBadge(s.origin) : ''}</div><div class="sub muted" style="margin-top:3px;font-size:12.5px"><span class="mono">${range(s.startTime, s.endTime)}</span>${s.actionType && s.actionType !== 'skip' ? ' · ' + esc(s.actionType) : ''}${s.timeSubmitted ? ' · ' + ago(s.timeSubmitted) : ''}</div></div><div class="r"><div>${stateBadge(SEG, s.status)}</div><div class="muted" style="font-size:12.5px;margin-top:3px">被跳过 ${int(s.skips)} 次</div></div></li>`).join('') + '</ol>';
+const segList = (segs, withOrigin) => '<ol class="list">' + segs.map(s => `<li><div class="grow"><div>${videoLink(s.videoID, s.startTime)} ${catChip(s.category)} ${withOrigin ? originBadge(s.origin) : ''}</div><div class="sub muted" style="margin-top:3px;font-size:12.5px"><span class="mono">${range(s.startTime, s.endTime)}</span>${s.actionType && s.actionType !== 'skip' ? ' · ' + esc(s.actionType) : ''}${s.timeSubmitted ? ' · ' + esc(ago(s.timeSubmitted)) : ''}</div></div><div class="r"><div>${stateBadge(SEG, s.status)}</div><div class="muted" style="font-size:12.5px;margin-top:3px">${esc(t('dr.segSkips', { n: int(s.skips), unit: pl(s.skips, 'skip') }))}</div></div></li>`).join('') + '</ol>';
 function userDrawer(uid, d) {
   const lt = d.lifetime || {}, named = d.hasCustomName && d.userName && d.userName !== uid, rec = d.recentSubmissions || [];
   return `<div class="dh">${avatar(uid, 52, true)}<div style="min-width:0"><div class="nm">${esc(named ? d.userName : shortId(uid))}</div><div class="id"><span>${esc(shortId(uid))}</span>${copyBtn(uid)}</div></div></div>
-    ${d.isNode ? `<p style="margin-top:14px">${roleBadge(d.nodeRole || 'community', d.isSeed)} <button class="btn" data-node="${esc(uid)}" style="margin-left:6px">查看节点记录</button></p>` : ''}
+    ${d.isNode ? `<p style="margin-top:14px">${roleBadge(d.nodeRole || 'community', d.isSeed)} <button class="btn" data-node="${esc(uid)}" style="margin-left:6px">${esc(t('dr.viewNode'))}</button></p>` : ''}
     <div class="dt">
-      <div class="tile"><div class="l">提交的片段</div><div class="v" title="${int(lt.submissions)}">${big(lt.submissions)}</div><div class="s">其中 ${compact(lt.usedSegments)} 个被用上过 · 今天 ${int(d.todaySubmissions)} 个</div></div>
-      <div class="tile"><div class="l">为大家节省</div><div class="v">${bigDur(lt.savedMs)}</div><div class="s">片段被跳过 ${compact(lt.skips)} 次</div></div>
+      <div class="tile"><div class="l">${esc(t('dr.u.subs'))}</div><div class="v" title="${int(lt.submissions)}">${big(lt.submissions)}</div><div class="s">${esc(t('dr.u.subsSub', { used: compact(lt.usedSegments), today: int(d.todaySubmissions) }))}</div></div>
+      <div class="tile"><div class="l">${esc(t('dr.u.saved'))}</div><div class="v">${bigDur(lt.savedMs)}</div><div class="s">${esc(t('dr.u.savedSub', { skips: compact(lt.skips) }))}</div></div>
     </div>
-    <h3>最近提交</h3>${rec.length ? segList(rec, false) : empty('没有最近的提交。')}`;
+    <h3>${esc(t('dr.u.recent'))}</h3>${rec.length ? segList(rec, false) : empty(t('dr.u.recentEmpty'))}`;
 }
 function nodeDrawer(d) {
   const n = d.node || {}, hist = d.history || [], segs = d.recentSegments || [];
   const pad = Math.max(0, 30 - hist.length);
-  const cells = Array.from({ length: pad }, () => '<i class="na"></i>').join('') + hist.slice(-30).map(h => `<i class="${h.online ? 'on' : ''}" data-tip="${esc(`${h.date}\n${h.online ? `在线 · ${h.reachability === 'public' ? '公网可达' : 'NAT 出站'} · ${int(h.witnessCount)} 个锚点节点见证` : '未被见证在线'}\n提交 ${int(h.submissions)} · 投票 ${int(h.votes)}\n跳过 ${int(h.skips)} 次 · 节省 ${dur(h.savedMs)}`)}"></i>`).join('');
+  const cells = Array.from({ length: pad }, () => '<i class="na"></i>').join('') + hist.slice(-30).map(h => {
+    const stateStr = h.online ? t('dr.n.stripOn', { reach: reachLabel(h.reachability), w: int(h.witnessCount), unit: pl(h.witnessCount, 'node') }) : t('dr.n.stripOff');
+    const tip = t('dr.n.stripTip', { date: h.date, state: stateStr, sub: int(h.submissions), vt: int(h.votes), sk: int(h.skips), dur: dur(h.savedMs) });
+    return `<i class="${h.online ? 'on' : ''}" data-tip="${esc(tip)}"></i>`;
+  }).join('');
   return `<div class="dh">${avatar(n.nodePubkey, 52, false)}<div style="min-width:0"><div class="nm">${esc((n.nodeName || '').trim() || shortId(n.nodePubkey))}</div><div class="id"><span>${esc(shortId(n.nodePubkey))}</span>${copyBtn(n.nodePubkey)}</div></div></div>
-    <p style="margin-top:14px">${roleBadge(n.role, n.isSeed)} ${reachBadge(n.reachability)} ${badge('', `v${n.version}`)} ${badge('', `套件 ${n.suite}`)}</p>
-    <p class="meta mono" style="overflow-wrap:anywhere">${esc(n.publicUrl || 'NAT 出站，没有公开地址')}</p>
+    <p style="margin-top:14px">${roleBadge(n.role, n.isSeed)} ${reachBadge(n.reachability)} ${badge('', `v${n.version}`)} ${badge('', t('dr.n.suite', { suite: n.suite }))}</p>
+    <p class="meta mono" style="overflow-wrap:anywhere">${esc(n.publicUrl || t('nd.noPublicUrl'))}</p>
     <div class="dt">
-      <div class="tile"><div class="l">在线天数</div><div class="v">${int(n.activeDays)}<small>天</small></div><div class="s">${esc(n.firstSeenDate)} 起 · 今天 ${int(n.witnessAnchorsToday)} / ${int(d.totalActiveAnchors)} 个锚点见证</div></div>
-      <div class="tile"><div class="l">写入的片段</div><div class="v" title="${int(n.validSubmissions)}">${big(n.validSubmissions)}</div><div class="s">桥接转发 ${int(n.bridgedSubmissions)} · 原生签名 ${int(n.nativeSubmissions)}</div></div>
-      <div class="tile"><div class="l">上报的跳过</div><div class="v" title="${int(n.skipsReported)}">${big(n.skipsReported)}</div><div class="s">节省 ${dur(n.savedMsReported)}</div></div>
-      <div class="tile"><div class="l">转发的投票</div><div class="v">${big(n.votesRelayed)}</div><div class="s">服务 ${int(n.contributorsServed)} 人 · ${int(n.videosCovered)} 个视频</div></div>
+      <div class="tile"><div class="l">${esc(t('dr.n.days'))}</div><div class="v">${int(n.activeDays)}<small>${esc(isZh() ? '天' : pl(n.activeDays, 'day'))}</small></div><div class="s">${esc(t('dr.n.daysSub', { first: n.firstSeenDate, w: int(n.witnessAnchorsToday), tot: int(d.totalActiveAnchors) }))}</div></div>
+      <div class="tile"><div class="l">${esc(t('dr.n.written'))}</div><div class="v" title="${int(n.validSubmissions)}">${big(n.validSubmissions)}</div><div class="s">${esc(t('dr.n.writtenSub', { b: int(n.bridgedSubmissions), n: int(n.nativeSubmissions) }))}</div></div>
+      <div class="tile"><div class="l">${esc(t('dr.n.skips'))}</div><div class="v" title="${int(n.skipsReported)}">${big(n.skipsReported)}</div><div class="s">${esc(t('dr.n.skipsSub', { dur: dur(n.savedMsReported) }))}</div></div>
+      <div class="tile"><div class="l">${esc(t('dr.n.votes'))}</div><div class="v">${big(n.votesRelayed)}</div><div class="s">${esc(t('dr.n.votesSub', { c: int(n.contributorsServed), cUnit: pl(n.contributorsServed, 'user'), v: int(n.videosCovered), vUnit: pl(n.videosCovered, 'video') }))}</div></div>
     </div>
-    <h3>近 30 天在线</h3><div class="strip">${cells}</div><div class="strip-cap"><span>30 天前</span><span>今天</span></div>
-    ${(n.boundBridges || []).length ? `<h3>绑定桥</h3>` + n.boundBridges.map(b => `<div class="id mono" style="display:flex;gap:6px;align-items:center;color:var(--ink2)"><span style="overflow-wrap:anywhere">${esc(b)}</span>${copyBtn(b)}</div>`).join('') : ''}
-    <h3>最近写入的片段</h3>${segs.length ? segList(segs, true) : empty('这个节点还没有写入过片段。')}`;
+    <h3>${esc(t('dr.n.stripH'))}</h3><div class="strip">${cells}</div><div class="strip-cap"><span>${esc(t('dr.n.stripL'))}</span><span>${esc(t('today'))}</span></div>
+    ${(n.boundBridges || []).length ? `<h3>${esc(t('dr.n.bridges'))}</h3>` + n.boundBridges.map(b => `<div class="id mono" style="display:flex;gap:6px;align-items:center;color:var(--ink2)"><span style="overflow-wrap:anywhere">${esc(b)}</span>${copyBtn(b)}</div>`).join('') : ''}
+    <h3>${esc(t('dr.n.recent'))}</h3>${segs.length ? segList(segs, true) : empty(t('dr.n.recentEmpty'))}`;
 }
 
 // ---------------------------------------------------------------- actions, routing, boot
 function setTab(tab, push) {
-  S.tab = tab; hideTip(); put('tab-err', '');
+  S.tab = tab; S.tabErr = null; hideTip(); renderTabErr();
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === 'view-' + tab));
   syncControls();
   if (push) {
@@ -1426,6 +2670,25 @@ const ACT = {
   ndPage(v) { const n = S.ndPage + Number(v); if (n >= 1 && n <= (S.ndPages || 1)) { S.ndPage = n; refresh(); } },
   table(v) { S.tables[v] = !S.tables[v]; syncControls(); drawChart(v); },
   more(v) { S.open[v] = !S.open[v]; renderMonitor(); },
+  lang() {
+    S.lang = isZh() ? 'en' : 'zh-CN';
+    window.__BSB_LANG = S.lang;
+    try { localStorage.setItem('bsb-lang', S.lang); } catch (_) {}
+    hideTip();
+    last.clear();
+    document.querySelectorAll('.chart').forEach(el => { delete el.dataset.sig; });
+    applyStaticI18n();
+    if (S.net) { renderShell(); renderNetwork(); } else { syncControls(); }
+    if (S.ov) renderOverview();
+    if (S.cm) renderCommunity();
+    if (S.lb) renderLeaderboard();
+    if (S.nd) renderNodes();
+    if (S.net && S.cn) renderCouncil();
+    if (S.mon) renderMonitor();
+    if (S.onlineState != null) online(S.onlineState, true);
+    renderTabErr();
+    if (S.drawer) renderDrawer();
+  },
   theme() {
     const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
@@ -1457,16 +2720,17 @@ document.addEventListener('click', ev => {
   const act = el.closest('[data-act]');
   if (act && ACT[act.dataset.act]) ACT[act.dataset.act](act.dataset.val);
 });
-document.addEventListener('toggle', ev => { const t = ev.target; if (t instanceof HTMLDetailsElement && t.dataset.keep) S.open[t.dataset.keep] = t.open; }, true);
+document.addEventListener('toggle', ev => { const el = ev.target; if (el instanceof HTMLDetailsElement && el.dataset.keep) S.open[el.dataset.keep] = el.open; }, true);
 document.addEventListener('keydown', ev => { if (ev.key === 'Escape' && S.drawer) closeDrawer(); });
 window.addEventListener('popstate', () => setTab(tabFromLocation(), false));
-window.addEventListener('hashchange', () => { const t = tabFromLocation(); if (t !== S.tab) setTab(t, false); });
+window.addEventListener('hashchange', () => { const tab = tabFromLocation(); if (tab !== S.tab) setTab(tab, false); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 if (window.matchMedia) {
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
-  const follow = () => { let t = null; try { t = localStorage.getItem('bsb-theme'); } catch (_) {} if (t !== 'light' && t !== 'dark') { document.documentElement.setAttribute('data-theme', mq.matches ? 'dark' : 'light'); syncControls(); } };
+  const follow = () => { let th = null; try { th = localStorage.getItem('bsb-theme'); } catch (_) {} if (th !== 'light' && th !== 'dark') { document.documentElement.setAttribute('data-theme', mq.matches ? 'dark' : 'light'); syncControls(); } };
   if (mq.addEventListener) mq.addEventListener('change', follow);
 }
+applyStaticI18n();
 setTab(tabFromLocation(), false);
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 })();

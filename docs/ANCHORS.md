@@ -1,9 +1,12 @@
 # Who holds authority: the genesis key and the anchor nodes (rule set 8)
 
+**English | [简体中文](ANCHORS.zh-CN.md)**
+
 This document is the complete rule by which a bsb-mesh network decides whose word counts. It is
 part of the network definition: every node of a network applies exactly this rule.
 
-For a shorter introduction with pictures, in Chinese, see [GOVERNANCE.md](GOVERNANCE.md).
+For a shorter introduction with diagrams, see [GOVERNANCE.md](GOVERNANCE.md) (English) or
+[GOVERNANCE.zh-CN.md](GOVERNANCE.zh-CN.md) (简体中文).
 
 ## 1. In short
 

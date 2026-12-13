@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" width="960" height="500" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif" role="img" aria-label="网络里的三种角色">
-<title>网络里的三种角色</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 510" width="960" height="510" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Three roles in a bsb-mesh network">
+<title>Three roles in a bsb-mesh network</title>
 <defs>
 <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
 <marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/></marker>
@@ -8,16 +8,17 @@
 <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
 <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker>
 </defs>
-<rect x="0" y="0" width="960" height="500" rx="14" fill="#ffffff" stroke="#d1d5db"/>
-<text x="480" y="40" font-size="22" fill="#1f2937" font-weight="bold" text-anchor="middle">谁在网络里，各自做什么</text>
-<rect x="24" y="150" width="160" height="120" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
-<text x="104.0" y="195.0" font-size="14" fill="#1f2937" font-weight="bold" text-anchor="middle">用户</text>
-<text x="104.0" y="215.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">浏览器插件 / 客户端</text>
-<text x="104.0" y="235.0" font-size="14" fill="#1f2937" font-weight="normal" text-anchor="middle">提交片段、投票</text>
-<line x1="184" y1="210" x2="268" y2="210" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
-<text x="224" y="198" font-size="12" fill="#6b7280" font-weight="normal" text-anchor="middle">连任一节点</text>
+<rect x="0" y="0" width="960" height="510" rx="14" fill="#ffffff" stroke="#d1d5db"/>
+<text x="480" y="40" font-size="21" fill="#1f2937" font-weight="bold" text-anchor="middle">Who Is in the Network and What Each Role Does</text>
+<rect x="24" y="145" width="164" height="130" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+<text x="106.0" y="184.9" font-size="13.5" fill="#1f2937" font-weight="bold" text-anchor="middle">Users</text>
+<text x="106.0" y="204.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Browser extension</text>
+<text x="106.0" y="224.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">/ client apps</text>
+<text x="106.0" y="244.9" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="middle">Submit &amp; vote</text>
+<line x1="188" y1="210" x2="268" y2="210" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+<text x="228" y="198" font-size="12" fill="#6b7280" font-weight="normal" text-anchor="middle">Any node</text>
 <rect x="270" y="80" width="410" height="300" rx="14" fill="#fafafa" stroke="#d1d5db" stroke-width="1.5" stroke-dasharray="6 5"/>
-<text x="475" y="106" font-size="15" fill="#1f2937" font-weight="bold" text-anchor="middle">节点（任何人都可以运行）</text>
+<text x="475" y="106" font-size="14.5" fill="#1f2937" font-weight="bold" text-anchor="middle">Nodes (anyone can run one)</text>
 <line x1="340" y1="190" x2="430" y2="150" stroke="#cbd5e1" stroke-width="1.5"/>
 <line x1="430" y1="150" x2="530" y2="150" stroke="#cbd5e1" stroke-width="1.5"/>
 <line x1="530" y1="150" x2="620" y2="200" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -30,28 +31,32 @@
 <line x1="430" y1="150" x2="400" y2="300" stroke="#cbd5e1" stroke-width="1.5"/>
 <circle cx="340" cy="190" r="26" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
 <circle cx="430" cy="150" r="26" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
-<text x="430" y="156" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">锚</text>
+<text x="430" y="156" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">A</text>
 <circle cx="530" cy="150" r="26" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
-<text x="530" y="156" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">锚</text>
+<text x="530" y="156" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">A</text>
 <circle cx="620" cy="200" r="26" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
 <circle cx="560" cy="300" r="26" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
-<text x="560" y="306" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">锚</text>
+<text x="560" y="306" font-size="17" fill="#b45309" font-weight="bold" text-anchor="middle">A</text>
 <circle cx="400" cy="300" r="26" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
-<text x="475" y="362" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="middle">互相同步，保存同一份记录，按同一套规则算出同样的结果</text>
-<rect x="740" y="70" width="190" height="110" rx="10" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
-<text x="835.0" y="110.0" font-size="14" fill="#6d28d9" font-weight="bold" text-anchor="middle">创世密钥（母/子证书）</text>
-<text x="835.0" y="130.0" font-size="14" fill="#6d28d9" font-weight="normal" text-anchor="middle">母证书离线冷存</text>
-<text x="835.0" y="150.0" font-size="14" fill="#6d28d9" font-weight="normal" text-anchor="middle">平时不出手</text>
-<line x1="740" y1="150" x2="562" y2="150" stroke="#6d28d9" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#arrow-violet)"/>
-<text x="650" y="138" font-size="12" fill="#6d28d9" font-weight="normal" text-anchor="middle">出事时才救火</text>
-<circle cx="60" cy="432" r="14" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
-<text x="86" y="428" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">社区节点</text>
-<text x="86" y="447" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">接收提交、同步、对外服务</text>
-<circle cx="340" cy="432" r="14" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
-<text x="340" y="437" font-size="11" fill="#b45309" font-weight="bold" text-anchor="middle">锚</text>
-<text x="366" y="428" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">锚点节点：说话算数的节点</text>
-<text x="366" y="447" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">隐藏、封禁、统计、独立决议，都由它们共同决定</text>
-<rect x="660" y="418" width="28" height="28" rx="6" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
-<text x="700" y="428" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">创世密钥（母/子证书）：最后的保险</text>
-<text x="700" y="447" font-size="13" fill="#1f2937" font-weight="normal" text-anchor="start">紧急重设锚点名单或规则版本，母证书管理子证书</text>
+<text x="475" y="362" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="middle">Sync the same records and compute identical results</text>
+<rect x="736" y="70" width="200" height="116" rx="10" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+<text x="836.0" y="104.2" font-size="13" fill="#6d28d9" font-weight="bold" text-anchor="middle">Genesis Key</text>
+<text x="836.0" y="123.2" font-size="13" fill="#6d28d9" font-weight="normal" text-anchor="middle">(Parent / Child)</text>
+<text x="836.0" y="142.2" font-size="13" fill="#6d28d9" font-weight="normal" text-anchor="middle">Parent kept offline</text>
+<text x="836.0" y="161.2" font-size="13" fill="#6d28d9" font-weight="normal" text-anchor="middle">Unused day to day</text>
+<line x1="736" y1="150" x2="562" y2="150" stroke="#6d28d9" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#arrow-violet)"/>
+<text x="618" y="138" font-size="12" fill="#6d28d9" font-weight="normal" text-anchor="middle">Emergency only</text>
+<circle cx="52" cy="434" r="14" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+<text x="76" y="426" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">Community node</text>
+<text x="76" y="444" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">Accepts submissions,</text>
+<text x="76" y="462" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">syncs &amp; serves API</text>
+<circle cx="300" cy="434" r="14" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
+<text x="300" y="439" font-size="12" fill="#b45309" font-weight="bold" text-anchor="middle">A</text>
+<text x="324" y="426" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">Anchor node: authority node</text>
+<text x="324" y="444" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">Jointly decides hides, bans, stats,</text>
+<text x="324" y="462" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">and council resolutions</text>
+<rect x="632" y="420" width="28" height="28" rx="6" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+<text x="672" y="426" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">Genesis key: last-resort backstop</text>
+<text x="672" y="444" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">Emergency resets &amp; rule upgrades;</text>
+<text x="672" y="462" font-size="12.5" fill="#1f2937" font-weight="normal" text-anchor="start">parent manages child certs</text>
 </svg>

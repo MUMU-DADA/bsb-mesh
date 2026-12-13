@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif" role="img" aria-label="谁能决定什么">
-<title>谁能决定什么</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Who can decide what">
+<title>Who can decide what</title>
 <defs>
 <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
 <marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/></marker>
@@ -8,26 +8,29 @@
 <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#047857"/></marker>
 <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker>
 </defs>
-<rect x="0" y="0" width="960" height="560" rx="14" fill="#ffffff" stroke="#d1d5db"/>
-<text x="480" y="40" font-size="22" fill="#1f2937" font-weight="bold" text-anchor="middle">谁能决定什么</text>
-<rect x="40" y="70" width="880" height="84" rx="12" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
-<text x="64" y="104" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">创世密钥（母/子证书）</text>
-<text x="64" y="132" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">平时不出手。锚点节点串通、僵住、密钥被盗时才用。每次使用全网可见。</text>
-<text x="896" y="104" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">紧急重设锚点名单或升级网内规则，立即生效；母证书签发/吊销子证书</text>
-<rect x="40" y="164" width="880" height="84" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
-<text x="64" y="198" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">法定多数的锚点节点</text>
-<text x="64" y="226" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">任一锚点可发起独立决议（默认 7 天、可设 3–30 天表决期，并行互不阻塞）；达标（3 节点 2/3，4+ 超 2/3）进 3 天公示期。</text>
-<text x="896" y="198" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">通过独立决议改锚点名单或升级网内规则（锚点亦可单方自主退位）</text>
-<rect x="40" y="258" width="880" height="84" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
-<text x="64" y="292" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">超过一半的锚点节点</text>
-<text x="64" y="320" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">任何一个锚点节点单独说了不算（只有一个锚点节点的小网络除外）。</text>
-<text x="896" y="292" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">隐藏片段、封禁用户、锁定分类</text>
-<rect x="40" y="352" width="880" height="84" rx="12" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
-<text x="64" y="386" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">锚点节点与绑定桥单位</text>
-<text x="64" y="414" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">每个锚点节点与其绑定桥合计有上限：要几方都反对，片段才会下线。</text>
-<text x="896" y="386" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">投的票按全额计；跳过与节点普查统计只认锚点节点上报</text>
-<rect x="40" y="446" width="880" height="84" rx="12" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1.5"/>
-<text x="64" y="480" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">社区节点与匿名用户</text>
-<text x="64" y="508" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">密钥与桥均可随手生成，所以匿名票合计最多算一票，且不能单独让片段下线或恢复。</text>
-<text x="896" y="480" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">接收查询、提交片段、投票、参与同步</text>
+<rect x="0" y="0" width="960" height="600" rx="14" fill="#ffffff" stroke="#d1d5db"/>
+<text x="480" y="40" font-size="22" fill="#1f2937" font-weight="bold" text-anchor="middle">Who Can Decide What</text>
+<rect x="36" y="68" width="888" height="94" rx="12" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+<text x="58" y="98" font-size="15" fill="#1f2937" font-weight="bold" text-anchor="start">Genesis Key (Parent / Child)</text>
+<text x="902" y="98" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="end">Emergency anchor reset, rule upgrade &amp; child cert lifecycle</text>
+<text x="58" y="122" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="start">Unused day to day; reserved for anchor collusion, deadlock, or key compromise. Every use is public.</text>
+<text x="58" y="141" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="start">Only the offline parent genesis certificate can issue, rotate, or revoke day-to-day child certificates.</text>
+<rect x="36" y="174" width="888" height="94" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+<text x="58" y="204" font-size="15" fill="#1f2937" font-weight="bold" text-anchor="start">Anchor Supermajority</text>
+<text x="902" y="204" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="end">Change anchor list or upgrade rules via independent resolutions</text>
+<text x="58" y="228" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="start">Any anchor can file a resolution (default 7d voting, 3–30d range; parallel, non-blocking); reaching quorum</text>
+<text x="58" y="247" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="start">(2/2 at n=2, 2/3 at n=3, &gt;2/3 at n&gt;=4) enters 3-day notice. Anchors may also resign unilaterally.</text>
+<rect x="36" y="280" width="888" height="82" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+<text x="58" y="310" font-size="15" fill="#1f2937" font-weight="bold" text-anchor="start">Anchor Majority (&gt; 50%)</text>
+<text x="902" y="310" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="end">Hide segments, ban users, and lock categories</text>
+<text x="58" y="334" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="start">No single anchor node decides alone (except in a single-anchor network).</text>
+<rect x="36" y="374" width="888" height="82" rx="12" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+<text x="58" y="404" font-size="15" fill="#1f2937" font-weight="bold" text-anchor="start">Anchor + Bound Bridge Units</text>
+<text x="902" y="404" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="end">Full-weight votes; only anchor nodes' skip &amp; census stats count</text>
+<text x="58" y="428" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="start">Each anchor node and its bound bridge share a per-unit cap: multiple units must downvote to take a segment down.</text>
+<rect x="36" y="468" width="888" height="94" rx="12" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1.5"/>
+<text x="58" y="498" font-size="15" fill="#1f2937" font-weight="bold" text-anchor="start">Community Nodes &amp; Crowd</text>
+<text x="902" y="498" font-size="13.5" fill="#1f2937" font-weight="normal" text-anchor="end">Serve queries, submit segments, vote, and sync records</text>
+<text x="58" y="522" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="start">Keys and bridges can be created freely, so anonymous crowd votes cap at 1 vote total and can never</text>
+<text x="58" y="541" font-size="12.5" fill="#6b7280" font-weight="normal" text-anchor="start">independently take a segment down or restore a removed one.</text>
 </svg>

@@ -423,7 +423,7 @@ impl Config {
             // One line: a config written by an older `init` contains every old key.
             tracing::warn!(
                 "{}: {} setting(s) of older versions no longer do anything, because every node of \
-                 a network now computes by the same rules (see README, section 全网统一一个结果):\n  - {}",
+                 a network now computes by the same rules (see README.md \"One Result per Network\" / README.zh-CN.md \"全网统一一个结果\"):\n  - {}",
                 path.display(),
                 removed.len(),
                 removed.join("\n  - ")

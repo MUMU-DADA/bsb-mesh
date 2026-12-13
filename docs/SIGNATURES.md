@@ -1,5 +1,7 @@
 # Post-Quantum Hybrid Signatures (`docs/SIGNATURES.md`)
 
+**English | [简体中文](SIGNATURES.zh-CN.md)**
+
 Status: Implemented in Rule Set 6–8 (`RULES_VERSION = 8`, `SignedEvent` `v = 2`, `SignedStatsRollup` `v = 3`, `NodeHeartbeatProof` & `SignedNodeCensusRollup` `v = 1`, `SignedDisplayProfile` `v = 1`). Note: `docs/vectors/hybrid_test_vectors.json` records `rules_version = 6`, the rule set in which the `v = 2` event and `v = 3` rollup signature formats were frozen; the cryptographic wire formats are byte-for-byte unchanged in Rule Set 8.
 
 > **Mainnet Key Isolation Warning**: Non-council records (`segment.*`, `trust.attest`, `stats_rollup`, `display_profiles`) deliberately omit `network_id` so history survives future network migrations. **Never reuse testnet keys (node, bridge, or genesis) on mainnet**—a record signed by a key that is an anchor on mainnet is valid on mainnet regardless of which network it was originally created for.

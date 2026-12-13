@@ -13,6 +13,7 @@ use bsb_mesh::council::{
 use bsb_mesh::crypto::NodeKeyPair;
 use bsb_mesh::db;
 use bsb_mesh::federation::FedIngestResponse;
+use bsb_mesh::i18n::{active_locale, Locale};
 use bsb_mesh::network::NetworkParams;
 use bsb_mesh::protocol::{
     self, now_unix_ms, CouncilProposePayload, CouncilVoteChoice, CouncilVotePayload, EventKind,
@@ -391,60 +392,105 @@ fn fmt_epoch(epoch: u64, sub_epoch: u64) -> String {
 
 fn span(ms: u64) -> String {
     let s = ms / 1000;
-    match s {
-        0..=119 => format!("{s} s"),
-        120..=7199 => format!("{} min", s / 60),
-        7200..=172_799 => format!("{} h {} min", s / 3600, s % 3600 / 60),
-        _ => format!("{} d {} h", s / 86_400, s % 86_400 / 3600),
+    match active_locale() {
+        Locale::En => match s {
+            0..=119 => format!("{s} s"),
+            120..=7199 => format!("{} min", s / 60),
+            7200..=172_799 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+            _ => format!("{} d {} h", s / 86_400, s % 86_400 / 3600),
+        },
+        Locale::ZhCn => match s {
+            0..=119 => format!("{s} 秒"),
+            120..=7199 => format!("{} 分钟", s / 60),
+            7200..=172_799 => format!("{} 小时 {} 分", s / 3600, s % 3600 / 60),
+            _ => format!("{} 天 {} 小时", s / 86_400, s % 86_400 / 3600),
+        },
     }
 }
 
 fn status_str(s: ResolutionStatus) -> &'static str {
+    let loc = active_locale();
     match s {
-        ResolutionStatus::Voting => "VOTING",
-        ResolutionStatus::Notice => "NOTICE",
-        ResolutionStatus::Settling => "SETTLING",
-        ResolutionStatus::Passed => "PASSED",
-        ResolutionStatus::Rejected => "REJECTED",
-        ResolutionStatus::Expired => "EXPIRED",
-        ResolutionStatus::Moot => "MOOT",
+        ResolutionStatus::Voting => loc.pick("VOTING", "投票中"),
+        ResolutionStatus::Notice => loc.pick("NOTICE", "公示中"),
+        ResolutionStatus::Settling => loc.pick("SETTLING", "确认中"),
+        ResolutionStatus::Passed => loc.pick("PASSED", "已通过"),
+        ResolutionStatus::Rejected => loc.pick("REJECTED", "已否决"),
+        ResolutionStatus::Expired => loc.pick("EXPIRED", "已过期"),
+        ResolutionStatus::Moot => loc.pick("MOOT", "已失效"),
     }
 }
 
 fn ballot_str(b: MemberBallotStatus) -> &'static str {
+    let loc = active_locale();
     match b {
-        MemberBallotStatus::Approve => "approve",
-        MemberBallotStatus::Reject => "reject",
-        MemberBallotStatus::Abstain => "abstain",
-        MemberBallotStatus::Pending => "pending",
-        MemberBallotStatus::Missed => "MISSED (no vote)",
+        MemberBallotStatus::Approve => loc.pick("approve", "赞成"),
+        MemberBallotStatus::Reject => loc.pick("reject", "反对"),
+        MemberBallotStatus::Abstain => loc.pick("abstain", "弃权"),
+        MemberBallotStatus::Pending => loc.pick("pending", "未投"),
+        MemberBallotStatus::Missed => loc.pick("MISSED (no vote)", "缺席（未投票）"),
     }
 }
 
 fn print_resolution_summary(r: &ResolutionView, now_ms: u64) {
-    let timing = match r.status {
-        ResolutionStatus::Voting => {
+    let loc = active_locale();
+    let timing = match (r.status, loc) {
+        (ResolutionStatus::Voting, Locale::En) => {
             format!("voting ends in {}", span(r.deadline_ms.saturating_sub(now_ms)))
         }
-        ResolutionStatus::Notice => format!(
+        (ResolutionStatus::Voting, Locale::ZhCn) => {
+            format!("距表决截止 {}", span(r.deadline_ms.saturating_sub(now_ms)))
+        }
+        (ResolutionStatus::Notice, Locale::En) => format!(
             "notice ends in {}",
             span(r.ripe_at_ms.unwrap_or(0).saturating_sub(now_ms))
         ),
-        ResolutionStatus::Settling => format!("step {} confirming", r.decided_seq.unwrap_or(0)),
-        ResolutionStatus::Passed => format!("step {} final", r.decided_seq.unwrap_or(0)),
-        _ => format!("window {}", span(r.voting_secs.saturating_mul(1000))),
+        (ResolutionStatus::Notice, Locale::ZhCn) => format!(
+            "距公示结束 {}",
+            span(r.ripe_at_ms.unwrap_or(0).saturating_sub(now_ms))
+        ),
+        (ResolutionStatus::Settling, Locale::En) => {
+            format!("step {} confirming", r.decided_seq.unwrap_or(0))
+        }
+        (ResolutionStatus::Settling, Locale::ZhCn) => {
+            format!("第 {} 步确认中", r.decided_seq.unwrap_or(0))
+        }
+        (ResolutionStatus::Passed, Locale::En) => {
+            format!("step {} final", r.decided_seq.unwrap_or(0))
+        }
+        (ResolutionStatus::Passed, Locale::ZhCn) => {
+            format!("第 {} 步已定案", r.decided_seq.unwrap_or(0))
+        }
+        (_, Locale::En) => format!("window {}", span(r.voting_secs.saturating_mul(1000))),
+        (_, Locale::ZhCn) => format!("表决窗 {}", span(r.voting_secs.saturating_mul(1000))),
     };
-    let kind_tag = if r.is_self_resignation { " [SELF-RESIGN]" } else { "" };
-    println!(
-        "  {}  [{:8}]{kind_tag}  approve {}/{}  reject {}  abstain {}  missed {}  ({timing})",
-        short(&r.resolution_id),
-        status_str(r.status),
-        r.approves_count,
-        r.needed,
-        r.rejects_count,
-        r.abstains_count,
-        r.missed_count,
-    );
+    let kind_tag = if r.is_self_resignation {
+        loc.pick(" [SELF-RESIGN]", " [单方退位]")
+    } else {
+        ""
+    };
+    match loc {
+        Locale::En => println!(
+            "  {}  [{:8}]{kind_tag}  approve {}/{}  reject {}  abstain {}  missed {}  ({timing})",
+            short(&r.resolution_id),
+            status_str(r.status),
+            r.approves_count,
+            r.needed,
+            r.rejects_count,
+            r.abstains_count,
+            r.missed_count,
+        ),
+        Locale::ZhCn => println!(
+            "  {}  [{}]{kind_tag}  赞成 {}/{}  反对 {}  弃权 {}  缺席 {}  ({timing})",
+            short(&r.resolution_id),
+            status_str(r.status),
+            r.approves_count,
+            r.needed,
+            r.rejects_count,
+            r.abstains_count,
+            r.missed_count,
+        ),
+    }
     for k in &r.add {
         println!("      + {k}");
     }
@@ -452,7 +498,7 @@ fn print_resolution_summary(r: &ResolutionView, now_ms: u64) {
         println!("      - {k}");
     }
     if !r.reason.is_empty() {
-        println!("      reason: {}", r.reason);
+        println!("      {}: {}", loc.pick("reason", "理由"), r.reason);
     }
 }
 
@@ -463,105 +509,209 @@ async fn status(url: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&raw)?);
         return Ok(());
     }
-    println!("Network          : {}", st.network_id);
-    println!(
-        "Anchor list      : {}, {} finalized resolution(s) since",
-        if st.epoch == 0 {
-            "the definition's own list".to_string()
-        } else if st.sub_epoch == 0 {
-            format!("parent appointment no. {} by the genesis key(s)", st.epoch)
-        } else {
-            format!(
-                "child appointment no. {}.{} by the authorized delegate key(s)",
-                st.epoch, st.sub_epoch
-            )
-        },
-        st.decided.iter().filter(|d| d.is_final).count()
-    );
-    if !st.delegate_keys.is_empty() {
-        println!(
-            "Child delegates  : {}/{} required ({})",
-            st.delegates_required.max(1),
-            st.delegate_keys.len(),
-            st.delegate_keys
-                .iter()
-                .map(|k| format!("{}…", short(k)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    if !st.established {
-        println!(
-            "\nThis node is NOT ESTABLISHED: it applies no anchor list yet.\n  {}",
-            st.waiting.as_deref().unwrap_or("waiting for its pinned peers")
-        );
-        let a = &st.pinned_peers;
-        println!(
-            "Pinned peers     : {} configured, {} answered. Use `bsb-mesh council adopt --from URL` if needed.",
-            a.pinned, a.answered
-        );
-        return Ok(());
-    }
-    println!("Anchor nodes in force ({}):", st.anchors_in_force.len());
-    for k in &st.anchors_in_force {
-        println!("  {k}");
-    }
-    if !st.fresh.is_empty() {
-        println!(
-            "Confirming (not in force yet, grace {}): step(s) {:?}",
-            span(st.grace_secs * 1000),
-            st.fresh
-        );
-    }
-    println!(
-        "\nVoting rules     : need {}/{} approvals; voting window default {} (allowed {} .. {}); notice {}",
-        st.needed,
-        st.list.len(),
-        span(st.default_voting_secs * 1000),
-        span(st.min_voting_secs * 1000),
-        span(st.max_voting_secs * 1000),
-        span(st.notice_secs * 1000),
-    );
-    let open: Vec<&ResolutionView> = st.resolutions.iter().filter(|r| r.status.is_open()).collect();
-    println!(
-        "\nOpen resolutions ({} active / {} total in epoch):",
-        open.len(),
-        st.totals.total_resolutions
-    );
-    if open.is_empty() {
-        println!("  none");
-    } else {
-        for r in open {
-            print_resolution_summary(r, st.now_ms);
-        }
-    }
-    if let Some(w) = &st.waiting {
-        println!("Waiting          : {w}");
-    }
-    let a = &st.pinned_peers;
-    if a.pinned > 0 {
-        println!(
-            "Pinned peers     : {} configured, {} answered, {} agree, {} differ, {} in another epoch",
-            a.pinned, a.answered, a.agree, a.differ, a.elsewhere
-        );
-    } else if st.on_its_own {
-        println!("Pinned peers     : none (solo / only anchor node; pin peers once a second anchor is added).");
-    } else {
-        println!("Pinned peers     : NONE — this node does NOT follow anchor changes until pinned peers are configured.");
-    }
-    if !st.alarms.is_empty() {
-        println!("\nALARMS ({}):", st.alarms.len());
-        for al in &st.alarms {
+    let loc = active_locale();
+    let final_cnt = st.decided.iter().filter(|d| d.is_final).count();
+    match loc {
+        Locale::En => {
+            println!("Network          : {}", st.network_id);
             println!(
-                "  epoch {} step {} [{}]: resolution {}",
-                fmt_epoch(al.epoch, al.sub_epoch),
-                al.seq,
-                al.kind,
-                short(&al.resolution_id)
+                "Anchor list      : {}, {} finalized resolution(s) since",
+                if st.epoch == 0 {
+                    "the definition's own list".to_string()
+                } else if st.sub_epoch == 0 {
+                    format!("parent appointment no. {} by the genesis key(s)", st.epoch)
+                } else {
+                    format!(
+                        "child appointment no. {}.{} by the authorized delegate key(s)",
+                        st.epoch, st.sub_epoch
+                    )
+                },
+                final_cnt
             );
+            if !st.delegate_keys.is_empty() {
+                println!(
+                    "Child delegates  : {}/{} required ({})",
+                    st.delegates_required.max(1),
+                    st.delegate_keys.len(),
+                    st.delegate_keys
+                        .iter()
+                        .map(|k| format!("{}…", short(k)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if !st.established {
+                println!(
+                    "\nThis node is NOT ESTABLISHED: it applies no anchor list yet.\n  {}",
+                    st.waiting.as_deref().unwrap_or("waiting for its pinned peers")
+                );
+                let a = &st.pinned_peers;
+                println!(
+                    "Pinned peers     : {} configured, {} answered. Use `bsb-mesh council adopt --from URL` if needed.",
+                    a.pinned, a.answered
+                );
+                return Ok(());
+            }
+            println!("Anchor nodes in force ({}):", st.anchors_in_force.len());
+            for k in &st.anchors_in_force {
+                println!("  {k}");
+            }
+            if !st.fresh.is_empty() {
+                println!(
+                    "Confirming (not in force yet, grace {}): step(s) {:?}",
+                    span(st.grace_secs * 1000),
+                    st.fresh
+                );
+            }
+            println!(
+                "\nVoting rules     : need {}/{} approvals; voting window default {} (allowed {} .. {}); notice {}",
+                st.needed,
+                st.list.len(),
+                span(st.default_voting_secs * 1000),
+                span(st.min_voting_secs * 1000),
+                span(st.max_voting_secs * 1000),
+                span(st.notice_secs * 1000),
+            );
+            let open: Vec<&ResolutionView> = st.resolutions.iter().filter(|r| r.status.is_open()).collect();
+            println!(
+                "\nOpen resolutions ({} active / {} total in epoch):",
+                open.len(),
+                st.totals.total_resolutions
+            );
+            if open.is_empty() {
+                println!("  none");
+            } else {
+                for r in open {
+                    print_resolution_summary(r, st.now_ms);
+                }
+            }
+            if let Some(w) = &st.waiting {
+                println!("Waiting          : {w}");
+            }
+            let a = &st.pinned_peers;
+            if a.pinned > 0 {
+                println!(
+                    "Pinned peers     : {} configured, {} answered, {} agree, {} differ, {} in another epoch",
+                    a.pinned, a.answered, a.agree, a.differ, a.elsewhere
+                );
+            } else if st.on_its_own {
+                println!("Pinned peers     : none (solo / only anchor node; pin peers once a second anchor is added).");
+            } else {
+                println!("Pinned peers     : NONE — this node does NOT follow anchor changes until pinned peers are configured.");
+            }
+            if !st.alarms.is_empty() {
+                println!("\nALARMS ({}):", st.alarms.len());
+                for al in &st.alarms {
+                    println!(
+                        "  epoch {} step {} [{}]: resolution {}",
+                        fmt_epoch(al.epoch, al.sub_epoch),
+                        al.seq,
+                        al.kind,
+                        short(&al.resolution_id)
+                    );
+                }
+            }
+            println!("\nChain digest     : {}", st.chain_digest);
+        }
+        Locale::ZhCn => {
+            println!("网络标识     : {}", st.network_id);
+            println!(
+                "锚点名单来源 : {}，此后已定案 {} 次决议变更",
+                if st.epoch == 0 {
+                    "网络定义起始名单".to_string()
+                } else if st.sub_epoch == 0 {
+                    format!("第 {} 期创世母证书任命", st.epoch)
+                } else {
+                    format!("第 {}.{} 期创世子证书任命", st.epoch, st.sub_epoch)
+                },
+                final_cnt
+            );
+            if !st.delegate_keys.is_empty() {
+                println!(
+                    "创世子证书   : 需 {}/{} 签发 ({})",
+                    st.delegates_required.max(1),
+                    st.delegate_keys.len(),
+                    st.delegate_keys
+                        .iter()
+                        .map(|k| format!("{}…", short(k)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if !st.established {
+                println!(
+                    "\n当前节点尚未确立名单（暂不生效任何锚点名单）：\n  {}",
+                    st.waiting.as_deref().unwrap_or("正在等待置顶节点核对")
+                );
+                let a = &st.pinned_peers;
+                println!(
+                    "置顶节点核对 : 已配置 {} 个，已应答 {} 个。必要时可执行 `bsb-mesh council adopt --from URL`。",
+                    a.pinned, a.answered
+                );
+                return Ok(());
+            }
+            println!("当前生效锚点节点 ({} 个):", st.anchors_in_force.len());
+            for k in &st.anchors_in_force {
+                println!("  {k}");
+            }
+            if !st.fresh.is_empty() {
+                println!(
+                    "确认宽限中（尚未生效，宽限期 {}）: 第 {:?} 步",
+                    span(st.grace_secs * 1000),
+                    st.fresh
+                );
+            }
+            println!(
+                "\n表决规则     : 需 {}/{} 票赞成；默认表决期 {}（允许 {} .. {}）；公示期 {}",
+                st.needed,
+                st.list.len(),
+                span(st.default_voting_secs * 1000),
+                span(st.min_voting_secs * 1000),
+                span(st.max_voting_secs * 1000),
+                span(st.notice_secs * 1000),
+            );
+            let open: Vec<&ResolutionView> = st.resolutions.iter().filter(|r| r.status.is_open()).collect();
+            println!(
+                "\n进行中的决议（{} 项活跃 / 本纪元共 {} 项）:",
+                open.len(),
+                st.totals.total_resolutions
+            );
+            if open.is_empty() {
+                println!("  无");
+            } else {
+                for r in open {
+                    print_resolution_summary(r, st.now_ms);
+                }
+            }
+            if let Some(w) = &st.waiting {
+                println!("等待状态     : {w}");
+            }
+            let a = &st.pinned_peers;
+            if a.pinned > 0 {
+                println!(
+                    "置顶节点核对 : 已配置 {} 个，应答 {}，一致 {}，分歧 {}，其他纪元 {}",
+                    a.pinned, a.answered, a.agree, a.differ, a.elsewhere
+                );
+            } else if st.on_its_own {
+                println!("置顶节点核对 : 无（当前仅本节点一个锚点；增补第二个锚点后请配置置顶节点）。");
+            } else {
+                println!("置顶节点核对 : 未配置 — 在配置置顶节点之前，本节点不会跟进锚点名单变更。");
+            }
+            if !st.alarms.is_empty() {
+                println!("\n告警 ({} 条):", st.alarms.len());
+                for al in &st.alarms {
+                    println!(
+                        "  纪元 {} 第 {} 步 [{}]: 决议 {}",
+                        fmt_epoch(al.epoch, al.sub_epoch),
+                        al.seq,
+                        al.kind,
+                        short(&al.resolution_id)
+                    );
+                }
+            }
+            println!("\n名单链指纹   : {}", st.chain_digest);
         }
     }
-    println!("\nChain digest     : {}", st.chain_digest);
     Ok(())
 }
 
@@ -577,19 +727,38 @@ async fn list_resolutions(url: &str, all: bool, json: bool) -> Result<()> {
         .iter()
         .filter(|r| all || r.status.is_open())
         .collect();
-    println!(
-        "Resolutions (showing {} of {}; passed={}, rejected={}, expired={}, voting={}, notice={}, settling={}):",
-        items.len(),
-        st.resolutions_total,
-        st.totals.passed,
-        st.totals.rejected,
-        st.totals.expired,
-        st.totals.voting,
-        st.totals.notice,
-        st.totals.settling,
-    );
+    match active_locale() {
+        Locale::En => println!(
+            "Resolutions (showing {} of {}; passed={}, rejected={}, expired={}, voting={}, notice={}, settling={}):",
+            items.len(),
+            st.resolutions_total,
+            st.totals.passed,
+            st.totals.rejected,
+            st.totals.expired,
+            st.totals.voting,
+            st.totals.notice,
+            st.totals.settling,
+        ),
+        Locale::ZhCn => println!(
+            "独立决议列表（显示 {} / {} 项；已通过={}，已否决={}，已过期={}，投票中={}，公示中={}，确认中={}）:",
+            items.len(),
+            st.resolutions_total,
+            st.totals.passed,
+            st.totals.rejected,
+            st.totals.expired,
+            st.totals.voting,
+            st.totals.notice,
+            st.totals.settling,
+        ),
+    }
     if items.is_empty() {
-        println!("  (none; pass --all to view closed history)");
+        println!(
+            "  {}",
+            active_locale().pick(
+                "(none; pass --all to view closed history)",
+                "（无；加 --all 可查看已结束的历史决议）"
+            )
+        );
         return Ok(());
     }
     for r in items {
@@ -619,42 +788,87 @@ async fn show_resolution(url: &str, prefix: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(r)?);
         return Ok(());
     }
-    println!("Resolution   : {}", r.resolution_id);
-    println!("Epoch        : {}", fmt_epoch(r.epoch, r.sub_epoch));
-    println!("Status       : {}", status_str(r.status));
-    if r.is_self_resignation {
-        println!("Type         : unilateral self-resignation (notice period only; no other anchor votes required)");
-    }
-    println!("Proposer     : {}", r.proposer);
-    println!("Voting window: {}", span(r.voting_secs * 1000));
-    if !r.reason.is_empty() {
-        println!("Reason       : {}", r.reason);
-    }
-    if !r.add.is_empty() {
-        println!("Add          :");
-        for k in &r.add {
-            println!("  + {k}");
+    let loc = active_locale();
+    match loc {
+        Locale::En => {
+            println!("Resolution   : {}", r.resolution_id);
+            println!("Epoch        : {}", fmt_epoch(r.epoch, r.sub_epoch));
+            println!("Status       : {}", status_str(r.status));
+            if r.is_self_resignation {
+                println!("Type         : unilateral self-resignation (notice period only; no other anchor votes required)");
+            }
+            println!("Proposer     : {}", r.proposer);
+            println!("Voting window: {}", span(r.voting_secs * 1000));
+            if !r.reason.is_empty() {
+                println!("Reason       : {}", r.reason);
+            }
+            if !r.add.is_empty() {
+                println!("Add          :");
+                for k in &r.add {
+                    println!("  + {k}");
+                }
+            }
+            if !r.remove.is_empty() {
+                println!("Remove       :");
+                for k in &r.remove {
+                    println!("  - {k}");
+                }
+            }
+            println!(
+                "Tally        : approve {}/{} (roster {}), reject {}, abstain {}, missed {}, pending {}",
+                r.approves_count,
+                r.needed,
+                r.roster_size,
+                r.rejects_count,
+                r.abstains_count,
+                r.missed_count,
+                r.pending_count,
+            );
+            println!("Ballots:");
+        }
+        Locale::ZhCn => {
+            println!("决议编号   : {}", r.resolution_id);
+            println!("所属纪元   : {}", fmt_epoch(r.epoch, r.sub_epoch));
+            println!("当前状态   : {}", status_str(r.status));
+            if r.is_self_resignation {
+                println!("决议类型   : 锚点单方自主退位（仅走公示期，无需其他锚点投票）");
+            }
+            println!("发起锚点   : {}", r.proposer);
+            println!("表决窗口   : {}", span(r.voting_secs * 1000));
+            if !r.reason.is_empty() {
+                println!("决议理由   : {}", r.reason);
+            }
+            if !r.add.is_empty() {
+                println!("增补锚点   :");
+                for k in &r.add {
+                    println!("  + {k}");
+                }
+            }
+            if !r.remove.is_empty() {
+                println!("移除锚点   :");
+                for k in &r.remove {
+                    println!("  - {k}");
+                }
+            }
+            println!(
+                "票数统计   : 赞成 {}/{}（当时名单 {} 人），反对 {}，弃权 {}，缺席 {}，未投 {}",
+                r.approves_count,
+                r.needed,
+                r.roster_size,
+                r.rejects_count,
+                r.abstains_count,
+                r.missed_count,
+                r.pending_count,
+            );
+            println!("逐人投票明细:");
         }
     }
-    if !r.remove.is_empty() {
-        println!("Remove       :");
-        for k in &r.remove {
-            println!("  - {k}");
-        }
-    }
-    println!(
-        "Tally        : approve {}/{} (roster {}), reject {}, abstain {}, missed {}, pending {}",
-        r.approves_count,
-        r.needed,
-        r.roster_size,
-        r.rejects_count,
-        r.abstains_count,
-        r.missed_count,
-        r.pending_count,
-    );
-    println!("Ballots:");
     for b in &r.ballots {
-        let tag = if b.is_proposer { " [proposer]" } else { "" };
+        let tag = if b.is_proposer {
+            loc.pick(" [proposer]", " [发起人]")
+        } else {
+            ""
+        };
         let why = if b.reason.is_empty() {
             String::new()
         } else {
@@ -677,24 +891,49 @@ async fn show_stats(url: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&raw["member_stats"])?);
         return Ok(());
     }
-    println!(
-        "Council Governance Statistics (epoch {}, {} total resolutions: {} passed, {} rejected, {} expired, {} open):",
-        fmt_epoch(st.epoch, st.sub_epoch),
-        st.totals.total_resolutions,
-        st.totals.passed,
-        st.totals.rejected,
-        st.totals.expired,
-        st.totals.voting + st.totals.notice + st.totals.settling,
-    );
-    println!(
-        "{:<16} {:<8} {:>5} {:>7} {:>7} {:>7} {:>7} {:>10}",
-        "ANCHOR", "STATE", "PROP", "APPROVE", "REJECT", "ABSTAIN", "MISSED", "PARTICIP."
-    );
+    let loc = active_locale();
+    match loc {
+        Locale::En => {
+            println!(
+                "Council Governance Statistics (epoch {}, {} total resolutions: {} passed, {} rejected, {} expired, {} open):",
+                fmt_epoch(st.epoch, st.sub_epoch),
+                st.totals.total_resolutions,
+                st.totals.passed,
+                st.totals.rejected,
+                st.totals.expired,
+                st.totals.voting + st.totals.notice + st.totals.settling,
+            );
+            println!(
+                "{:<16} {:<8} {:>5} {:>7} {:>7} {:>7} {:>7} {:>10}",
+                "ANCHOR", "STATE", "PROP", "APPROVE", "REJECT", "ABSTAIN", "MISSED", "PARTICIP."
+            );
+        }
+        Locale::ZhCn => {
+            println!(
+                "议会治理参与率统计（纪元 {}，共 {} 项决议：已通过 {}，已否决 {}，已过期 {}，进行中 {}）:",
+                fmt_epoch(st.epoch, st.sub_epoch),
+                st.totals.total_resolutions,
+                st.totals.passed,
+                st.totals.rejected,
+                st.totals.expired,
+                st.totals.voting + st.totals.notice + st.totals.settling,
+            );
+            println!(
+                "{:<16} {:<8} {:>5} {:>6} {:>6} {:>6} {:>6} {:>9}",
+                "锚点公钥", "状态", "发起", "赞成", "反对", "弃权", "缺席", "参与率"
+            );
+        }
+    }
     for m in &st.member_stats {
+        let state_label = if m.currently_active {
+            loc.pick("active", "现任")
+        } else {
+            loc.pick("former", "曾任")
+        };
         println!(
             "{:<16} {:<8} {:>5} {:>7} {:>7} {:>7} {:>7} {:>8.1}%",
             format!("{}…", short(&m.member)),
-            if m.currently_active { "active" } else { "former" },
+            state_label,
             m.proposals_created,
             m.approved,
             m.rejected,
@@ -835,49 +1074,99 @@ async fn propose(
     post_event(&client, &base, &ev).await?;
 
     let is_self_resign = council::is_self_resignation(&me, &add, &remove, upgrade_rules_to);
-    println!(
-        "{}",
-        if is_self_resign {
-            "Published unilateral self-resignation (enters notice period immediately):"
-        } else {
-            "Published independent council resolution:"
+    let loc = active_locale();
+    match loc {
+        Locale::En => {
+            println!(
+                "{}",
+                if is_self_resign {
+                    "Published unilateral self-resignation (enters notice period immediately):"
+                } else {
+                    "Published independent council resolution:"
+                }
+            );
+            println!("  Resolution ID : {}", ev.event_id);
+            println!("  Epoch         : {}", fmt_epoch(st.epoch, st.sub_epoch));
+            if is_self_resign {
+                println!(
+                    "  Notice period : {} (1/1 self-approved; other anchors do not need to vote)",
+                    span(rules.notice_ms())
+                );
+                println!(
+                    "  Cancel before : `bsb-mesh council veto --proposal {}` before the notice period ends",
+                    short(&ev.event_id)
+                );
+            } else {
+                println!(
+                    "  Voting window : {} (proposer counts as 1/{} approvals)",
+                    span(voting_secs * 1000),
+                    st.needed
+                );
+            }
+            for k in &add {
+                println!("  + {k}");
+            }
+            for k in &remove {
+                println!("  - {k}");
+            }
+            if next_rv > cur_rv {
+                println!("  Rules upgrade : v{cur_rv} -> v{next_rv}");
+            }
+            if !reason.is_empty() {
+                println!("  Reason        : {reason}");
+            }
+            if st.list.as_slice() == std::slice::from_ref(&me) && resulting.len() > 1 {
+                println!(
+                    "\nNote: once this resolution takes effect, this node will no longer be the only anchor \
+                     node. Add the other anchor nodes to `[federation] pinned_peers`."
+                );
+            }
         }
-    );
-    println!("  Resolution ID : {}", ev.event_id);
-    println!("  Epoch         : {}", fmt_epoch(st.epoch, st.sub_epoch));
-    if is_self_resign {
-        println!(
-            "  Notice period : {} (1/1 self-approved; other anchors do not need to vote)",
-            span(rules.notice_ms())
-        );
-        println!(
-            "  Cancel before : `bsb-mesh council veto --proposal {}` before the notice period ends",
-            short(&ev.event_id)
-        );
-    } else {
-        println!(
-            "  Voting window : {} (proposer counts as 1/{} approvals)",
-            span(voting_secs * 1000),
-            st.needed
-        );
-    }
-    for k in &add {
-        println!("  + {k}");
-    }
-    for k in &remove {
-        println!("  - {k}");
-    }
-    if next_rv > cur_rv {
-        println!("  Rules upgrade : v{cur_rv} -> v{next_rv}");
-    }
-    if !reason.is_empty() {
-        println!("  Reason        : {reason}");
-    }
-    if st.list.as_slice() == std::slice::from_ref(&me) && resulting.len() > 1 {
-        println!(
-            "\nNote: once this resolution takes effect, this node will no longer be the only anchor \
-             node. Add the other anchor nodes to `[federation] pinned_peers`."
-        );
+        Locale::ZhCn => {
+            println!(
+                "{}",
+                if is_self_resign {
+                    "已发布锚点单方自主退位声明（立即进入公示期）:"
+                } else {
+                    "已发布独立议会决议:"
+                }
+            );
+            println!("  决议编号   : {}", ev.event_id);
+            println!("  所属纪元   : {}", fmt_epoch(st.epoch, st.sub_epoch));
+            if is_self_resign {
+                println!(
+                    "  公示期     : {}（本人 1/1 确认，无需其他锚点投票）",
+                    span(rules.notice_ms())
+                );
+                println!(
+                    "  撤销方式   : 公示期结束前可执行 `bsb-mesh council veto --proposal {}` 取消退位",
+                    short(&ev.event_id)
+                );
+            } else {
+                println!(
+                    "  表决窗口   : {}（发起人已自动计为 1/{} 票赞成）",
+                    span(voting_secs * 1000),
+                    st.needed
+                );
+            }
+            for k in &add {
+                println!("  + {k}");
+            }
+            for k in &remove {
+                println!("  - {k}");
+            }
+            if next_rv > cur_rv {
+                println!("  规则升级   : v{cur_rv} -> v{next_rv}");
+            }
+            if !reason.is_empty() {
+                println!("  决议理由   : {reason}");
+            }
+            if st.list.as_slice() == std::slice::from_ref(&me) && resulting.len() > 1 {
+                println!(
+                    "\n提示：该决议生效后，本节点将不再是唯一的锚点节点。请将其他锚点节点加入 `[federation] pinned_peers`。"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -905,18 +1194,34 @@ async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
     }
 
     if !yes {
-        println!("Unilateral anchor self-resignation preview:");
-        println!("  Anchor key    : {me}");
-        println!("  Current roster: {} -> {} anchor(s)", st.list.len(), st.list.len() - 1);
-        println!("  Notice period : {}", span(rules.notice_ms()));
-        if !reason.is_empty() {
-            println!("  Reason        : {reason}");
+        match active_locale() {
+            Locale::En => {
+                println!("Unilateral anchor self-resignation preview:");
+                println!("  Anchor key    : {me}");
+                println!("  Current roster: {} -> {} anchor(s)", st.list.len(), st.list.len() - 1);
+                println!("  Notice period : {}", span(rules.notice_ms()));
+                if !reason.is_empty() {
+                    println!("  Reason        : {reason}");
+                }
+                println!(
+                    "\nWarning: once the notice period finishes and this step finalizes, this node will stop \
+                     being an anchor; its past moderation attestations will lose weight and its historical \
+                     skip/census rollups will be excluded and purged."
+                );
+            }
+            Locale::ZhCn => {
+                println!("锚点单方自主退位预览:");
+                println!("  锚点公钥   : {me}");
+                println!("  名单变动   : {} -> {} 个锚点节点", st.list.len(), st.list.len() - 1);
+                println!("  公示期     : {}", span(rules.notice_ms()));
+                if !reason.is_empty() {
+                    println!("  退位理由   : {reason}");
+                }
+                println!(
+                    "\n警告：公示期结束并定案后，本节点将不再是锚点节点；此前签发的管理声明将失去权重，历史上报的跳过与节点普查汇总也将溯源清零。"
+                );
+            }
         }
-        println!(
-            "\nWarning: once the notice period finishes and this step finalizes, this node will stop \
-             being an anchor; its past moderation attestations will lose weight and its historical \
-             skip/census rollups will be excluded and purged."
-        );
         bail!("re-run with `--yes` to sign and publish this unilateral resignation");
     }
 
@@ -941,21 +1246,42 @@ async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
     )?;
     post_event(&client, &base, &ev).await?;
 
-    println!("Published unilateral self-resignation:");
-    println!("  Resolution ID : {}", ev.event_id);
-    println!("  Epoch         : {}", fmt_epoch(st.epoch, st.sub_epoch));
-    println!("  Removing self : {me}");
-    println!(
-        "  Notice period : {} (enters notice immediately; no other anchor votes required)",
-        span(rules.notice_ms())
-    );
-    if !reason.is_empty() {
-        println!("  Reason        : {reason}");
+    match active_locale() {
+        Locale::En => {
+            println!("Published unilateral self-resignation:");
+            println!("  Resolution ID : {}", ev.event_id);
+            println!("  Epoch         : {}", fmt_epoch(st.epoch, st.sub_epoch));
+            println!("  Removing self : {me}");
+            println!(
+                "  Notice period : {} (enters notice immediately; no other anchor votes required)",
+                span(rules.notice_ms())
+            );
+            if !reason.is_empty() {
+                println!("  Reason        : {reason}");
+            }
+            println!(
+                "  To cancel     : run `bsb-mesh council veto --proposal {}` before the notice period ends",
+                short(&ev.event_id)
+            );
+        }
+        Locale::ZhCn => {
+            println!("已发布锚点单方自主退位声明:");
+            println!("  决议编号   : {}", ev.event_id);
+            println!("  所属纪元   : {}", fmt_epoch(st.epoch, st.sub_epoch));
+            println!("  退出节点   : {me}");
+            println!(
+                "  公示期     : {}（立即进入公示期，无需其他锚点投票）",
+                span(rules.notice_ms())
+            );
+            if !reason.is_empty() {
+                println!("  退位理由   : {reason}");
+            }
+            println!(
+                "  撤销方式   : 公示期结束前可执行 `bsb-mesh council veto --proposal {}` 取消退位",
+                short(&ev.event_id)
+            );
+        }
     }
-    println!(
-        "  To cancel     : run `bsb-mesh council veto --proposal {}` before the notice period ends",
-        short(&ev.event_id)
-    );
     Ok(())
 }
 
@@ -1040,11 +1366,24 @@ async fn vote(at: SignArgs, res_prefix: String, choice: CouncilVoteChoice, reaso
     )?;
     post_event(&client, &base, &ev).await?;
 
-    println!(
-        "Published ballot {:?} (rev {next_rev}) on resolution {} ({base}).",
-        choice,
-        short(&res.resolution_id)
-    );
+    match active_locale() {
+        Locale::En => println!(
+            "Published ballot {:?} (rev {next_rev}) on resolution {} ({base}).",
+            choice,
+            short(&res.resolution_id)
+        ),
+        Locale::ZhCn => {
+            let choice_zh = match choice {
+                CouncilVoteChoice::Approve => "赞成",
+                CouncilVoteChoice::Reject => "反对",
+                CouncilVoteChoice::Abstain => "弃权",
+            };
+            println!(
+                "已发布对决议 {} 的「{choice_zh}」表决票（rev {next_rev}，推送至 {base}）。",
+                short(&res.resolution_id)
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1080,16 +1419,32 @@ async fn adopt(config: &Path, from: &str, yes: bool) -> Result<()> {
     if let Ok(cfg) = Config::load(config) {
         let _ = db::mirror_council_chain_for_config(&cfg, &updated_chain);
     }
-    println!(
-        "Adopted {} finalized resolution(s) from {from} ({} anchor node(s) in force; chain digest {}).",
-        out.taken,
-        preview.applied_list().len(),
-        short(&preview.digest()),
-    );
-    if let Some(why) = out.stopped {
-        println!("Stopped before the end of {from}'s report: {why}.");
+    match active_locale() {
+        Locale::En => {
+            println!(
+                "Adopted {} finalized resolution(s) from {from} ({} anchor node(s) in force; chain digest {}).",
+                out.taken,
+                preview.applied_list().len(),
+                short(&preview.digest()),
+            );
+            if let Some(why) = out.stopped {
+                println!("Stopped before the end of {from}'s report: {why}.");
+            }
+            println!("A running node picks this up on its next sweep (or immediately on restart).");
+        }
+        Locale::ZhCn => {
+            println!(
+                "已从 {from} 采纳 {} 步定案决议（当前生效锚点 {} 个；名单链指纹 {}）。",
+                out.taken,
+                preview.applied_list().len(),
+                short(&preview.digest()),
+            );
+            if let Some(why) = out.stopped {
+                println!("在 {from} 报告末尾之前停止：{why}。");
+            }
+            println!("运行中的节点会在下一轮扫描时自动加载（或重启后立即生效）。");
+        }
     }
-    println!("A running node picks this up on its next sweep (or immediately on restart).");
     Ok(())
 }
 
@@ -1116,12 +1471,20 @@ fn establish(config: &Path, yes: bool) -> Result<()> {
     if let Ok(cfg) = Config::load(config) {
         let _ = db::mirror_council_chain_for_config(&cfg, &chain);
     }
-    println!(
-        "Established chain at epoch {} ({} anchor node(s); digest {}).",
-        fmt_epoch(chain.epoch, chain.sub_epoch),
-        chain.applied_list().len(),
-        short(&chain.digest()),
-    );
+    match active_locale() {
+        Locale::En => println!(
+            "Established chain at epoch {} ({} anchor node(s); digest {}).",
+            fmt_epoch(chain.epoch, chain.sub_epoch),
+            chain.applied_list().len(),
+            short(&chain.digest()),
+        ),
+        Locale::ZhCn => println!(
+            "已在纪元 {} 确立本机名单链（{} 个锚点节点；指纹 {}）。",
+            fmt_epoch(chain.epoch, chain.sub_epoch),
+            chain.applied_list().len(),
+            short(&chain.digest()),
+        ),
+    }
     Ok(())
 }
 
@@ -1132,7 +1495,18 @@ fn export(config: &Path, out: Option<&Path>) -> Result<()> {
     let text = serde_json::to_string_pretty(&chain)?;
     if let Some(p) = out {
         std::fs::write(p, &text)?;
-        println!("Exported chain to {} (digest {}).", p.display(), short(&chain.digest()));
+        match active_locale() {
+            Locale::En => println!(
+                "Exported chain to {} (digest {}).",
+                p.display(),
+                short(&chain.digest())
+            ),
+            Locale::ZhCn => println!(
+                "已导出名单链档案至 {}（指纹 {}）。",
+                p.display(),
+                short(&chain.digest())
+            ),
+        }
     } else {
         println!("{text}");
     }
@@ -1154,11 +1528,19 @@ fn import(config: &Path, file: &Path) -> Result<()> {
     if let Ok(cfg) = Config::load(config) {
         let _ = db::mirror_council_chain_for_config(&cfg, &chain);
     }
-    println!(
-        "Imported chain from {} ({} finalized step(s); digest {}).",
-        file.display(),
-        chain.final_steps(),
-        short(&chain.digest()),
-    );
+    match active_locale() {
+        Locale::En => println!(
+            "Imported chain from {} ({} finalized step(s); digest {}).",
+            file.display(),
+            chain.final_steps(),
+            short(&chain.digest()),
+        ),
+        Locale::ZhCn => println!(
+            "已从 {} 导入名单链档案（{} 步定案记录；指纹 {}）。",
+            file.display(),
+            chain.final_steps(),
+            short(&chain.digest()),
+        ),
+    }
     Ok(())
 }
