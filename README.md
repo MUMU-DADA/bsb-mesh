@@ -26,12 +26,12 @@
    - **节点普查与贡献统计（Node Census Rollup，`nodes_root_hash`）**：通过 `NodeHeartbeatProof`（节点公钥 + 绑定桥接公钥双向联署与每日 PoW）、锚点节点实时挑战探活（区分 `公网可达` / `NAT 出站` 与子网女巫日限额）及 `/fed/v1/stats/nodes` 长期按日同步 `SignedNodeCensusRollup`，生成节点普查根指纹 `nodes_root_hash`；公开缓存接口 `/api/nodeStats`、`/api/nodeContribution` 展示全网节点规模历史曲线与各节点（锚点节点 / 曾任锚点 / 社区节点）的桥接与原生贡献总榜与明细。
    - **五项跨节点一致性根指纹**：全网任意节点（无论 SQLite 还是 PostgreSQL）可通过 `genesis_hash`、`events_root_xor`、`stats_root_hash`、`nodes_root_hash`、`profiles_root_hash`（以及锚点链 `chain_digest`）逐字节核验一致。
 6. **内置零依赖 6 页 Web 控制台**
-   - `/dashboard`（网络拓扑与安全：本机名称与身份、五项一致性根指纹、对等节点名称与状态、事件/统计双安全漏斗）
+   - `/dashboard`（本节点：本机名称与身份、五项一致性根指纹、对等节点名称与状态、事件/统计双安全漏斗）
    - `/stats/overview`（对标原主线 `/stats/overview/`：全网 KPI、近 14 日趋势图、分类分布）
    - `/stats`（对标原主线 `/stats/`：今日社区动态、贡献者总排行榜支持 **`全部 / 仅用户 / 仅节点`** 筛选、可读名称展示与可点击跳转节点详情的 `[锚点节点]`/`[曾任锚点]`/`[社区节点]` 徽章、个人历史明细）
    - `/stats/nodes`（或 `/nodes`：全网节点规模历史曲线、版本/签名套件分布、今日活跃节点、节点贡献总榜与单节点明细，含节点名称、桥接提交与节点原生直投拆分）
-   - `/council`（议会与治理：当前任命纪元、锚点节点可读名称与绑定桥单元、独立决议与逐票明细）
-   - `/monitor`（实时监控与本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与带可读作者名的最新事件流，不同步全网）
+   - `/council`（治理：当前任命纪元、锚点节点可读名称与绑定桥单元、独立决议与逐票明细）
+   - `/monitor`（本机流量，接入 `/api/localMonitor`：仅统计本机的分接口请求量、60 分钟环形趋势、缓存命中率、进程内存 / DB+WAL 与带可读作者名的最新事件流，不同步全网）
 7. **灵活存储、原生 IPv6 双栈与生产级自愈（[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）**
    - 默认零外置依赖单二进制：Rust + `rusqlite (bundled)`（单写者 Actor 零 `SQLITE_BUSY` + 只读池 + WAL Partial Index + 启动创世统计基线预计算 + 原子暂存极速 `import-genesis`），1C1G 低内存主机稳态仅约 70 MB RSS；亦内置可选多阶段 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)（支持 SQLite / PostgreSQL / Cloudflare Tunnel 组合）与 GitHub Actions CI/多架构单二进制 Release 流水线。
    - 原生支持 `[storage]` 多数据库切换：通过抽象仓储层支持 `sqlite`（默认）与 `postgres`（纯 Rust `postgres` 驱动、零 OpenSSL 依赖、全列 `TEXT COLLATE "C"` 保证跨引擎五项根指纹逐字节一致、断线自动重连自愈、单连接 Prepared Statement 缓存与多行批量 `VALUES` 写入），高流量节点可直接接入 PostgreSQL 并配合 Cloudflare 边缘缓存横向扩展。
