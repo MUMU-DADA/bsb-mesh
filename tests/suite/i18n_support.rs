@@ -138,6 +138,8 @@ fn cli_help_and_preflight_localization_and_precedence() {
             "--lang",
             "en",
             "preflight",
+            "--network-file",
+            "networks/testnet.toml",
             "--data-dir",
             data_dir.to_str().unwrap(),
         ])
@@ -154,6 +156,8 @@ fn cli_help_and_preflight_localization_and_precedence() {
             "--lang",
             "zh-CN",
             "preflight",
+            "--network-file",
+            "networks/testnet.toml",
             "--data-dir",
             data_dir.to_str().unwrap(),
         ])

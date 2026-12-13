@@ -4,8 +4,8 @@ use crate::db::backend::{
     open_cli_conn, run_outside_tokio, DbConn, DbConnExt, SqlDialect, SqlParam, StorageBackendKind,
 };
 use crate::db::{
-    init_base_tables_sqlite, init_schema, init_secondary_indexes_sqlite,
-    init_secondary_indexes_sqlite_with_options,
+    detect_sqlite_covering_index, init_base_tables_sqlite, init_schema,
+    init_secondary_indexes_sqlite_with_progress,
 };
 use crate::sql_params;
 use anyhow::{bail, Context, Result};
@@ -338,6 +338,93 @@ pub fn compute_site_genesis_fingerprint<C: DbConn + ?Sized>(
     hasher.update(b"bsb-mesh-genesis-fingerprint-v2\n");
     let mut total_rows = 0u64;
     for (name, sql) in tables {
+        hasher.update(b"table:");
+        hasher.update(name.as_bytes());
+        hasher.update(b"\n");
+        let mut n = 0u64;
+        conn.query_stream(sql, sql_params![canonical], |row| {
+            let cols = row.col_count();
+            for i in 0..cols {
+                let bytes = row.raw_col_for_fingerprint(i)?;
+                hasher.update((bytes.len() as u32).to_le_bytes());
+                hasher.update(bytes.as_ref());
+            }
+            n += 1;
+            Ok(())
+        })?;
+        hasher.update(b"rows:");
+        hasher.update(n.to_le_bytes());
+        total_rows += n;
+    }
+    if total_rows == 0 {
+        return Ok(None);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
+}
+
+/// Zero-sort per-site v2 genesis fingerprint fast path for freshly merge-sorted SQLite imports
+/// where `target_service` had zero rows at `rowid <= max_rowid_before` and all new rows were
+/// inserted in ascending `segment_id` (`BINARY`) order (`rowid > max_rowid_before`).
+///
+/// Streams `segments_view` linearly along the `rowid` B-tree (zero external disk re-sort and zero
+/// touches of other sites' rows), checking strict byte-wise `prev_segment_id < cur_segment_id` on
+/// every row. If monotonicity is ever violated, seamlessly falls back to the full
+/// [`compute_site_genesis_fingerprint`].
+fn compute_fresh_site_genesis_fingerprint_sqlite(
+    conn: &Connection,
+    target_service: &str,
+    max_rowid_before: i64,
+) -> Result<Option<String>> {
+    let canonical = crate::sites::lookup_site(target_service)
+        .map(|s| s.name)
+        .unwrap_or(target_service);
+    let mut hasher = Sha256::new();
+    hasher.update(b"bsb-mesh-genesis-fingerprint-v2\n");
+    let mut total_rows = 0u64;
+
+    hasher.update(b"table:genesis_segments\n");
+    let mut seg_n = 0u64;
+    let mut prev_seg_id: Vec<u8> = Vec::with_capacity(64);
+    let mut has_prev = false;
+    let mut monotonic = true;
+    conn.query_stream(
+        "SELECT segment_id, video_id, base_cid, hash_full, hash_prefix4, start_ms, end_ms,
+                video_duration_ms, base_category, action_type, description, base_service, contributor_id,
+                time_submitted_ms, base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+         FROM segments_view
+         WHERE rowid > ?1 AND has_genesis_base = 1 AND service = ?2
+         ORDER BY rowid ASC",
+        sql_params![max_rowid_before, canonical],
+        |row| {
+            let cols = row.col_count();
+            for i in 0..cols {
+                let bytes = row.raw_col_for_fingerprint(i)?;
+                if i == 0 {
+                    if has_prev && prev_seg_id.as_slice() >= bytes.as_ref() {
+                        monotonic = false;
+                    }
+                    prev_seg_id.clear();
+                    prev_seg_id.extend_from_slice(bytes.as_ref());
+                    has_prev = true;
+                }
+                hasher.update((bytes.len() as u32).to_le_bytes());
+                hasher.update(bytes.as_ref());
+            }
+            seg_n += 1;
+            Ok(())
+        },
+    )?;
+    if !monotonic {
+        warn!(
+            "Fresh-site fingerprint fast path detected non-monotonic rowid order for {canonical}; falling back to sorted verification"
+        );
+        return compute_site_genesis_fingerprint(conn, canonical);
+    }
+    hasher.update(b"rows:");
+    hasher.update(seg_n.to_le_bytes());
+    total_rows += seg_n;
+
+    for (name, sql) in &SITE_FINGERPRINT_TABLES_SQLITE[1..] {
         hasher.update(b"table:");
         hasher.update(name.as_bytes());
         hasher.update(b"\n");
@@ -962,12 +1049,26 @@ impl Drop for StagingCleanupGuard {
 /// RAM-scaled SQLite page cache size (in KiB, negative value per SQLite `PRAGMA cache_size`)
 /// used exclusively during bulk genesis import so 22M+ primary-key B-trees stay memory-resident on
 /// larger hosts while constrained <=2 GiB VPSes remain well below OOM limits.
-fn import_cache_kb() -> i64 {
+pub(crate) fn import_cache_kb() -> i64 {
     match crate::config::host_total_ram_mib() {
         Some(mb) if mb >= 6144 => -1_572_864, // 1.5 GiB
         Some(mb) if mb >= 2048 => -262_144,   // 256 MiB
         Some(_) => -32_768,                   // 32 MiB
-        None => -262_144,                     // macOS / non-Linux dev default: 256 MiB
+        None => -262_144,                     // non-Linux/macOS fallback: 256 MiB
+    }
+}
+
+/// Worker thread count for SQLite's built-in multi-threaded PMA external merge-sorter (`PRAGMA
+/// threads`), accelerating multi-million-row `ORDER BY`, `GROUP BY`, and `CREATE INDEX` builds
+/// while keeping low-RAM VPSes conservative.
+pub(crate) fn sqlite_bulk_worker_threads() -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    if crate::config::is_low_memory_host() {
+        avail.clamp(1, 2)
+    } else {
+        avail.clamp(1, 8)
     }
 }
 
@@ -1071,7 +1172,11 @@ pub fn import_database_zip_for_service(
         .with_context(|| format!("failed to open db {}", db_path.display()))?;
     init_schema(&conn)?;
     let cache_kb = import_cache_kb();
-    let _ = conn.execute_batch(&format!("PRAGMA cache_size = {cache_kb};"));
+    let threads = sqlite_bulk_worker_threads();
+    let _ = conn.execute_batch(&format!(
+        "PRAGMA cache_size = {cache_kb};
+         PRAGMA threads = {threads};"
+    ));
 
     let result = import_database_zip_into_conn(
         &conn,
@@ -1111,9 +1216,15 @@ fn import_database_sqlite_staged(
     let mut tmp_os = OsString::from(db_path.as_os_str());
     tmp_os.push(format!(".importing.{}", std::process::id()));
     let tmp_path = PathBuf::from(tmp_os);
+    let mut stage_os = OsString::from(tmp_path.as_os_str());
+    stage_os.push(".stage");
+    let stage_path = PathBuf::from(stage_os);
     let _ = std::fs::remove_file(&tmp_path);
+    let _ = std::fs::remove_file(&stage_path);
     StagingCleanupGuard::cleanup_sidecars(&tmp_path);
+    StagingCleanupGuard::cleanup_sidecars(&stage_path);
     let mut guard = StagingCleanupGuard::new(tmp_path.clone());
+    let mut guard_stage = StagingCleanupGuard::new(stage_path.clone());
 
     if copy_existing {
         std::fs::copy(db_path, &tmp_path).with_context(|| {
@@ -1129,48 +1240,63 @@ fn import_database_sqlite_staged(
         let conn = Connection::open(&tmp_path)
             .with_context(|| format!("failed to open staging db {}", tmp_path.display()))?;
         let cache_kb = import_cache_kb();
-        conn.execute_batch(&format!(
+        let threads = sqlite_bulk_worker_threads();
+        let fast_pragmas = format!(
             "PRAGMA journal_mode = OFF;
              PRAGMA synchronous = OFF;
              PRAGMA locking_mode = EXCLUSIVE;
              PRAGMA temp_store = FILE;
              PRAGMA mmap_size = 0;
              PRAGMA cache_size = {cache_kb};
+             PRAGMA threads = {threads};
              PRAGMA foreign_keys = OFF;"
-        ))?;
+        );
+        conn.execute_batch(&fast_pragmas)?;
 
         // 1. Ensure schema exists (fresh: base tables + PKs only; existing: upgrade schema if needed).
-        let already_for_site = if copy_existing {
+        let (already_for_site, had_cover) = if copy_existing {
             init_schema(&conn)?;
             // Re-apply fast staging pragmas since `init_schema` calls `apply_pragmas`.
-            conn.execute_batch(&format!(
-                "PRAGMA journal_mode = OFF;
-                 PRAGMA synchronous = OFF;
-                 PRAGMA locking_mode = EXCLUSIVE;
-                 PRAGMA temp_store = FILE;
-                 PRAGMA mmap_size = 0;
-                 PRAGMA cache_size = {cache_kb};
-                 PRAGMA foreign_keys = OFF;"
-            ))?;
-            if site_has_any_genesis_rows(&conn, target_service)? {
+            conn.execute_batch(&fast_pragmas)?;
+            let cov = detect_sqlite_covering_index(&conn)?;
+            let cur = if site_has_any_genesis_rows(&conn, target_service)? {
                 compute_site_genesis_fingerprint(&conn, target_service)?
             } else {
                 None
-            }
+            };
+            (cur, cov)
         } else {
             init_base_tables_sqlite(&conn)?;
-            None
+            (None, false)
         };
 
         // Drop secondary indexes during bulk insert so 22M+ rows avoid random index page thrashing.
         drop_bulk_secondary_indexes_sqlite(&conn)?;
 
-        // 2. Bulk stream-import all CSVs inside a transaction.
-        let mut report = conn.with_tx(|tx| import_tables(tx, zip_path, target_service))?;
+        // 2. Bulk stream-import all CSVs: append 22M+ random-UUID segments sequentially into an
+        //    unindexed sibling staging DB (`stg.segments_stage`), then merge-sort once into
+        //    `main.segments_view` in strictly ascending `(segment_id, seq)` order (zero random PK
+        //    B-tree page splits even on external USB SSDs, HDDs, or low-RAM VPSes!).
+        let (mut report, max_rowid_before) =
+            import_tables_sqlite_staged(&conn, &stage_path, zip_path, target_service)?;
+        let _ = std::fs::remove_file(&stage_path);
+        StagingCleanupGuard::cleanup_sidecars(&stage_path);
+        guard_stage.disarm();
 
         // 3. Compute & validate per-site genesis fingerprint on contiguous pages before indexing.
-        let fingerprint = compute_site_genesis_fingerprint(&conn, target_service)?
-            .context("the snapshot contained no usable genesis rows")?;
+        //    When `target_service` had no prior rows in this DB, stream linearly along `rowid >
+        //    max_rowid_before` (zero redundant 7+ GB external disk re-sort!).
+        let t_fp = std::time::Instant::now();
+        let fingerprint = if already_for_site.is_none() {
+            compute_fresh_site_genesis_fingerprint_sqlite(&conn, target_service, max_rowid_before)?
+        } else {
+            compute_site_genesis_fingerprint(&conn, target_service)?
+        }
+        .context("the snapshot contained no usable genesis rows")?;
+        info!(
+            "Computed {target_service} genesis fingerprint ({fingerprint}) in {:.1}s",
+            t_fp.elapsed().as_secs_f64()
+        );
         if let Some(cur) = &already_for_site {
             if *cur != fingerprint {
                 bail!(
@@ -1209,9 +1335,16 @@ fn import_database_sqlite_staged(
         info!("Persisting GenesisStatsBaseline summary tables...");
         crate::db::stats::GenesisStatsBaseline::rebuild_and_persist(&conn, &whole_db_fp)?;
 
-        // 6. Build all secondary indexes sequentially via sorted B-tree construction.
-        info!("Building secondary indexes sequentially for {target_service} genesis...");
-        init_secondary_indexes_sqlite(&conn)?;
+        // 6. Build all secondary indexes sequentially via sorted B-tree construction with worker
+        //    threads enabled and bounded temp-file sorters.
+        conn.execute_batch(&format!(
+            "PRAGMA temp_store = FILE;
+             PRAGMA threads = {threads};"
+        ))?;
+        info!(
+            "Building secondary indexes sequentially for {target_service} genesis (threads={threads})..."
+        );
+        init_secondary_indexes_sqlite_with_progress(&conn, had_cover, true)?;
 
         // 7. Switch staging database cleanly into WAL mode and release exclusive lock.
         conn.execute_batch(
@@ -1361,6 +1494,347 @@ impl GenesisInputSource {
             }
         }
     }
+}
+
+/// Fast SQLite staged CSV loader: imports small metadata tables directly into `main` using cached
+/// native `rusqlite` statements, streams `sponsorTimes.csv` sequentially into an unindexed sibling
+/// `stg.segments_stage` database (zero random PK B-tree page splits), and merge-sorts once into
+/// `main.segments_view` ordered by `(+segment_id ASC, +seq ASC)` so duplicate CSV UUIDs preserve
+/// exact last-row-wins semantics.
+fn import_tables_sqlite_staged(
+    conn: &Connection,
+    stage_path: &Path,
+    source_path: &Path,
+    target_service: &str,
+) -> Result<(GenesisImportReport, i64)> {
+    let mut source = GenesisInputSource::open(source_path)?;
+    let mut report = GenesisImportReport::default();
+
+    // 1-2b. Small tables (`vipUsers.csv`, `lockCategories.csv`, `userNames.csv`) into `main`.
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let meta_res: Result<()> = (|| {
+        source.with_optional_entry("vipUsers.csv", |reader| {
+            let mut rdr = csv::ReaderBuilder::new().from_reader(reader);
+            let headers = header_map(rdr.headers()?);
+            let col_uid = headers.get("userID").copied();
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO genesis_vip_users (scope, legacy_user_id) VALUES (?1, ?2)
+                 ON CONFLICT DO NOTHING",
+            )?;
+            for rec in rdr.records() {
+                let rec = rec?;
+                if let Some(uid) = col_uid.and_then(|i| rec.get(i)) {
+                    if !uid.is_empty() {
+                        stmt.execute(rusqlite::params![target_service, uid])?;
+                        report.vips_imported += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        source.with_optional_entry("lockCategories.csv", |reader| {
+            let mut rdr = csv::ReaderBuilder::new().from_reader(reader);
+            let headers = header_map(rdr.headers()?);
+            let col_vid = headers.get("videoID").copied();
+            let col_cat = headers.get("category").copied();
+            let col_act = headers.get("actionType").copied();
+            let col_reason = headers.get("reason").copied();
+            let col_svc = headers.get("service").copied();
+            let mut stmt_lock = conn.prepare_cached(
+                "INSERT INTO genesis_lock_categories (scope, video_id, category, action_type, reason, service)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(scope, video_id, category, action_type, service) DO UPDATE SET
+                   reason = excluded.reason",
+            )?;
+            let mut stmt_hash = conn.prepare_cached(
+                "INSERT INTO lock_category_hashes (video_id, hash_full, hash_prefix4)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO NOTHING",
+            )?;
+            for rec in rdr.records() {
+                let rec = rec?;
+                let vid = col_vid.and_then(|i| rec.get(i)).unwrap_or("");
+                let cat = col_cat.and_then(|i| rec.get(i)).unwrap_or("");
+                if vid.is_empty() || cat.is_empty() {
+                    continue;
+                }
+                let act = col_act.and_then(|i| rec.get(i)).unwrap_or("skip");
+                let reason = col_reason.and_then(|i| rec.get(i)).unwrap_or("");
+                let svc = col_svc.and_then(|i| rec.get(i)).unwrap_or("Bilibili");
+                stmt_lock.execute(rusqlite::params![target_service, vid, cat, act, reason, svc])?;
+                let h = video_id_sha256_hex(vid);
+                stmt_hash.execute(rusqlite::params![vid, h.as_str(), &h[..4]])?;
+                report.locks_imported += 1;
+            }
+            Ok(())
+        })?;
+
+        source.with_optional_entry("userNames.csv", |reader| {
+            let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
+            let headers = header_map(rdr.headers()?);
+            let col_uid = headers.get("userID").copied();
+            let col_uname = headers.get("userName").copied();
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO user_names (scope, public_user_id, user_name) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(scope, public_user_id) DO UPDATE SET user_name = excluded.user_name",
+            )?;
+            for rec in rdr.records() {
+                let rec = rec?;
+                let uid = col_uid.and_then(|i| rec.get(i)).unwrap_or("").trim();
+                let uname = col_uname.and_then(|i| rec.get(i)).unwrap_or("").trim();
+                if !uid.is_empty() && !uname.is_empty() {
+                    stmt.execute(rusqlite::params![target_service, uid, uname])?;
+                }
+            }
+            Ok(())
+        })?;
+
+        Ok(())
+    })();
+    if let Err(e) = meta_res {
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(e);
+    }
+    conn.execute_batch("COMMIT;")?;
+
+    // 3. Attach sibling unindexed stage DB for sequential `sponsorTimes.csv` append.
+    let stage_path_str = stage_path.to_string_lossy().to_string();
+    conn.execute("ATTACH DATABASE ?1 AS stg", [stage_path_str.as_str()])?;
+    let seg_res: Result<i64> = (|| {
+        conn.execute_batch(
+            "PRAGMA stg.journal_mode = OFF;
+             PRAGMA stg.synchronous = OFF;
+             CREATE TABLE stg.segments_stage (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 segment_id TEXT NOT NULL,
+                 video_id TEXT NOT NULL,
+                 cid TEXT NOT NULL,
+                 hash_full TEXT NOT NULL,
+                 hash_prefix4 TEXT NOT NULL,
+                 start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL,
+                 video_duration_ms INTEGER NOT NULL,
+                 category TEXT NOT NULL,
+                 action_type TEXT NOT NULL,
+                 description TEXT NOT NULL,
+                 service TEXT NOT NULL,
+                 base_service TEXT NOT NULL,
+                 contributor_id TEXT NOT NULL,
+                 time_submitted_ms INTEGER NOT NULL,
+                 base_votes INTEGER NOT NULL,
+                 base_locked INTEGER NOT NULL,
+                 base_hidden INTEGER NOT NULL,
+                 base_shadow_hidden INTEGER NOT NULL,
+                 base_views INTEGER NOT NULL,
+                 eff_locked INTEGER NOT NULL,
+                 eff_hidden INTEGER NOT NULL
+             );",
+        )?;
+
+        let found_segments = source.with_optional_entry("sponsorTimes.csv", |reader| {
+            let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
+            let headers = header_map(rdr.headers()?);
+            let col_uuid = headers.get("UUID").copied();
+            let col_vid = headers.get("videoID").copied();
+            let col_cid = headers.get("cid").copied();
+            let col_start = headers.get("startTime").copied();
+            let col_end = headers.get("endTime").copied();
+            let col_dur = headers.get("videoDuration").copied();
+            let col_cat = headers.get("category").copied();
+            let col_act = headers.get("actionType").copied();
+            let col_desc = headers.get("description").copied();
+            let col_svc = headers.get("service").copied();
+            let col_uid = headers.get("userID").copied();
+            let col_ts = headers.get("timeSubmitted").copied();
+            let col_votes = headers.get("votes").copied();
+            let col_locked = headers.get("locked").copied();
+            let col_hidden = headers.get("hidden").copied();
+            let col_shadow = headers.get("shadowHidden").copied();
+            let col_views = headers.get("views").copied();
+            let col_hash = headers.get("hashedVideoID").copied();
+
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let load_res: Result<()> = (|| {
+                let mut stmt = conn.prepare_cached(
+                    "INSERT INTO stg.segments_stage (
+                         segment_id, video_id, cid, hash_full, hash_prefix4,
+                         start_ms, end_ms, video_duration_ms, category, action_type,
+                         description, service, base_service, contributor_id, time_submitted_ms,
+                         base_votes, base_locked, base_hidden, base_shadow_hidden, base_views,
+                         eff_locked, eff_hidden
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                )?;
+                let mut rec = csv::StringRecord::new();
+                while rdr.read_record(&mut rec)? {
+                    let uuid = col_uuid.and_then(|i| rec.get(i)).unwrap_or("").trim();
+                    let video_id = col_vid.and_then(|i| rec.get(i)).unwrap_or("").trim();
+                    if uuid.is_empty() || video_id.is_empty() {
+                        continue;
+                    }
+                    let cid = col_cid.and_then(|i| rec.get(i)).unwrap_or("").trim();
+                    let start_s: f64 = col_start
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
+                    let end_s: f64 = col_end
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
+                    if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s < start_s {
+                        continue;
+                    }
+                    let start_ms = (start_s * 1000.0).round() as i64;
+                    let end_ms = (end_s * 1000.0).round() as i64;
+                    let dur_s: f64 = col_dur
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
+                    let dur_ms = if dur_s.is_finite() && dur_s >= 0.0 {
+                        (dur_s * 1000.0).round() as i64
+                    } else {
+                        0
+                    };
+                    let category = col_cat.and_then(|i| rec.get(i)).unwrap_or("sponsor");
+                    let action_type = col_act.and_then(|i| rec.get(i)).unwrap_or("skip");
+                    let description = col_desc.and_then(|i| rec.get(i)).unwrap_or("");
+                    let raw_service = col_svc.and_then(|i| rec.get(i)).unwrap_or(target_service);
+                    let legacy_uid = col_uid.and_then(|i| rec.get(i)).unwrap_or("");
+                    let time_submitted: i64 = col_ts
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let votes: i64 = col_votes
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let locked: i64 = col_locked
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let hidden: i64 = col_hidden
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let shadow_hidden: i64 = col_shadow
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let views: i64 = col_views
+                        .and_then(|i| rec.get(i))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+
+                    let pre_hash = col_hash
+                        .and_then(|i| rec.get(i))
+                        .map(|h| h.trim())
+                        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                    let owned_hash: String;
+                    let hash_full: &str = match pre_hash {
+                        Some(h) if h.bytes().all(|b| !b.is_ascii_uppercase()) => h,
+                        Some(h) => {
+                            owned_hash = h.to_ascii_lowercase();
+                            owned_hash.as_str()
+                        }
+                        None => {
+                            owned_hash = video_id_sha256_hex(video_id);
+                            owned_hash.as_str()
+                        }
+                    };
+                    let hash_prefix4 = &hash_full[..4];
+                    let eff_locked = if locked != 0 { 1i64 } else { 0i64 };
+                    let eff_hidden = if hidden != 0 || shadow_hidden != 0 { 1i64 } else { 0i64 };
+
+                    stmt.execute(rusqlite::params![
+                        uuid,
+                        video_id,
+                        cid,
+                        hash_full,
+                        hash_prefix4,
+                        start_ms,
+                        end_ms,
+                        dur_ms,
+                        category,
+                        action_type,
+                        description,
+                        target_service,
+                        raw_service,
+                        legacy_uid,
+                        time_submitted,
+                        votes,
+                        locked,
+                        hidden,
+                        shadow_hidden,
+                        views,
+                        eff_locked,
+                        eff_hidden,
+                    ])?;
+
+                    report.segments_imported += 1;
+                    if report.segments_imported % 1_000_000 == 0 {
+                        info!(
+                            "  ... staged {}M genesis segments for {target_service}",
+                            report.segments_imported / 1_000_000
+                        );
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = load_res {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        })?;
+        if !found_segments {
+            bail!("{} is missing sponsorTimes.csv", source_path.display());
+        }
+
+        // Merge-sort `stg.segments_stage` into `main.segments_view` in strictly ascending
+        // `(segment_id, seq)` order: eliminates random PK B-tree page splits while preserving
+        // last-row-wins semantics for any duplicate UUIDs in the source CSV.
+        let max_rowid_before: i64 =
+            conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM main.segments_view", [], |r| {
+                r.get(0)
+            })?;
+        let t_merge = std::time::Instant::now();
+        info!(
+            "Merge-sorting {} staged {target_service} genesis segments into segments_view...",
+            report.segments_imported
+        );
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT OR REPLACE INTO main.segments_view (
+                 segment_id, video_id, cid, hash_full, hash_prefix4,
+                 start_ms, end_ms, video_duration_ms, category, action_type,
+                 description, service, author, contributor_id, origin, votes, vote_score,
+                 locked, hidden, views, time_submitted_ms,
+                 has_genesis_base, base_cid, base_category, base_service,
+                 base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+             )
+             SELECT
+                 segment_id, video_id, cid, hash_full, hash_prefix4,
+                 start_ms, end_ms, video_duration_ms, category, action_type,
+                 description, service, '', contributor_id, 'genesis', base_votes, CAST(base_votes AS REAL),
+                 eff_locked, eff_hidden, base_views, time_submitted_ms,
+                 1, cid, category, base_service,
+                 base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+             FROM stg.segments_stage
+             ORDER BY +segment_id ASC, +seq ASC;
+             COMMIT;",
+        )?;
+        info!(
+            "Merge-sorted {} {target_service} genesis segments in {:.1}s",
+            report.segments_imported,
+            t_merge.elapsed().as_secs_f64()
+        );
+        Ok(max_rowid_before)
+    })();
+    let detach_res = conn.execute_batch("DETACH DATABASE stg;");
+    let max_rowid_before = seg_res?;
+    detach_res?;
+    Ok((report, max_rowid_before))
 }
 
 /// Read the CSV files of a `database.zip` or CSV directory into the genesis tables and
@@ -1641,6 +2115,240 @@ fn flush_pg_segment_batch<C: DbConn + ?Sized>(
     Ok(())
 }
 
+const PG_STAGE_BATCH_ROWS: usize = 1_000;
+
+/// Prepare a PostgreSQL transaction for high-throughput bulk genesis segment loading:
+/// - Disables per-commit synchronous WAL waits for this transaction (`SET LOCAL synchronous_commit = OFF`).
+/// - If `segments_view` is currently empty, preserves whether the optional covering index
+///   `idx_seg_prefix_cover` was enabled and drops secondary indexes on `segments_view` so
+///   multi-million-row loads rebuild them sequentially at the end.
+/// - Creates an unlogged, unindexed transaction-local `TEMP TABLE bsb_pg_segments_stage` so
+///   incoming batches append sequentially without WAL or random PK/secondary B-tree splits.
+fn pg_begin_segments_bulk_stage<C: DbConn + ?Sized>(tx: &C) -> Result<(bool, bool)> {
+    tx.execute_batch("SET LOCAL synchronous_commit = OFF;")?;
+    let was_empty = tx
+        .query_opt("SELECT 1 FROM segments_view LIMIT 1", sql_params![], |r| {
+            r.get::<i64>(0)
+        })?
+        .is_none();
+    let had_cover = if was_empty {
+        let cov = tx
+            .query_opt(
+                "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_seg_prefix_cover'",
+                sql_params![],
+                |r| r.get::<i64>(0),
+            )?
+            .is_some();
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_seg_hash4;
+             DROP INDEX IF EXISTS idx_seg_prefix_cover;
+             DROP INDEX IF EXISTS idx_seg_vid_cid;
+             DROP INDEX IF EXISTS idx_seg_non_genesis;
+             DROP INDEX IF EXISTS idx_seg_category;
+             DROP INDEX IF EXISTS idx_seg_submitted;
+             DROP INDEX IF EXISTS idx_seg_service_vis;
+             DROP INDEX IF EXISTS idx_seg_contributor_all;
+             DROP INDEX IF EXISTS idx_seg_video_all;",
+        )?;
+        cov
+    } else {
+        false
+    };
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS bsb_pg_segments_stage;
+         CREATE TEMP TABLE bsb_pg_segments_stage (
+             seq BIGSERIAL,
+             segment_id TEXT COLLATE \"C\" NOT NULL,
+             video_id TEXT COLLATE \"C\" NOT NULL,
+             cid TEXT COLLATE \"C\" NOT NULL,
+             hash_full TEXT COLLATE \"C\" NOT NULL,
+             hash_prefix4 TEXT COLLATE \"C\" NOT NULL,
+             start_ms BIGINT NOT NULL,
+             end_ms BIGINT NOT NULL,
+             video_duration_ms BIGINT NOT NULL,
+             category TEXT COLLATE \"C\" NOT NULL,
+             action_type TEXT COLLATE \"C\" NOT NULL,
+             description TEXT COLLATE \"C\" NOT NULL,
+             service TEXT COLLATE \"C\" NOT NULL,
+             base_service TEXT COLLATE \"C\" NOT NULL,
+             contributor_id TEXT COLLATE \"C\" NOT NULL,
+             time_submitted_ms BIGINT NOT NULL,
+             base_votes BIGINT NOT NULL,
+             base_locked BIGINT NOT NULL,
+             base_hidden BIGINT NOT NULL,
+             base_shadow_hidden BIGINT NOT NULL,
+             base_views BIGINT NOT NULL,
+             eff_locked BIGINT NOT NULL,
+             eff_hidden BIGINT NOT NULL
+         ) ON COMMIT DROP;",
+    )?;
+    Ok((was_empty, had_cover))
+}
+
+fn pg_flush_segments_stage_batch<C: DbConn + ?Sized>(
+    tx: &C,
+    batch: &mut Vec<ParsedGenesisRow>,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let mut sql = String::with_capacity(512 + batch.len() * 96);
+    sql.push_str(
+        "INSERT INTO bsb_pg_segments_stage (
+            segment_id, video_id, cid, hash_full, hash_prefix4,
+            start_ms, end_ms, video_duration_ms, category, action_type,
+            description, service, base_service, contributor_id,
+            time_submitted_ms, base_votes, base_locked, base_hidden,
+            base_shadow_hidden, base_views, eff_locked, eff_hidden
+         ) VALUES ",
+    );
+    let mut params: Vec<SqlParam<'_>> = Vec::with_capacity(batch.len() * 22);
+    for (i, r) in batch.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        let b = i * 22;
+        use std::fmt::Write as _;
+        let _ = write!(
+            sql,
+            "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+            b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8, b + 9, b + 10, b + 11,
+            b + 12, b + 13, b + 14, b + 15, b + 16, b + 17, b + 18, b + 19, b + 20, b + 21, b + 22
+        );
+        params.extend_from_slice(&[
+            SqlParam::Text(&r.uuid),
+            SqlParam::Text(&r.video_id),
+            SqlParam::Text(&r.cid),
+            SqlParam::Text(&r.hash_full),
+            SqlParam::Text(&r.hash_prefix4),
+            SqlParam::Int(r.start_ms),
+            SqlParam::Int(r.end_ms),
+            SqlParam::Int(r.dur_ms),
+            SqlParam::Text(&r.category),
+            SqlParam::Text(&r.action_type),
+            SqlParam::Text(&r.description),
+            SqlParam::Text(&r.live_service),
+            SqlParam::Text(&r.base_service),
+            SqlParam::Text(&r.legacy_uid),
+            SqlParam::Int(r.time_submitted),
+            SqlParam::Int(r.votes),
+            SqlParam::Int(r.locked),
+            SqlParam::Int(r.hidden),
+            SqlParam::Int(r.shadow_hidden),
+            SqlParam::Int(r.views),
+            SqlParam::Int(r.eff_locked),
+            SqlParam::Int(r.eff_hidden),
+        ]);
+    }
+    tx.execute(&sql, &params)?;
+    batch.clear();
+    Ok(())
+}
+
+/// Merge-sort `bsb_pg_segments_stage` into `segments_view` in ascending `segment_id` order
+/// (preserving last-row-wins semantics for duplicate UUIDs via `DISTINCT ON (segment_id) ...
+/// ORDER BY segment_id ASC, seq DESC`), drop the staging table to free temp space, and rebuild
+/// any deferred secondary indexes sequentially when `was_empty` was true.
+fn pg_commit_segments_bulk_stage<C: DbConn + ?Sized>(
+    tx: &C,
+    was_empty: bool,
+    had_cover: bool,
+) -> Result<()> {
+    tx.execute_batch(
+        "INSERT INTO segments_view (
+             segment_id, video_id, cid, hash_full, hash_prefix4,
+             start_ms, end_ms, video_duration_ms, category, action_type,
+             description, service, author, contributor_id, origin, votes, vote_score,
+             locked, hidden, views, time_submitted_ms,
+             has_genesis_base, base_cid, base_category, base_service,
+             base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
+         )
+         SELECT
+             s.segment_id, s.video_id, s.cid, s.hash_full, s.hash_prefix4,
+             s.start_ms, s.end_ms, s.video_duration_ms, s.category, s.action_type,
+             s.description, s.service, '', s.contributor_id, 'genesis', s.base_votes,
+             CAST(s.base_votes AS DOUBLE PRECISION),
+             s.eff_locked, s.eff_hidden, s.base_views, s.time_submitted_ms,
+             1, s.cid, s.category, s.base_service,
+             s.base_votes, s.base_locked, s.base_hidden, s.base_shadow_hidden, s.base_views
+         FROM (
+             SELECT DISTINCT ON (segment_id)
+                 segment_id, video_id, cid, hash_full, hash_prefix4,
+                 start_ms, end_ms, video_duration_ms, category, action_type,
+                 description, service, base_service, contributor_id,
+                 time_submitted_ms, base_votes, base_locked, base_hidden,
+                 base_shadow_hidden, base_views, eff_locked, eff_hidden
+             FROM bsb_pg_segments_stage
+             ORDER BY segment_id ASC, seq DESC
+         ) s
+         ORDER BY s.segment_id ASC
+         ON CONFLICT(segment_id) DO UPDATE SET
+             video_id = excluded.video_id,
+             cid = excluded.cid,
+             hash_full = excluded.hash_full,
+             hash_prefix4 = excluded.hash_prefix4,
+             start_ms = excluded.start_ms,
+             end_ms = excluded.end_ms,
+             video_duration_ms = excluded.video_duration_ms,
+             category = excluded.category,
+             action_type = excluded.action_type,
+             description = excluded.description,
+             service = excluded.service,
+             author = excluded.author,
+             contributor_id = excluded.contributor_id,
+             origin = excluded.origin,
+             votes = excluded.votes,
+             vote_score = excluded.vote_score,
+             locked = excluded.locked,
+             hidden = excluded.hidden,
+             views = excluded.views,
+             time_submitted_ms = excluded.time_submitted_ms,
+             has_genesis_base = 1,
+             base_cid = excluded.base_cid,
+             base_category = excluded.base_category,
+             base_service = excluded.base_service,
+             base_votes = excluded.base_votes,
+             base_locked = excluded.base_locked,
+             base_hidden = excluded.base_hidden,
+             base_shadow_hidden = excluded.base_shadow_hidden,
+             base_views = excluded.base_views;
+         DROP TABLE IF EXISTS bsb_pg_segments_stage;",
+    )?;
+
+    if was_empty {
+        if had_cover {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
+                     ON segments_view(hash_prefix4, action_type)
+                     INCLUDE (
+                         service, video_id, segment_id, cid, hash_full, start_ms, end_ms,
+                         video_duration_ms, category, description, votes, vote_score, locked
+                     ) WHERE hidden = 0 AND votes > -2;",
+            )?;
+        } else {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_seg_hash4
+                     ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
+                 ON segments_view(video_id, cid) WHERE hidden = 0 AND votes > -2;
+             CREATE INDEX IF NOT EXISTS idx_seg_non_genesis
+                 ON segments_view(segment_id) WHERE origin != 'genesis';
+             CREATE INDEX IF NOT EXISTS idx_seg_category
+                 ON segments_view(category) WHERE hidden = 0 AND votes > -2;
+             CREATE INDEX IF NOT EXISTS idx_seg_submitted
+                 ON segments_view(time_submitted_ms) WHERE hidden = 0 AND votes > -2;
+             CREATE INDEX IF NOT EXISTS idx_seg_service_vis
+                 ON segments_view(service) WHERE hidden = 0 AND votes > -2;
+             CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id);
+             CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid);",
+        )?;
+    }
+    Ok(())
+}
+
 fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
     conn: &C,
     reader: R,
@@ -1686,10 +2394,14 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
             base_shadow_hidden = excluded.base_shadow_hidden,
             base_views = excluded.base_views";
 
-    const PG_BATCH_ROWS: usize = 300;
     let is_pg = conn.dialect() == SqlDialect::Postgres;
+    let pg_stage_state = if is_pg {
+        Some(pg_begin_segments_bulk_stage(conn)?)
+    } else {
+        None
+    };
     let mut pg_batch: Vec<ParsedGenesisRow> = if is_pg {
-        Vec::with_capacity(PG_BATCH_ROWS)
+        Vec::with_capacity(PG_STAGE_BATCH_ROWS)
     } else {
         Vec::new()
     };
@@ -1698,19 +2410,39 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
         .flexible(true)
         .from_reader(reader);
     let headers = header_map(rdr.headers()?);
+    let col_uuid = headers.get("UUID").copied();
+    let col_vid = headers.get("videoID").copied();
+    let col_cid = headers.get("cid").copied();
+    let col_start = headers.get("startTime").copied();
+    let col_end = headers.get("endTime").copied();
+    let col_dur = headers.get("videoDuration").copied();
+    let col_cat = headers.get("category").copied();
+    let col_act = headers.get("actionType").copied();
+    let col_desc = headers.get("description").copied();
+    let col_svc = headers.get("service").copied();
+    let col_uid = headers.get("userID").copied();
+    let col_ts = headers.get("timeSubmitted").copied();
+    let col_votes = headers.get("votes").copied();
+    let col_locked = headers.get("locked").copied();
+    let col_hidden = headers.get("hidden").copied();
+    let col_shidden = headers.get("shadowHidden").copied();
+    let col_views = headers.get("views").copied();
+    let col_hash = headers.get("hashedVideoID").copied();
 
-    for rec_res in rdr.records() {
-        let rec = rec_res?;
-        let uuid = get_col(&rec, &headers, "UUID").unwrap_or("").trim();
-        let video_id = get_col(&rec, &headers, "videoID").unwrap_or("").trim();
+    let mut rec = csv::StringRecord::new();
+    while rdr.read_record(&mut rec)? {
+        let uuid = col_uuid.and_then(|i| rec.get(i)).unwrap_or("").trim();
+        let video_id = col_vid.and_then(|i| rec.get(i)).unwrap_or("").trim();
         if uuid.is_empty() || video_id.is_empty() {
             continue;
         }
-        let cid = get_col(&rec, &headers, "cid").unwrap_or("").trim();
-        let start_s: f64 = get_col(&rec, &headers, "startTime")
+        let cid = col_cid.and_then(|i| rec.get(i)).unwrap_or("").trim();
+        let start_s: f64 = col_start
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.0);
-        let end_s: f64 = get_col(&rec, &headers, "endTime")
+        let end_s: f64 = col_end
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.0);
         if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s < start_s {
@@ -1718,7 +2450,8 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
         }
         let start_ms = (start_s * 1000.0).round() as i64;
         let end_ms = (end_s * 1000.0).round() as i64;
-        let dur_s: f64 = get_col(&rec, &headers, "videoDuration")
+        let dur_s: f64 = col_dur
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.0);
         let dur_ms = if dur_s.is_finite() && dur_s >= 0.0 {
@@ -1727,31 +2460,38 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
             0
         };
 
-        let category = get_col(&rec, &headers, "category").unwrap_or("sponsor");
-        let action_type = get_col(&rec, &headers, "actionType").unwrap_or("skip");
-        let description = get_col(&rec, &headers, "description").unwrap_or("");
-        let raw_service = get_col(&rec, &headers, "service").unwrap_or(target_service);
-        let legacy_uid = get_col(&rec, &headers, "userID").unwrap_or("");
-        let time_submitted: i64 = get_col(&rec, &headers, "timeSubmitted")
+        let category = col_cat.and_then(|i| rec.get(i)).unwrap_or("sponsor");
+        let action_type = col_act.and_then(|i| rec.get(i)).unwrap_or("skip");
+        let description = col_desc.and_then(|i| rec.get(i)).unwrap_or("");
+        let raw_service = col_svc.and_then(|i| rec.get(i)).unwrap_or(target_service);
+        let legacy_uid = col_uid.and_then(|i| rec.get(i)).unwrap_or("");
+        let time_submitted: i64 = col_ts
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let votes: i64 = get_col(&rec, &headers, "votes")
+        let votes: i64 = col_votes
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let locked: i64 = get_col(&rec, &headers, "locked")
+        let locked: i64 = col_locked
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let hidden: i64 = get_col(&rec, &headers, "hidden")
+        let hidden: i64 = col_hidden
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let shadow_hidden: i64 = get_col(&rec, &headers, "shadowHidden")
+        let shadow_hidden: i64 = col_shidden
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let views: i64 = get_col(&rec, &headers, "views")
+        let views: i64 = col_views
+            .and_then(|i| rec.get(i))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        let hash_full = get_col(&rec, &headers, "hashedVideoID")
+        let hash_full = col_hash
+            .and_then(|i| rec.get(i))
             .map(|h| h.trim())
             .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(|h| h.to_ascii_lowercase())
@@ -1790,8 +2530,8 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
                 eff_locked,
                 eff_hidden,
             });
-            if pg_batch.len() >= PG_BATCH_ROWS {
-                flush_pg_segment_batch(conn, &mut pg_batch)?;
+            if pg_batch.len() >= PG_STAGE_BATCH_ROWS {
+                pg_flush_segments_stage_batch(conn, &mut pg_batch)?;
             }
         } else {
             conn.execute(
@@ -1827,14 +2567,22 @@ fn import_sponsor_times_stream<C: DbConn + ?Sized, R: Read>(
         report.segments_imported += 1;
         if report.segments_imported % 1_000_000 == 0 {
             info!(
-                "  ... imported {}M genesis segments for {target_service}",
+                "  ... {} {}M genesis segments for {target_service}",
+                if is_pg { "staged" } else { "imported" },
                 report.segments_imported / 1_000_000
             );
         }
     }
 
     if !pg_batch.is_empty() {
-        flush_pg_segment_batch(conn, &mut pg_batch)?;
+        pg_flush_segments_stage_batch(conn, &mut pg_batch)?;
+    }
+    if let Some((was_empty, had_cover)) = pg_stage_state {
+        info!(
+            "Merge-sorting {} staged {target_service} genesis segments into PostgreSQL segments_view...",
+            report.segments_imported
+        );
+        pg_commit_segments_bulk_stage(conn, was_empty, had_cover)?;
     }
     Ok(())
 }
@@ -2945,6 +3693,7 @@ pub(crate) fn bootstrap_genesis_from_peers_sqlite_already_locked(
             let conn = Connection::open(&tmp_path)
                 .with_context(|| format!("failed to open bootstrap staging db {}", tmp_path.display()))?;
             let cache_kb = import_cache_kb();
+            let threads = sqlite_bulk_worker_threads();
             let fast_pragmas = format!(
                 "PRAGMA journal_mode = OFF;
                  PRAGMA synchronous = OFF;
@@ -2952,6 +3701,7 @@ pub(crate) fn bootstrap_genesis_from_peers_sqlite_already_locked(
                  PRAGMA temp_store = FILE;
                  PRAGMA mmap_size = 0;
                  PRAGMA cache_size = {cache_kb};
+                 PRAGMA threads = {threads};
                  PRAGMA foreign_keys = OFF;"
             );
             conn.execute_batch(&fast_pragmas)?;
@@ -2972,6 +3722,7 @@ pub(crate) fn bootstrap_genesis_from_peers_sqlite_already_locked(
                 "PRAGMA stg.journal_mode = OFF;
                  PRAGMA stg.synchronous = OFF;
                  CREATE TABLE stg.segments_stage (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                      segment_id TEXT NOT NULL,
                      video_id TEXT NOT NULL,
                      cid TEXT NOT NULL,
@@ -3270,7 +4021,19 @@ pub(crate) fn bootstrap_genesis_from_peers_sqlite_already_locked(
                 );
 
                 // Merge-sort `stg.segments_stage` into `main.segments_view` in strictly ascending
-                // `segment_id` order (0 random PK B-tree page splits!).
+                // `(segment_id, seq)` order (0 random PK B-tree page splits!).
+                let had_site_segments_before: bool = conn
+                    .query_opt(
+                        "SELECT 1 FROM main.segments_view WHERE has_genesis_base = 1 AND service = ?1 LIMIT 1",
+                        sql_params![svc.as_str()],
+                        |_| Ok(true),
+                    )?
+                    .unwrap_or(false);
+                let max_rowid_before: i64 = conn.query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM main.segments_view",
+                    [],
+                    |r| r.get(0),
+                )?;
                 conn.execute_batch(
                     "BEGIN IMMEDIATE;
                      INSERT OR REPLACE INTO main.segments_view (
@@ -3289,14 +4052,18 @@ pub(crate) fn bootstrap_genesis_from_peers_sqlite_already_locked(
                          1, cid, category, base_service,
                          base_votes, base_locked, base_hidden, base_shadow_hidden, base_views
                      FROM stg.segments_stage
-                     ORDER BY +segment_id;
+                     ORDER BY +segment_id ASC, +seq ASC;
                      DELETE FROM stg.segments_stage;
                      COMMIT;",
                 )?;
 
                 // Cryptographically verify exact SHA-256 parity BEFORE indexing or committing!
-                let actual_fp = compute_site_genesis_fingerprint(&conn, svc)?
-                    .with_context(|| format!("bootstrapped [{svc}] genesis contained no rows"))?;
+                let actual_fp = if !had_site_segments_before {
+                    compute_fresh_site_genesis_fingerprint_sqlite(&conn, svc, max_rowid_before)?
+                } else {
+                    compute_site_genesis_fingerprint(&conn, svc)?
+                }
+                .with_context(|| format!("bootstrapped [{svc}] genesis contained no rows"))?;
                 if actual_fp != *expected_hash {
                     bail!(
                         "P2P genesis bootstrap [{svc}] fingerprint mismatch!\n  \
@@ -3329,13 +4096,18 @@ pub(crate) fn bootstrap_genesis_from_peers_sqlite_already_locked(
             info!("P2P genesis bootstrap: persisting GenesisStatsBaseline summary tables...");
             crate::db::stats::GenesisStatsBaseline::rebuild_and_persist(&conn, &whole_db_fp)?;
 
+            conn.execute_batch(&format!(
+                "PRAGMA temp_store = FILE;
+                 PRAGMA threads = {threads};"
+            ))?;
             info!(
-                "P2P genesis bootstrap: building secondary indexes sequentially (hdd_covering_index={})...",
+                "P2P genesis bootstrap: building secondary indexes sequentially (hdd_covering_index={}, threads={threads})...",
                 cfg_owned.storage.hdd_covering_index
             );
-            init_secondary_indexes_sqlite_with_options(
+            init_secondary_indexes_sqlite_with_progress(
                 &conn,
                 cfg_owned.storage.hdd_covering_index,
+                true,
             )?;
 
             conn.execute_batch(
@@ -3485,7 +4257,14 @@ pub fn bootstrap_genesis_from_peers_into_conn<C: DbConn + ?Sized>(
                     flush_user_names_batch(tx, svc, &mut ubatch)?;
                 }
                 cursor.clear();
-                let mut sbatch = Vec::with_capacity(300);
+                let is_pg = tx.dialect() == SqlDialect::Postgres;
+                let pg_stage_state = if is_pg {
+                    Some(pg_begin_segments_bulk_stage(tx)?)
+                } else {
+                    None
+                };
+                let batch_limit = if is_pg { PG_STAGE_BATCH_ROWS } else { 300 };
+                let mut sbatch = Vec::with_capacity(batch_limit);
                 loop {
                     let raw = rt.block_on(fetch_genesis_chunk_single_peer(
                         &client, seg_peer, svc, "segments", &cursor, DEFAULT_BOOTSTRAP_CHUNK_LIMIT,
@@ -3545,8 +4324,12 @@ pub fn bootstrap_genesis_from_peers_into_conn<C: DbConn + ?Sized>(
                             eff_locked,
                             eff_hidden,
                         });
-                        if sbatch.len() >= 300 {
-                            flush_pg_segment_batch(tx, &mut sbatch)?;
+                        if sbatch.len() >= batch_limit {
+                            if is_pg {
+                                pg_flush_segments_stage_batch(tx, &mut sbatch)?;
+                            } else {
+                                flush_pg_segment_batch(tx, &mut sbatch)?;
+                            }
                         }
                     }
                     if !has_more {
@@ -3558,7 +4341,14 @@ pub fn bootstrap_genesis_from_peers_into_conn<C: DbConn + ?Sized>(
                     cursor = next_cursor;
                 }
                 if !sbatch.is_empty() {
-                    flush_pg_segment_batch(tx, &mut sbatch)?;
+                    if is_pg {
+                        pg_flush_segments_stage_batch(tx, &mut sbatch)?;
+                    } else {
+                        flush_pg_segment_batch(tx, &mut sbatch)?;
+                    }
+                }
+                if let Some((was_empty, had_cover)) = pg_stage_state {
+                    pg_commit_segments_bulk_stage(tx, was_empty, had_cover)?;
                 }
 
                 let actual_fp = compute_site_genesis_fingerprint(tx, svc)?
@@ -3687,6 +4477,78 @@ mod tests {
         assert_eq!(start_ms, 177_000);
         assert_eq!(end_ms, 226_500);
         assert_eq!(votes, 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_sqlite_import_matches_in_place_and_last_duplicate_uuid_wins() {
+        let dir = std::env::temp_dir().join(format!("bsb_mesh_gen_staged_cmp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bili_dir = dir.join("bili_csv");
+        let yt_dir = dir.join("yt_csv");
+        std::fs::create_dir_all(&bili_dir).unwrap();
+        std::fs::create_dir_all(&yt_dir).unwrap();
+
+        // Include out-of-order UUIDs and a duplicate UUID whose second row MUST win.
+        std::fs::write(
+            bili_dir.join("sponsorTimes.csv"),
+            "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n\
+             BV1ZZZ,10,20,1,0,uuid-dup-001,u1,1700000000000,5,sponsor,skip,Bilibili,100,0,0,,111,\n\
+             BV1AAA,5,15,3,0,uuid-aaa-002,u2,1700000001000,9,intro,skip,YouTube,200,0,0,,222,\n\
+             BV1ZZZ,11,22,7,1,uuid-dup-001,u1,1700000002000,12,selfpromo,skip,Bilibili,100,0,0,,111,updated\n",
+        )
+        .unwrap();
+        std::fs::write(bili_dir.join("vipUsers.csv"), "userID\nu1\n").unwrap();
+        std::fs::write(
+            bili_dir.join("lockCategories.csv"),
+            "videoID,category,actionType,reason,service\nBV1AAA,intro,skip,locked,Bilibili\n",
+        )
+        .unwrap();
+        std::fs::write(bili_dir.join("userNames.csv"), "userID,userName\nu1,Alice\n").unwrap();
+
+        std::fs::write(
+            yt_dir.join("sponsorTimes.csv"),
+            "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,description\n\
+             dQw4w9WgXcQ,40,60,9,0,yt-zzz-999,yt_u1,1700000005000,100,sponsor,skip,YouTube,212,0,0,,\n\
+             dQw4w9WgXcQ,1,5,2,0,yt-aaa-001,yt_u2,1700000004000,3,intro,skip,YouTube,212,0,0,,\n",
+        )
+        .unwrap();
+
+        // 1. Fast staged SQLite import (Bilibili fresh, then additive YouTube).
+        let db_staged = dir.join("staged.db");
+        let rep_b_staged = import_database_zip_for_service(&db_staged, &bili_dir, None, "Bilibili").unwrap();
+        let rep_y_staged = import_database_zip_for_service(&db_staged, &yt_dir, None, "YouTube").unwrap();
+
+        // 2. Reference in-place transactional import (`import_database_zip_into_conn`).
+        let db_ref = dir.join("ref.db");
+        let conn_ref = Connection::open(&db_ref).unwrap();
+        init_schema(&conn_ref).unwrap();
+        let rep_b_ref = import_database_zip_into_conn(&conn_ref, &bili_dir, None, "Bilibili").unwrap();
+        let rep_y_ref = import_database_zip_into_conn(&conn_ref, &yt_dir, None, "YouTube").unwrap();
+        drop(conn_ref);
+
+        assert_eq!(rep_b_staged.genesis_hash, rep_b_ref.genesis_hash);
+        assert_eq!(rep_y_staged.genesis_hash, rep_y_ref.genesis_hash);
+        assert_eq!(rep_b_staged.segments_imported, rep_b_ref.segments_imported);
+        assert_eq!(rep_y_staged.segments_imported, rep_y_ref.segments_imported);
+
+        // Verify last duplicate UUID row won and verify-genesis passes on both sites.
+        let conn_s = Connection::open(&db_staged).unwrap();
+        let (votes, cat, desc): (i64, String, String) = conn_s
+            .query_row(
+                "SELECT votes, category, description FROM segments_view WHERE segment_id = 'uuid-dup-001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((votes, cat.as_str(), desc.as_str()), (7, "selfpromo", "updated"));
+        let v_b = verify_one_site_conn(&conn_s, "Bilibili").unwrap();
+        let v_y = verify_one_site_conn(&conn_s, "YouTube").unwrap();
+        assert_eq!(v_b.actual, rep_b_ref.genesis_hash);
+        assert_eq!(v_y.actual, rep_y_ref.genesis_hash);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

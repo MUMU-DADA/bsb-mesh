@@ -798,9 +798,16 @@ impl GenesisStatsBaseline {
         // Pass 2: bounded-RAM disk-sorted distinct video counting (`video_id || ''` forces a
         // sequential table scan + disk merge-sort on SQLite instead of random index seeks).
         let is_sqlite = conn.dialect() == SqlDialect::Sqlite;
-        if is_sqlite {
+        let prev_temp_store: Option<i64> = if is_sqlite {
+            let prev = conn
+                .query_opt("PRAGMA temp_store", sql_params![], |r| r.get::<i64>(0))
+                .ok()
+                .flatten();
             conn.execute_batch("PRAGMA temp_store = FILE;")?;
-        }
+            prev
+        } else {
+            None
+        };
         let mut cur_vid = String::new();
         let mut has_cur_vid = false;
         let mut cur_global_vis = false;
@@ -841,8 +848,8 @@ impl GenesisStatsBaseline {
                 Ok(())
             },
         );
-        if is_sqlite && !crate::config::is_low_memory_host() {
-            let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
+        if let Some(prev) = prev_temp_store {
+            let _ = conn.execute_batch(&format!("PRAGMA temp_store = {prev};"));
         }
         video_scan_res?;
         if has_cur_vid {

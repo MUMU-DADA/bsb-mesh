@@ -1923,6 +1923,13 @@ pub fn open_cli_conn(cfg: &crate::config::Config) -> Result<Option<Box<dyn DbCon
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )
             .with_context(|| format!("cannot open {}", cfg.node.db_path.display()))?;
+            let cache_kb = crate::db::genesis::import_cache_kb();
+            let threads = crate::db::genesis::sqlite_bulk_worker_threads();
+            let _ = conn.execute_batch(&format!(
+                "PRAGMA cache_size = {cache_kb};
+                 PRAGMA threads = {threads};
+                 PRAGMA temp_store = FILE;"
+            ));
             Ok(Some(Box::new(conn)))
         }
         #[cfg(feature = "postgres")]

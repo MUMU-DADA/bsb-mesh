@@ -51,6 +51,93 @@ fn write_genesis_dir(dir: &Path, seg_uuid: &str, vid: &str, service_csv: &str, c
 fn blank_mainnet_refuses_join_serve_and_init_mainnet_while_plain_init_stays_compatible() {
     let bin = env!("CARGO_BIN_EXE_bsb-mesh");
     let root = temp_dir("onboarding_blank_mainnet");
+    let builtin = bsb_mesh::network::main_network().unwrap();
+
+    // Common: `serve --no-auto-init` with missing config always fails with normal file-read error.
+    let missing_cfg = root.join("serve_missing.toml");
+    let missing_data = root.join("serve_missing_data");
+    let no_auto = Command::new(bin)
+        .args([
+            "serve",
+            "--no-auto-init",
+            "--config",
+            missing_cfg.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_auto.status.success());
+    assert!(String::from_utf8_lossy(&no_auto.stderr).contains("failed to read config file"));
+
+    if let Some(main) = builtin {
+        // Built-in mainnet is populated: zero-flag `join --print-unit` and `init --mainnet` work out of the box.
+        let join_out = Command::new(bin)
+            .args(["join", "--print-unit"])
+            .output()
+            .unwrap();
+        assert!(
+            join_out.status.success(),
+            "join --print-unit should succeed with populated mainnet.toml, stderr={}",
+            String::from_utf8_lossy(&join_out.stderr)
+        );
+        let unit = String::from_utf8_lossy(&join_out.stdout);
+        assert!(unit.contains("ExecStart=\"/usr/local/bin/bsb-mesh\" serve --config \"/etc/bsb-mesh/config.toml\""));
+
+        let init_mainnet_cfg = root.join("init_mainnet.toml");
+        let init_mainnet_data = root.join("init_mainnet_data");
+        let init_mainnet = Command::new(bin)
+            .args([
+                "init",
+                "--mainnet",
+                "--skip-preflight",
+                "--config",
+                init_mainnet_cfg.to_str().unwrap(),
+                "--data-dir",
+                init_mainnet_data.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            init_mainnet.status.success(),
+            "init --mainnet failed: {}",
+            String::from_utf8_lossy(&init_mainnet.stderr)
+        );
+        let joined_cfg = Config::load(&init_mainnet_cfg).unwrap();
+        assert_eq!(joined_cfg.network.genesis_keys, main.network.genesis_keys);
+        assert_eq!(joined_cfg.network.seed_keys, main.network.seed_keys);
+        assert_eq!(joined_cfg.federation.pinned_peers, main.bootstrap_peers);
+        assert!(!init_mainnet_data.join("genesis.key").exists());
+
+        // Explicit `init --new-network` still starts an independent private network and honors node flags.
+        let priv_cfg_path = root.join("priv.toml");
+        let priv_data = root.join("priv_data");
+        let priv_init = Command::new(bin)
+            .args([
+                "init",
+                "--new-network",
+                "--config",
+                priv_cfg_path.to_str().unwrap(),
+                "--data-dir",
+                priv_data.to_str().unwrap(),
+                "--name",
+                "自建测试节点",
+                "--cache-mb",
+                "12",
+                "--hdd-index",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            priv_init.status.success(),
+            "init --new-network failed: {}",
+            String::from_utf8_lossy(&priv_init.stderr)
+        );
+        let priv_cfg = Config::load(&priv_cfg_path).unwrap();
+        assert_eq!(priv_cfg.node.name, "自建测试节点");
+        assert_eq!(priv_cfg.bsb_api.segment_cache_mb, 12);
+        assert!(priv_cfg.storage.hdd_covering_index);
+        assert!(priv_data.join("genesis.key").exists());
+        return;
+    }
 
     // 1. `join --print-unit` without `--network-file` refuses blank mainnet.toml cleanly.
     let join_out = Command::new(bin)
@@ -65,8 +152,6 @@ fn blank_mainnet_refuses_join_serve_and_init_mainnet_while_plain_init_stays_comp
     );
 
     // 2. `serve` with missing config and no `--network-file` refuses blank mainnet.toml and creates no files.
-    let missing_cfg = root.join("serve_missing.toml");
-    let missing_data = root.join("serve_missing_data");
     let serve_out = Command::new(bin)
         .args([
             "serve",
@@ -86,20 +171,7 @@ fn blank_mainnet_refuses_join_serve_and_init_mainnet_while_plain_init_stays_comp
     assert!(!missing_cfg.exists());
     assert!(!missing_data.exists());
 
-    // 3. `serve --no-auto-init` with missing config fails with normal file-read error.
-    let no_auto = Command::new(bin)
-        .args([
-            "serve",
-            "--no-auto-init",
-            "--config",
-            missing_cfg.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!no_auto.status.success());
-    assert!(String::from_utf8_lossy(&no_auto.stderr).contains("failed to read config file"));
-
-    // 4. `init --mainnet` explicitly refuses blank mainnet.toml and creates no files.
+    // 3. `init --mainnet` explicitly refuses blank mainnet.toml and creates no files.
     let init_mainnet_cfg = root.join("init_mainnet.toml");
     let init_mainnet_data = root.join("init_mainnet_data");
     let init_mainnet = Command::new(bin)
@@ -121,7 +193,7 @@ fn blank_mainnet_refuses_join_serve_and_init_mainnet_while_plain_init_stays_comp
     assert!(!init_mainnet_cfg.exists());
     assert!(!init_mainnet_data.exists());
 
-    // 5. Plain `init` without `--mainnet` or `--enable` remains backwards-compatible (starts private network)
+    // 4. Plain `init` without `--mainnet` or `--enable` remains backwards-compatible (starts private network)
     //    and honors the new node setup flags (`--name`, `--cache-mb`, `--hdd-index`).
     let priv_cfg_path = root.join("priv.toml");
     let priv_data = root.join("priv_data");

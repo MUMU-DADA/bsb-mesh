@@ -369,20 +369,24 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
 
 /// Create all secondary and partial indexes on a SQLite database (idempotent).
 pub(crate) fn init_secondary_indexes_sqlite(conn: &Connection) -> rusqlite::Result<()> {
-    let has_cover: bool = conn
+    init_secondary_indexes_sqlite_with_progress(conn, detect_sqlite_covering_index(conn)?, false)
+}
+
+pub(crate) fn detect_sqlite_covering_index(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_seg_prefix_cover'",
             [],
             |_| Ok(true),
         )
         .optional()?
-        .unwrap_or(false);
-    init_secondary_indexes_sqlite_with_options(conn, has_cover)
+        .unwrap_or(false))
 }
 
-pub(crate) fn init_secondary_indexes_sqlite_with_options(
+pub(crate) fn init_secondary_indexes_sqlite_with_progress(
     conn: &Connection,
     hdd_covering_index: bool,
+    log_progress: bool,
 ) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DROP INDEX IF EXISTS idx_gen_vid;
@@ -430,24 +434,10 @@ pub(crate) fn init_secondary_indexes_sqlite_with_options(
         CREATE INDEX IF NOT EXISTS idx_ev_legacy_user
             ON events(legacy_user_hash) WHERE legacy_user_hash IS NOT NULL;
 
-        CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
-            ON segments_view(video_id, cid) WHERE hidden = 0 AND votes > -2;
         CREATE INDEX IF NOT EXISTS idx_seg_non_genesis
             ON segments_view(segment_id) WHERE origin != 'genesis';
-        CREATE INDEX IF NOT EXISTS idx_seg_category
-            ON segments_view(category) WHERE hidden = 0 AND votes > -2;
-        CREATE INDEX IF NOT EXISTS idx_seg_submitted
-            ON segments_view(time_submitted_ms) WHERE hidden = 0 AND votes > -2;
-        CREATE INDEX IF NOT EXISTS idx_seg_service_vis
-            ON segments_view(service) WHERE hidden = 0 AND votes > -2;
-        -- Lookups that must also see hidden/downvoted rows (per-user pages, trust-change
-        -- rematerialization, CID migration) use `idx_seg_contributor_all` / `idx_seg_video_all`;
-        -- `idx_seg_author_all` is partial (`WHERE origin != 'genesis'`) because every genesis row's
-        -- contributor identity is already indexed in `idx_seg_contributor_all`.
-        CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id);
         CREATE INDEX IF NOT EXISTS idx_seg_author_all
             ON segments_view(author) WHERE origin != 'genesis';
-        CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid);
 
         CREATE INDEX IF NOT EXISTS idx_rollups_date ON stats_rollups(stat_date);
         CREATE INDEX IF NOT EXISTS idx_rollups_service_date ON stats_rollups(service, stat_date);
@@ -486,23 +476,73 @@ pub(crate) fn init_secondary_indexes_sqlite_with_options(
             WHERE kind IN ('council.appoint', 'council.propose')",
         [],
     )?;
+
     if hdd_covering_index {
         conn.execute("DROP INDEX IF EXISTS idx_seg_hash4", [])?;
-        conn.execute(
+    }
+
+    // Major multi-million-row `segments_view` secondary indexes (built sequentially with optional
+    // per-index timing logs during bulk genesis import / P2P bootstrap).
+    let (prefix_name, prefix_ddl) = if hdd_covering_index {
+        (
+            "idx_seg_prefix_cover",
             "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
                 ON segments_view(
                     hash_prefix4, action_type, service, video_id, segment_id,
                     cid, hash_full, start_ms, end_ms, video_duration_ms,
                     category, description, votes, vote_score, locked
                 ) WHERE hidden = 0 AND votes > -2",
-            [],
-        )?;
+        )
     } else {
-        conn.execute(
+        (
+            "idx_seg_hash4",
             "CREATE INDEX IF NOT EXISTS idx_seg_hash4
                 ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2",
-            [],
-        )?;
+        )
+    };
+    let segment_indexes: [(&str, &str); 7] = [
+        (
+            "idx_seg_vid_cid",
+            "CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
+                ON segments_view(video_id, cid) WHERE hidden = 0 AND votes > -2",
+        ),
+        (
+            "idx_seg_category",
+            "CREATE INDEX IF NOT EXISTS idx_seg_category
+                ON segments_view(category) WHERE hidden = 0 AND votes > -2",
+        ),
+        (
+            "idx_seg_submitted",
+            "CREATE INDEX IF NOT EXISTS idx_seg_submitted
+                ON segments_view(time_submitted_ms) WHERE hidden = 0 AND votes > -2",
+        ),
+        (
+            "idx_seg_service_vis",
+            "CREATE INDEX IF NOT EXISTS idx_seg_service_vis
+                ON segments_view(service) WHERE hidden = 0 AND votes > -2",
+        ),
+        (
+            "idx_seg_contributor_all",
+            "CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id)",
+        ),
+        (
+            "idx_seg_video_all",
+            "CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid)",
+        ),
+        (prefix_name, prefix_ddl),
+    ];
+    for (idx, (name, ddl)) in segment_indexes.iter().enumerate() {
+        let t0 = std::time::Instant::now();
+        conn.execute(ddl, [])?;
+        if log_progress {
+            info!(
+                "  ... [{}/{}] built {} in {:.1}s",
+                idx + 1,
+                segment_indexes.len(),
+                name,
+                t0.elapsed().as_secs_f64()
+            );
+        }
     }
     Ok(())
 }

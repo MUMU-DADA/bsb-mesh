@@ -481,8 +481,8 @@ pub fn local_api_token_path_for(node_key_path: &Path) -> PathBuf {
 
 use std::sync::OnceLock;
 
-/// Detect total usable host RAM in MiB (checking Linux `/proc/meminfo` and cgroup v2 `memory.max`).
-/// Returns `None` on platforms where detection is omitted, falling back to the standard profile.
+/// Detect total usable host RAM in MiB (Linux `/proc/meminfo` + cgroup v2 `memory.max`,
+/// or macOS `sysctl hw.memsize`). Returns `None` on platforms where detection is omitted.
 pub fn detect_host_ram_mb() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -507,7 +507,18 @@ pub fn detect_host_ram_mb() -> Option<u64> {
             (None, None) => None,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&bytes| bytes > 0)
+            .map(|bytes| bytes / (1024 * 1024))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }

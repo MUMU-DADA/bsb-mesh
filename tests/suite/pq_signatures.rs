@@ -596,15 +596,10 @@ async fn post_limits_per_ip_bad_sig_limiter_and_verifier_fault_classification() 
 }
 
 /// 5. In-repo Suite-2 test genesis key (`tests/fixtures/test_genesis.key`) & `networks/testnet.toml`
-///    end-to-end CLI + two-node epoch reset + v3 stats rollup sync test (`networks/mainnet.toml` stays empty).
+///    end-to-end CLI + two-node epoch reset + v3 stats rollup sync test (also ensures
+///    `networks/mainnet.toml`, when populated, never reuses any in-repo test key).
 #[tokio::test]
 async fn in_repo_test_genesis_key_and_testnet_end_to_end() {
-    // Mainnet template MUST remain empty.
-    assert!(
-        main_network().unwrap().is_none(),
-        "networks/mainnet.toml must remain an empty template"
-    );
-
     let gen_kp = NodeKeyPair::load(Path::new("tests/fixtures/test_genesis.key")).unwrap();
     let seed_anc_kp = NodeKeyPair::load(Path::new("tests/fixtures/test_anchor.key")).unwrap();
     assert_eq!(gen_kp.suite(), SUITE_HYBRID_87);
@@ -617,6 +612,23 @@ async fn in_repo_test_genesis_key_and_testnet_end_to_end() {
     assert_eq!(testnet.network.seed_keys, vec![seed_anc_kp.pubkey_hex()]);
     assert_eq!(testnet.network.submit_pow_bits, 18);
     assert_eq!(testnet.network.vote_pow_bits, 14);
+
+    if let Some(main) = main_network().unwrap() {
+        assert!(!main.name.is_empty(), "populated mainnet must have a name");
+        assert!(
+            !main.network.genesis_keys.contains(&gen_kp.pubkey_hex()),
+            "networks/mainnet.toml must NEVER reuse tests/fixtures/test_genesis.key"
+        );
+        assert!(
+            !main.network.seed_keys.contains(&seed_anc_kp.pubkey_hex()),
+            "networks/mainnet.toml must NEVER reuse tests/fixtures/test_anchor.key"
+        );
+        assert_ne!(
+            main.network_id().unwrap(),
+            testnet.network_id().unwrap(),
+            "mainnet and testnet must have distinct network_ids"
+        );
+    }
 
     // Exercise real CLI binary: `keygen --genesis`, `init --network-file networks/testnet.toml`, `appoint`.
     let bin = env!("CARGO_BIN_EXE_bsb-mesh");
