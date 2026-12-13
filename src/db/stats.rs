@@ -4877,7 +4877,7 @@ mod tests {
 
         let state = AppState::build(cfg).unwrap();
         assert!(
-            state.db.genesis_baseline.is_some(),
+            state.db.current_genesis_baseline().is_some(),
             "GenesisStatsBaseline must be populated for real genesis DB"
         );
         assert!(state.db.has_segment("g-vis-1"));
@@ -5165,7 +5165,7 @@ mod tests {
         assert_eq!(rm.accepted, 1);
 
         let policy = state.stats_policy();
-        let baseline = state.db.genesis_baseline.clone().unwrap();
+        let baseline = state.db.current_genesis_baseline().unwrap();
         let (_, _, root_xor) = state.db.reconcile_index.read().unwrap().summary();
 
         state
@@ -5369,8 +5369,7 @@ mod tests {
         let state = AppState::build(cfg).unwrap();
         let baseline = state
             .db
-            .genesis_baseline
-            .clone()
+            .current_genesis_baseline()
             .expect("persisted dual-site GenesisStatsBaseline must load in O(1)");
         assert_eq!(baseline.scope_for(Some("Bilibili")).unwrap().all_segments, 3);
         assert_eq!(baseline.scope_for(Some("YouTube")).unwrap().all_segments, 3);

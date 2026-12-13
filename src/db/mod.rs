@@ -1988,8 +1988,8 @@ pub struct DbHandle {
     pub stats_collection_started_date: Arc<RwLock<String>>,
     pub genesis_hash: Arc<String>,
     pub genesis_primary_service: Arc<String>,
-    /// Precomputed immutable aggregates over `genesis_segments` & `user_names` (built once at open).
-    pub genesis_baseline: Option<Arc<stats::GenesisStatsBaseline>>,
+    /// Precomputed aggregates over `genesis_segments` & `user_names` (refreshed atomically on online P2P genesis backfill).
+    pub genesis_baseline: Arc<RwLock<Option<Arc<stats::GenesisStatsBaseline>>>>,
     /// The network definition this node works under (same on every node of the network).
     pub network: Arc<NetworkParams>,
     /// Who the anchor nodes are: the rule's inputs from the definition, and this node's chain.
@@ -2562,7 +2562,7 @@ impl DbHandle {
         // Load persisted per-site + global GenesisStatsBaseline in O(1) when present & matching
         // `genesis_hash`, otherwise build & persist it once. Also avoid scanning 10M+ segments_view
         // rows for `known_segment_ids` by switching automatically to bounded hot-cache mode.
-        let genesis_baseline =
+        let genesis_baseline_opt =
             stats::GenesisStatsBaseline::load_or_build_persisted(conn.as_ref(), &genesis_hash)?;
 
         let non_gen_segs: i64 = conn.query_row(
@@ -2570,7 +2570,7 @@ impl DbHandle {
             sql_params![],
             |r| r.get(0),
         )?;
-        let seg_count: u64 = if let Some(ref base) = genesis_baseline {
+        let seg_count: u64 = if let Some(ref base) = genesis_baseline_opt {
             base.all_segments().saturating_add(non_gen_segs.max(0) as u64)
         } else {
             conn.query_row("SELECT COUNT(*) FROM segments_view", sql_params![], |r| {
@@ -2609,6 +2609,8 @@ impl DbHandle {
         let max_daily_submits = cfg.pow.max_daily_submits_per_untrusted;
         let max_daily_votes = cfg.pow.max_daily_votes_per_untrusted;
 
+        let genesis_baseline = Arc::new(RwLock::new(genesis_baseline_opt));
+        let w_genesis_baseline = genesis_baseline.clone();
         let w_reconcile = reconcile_index.clone();
         let w_trust = trust_snapshot.clone();
         let w_known = known_event_ids.clone();
@@ -2652,6 +2654,7 @@ impl DbHandle {
                         w_promotion_notice,
                         w_active_synced,
                         w_ready_genesis,
+                        w_genesis_baseline,
                         w_scope_epoch,
                         w_rules,
                         w_mat,
@@ -2698,6 +2701,10 @@ impl DbHandle {
             ready_genesis_services,
             service_scope_epoch,
         })
+    }
+
+    pub fn current_genesis_baseline(&self) -> Option<Arc<stats::GenesisStatsBaseline>> {
+        self.genesis_baseline.read().unwrap().clone()
     }
 
     fn writer_tx(&self) -> &mpsc::Sender<WriteCommand> {
@@ -3304,6 +3311,7 @@ fn writer_loop(
     promotion_notice: Arc<RwLock<Option<PromotionNoticeStatus>>>,
     active_synced_services: Arc<RwLock<BTreeSet<String>>>,
     ready_genesis_services: Arc<RwLock<BTreeSet<String>>>,
+    genesis_baseline: Arc<RwLock<Option<Arc<stats::GenesisStatsBaseline>>>>,
     service_scope_epoch: Arc<AtomicU64>,
     rules: MembershipRules,
     mat: repo::MaterializeParams,
@@ -4072,12 +4080,16 @@ fn writer_loop(
                     if !imported.is_empty() {
                         let trust = trust_snapshot.read().unwrap().clone();
                         let _ = repo::repair_view_fully(conn.as_ref(), &trust, &mat)?;
+                        if let Ok(reloaded) = stats::GenesisStatsBaseline::load_persisted(conn.as_ref()) {
+                            *genesis_baseline.write().unwrap() = reloaded;
+                        }
                         {
                             let mut rg = ready_genesis_services.write().unwrap();
                             for (svc, _) in &imported {
                                 rg.insert(svc.clone());
                             }
                         }
+                        segment_epochs.bump_all();
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                         service_scope_epoch.fetch_add(1, Ordering::Relaxed);
                     }
@@ -4446,7 +4458,7 @@ impl EventStore for DbHandle {
     }
 
     async fn store_query_network_breakdown(&self) -> Result<DbNetworkBreakdown> {
-        let base = self.genesis_baseline.clone();
+        let base = self.current_genesis_baseline();
         self.reader
             .with_db(move |db| repo::query_network_breakdown_with_baseline(db, base.as_deref()))
             .await
@@ -4634,7 +4646,7 @@ impl StatsStore for DbHandle {
         &self,
         policy: StatsPolicyFilter,
     ) -> Result<TotalStatsSummary> {
-        let base = self.genesis_baseline.clone();
+        let base = self.current_genesis_baseline();
         self.reader
             .with_db(move |db| stats::query_total_stats_with_baseline(db, &policy, base.as_deref()))
             .await
@@ -4649,7 +4661,7 @@ impl StatsStore for DbHandle {
         days: usize,
         events_root_xor: String,
     ) -> Result<BsbOverviewResponse> {
-        let base = self.genesis_baseline.clone();
+        let base = self.current_genesis_baseline();
         self.reader
             .with_db(move |db| {
                 stats::query_bsb_overview_with_baseline(
@@ -4675,7 +4687,7 @@ impl StatsStore for DbHandle {
         limit: usize,
         now_ms: u64,
     ) -> Result<BsbLeaderboardResponse> {
-        let base = self.genesis_baseline.clone();
+        let base = self.current_genesis_baseline();
         self.reader
             .with_db(move |db| {
                 stats::query_bsb_leaderboard_with_baseline(
@@ -4699,7 +4711,7 @@ impl StatsStore for DbHandle {
         collection_started_date: String,
         now_ms: u64,
     ) -> Result<BsbCommunityStatsResponse> {
-        let base = self.genesis_baseline.clone();
+        let base = self.current_genesis_baseline();
         self.reader
             .with_db(move |db| {
                 stats::query_bsb_community_stats_with_baseline(

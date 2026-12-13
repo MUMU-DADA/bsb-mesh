@@ -32,7 +32,7 @@ async fn cached_total_stats_summary(
     let res = state
         .get_or_compute_cached_json(&cache_key, 30, true, move || async move {
             let policy = st.stats_policy();
-            let baseline = st.db.genesis_baseline.clone();
+            let baseline = st.db.current_genesis_baseline();
             let s = st
                 .db
                 .reader

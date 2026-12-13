@@ -245,7 +245,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             let policy2 = policy.clone();
             let policy3 = policy.clone();
             let now_ms = st_clone.now_ms();
-            let baseline = st_clone.db.genesis_baseline.clone();
+            let baseline = st_clone.db.current_genesis_baseline();
             let mut node_name_pks: Vec<String> = policy3.trust.anchors.iter().cloned().collect();
             node_name_pks.push(st_clone.node_kp.pubkey_hex());
             for p in st_clone.peers.list_all() {

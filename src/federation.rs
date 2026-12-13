@@ -642,6 +642,7 @@ pub fn spawn_background_loops(state: AppState) {
                             Ok(done) => {
                                 info!("Completed online P2P genesis backfill: {done:?}");
                                 sync_all_peers_fast(&st_bg).await;
+                                reconcile_all_peers(&st_bg).await;
                             }
                             Err(e) => warn!("Online P2P genesis backfill failed (will retry): {e:#}"),
                         }

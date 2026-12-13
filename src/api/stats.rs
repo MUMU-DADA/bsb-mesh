@@ -89,7 +89,7 @@ pub async fn get_overview(
                 }
             };
 
-            let baseline = st.db.genesis_baseline.clone();
+            let baseline = st.db.current_genesis_baseline();
             let overview = st
                 .db
                 .reader
@@ -176,7 +176,7 @@ pub async fn get_leaderboard(
         .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
             let policy = st.stats_policy();
             let now_ms = st.now_ms();
-            let baseline = st.db.genesis_baseline.clone();
+            let baseline = st.db.current_genesis_baseline();
             let lb = st
                 .db
                 .reader
@@ -229,7 +229,7 @@ pub async fn get_community_stats(
             let policy = st.stats_policy();
             let enabled = st.config.stats.enabled;
             let now_ms = st.now_ms();
-            let baseline = st.db.genesis_baseline.clone();
+            let baseline = st.db.current_genesis_baseline();
             let cs = st
                 .db
                 .reader
@@ -495,7 +495,7 @@ pub async fn get_top_users(
         .get_or_compute_cached_json(&cache_key, TOP_USERS_CACHE_TTL_SECS, true, move || async move {
             let policy = st.stats_policy();
             let now_ms = st.now_ms();
-            let baseline = st.db.genesis_baseline.clone();
+            let baseline = st.db.current_genesis_baseline();
             let outcome = st
                 .db
                 .reader
@@ -562,7 +562,7 @@ pub async fn get_top_category_users(
     let res = state
         .get_or_compute_cached_json(&cache_key, TOP_USERS_CACHE_TTL_SECS, true, move || async move {
             let policy = st.stats_policy();
-            let baseline = st.db.genesis_baseline.clone();
+            let baseline = st.db.current_genesis_baseline();
             let outcome = st
                 .db
                 .reader
