@@ -351,6 +351,161 @@ pub async fn get_total_stats(
     .into_response()
 }
 
+/// Upstream SponsorBlock-compatible `GET /api/getDaysSavedFormatted[?service=...]`.
+/// Backed by the O(1) cached total stats summary (`< 1 ms`, zero full-table scans).
+pub async fn get_days_saved_formatted(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let service_filter = match q.get("service").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) if s.eq_ignore_ascii_case("all") => None,
+        Some(s) => match resolve_requested_service(&state, Some(s)) {
+            Ok(spec) => Some(spec.name),
+            Err(resp) => return resp,
+        },
+    };
+    let summary = cached_total_stats_summary(&state, service_filter).await;
+    let days_saved = (summary.saved_ms as f64) / 86_400_000.0;
+    Json(json!({
+        "daysSaved": format!("{days_saved:.2}")
+    }))
+    .into_response()
+}
+
+/// Upstream SponsorBlock-compatible `GET /api/segmentID?UUID=<partial>&videoID=<vid>[&service=<svc>]`.
+/// Uses `idx_seg_video_all(video_id, cid)` for sub-millisecond prefix resolution and returns
+/// plain-text full UUID (`200`), `400` on missing params, or `404` when not found.
+pub async fn get_segment_id(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let partial_uuid = q.get("UUID").map(|s| s.trim()).unwrap_or("");
+    let video_id = q.get("videoID").map(|s| s.trim()).unwrap_or("");
+    if partial_uuid.is_empty()
+        || partial_uuid.len() > 128
+        || video_id.is_empty()
+        || video_id.len() > 128
+    {
+        return (StatusCode::BAD_REQUEST, "UUID and videoID are required").into_response();
+    }
+    let service_filter = match q.get("service").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) if s.eq_ignore_ascii_case("all") => None,
+        Some(s) => match resolve_requested_service(&state, Some(s)) {
+            Ok(spec) => Some(spec.name),
+            Err(resp) => return resp,
+        },
+    };
+    let vid_owned = video_id.to_string();
+    let partial_owned = partial_uuid.to_string();
+    let enabled_services = state.effective_enabled_services();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            let found = repo::query_segment_id_by_prefix(
+                conn,
+                &vid_owned,
+                &partial_owned,
+                service_filter,
+            )?;
+            if let Some(ref seg_id) = found {
+                // Ensure the matched segment belongs to an enabled site when service wasn't pinned.
+                if service_filter.is_none() {
+                    let svc_opt: Option<String> = conn.query_opt(
+                        "SELECT service FROM segments_view WHERE segment_id = ?1",
+                        crate::sql_params![seg_id],
+                        |r| r.get(0),
+                    )?;
+                    if let Some(svc) = svc_opt {
+                        if !enabled_services.iter().any(|e| e == &svc) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        })
+        .await
+    {
+        Ok(Some(full_uuid)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            (StatusCode::OK, headers, full_uuid).into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            error!("get_segment_id error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Upstream SponsorBlock-compatible `GET /api/chapterNames?description=<q>&channelID=<cid>[&videoID=<vid>][&service=<svc>]`.
+/// - When `videoID` is supplied: fast indexed lookup via `idx_seg_video_all` returning up to 5
+///   matching descriptions ordered by vote sum (`200 [{"description": ...}]` or `404 []`).
+/// - When only `channelID` is supplied: decentralized nodes do not scrape centralized YouTube
+///   `videoInfo(videoID, channelID)` metadata and never scan 19M+ genesis rows, so return
+///   upstream's exact empty-match response `404 []`.
+pub async fn get_chapter_names(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let description = q.get("description").map(|s| s.trim()).unwrap_or("");
+    let channel_id = q.get("channelID").map(|s| s.trim()).unwrap_or("");
+    let video_id = q.get("videoID").map(|s| s.trim()).unwrap_or("");
+    if description.is_empty()
+        || description.len() > 256
+        || (channel_id.is_empty() && video_id.is_empty())
+        || channel_id.len() > 128
+        || video_id.len() > 128
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "description and channelID (or videoID) are required",
+        )
+            .into_response();
+    }
+    let service_filter = match q.get("service").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) if s.eq_ignore_ascii_case("all") => None,
+        Some(s) => match resolve_requested_service(&state, Some(s)) {
+            Ok(spec) => Some(spec.name),
+            Err(resp) => return resp,
+        },
+    };
+    if video_id.is_empty() {
+        return (StatusCode::NOT_FOUND, Json(json!([]))).into_response();
+    }
+    let vid_owned = video_id.to_string();
+    let desc_owned = description.to_string();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| {
+            repo::query_chapter_names_for_video(conn, &vid_owned, &desc_owned, service_filter, 5)
+        })
+        .await
+    {
+        Ok(list) if !list.is_empty() => {
+            let body: Vec<Value> = list
+                .into_iter()
+                .map(|d| json!({ "description": d }))
+                .collect();
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Ok(_) => (StatusCode::NOT_FOUND, Json(json!([]))).into_response(),
+        Err(e) => {
+            error!("get_chapter_names error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct SegmentQueryFilters {
     video_id: Option<String>,

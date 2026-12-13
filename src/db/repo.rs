@@ -2702,6 +2702,82 @@ pub fn query_total_stats<C: DbConn + ?Sized>(conn: &C) -> Result<(u64, u64, u64)
     Ok((total_segments as u64, total_views as u64, total_events as u64))
 }
 
+/// Fast indexed prefix lookup for `GET /api/segmentID?UUID=<partial>&videoID=<vid>[&service=<svc>]`.
+/// Uses `idx_seg_video_all(video_id, cid)` and matches prefix in Rust (immune to SQL LIKE wildcards).
+pub fn query_segment_id_by_prefix<C: DbConn + ?Sized>(
+    conn: &C,
+    video_id: &str,
+    partial_uuid: &str,
+    service_filter: Option<&str>,
+) -> Result<Option<String>> {
+    let mut found: Option<String> = None;
+    conn.query_each(
+        "SELECT segment_id, service
+         FROM segments_view
+         WHERE video_id = ?1
+         ORDER BY segment_id ASC",
+        sql_params![video_id],
+        |r| {
+            if found.is_some() {
+                return Ok(());
+            }
+            let seg_id: String = r.get(0)?;
+            let svc: String = r.get(1)?;
+            if service_filter.map(|req| req != svc).unwrap_or(false) {
+                return Ok(());
+            }
+            if seg_id.starts_with(partial_uuid) {
+                found = Some(seg_id);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(found)
+}
+
+/// Fast indexed lookup for `GET /api/chapterNames?description=<q>&videoID=<vid>[&service=<svc>]`.
+/// Queries only the single video via `idx_seg_video_all` (never scans 19M+ genesis rows).
+pub fn query_chapter_names_for_video<C: DbConn + ?Sized>(
+    conn: &C,
+    video_id: &str,
+    description_query: &str,
+    service_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let needle = description_query.trim().to_lowercase();
+    if needle.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut by_desc: HashMap<String, i64> = HashMap::new();
+    conn.query_each(
+        "SELECT description, votes, locked, service
+         FROM segments_view
+         WHERE video_id = ?1 AND hidden = 0 AND description != ''",
+        sql_params![video_id],
+        |r| {
+            let desc: String = r.get(0)?;
+            let votes: i64 = r.get(1)?;
+            let locked: i64 = r.get(2)?;
+            let svc: String = r.get(3)?;
+            if locked == 0 && votes < 0 {
+                return Ok(());
+            }
+            if service_filter.map(|req| req != svc).unwrap_or(false) {
+                return Ok(());
+            }
+            if desc.to_lowercase().contains(&needle) {
+                let entry = by_desc.entry(desc).or_insert(0);
+                *entry = entry.saturating_add(votes);
+            }
+            Ok(())
+        },
+    )?;
+    let mut items: Vec<(String, i64)> = by_desc.into_iter().collect();
+    items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    items.truncate(limit);
+    Ok(items.into_iter().map(|(d, _)| d).collect())
+}
+
 pub fn load_peer_cursor<C: DbConn + ?Sized>(
     conn: &C,
     peer_url: &str,

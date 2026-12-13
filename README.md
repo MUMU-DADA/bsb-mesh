@@ -122,6 +122,9 @@ bsb-mesh node submit --config config.toml --service Bilibili --video-id BV147411
 bsb-mesh node vote --config config.toml --uuid <UUID> --vote-type up     # 节点直投投票（up|down|undo|category）
 bsb-mesh sign-profile --key ./author.key --name "独立贡献者" --rev 1     # 离线签发独立公钥展示名称（POST /fed/v1/profiles）
 
+# 离线低开销流式导出上游兼容 database.zip 快照（严格只读、分块限速，不阻塞线上 serve）
+bsb-mesh export-snapshot --config config.toml --service Bilibili --out ./bilibili-database.zip --write-sha256
+
 # 出事时用创世密钥重新指定锚点名单（在保管创世密钥的机器上执行，不需要联网；
 # --number 比当前生效的编号大 1，立即生效并压过锚点节点此前的决定）
 bsb-mesh appoint --network-id <network_id> --key /安全的地方/genesis.key \
@@ -191,7 +194,7 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 
 ## 与主线的兼容范围
 
-已对照主线 `BilibiliSponsorBlock/server` 与当前插件源码核对实现：按哈希前缀与直查拉取片段（`/api/skipSegments`、`/api/skipSegments/<前缀>`）、全视频标签（`/api/videoLabels`、`/api/videoLabels/<前缀>`，按锁定优先及主线 `sponsor > exclusive_access > selfpromo > aigc_*` 优先级挑选）、提交、投票、上报跳过、`/api/capabilities`、`/api/ota`（默认关闭返回 `503 ota_disabled`，可按需配置 `[bsb_api] ota_file` 提供静态 JSON）、`/api/ready`、`/api/status`、`/api/status/<字段>`、`/api/userInfo`、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/segmentInfo`、`/api/searchSegments`、`/api/getUsername`、`/api/setUsername`（Lamport 哈希链证明避免泄露原始 `userID`，最多 256 次改名；联邦仅认受信任锚点/已背书桥签发，未背书社区节点本机立即可见）、`/api/lockCategories`、`/api/lockCategories/<前缀>`、`/api/lockReason`，以及用户 ID / 视频哈希算法。
+已对照主线 `BilibiliSponsorBlock/server` 与 `ajayyy/SponsorBlockServer` 核对实现：按哈希前缀与直查拉取片段（`/api/skipSegments`、`/api/skipSegments/<前缀>`）、全视频标签（`/api/videoLabels`、`/api/videoLabels/<前缀>`，按锁定优先及主线 `sponsor > exclusive_access > selfpromo > aigc_*` 优先级挑选）、提交、投票、上报跳过、`/api/capabilities`、`/api/ota`（默认关闭返回 `503 ota_disabled`，可按需配置 `[bsb_api] ota_file` 提供静态 JSON）、`/api/ready`、`/api/status`、`/api/status/<字段>`、`/api/userInfo`（含旧别名 `/api/getUserInfo`）、`/api/userStats`、`/api/isUserVIP`、`/api/getViewsForUser`、`/api/getSavedTimeForUser`、`/api/userID`、`/api/segmentInfo`、`/api/segmentID`、`/api/chapterNames`、`/api/searchSegments`、`/api/getTotalStats`、`/api/getDaysSavedFormatted`、`/api/getTopUsers`、`/api/getTopCategoryUsers`（大站点超 50 万行分类自动返回上游同款 `503` 过载保护）、`/api/getUsername`、`/api/setUsername`（Lamport 哈希链证明避免泄露原始 `userID`，最多 256 次改名；联邦仅认受信任锚点/已背书桥签发，未背书社区节点本机立即可见）、`/api/lockCategories`、`/api/lockCategories/<前缀>`、`/api/lockReason`，以及用户 ID / 视频哈希算法；同时提供 `bsb-mesh export-snapshot` 离线低开销流式导出上游兼容 `database.zip`（含 `sponsorTimes.csv`、`lockCategories.csv`、`vipUsers.csv`、`userNames.csv`、`manifest.json` 与可选 `.sha256`）。
 
 此外，节点还提供面向本机或授权自动化流水线的原生写接口：`POST /api/node/submitSegments`（自动幂等去重）、`POST /api/node/vote`、`POST /api/node/profile`。该组接口独立于公网 CORS 挂载，拒绝携带 `Origin` 或跨站 `Sec-Fetch-Site` 的浏览器请求（`403`），并始终要求常量时间 `Authorization: Bearer <token>` 鉴权（`401`，令牌来自 `[node] local_api_token` 或自动生成的 `0600` `local_api.token`；详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §5）。
 

@@ -204,6 +204,32 @@ enum Commands {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
     },
+    /// Stream-export an upstream-compatible `database.zip` snapshot (read-only, chunked & throttled to avoid impacting live serving)
+    ExportSnapshot {
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        /// Destination `.zip` file path (written atomically via temp file + rename)
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Optional site scope to export (Bilibili, YouTube, or all; default: all)
+        #[arg(long)]
+        service: Option<String>,
+        /// Export only active visible segments (`hidden = 0` and `votes > -2`)
+        #[arg(long, default_value_t = false)]
+        visible_only: bool,
+        /// Rows per short keyset-paginated read query (prevents SQLite WAL blocking; default: 10000)
+        #[arg(long, default_value_t = 10_000)]
+        chunk_size: usize,
+        /// Pause in milliseconds between chunks to yield disk/CPU to a live node (default: 10; use 0 for full speed)
+        #[arg(long, default_value_t = 10)]
+        throttle_ms: u64,
+        /// ZIP compression level: 0 = stored (minimal CPU), 1 = fastest deflate (default), 2..=9
+        #[arg(long, default_value_t = 1)]
+        compression_level: u8,
+        /// Also write `<out>.sha256` checksum file alongside the archive
+        #[arg(long, default_value_t = false)]
+        write_sha256: bool,
+    },
     /// Print the network definition this node's config and database add up to, and its id
     Network {
         #[arg(short, long, default_value = "config.toml")]
@@ -952,6 +978,41 @@ async fn main() -> Result<()> {
                     println!("Bootstrapped [{site}] genesis verified: {fp}");
                 }
             }
+        }
+        Commands::ExportSnapshot {
+            config,
+            out,
+            service,
+            visible_only,
+            chunk_size,
+            throttle_ms,
+            compression_level,
+            write_sha256,
+        } => {
+            let cfg = Config::load(&config)?;
+            let opts = db::export::SnapshotExportOptions {
+                out_path: out,
+                service_filter: service,
+                visible_only,
+                chunk_size,
+                throttle_ms,
+                compression_level: compression_level.min(9),
+                write_sha256,
+            };
+            let rep = db::export::export_snapshot_for_config(&cfg, &opts)?;
+            println!("Exported upstream-compatible snapshot:");
+            println!("  Output       : {} ({} bytes)", rep.out_path.display(), rep.bytes);
+            println!("  SHA-256      : {}", rep.sha256);
+            if let Some(sp) = &rep.sha256_path {
+                println!("  Checksum file: {}", sp.display());
+            }
+            println!("  Service      : {} (visible_only={})", rep.service, rep.visible_only);
+            println!("  Network ID   : {}", rep.network_id);
+            println!(
+                "  Rows         : segments={}, locks={}, vips={}, usernames={}",
+                rep.counts.segments, rep.counts.locks, rep.counts.vips, rep.counts.usernames
+            );
+            println!("  Elapsed      : {} ms", rep.elapsed_ms);
         }
         Commands::Network { config, export } => {
             use bsb_mesh::network::{main_network, NetworkFile};

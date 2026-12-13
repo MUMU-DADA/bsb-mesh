@@ -435,3 +435,163 @@ pub async fn get_node_contribution(
         }
     }
 }
+
+const TOP_USERS_CACHE_TTL_SECS: u64 = 300;
+
+fn parse_sb_sort_type(raw: Option<&str>) -> Option<LeaderboardSort> {
+    match raw.map(str::trim) {
+        Some("0") => Some(LeaderboardSort::Saved),
+        Some("1") => Some(LeaderboardSort::Skips),
+        Some("2") => Some(LeaderboardSort::Submissions),
+        _ => None,
+    }
+}
+
+fn parse_sb_bool_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("true") | Some("1") | Some("yes")
+    )
+}
+
+fn is_valid_category_for_service(category: &str, service_filter: Option<&str>) -> bool {
+    match service_filter {
+        Some(svc) => crate::sites::lookup_site(svc)
+            .map(|spec| spec.categories.contains(&category))
+            .unwrap_or(false),
+        None => crate::sites::BUILTIN_SITES
+            .iter()
+            .any(|spec| spec.categories.contains(&category)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TopUsersQuery {
+    #[serde(rename = "sortType")]
+    pub sort_type: Option<String>,
+    #[serde(rename = "categoryStats")]
+    pub category_stats: Option<String>,
+    pub service: Option<String>,
+}
+
+/// Upstream SponsorBlock-compatible `GET /api/getTopUsers?sortType=0|1|2[&categoryStats=true][&service=...]`.
+pub async fn get_top_users(
+    State(state): State<AppState>,
+    Query(q): Query<TopUsersQuery>,
+) -> Response {
+    let Some(sort) = parse_sb_sort_type(q.sort_type.as_deref()) else {
+        return (StatusCode::BAD_REQUEST, "sortType must be 0, 1, or 2").into_response();
+    };
+    let service_filter = match resolve_optional_stats_service(&state, q.service.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let include_cat = parse_sb_bool_flag(q.category_stats.as_deref());
+    let svc_key = service_filter.unwrap_or("all");
+    let cache_key = format!("sb_top_users:{svc_key}:{}:{include_cat}", sort.as_str());
+    let st = state.clone();
+
+    let res = state
+        .get_or_compute_cached_json(&cache_key, TOP_USERS_CACHE_TTL_SECS, true, move || async move {
+            let policy = st.stats_policy();
+            let now_ms = st.now_ms();
+            let baseline = st.db.genesis_baseline.clone();
+            let outcome = st
+                .db
+                .reader
+                .with_db(move |conn| {
+                    db_stats::query_sb_top_users_for_service(
+                        conn,
+                        &policy,
+                        sort,
+                        include_cat,
+                        now_ms,
+                        baseline.as_deref(),
+                        service_filter,
+                    )
+                })
+                .await?;
+            match outcome {
+                db_stats::TopUsersQueryOutcome::Ok(resp) => Ok(serde_json::to_vec(&resp)?),
+                db_stats::TopUsersQueryOutcome::LoadShed => Ok(Vec::new()),
+            }
+        })
+        .await;
+
+    match res {
+        Ok(bytes) if bytes.is_empty() => {
+            (StatusCode::SERVICE_UNAVAILABLE, "Disabled for load reasons").into_response()
+        }
+        Ok(bytes) => json_bytes_response(&state, bytes),
+        Err(e) => {
+            error!("get_top_users error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TopCategoryUsersQuery {
+    #[serde(rename = "sortType")]
+    pub sort_type: Option<String>,
+    pub category: Option<String>,
+    pub service: Option<String>,
+}
+
+/// Upstream SponsorBlock-compatible `GET /api/getTopCategoryUsers?sortType=0|1|2&category=<cat>[&service=...]`.
+pub async fn get_top_category_users(
+    State(state): State<AppState>,
+    Query(q): Query<TopCategoryUsersQuery>,
+) -> Response {
+    let Some(sort) = parse_sb_sort_type(q.sort_type.as_deref()) else {
+        return (StatusCode::BAD_REQUEST, "sortType must be 0, 1, or 2").into_response();
+    };
+    let service_filter = match resolve_optional_stats_service(&state, q.service.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let category = q.category.as_deref().map(str::trim).unwrap_or("");
+    if category.is_empty() || !is_valid_category_for_service(category, service_filter) {
+        return (StatusCode::BAD_REQUEST, "invalid or missing category").into_response();
+    }
+    let svc_key = service_filter.unwrap_or("all");
+    let cat_owned = category.to_string();
+    let cache_key = format!("sb_top_cat:{svc_key}:{cat_owned}:{}", sort.as_str());
+    let st = state.clone();
+
+    let res = state
+        .get_or_compute_cached_json(&cache_key, TOP_USERS_CACHE_TTL_SECS, true, move || async move {
+            let policy = st.stats_policy();
+            let baseline = st.db.genesis_baseline.clone();
+            let outcome = st
+                .db
+                .reader
+                .with_db(move |conn| {
+                    db_stats::query_sb_top_category_users_for_service(
+                        conn,
+                        &policy,
+                        sort,
+                        &cat_owned,
+                        baseline.as_deref(),
+                        service_filter,
+                    )
+                })
+                .await?;
+            match outcome {
+                db_stats::TopUsersQueryOutcome::Ok(resp) => Ok(serde_json::to_vec(&resp)?),
+                db_stats::TopUsersQueryOutcome::LoadShed => Ok(Vec::new()),
+            }
+        })
+        .await;
+
+    match res {
+        Ok(bytes) if bytes.is_empty() => {
+            (StatusCode::SERVICE_UNAVAILABLE, "Disabled for load reasons").into_response()
+        }
+        Ok(bytes) => json_bytes_response(&state, bytes),
+        Err(e) => {
+            error!("get_top_category_users error: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}

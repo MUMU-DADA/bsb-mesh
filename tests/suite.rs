@@ -55,6 +55,8 @@ mod review_round5;
 mod review_round5_orders;
 #[path = "suite/storage_backends.rs"]
 mod storage_backends;
+#[path = "suite/upstream_compat_and_export.rs"]
+mod upstream_compat_and_export;
 #[path = "suite/view_equals_recompute.rs"]
 mod view_equals_recompute;
 #[path = "suite/votes_equal_recompute.rs"]

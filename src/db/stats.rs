@@ -551,6 +551,23 @@ pub struct GenesisStatsBaseline {
     empty_scope: ScopeStatsBaseline,
 }
 
+impl GenesisStatsBaseline {
+    /// Construct a baseline directly from precomputed per-scope aggregates (used by unit/integration tests).
+    pub fn from_scopes(scopes: BTreeMap<String, ScopeStatsBaseline>) -> Self {
+        let non_empty: Vec<&String> = scopes.keys().filter(|k| !k.is_empty()).collect();
+        let sole_site_scope = if non_empty.len() == 1 {
+            Some(non_empty[0].clone())
+        } else {
+            None
+        };
+        Self {
+            scopes,
+            sole_site_scope,
+            empty_scope: ScopeStatsBaseline::default(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ScopeAccumulator {
     all_segments: u64,
@@ -1816,7 +1833,7 @@ pub fn query_eligible_rollups_page_for_services<C: DbConn + ?Sized>(
     })
 }
 
-fn load_eligible_skips_by_segment<C: DbConn + ?Sized>(
+pub(crate) fn load_eligible_skips_by_segment<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
     service_filter: Option<&str>,
@@ -2498,7 +2515,7 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
         let scope_key = b_all.contributors_scope_key(service_filter);
         let _snap = ReadSnapshotGuard::enter(conn)?;
         let page = page.max(1);
-        let limit = limit.clamp(1, 50);
+        let limit = limit.clamp(1, 100);
 
         let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
         let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
@@ -2778,7 +2795,7 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
     }
 
     let page = page.max(1);
-    let limit = limit.clamp(1, 50);
+    let limit = limit.clamp(1, 100);
 
     let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
     let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
@@ -2912,6 +2929,298 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
             nodes_root_hash: None,
         },
     })
+}
+
+/// Hard safety ceiling on on-demand row scans for `/api/getTopUsers?categoryStats=true` and
+/// `/api/getTopCategoryUsers`, matching upstream `SponsorBlockServer`'s load-shedding guard (`503`)
+/// so multi-million-row YouTube categories never stall low-memory / mechanical HDD nodes.
+pub const MAX_ON_DEMAND_CATEGORY_SCAN_ROWS: u64 = 500_000;
+
+/// Upstream SponsorBlock-compatible response for `GET /api/getTopUsers` and
+/// `GET /api/getTopCategoryUsers`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SponsorBlockTopUsersResponse {
+    #[serde(rename = "userNames")]
+    pub user_names: Vec<String>,
+    #[serde(rename = "viewCounts")]
+    pub view_counts: Vec<u64>,
+    #[serde(rename = "totalSubmissions")]
+    pub total_submissions: Vec<u64>,
+    #[serde(rename = "minutesSaved")]
+    pub minutes_saved: Vec<f64>,
+    #[serde(rename = "categoryStats", skip_serializing_if = "Option::is_none")]
+    pub category_stats: Option<Vec<[u64; 11]>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TopUsersQueryOutcome {
+    Ok(SponsorBlockTopUsersResponse),
+    /// Too many rows to scan safely on-demand without impacting live serving (`HTTP 503`).
+    LoadShed,
+}
+
+fn sb_category_stats_slot(cat: &str) -> Option<usize> {
+    match cat {
+        "sponsor" => Some(0),
+        "intro" => Some(1),
+        "outro" => Some(2),
+        "interaction" => Some(3),
+        "selfpromo" => Some(4),
+        "music_offtopic" => Some(5),
+        "preview" => Some(6),
+        "poi_highlight" => Some(7),
+        "filler" => Some(8),
+        "exclusive_access" => Some(9),
+        "chapter" => Some(10),
+        _ => None,
+    }
+}
+
+/// Upstream SponsorBlock-compatible `GET /api/getTopUsers?sortType=0|1|2[&categoryStats=true][&service=...]`.
+/// Backed by the O(1) indexed `genesis_stats_contributors` baseline + live delta so it runs in a few
+/// milliseconds even on 20M-row YouTube nodes.
+#[allow(clippy::too_many_arguments)]
+pub fn query_sb_top_users_for_service<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    sort: LeaderboardSort,
+    include_category_stats: bool,
+    now_ms: u64,
+    baseline: Option<&GenesisStatsBaseline>,
+    service_filter: Option<&str>,
+) -> Result<TopUsersQueryOutcome> {
+    let lb = query_bsb_leaderboard_for_service(
+        conn,
+        policy,
+        sort,
+        LeaderboardFilter::All,
+        1,
+        100,
+        now_ms,
+        baseline,
+        service_filter,
+    )?;
+
+    let category_stats = if include_category_stats {
+        let estimated_rows: u64 = lb.rows.iter().map(|r| r.submissions).sum();
+        if estimated_rows > MAX_ON_DEMAND_CATEGORY_SCAN_ROWS {
+            return Ok(TopUsersQueryOutcome::LoadShed);
+        }
+        let mut out: Vec<[u64; 11]> = Vec::with_capacity(lb.rows.len());
+        for row in &lb.rows {
+            let mut counts = [0u64; 11];
+            let uid = row.public_user_id.as_str();
+            let mut count_row = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+                let cat: String = r.get(0)?;
+                let svc: String = r.get(1)?;
+                if service_filter.map(|req| req != svc).unwrap_or(false) {
+                    return Ok(());
+                }
+                if let Some(slot) = sb_category_stats_slot(&cat) {
+                    counts[slot] = counts[slot].saturating_add(1);
+                }
+                Ok(())
+            };
+            conn.query_stream(
+                "SELECT category, service
+                 FROM segments_view
+                 WHERE contributor_id = ?1 AND hidden = 0 AND votes > -2",
+                sql_params![uid],
+                &mut count_row,
+            )?;
+            conn.query_stream(
+                "SELECT category, service
+                 FROM segments_view
+                 WHERE author = ?1 AND contributor_id = '' AND origin != 'genesis'
+                   AND hidden = 0 AND votes > -2",
+                sql_params![uid],
+                &mut count_row,
+            )?;
+            out.push(counts);
+        }
+        Some(out)
+    } else {
+        None
+    };
+
+    let mut user_names = Vec::with_capacity(lb.rows.len());
+    let mut view_counts = Vec::with_capacity(lb.rows.len());
+    let mut total_submissions = Vec::with_capacity(lb.rows.len());
+    let mut minutes_saved = Vec::with_capacity(lb.rows.len());
+    for row in lb.rows {
+        user_names.push(row.user_name);
+        view_counts.push(row.skips);
+        total_submissions.push(row.submissions);
+        minutes_saved.push((row.saved_ms as f64) / 60_000.0);
+    }
+
+    Ok(TopUsersQueryOutcome::Ok(SponsorBlockTopUsersResponse {
+        user_names,
+        view_counts,
+        total_submissions,
+        minutes_saved,
+        category_stats,
+    }))
+}
+
+/// Upstream SponsorBlock-compatible `GET /api/getTopCategoryUsers?sortType=0|1|2&category=<cat>[&service=...]`.
+/// Enforces an O(1) baseline scan ceiling (`MAX_ON_DEMAND_CATEGORY_SCAN_ROWS`) before touching
+/// `segments_view` and automatically picks `idx_seg_service_vis` over `idx_seg_category` when a
+/// smaller site (e.g. Bilibili on a dual-site YouTube anchor) fits under the ceiling.
+#[allow(clippy::too_many_arguments)]
+pub fn query_sb_top_category_users_for_service<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    sort: LeaderboardSort,
+    category: &str,
+    baseline: Option<&GenesisStatsBaseline>,
+    service_filter: Option<&str>,
+) -> Result<TopUsersQueryOutcome> {
+    let use_service_index = if let Some(b) = baseline {
+        let global_cat_rows = b
+            .scopes
+            .get("")
+            .and_then(|s| s.category_counts.get(category))
+            .copied()
+            .unwrap_or(0);
+        if global_cat_rows <= MAX_ON_DEMAND_CATEGORY_SCAN_ROWS {
+            false
+        } else if let Some(svc) = service_filter {
+            let site_vis_rows = b
+                .scopes
+                .get(svc)
+                .map(|s| s.visible_segments)
+                .unwrap_or(u64::MAX);
+            if site_vis_rows <= MAX_ON_DEMAND_CATEGORY_SCAN_ROWS {
+                true
+            } else {
+                return Ok(TopUsersQueryOutcome::LoadShed);
+            }
+        } else {
+            return Ok(TopUsersQueryOutcome::LoadShed);
+        }
+    } else {
+        false
+    };
+
+    let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
+    let is_chapter = category == "chapter";
+
+    // contributor_id -> (submissions, skips, saved_ms)
+    let mut agg: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    let mut handle = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let seg_id: String = r.get(0)?;
+        let author: String = r.get(1)?;
+        let cid: String = r.get(2)?;
+        let act: String = r.get(3)?;
+        let start_ms: i64 = r.get(4)?;
+        let end_ms: i64 = r.get(5)?;
+        let base_views = r.get::<i64>(6)?.max(0) as u64;
+        let seg_svc: String = r.get(7)?;
+        let seg_cat: String = r.get(8)?;
+
+        if seg_cat != category {
+            return Ok(());
+        }
+        if service_filter.map(|req| req != seg_svc).unwrap_or(false) {
+            return Ok(());
+        }
+        let contrib = effective_contributor_id(cid, author);
+        if contrib.is_empty() {
+            return Ok(());
+        }
+        let eff_skips =
+            base_views.saturating_add(daily_by_seg.get(&seg_id).copied().unwrap_or(0));
+        let saved = if is_chapter {
+            0
+        } else {
+            let dur = skip_duration_ms(&act, start_ms, end_ms);
+            eff_skips.saturating_mul(dur)
+        };
+        let e = agg.entry(contrib).or_insert((0, 0, 0));
+        e.0 = e.0.saturating_add(1);
+        e.1 = e.1.saturating_add(eff_skips);
+        e.2 = e.2.saturating_add(saved);
+        Ok(())
+    };
+
+    if use_service_index {
+        let svc = service_filter.unwrap_or("");
+        conn.query_stream(
+            "SELECT segment_id, author, contributor_id, action_type, start_ms, end_ms, views, service, category
+             FROM segments_view
+             WHERE service = ?1 AND hidden = 0 AND votes > -2",
+            sql_params![svc],
+            &mut handle,
+        )?;
+    } else {
+        conn.query_stream(
+            "SELECT segment_id, author, contributor_id, action_type, start_ms, end_ms, views, service, category
+             FROM segments_view
+             WHERE category = ?1 AND hidden = 0 AND votes > -2",
+            sql_params![category],
+            &mut handle,
+        )?;
+    }
+
+    let mut list: Vec<(String, u64, u64, u64)> = agg
+        .into_iter()
+        .map(|(uid, (subs, skips, saved))| (uid, subs, skips, saved))
+        .collect();
+    list.sort_unstable_by(|a, b| match sort {
+        LeaderboardSort::Submissions => b
+            .1
+            .cmp(&a.1)
+            .then(b.3.cmp(&a.3))
+            .then(b.2.cmp(&a.2))
+            .then(a.0.cmp(&b.0)),
+        LeaderboardSort::Saved => b
+            .3
+            .cmp(&a.3)
+            .then(b.2.cmp(&a.2))
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(&b.0)),
+        LeaderboardSort::Skips => b
+            .2
+            .cmp(&a.2)
+            .then(b.3.cmp(&a.3))
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(&b.0)),
+    });
+    list.truncate(100);
+
+    let top_uids: Vec<String> = list.iter().map(|(u, _, _, _)| u.clone()).collect();
+    let profiles = load_display_profiles_for_contributors(
+        conn,
+        &policy.trust,
+        policy.self_bridge_pubkey.as_deref(),
+        &top_uids,
+    )?;
+
+    let mut user_names = Vec::with_capacity(list.len());
+    let mut view_counts = Vec::with_capacity(list.len());
+    let mut total_submissions = Vec::with_capacity(list.len());
+    let mut minutes_saved = Vec::with_capacity(list.len());
+    for (uid, subs, skips, saved_ms) in list {
+        let gen_name = lookup_genesis_user_name(conn, &uid, service_filter)?;
+        let (uname, _) = profiles.resolve_user_display(&uid, gen_name.as_deref());
+        user_names.push(uname);
+        view_counts.push(skips);
+        total_submissions.push(subs);
+        minutes_saved.push(if is_chapter {
+            0.0
+        } else {
+            (saved_ms as f64) / 60_000.0
+        });
+    }
+
+    Ok(TopUsersQueryOutcome::Ok(SponsorBlockTopUsersResponse {
+        user_names,
+        view_counts,
+        total_submissions,
+        minutes_saved,
+        category_stats: None,
+    }))
 }
 
 /// Mainline-compatible `GET /api/communityStats` (backs today's community stats on `/stats/`).
