@@ -31,6 +31,8 @@ pub struct NodeOverrides {
     pub extra_peers: Vec<String>,
     pub cache_mb: Option<usize>,
     pub hdd_index: Option<bool>,
+    pub trusted_proxies: Option<Vec<String>>,
+    pub client_ip_header: Option<String>,
 }
 
 /// Which network a joining command targets.
@@ -189,6 +191,21 @@ pub fn apply_node_overrides(cfg: &mut Config, ov: &NodeOverrides) -> Result<bool
     if let Some(flag) = ov.hdd_index {
         if cfg.storage.hdd_covering_index != flag {
             cfg.storage.hdd_covering_index = flag;
+            changed = true;
+        }
+    }
+
+    if let Some(proxies) = &ov.trusted_proxies {
+        if &cfg.node.trusted_proxies != proxies {
+            cfg.node.trusted_proxies = proxies.clone();
+            changed = true;
+        }
+    }
+
+    if let Some(hdr) = &ov.client_ip_header {
+        let trimmed = hdr.trim().to_string();
+        if cfg.node.client_ip_header != trimmed {
+            cfg.node.client_ip_header = trimmed;
             changed = true;
         }
     }
@@ -1110,6 +1127,7 @@ mod tests {
             ],
             cache_mb: Some(64),
             hdd_index: Some(true),
+            ..Default::default()
         };
         assert!(apply_node_overrides(&mut cfg, &ov).unwrap());
         assert_eq!(cfg.node.listen, "[::]:9876");

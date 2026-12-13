@@ -154,6 +154,26 @@ ReadWritePaths="/var/lib/bsb-mesh"
 WantedBy=multi-user.target
 ```
 
+### 2.5 交互式终端 TUI 向导、控制台与入网前硬件预检（`bsb-mesh tui` / `preflight`）
+
+为了避免社区志愿者在磁盘或内存不足的 VPS 上白白下载数 GB 创世快照后启动失败，`bsb-mesh` 内置了**两道入网前硬件预检闸门**和**全屏 SSH 终端控制台**：
+
+- **无参数自动启动全屏 TUI**：在交互式 SSH 终端中直接执行 `./bsb-mesh`（需安装/控制 `systemd` 服务时执行 `sudo ./bsb-mesh`，或显式运行 `bsb-mesh tui` / `bsb-mesh setup`）：
+  - 未检测到现有配置时自动落在 **`[4 部署与配置向导]`**：实时探测目标主网引导节点的数据量，展示稳态库大小、首次 P2P 暂存归并排序峰值磁盘与宿主机/容器 cgroup 内存余量；支持上下键切换托管站点、反代预设（Cloudflare / Nginx / 直连）、缓存与 HDD 索引，一键注册并启用 `systemd` 后台服务。
+  - 已部署节点自动落在 **`[1 实时总览]`**，可在纯 SSH 终端内实时查看节点健康状态、五项一致性根指纹、**首次后台 P2P 创世下载进度条**、`[2 节点与流量]` 近 60 分钟请求柱图与安全漏斗、`[3 议会治理]` 纪元/子证书与决议详情，以及在线改名与服务热重启；按 `q` 退出控制台不会停止后台节点。
+- **独立预检与双闸门保护**：
+  ```bash
+  # 仅评估本机是否适合承载单站或全站（不改盘；加 --json 输出结构化报告）
+  ./bsb-mesh preflight --services Bilibili
+  ./bsb-mesh preflight --network-file networks/testnet.toml --services Bilibili,YouTube --json
+
+  # join / init(入网) / bootstrap-genesis 与 serve(P2P 创世下载前) 均会自动执行预检；
+  # 若磁盘不足以承载全站（含 YouTube 2270 万条首次归并排序峰值约 25 GiB），将提前拦截并推荐单站 Bilibili（峰值 < 1 GiB）。
+  # 如已确认存储扩展或用于特殊测试，可显式放行：
+  sudo ./bsb-mesh join --services all --skip-preflight
+  # 或通过环境变量：BSB_SKIP_PREFLIGHT=1 bsb-mesh serve --config /etc/bsb-mesh/config.toml
+  ```
+
 ---
 
 ## 3. 原生 IPv6 双栈、反向代理、Cloudflare 橙色云与抗量子 TLS

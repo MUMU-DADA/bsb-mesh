@@ -1,7 +1,7 @@
 mod council_cli;
 
 use anyhow::Result;
-use bsb_mesh::{api, config, crypto, db, federation, onboarding, protocol, state};
+use bsb_mesh::{api, config, crypto, db, federation, onboarding, preflight, protocol, state, tui};
 use clap::{Args, Parser, Subcommand};
 use config::Config;
 use crypto::NodeKeyPair;
@@ -22,7 +22,7 @@ use tracing::info;
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -45,6 +45,9 @@ struct CliNodeSetupArgs {
     /// Enable/disable covering partial index for mechanical HDD storage (`[storage] hdd_covering_index`)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     hdd_index: Option<bool>,
+    /// Skip pre-join network footprint estimation and local hardware preflight safety checks
+    #[arg(long, default_value_t = false)]
+    skip_preflight: bool,
 }
 
 impl CliNodeSetupArgs {
@@ -57,12 +60,47 @@ impl CliNodeSetupArgs {
             extra_peers: self.extra_peers,
             cache_mb: self.cache_mb,
             hdd_index: self.hdd_index,
+            trusted_proxies: None,
+            client_ip_header: None,
         }
     }
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Launch the full-screen interactive terminal TUI console (deployment wizard & live monitor).
+    /// Also opens automatically when `bsb-mesh` is run with no subcommand in an interactive terminal.
+    #[command(visible_aliases = ["ui", "console", "setup"])]
+    Tui {
+        /// Optional path to `config.toml` (auto-detected if omitted)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Optional node HTTP base URL override (e.g. `http://127.0.0.1:9876`)
+        #[arg(short, long)]
+        url: Option<String>,
+    },
+    /// Probe target network data volume and assess whether this host has enough disk, RAM, and CPU
+    /// before downloading genesis snapshots
+    #[command(visible_aliases = ["check-host"])]
+    Preflight {
+        /// Explicitly check against the compiled-in main network (`networks/mainnet.toml`)
+        #[arg(long, visible_alias = "join-mainnet", conflicts_with = "network_file")]
+        mainnet: bool,
+        /// Check against the network described by this TOML file
+        #[arg(long)]
+        network_file: Option<PathBuf>,
+        /// Existing config file to inspect (provides default data-dir, services, and pinned peers)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Target data directory whose filesystem free space will be measured (default: `./data`)
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Output machine-readable JSON report instead of formatted summary
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[command(flatten)]
+        setup: CliNodeSetupArgs,
+    },
     /// One-command join the main network (or `--network-file`) and enable/start the node.
     /// On Linux with systemd, installs `/usr/local/bin/bsb-mesh`, `/etc/bsb-mesh/config.toml`,
     /// `/var/lib/bsb-mesh`, and enables `bsb-mesh.service` in the background (so you can close
@@ -203,6 +241,9 @@ enum Commands {
     BootstrapGenesis {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
+        /// Skip pre-bootstrap network footprint & hardware preflight check
+        #[arg(long, default_value_t = false)]
+        skip_preflight: bool,
     },
     /// Stream-export an upstream-compatible `database.zip` snapshot (read-only, chunked & throttled to avoid impacting live serving)
     ExportSnapshot {
@@ -500,15 +541,192 @@ enum NodeCliCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "bsb_mesh=info,tower_http=info".into()),
-        )
-        .init();
-
     let cli = Cli::parse();
-    match cli.command {
+
+    let is_tui = match &cli.command {
+        None => {
+            use std::io::IsTerminal;
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        }
+        Some(Commands::Tui { .. }) => true,
+        _ => false,
+    };
+
+    if !is_tui {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "bsb_mesh=info,tower_http=info".into()),
+            )
+            .init();
+    }
+
+    let Some(command) = cli.command else {
+        if is_tui {
+            return tui::run_tui(None, None).await;
+        } else {
+            use clap::CommandFactory;
+            Cli::command().print_help()?;
+            println!();
+            return Ok(());
+        }
+    };
+
+    match command {
+        Commands::Tui { config, url } => {
+            tui::run_tui(config, url).await?;
+        }
+        Commands::Preflight {
+            mainnet,
+            network_file,
+            config,
+            data_dir,
+            json,
+            setup,
+        } => {
+            let loaded_cfg = if let Some(ref cfg_path) = config {
+                Some(Config::load(cfg_path)?)
+            } else {
+                None
+            };
+
+            let target_data_dir = data_dir.unwrap_or_else(|| {
+                if let Some(ref c) = loaded_cfg {
+                    c.node
+                        .db_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("./data"))
+                } else {
+                    PathBuf::from("./data")
+                }
+            });
+            let db_path = loaded_cfg
+                .as_ref()
+                .map(|c| c.node.db_path.clone())
+                .unwrap_or_else(|| target_data_dir.join("bsb-mesh.db"));
+
+            let selected_services = setup.services.clone().unwrap_or_else(|| {
+                loaded_cfg
+                    .as_ref()
+                    .map(|c| c.node.enabled_services.clone())
+                    .unwrap_or_else(|| vec![bsb_mesh::sites::DEFAULT_SITE.to_string()])
+            });
+            let hdd_index = setup
+                .hdd_index
+                .or_else(|| loaded_cfg.as_ref().map(|c| c.storage.hdd_covering_index))
+                .unwrap_or(false);
+            let cache_mb = setup
+                .cache_mb
+                .or_else(|| loaded_cfg.as_ref().map(|c| c.bsb_api.segment_cache_mb))
+                .unwrap_or(0);
+
+            let builtin = bsb_mesh::network::main_network()?;
+            let (probe, seed_keys) = if let Some(path) = network_file {
+                let (nf, _) = onboarding::resolve_join_network_file(
+                    &onboarding::JoinTarget::NetworkFile(path),
+                    builtin,
+                )?;
+                let mut peers = nf.bootstrap_peers.clone();
+                for p in &setup.extra_peers {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && !peers.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+                    {
+                        peers.push(trimmed.to_string());
+                    }
+                }
+                let probe = preflight::probe_network_footprint(&nf.network, &peers, false).await;
+                (probe, nf.network.seed_keys)
+            } else if mainnet {
+                let (nf, _) = onboarding::resolve_join_network_file(
+                    &onboarding::JoinTarget::BuiltinMainnet,
+                    builtin,
+                )?;
+                let mut peers = nf.bootstrap_peers.clone();
+                for p in &setup.extra_peers {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && !peers.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+                    {
+                        peers.push(trimmed.to_string());
+                    }
+                }
+                let reject_private = setup.extra_peers.is_empty();
+                let probe =
+                    preflight::probe_network_footprint(&nf.network, &peers, reject_private).await;
+                (probe, nf.network.seed_keys)
+            } else if let Some(ref c) = loaded_cfg {
+                let mut peers = c.federation.pinned_peers.clone();
+                for p in &setup.extra_peers {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && !peers.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+                    {
+                        peers.push(trimmed.to_string());
+                    }
+                }
+                let reject_private =
+                    c.federation.reject_private_peers && setup.extra_peers.is_empty();
+                let probe =
+                    preflight::probe_network_footprint(&c.network, &peers, reject_private).await;
+                (probe, c.network.seed_keys.clone())
+            } else if let Some(nf) = builtin {
+                let mut peers = nf.bootstrap_peers.clone();
+                for p in &setup.extra_peers {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && !peers.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+                    {
+                        peers.push(trimmed.to_string());
+                    }
+                }
+                let reject_private = setup.extra_peers.is_empty();
+                let probe =
+                    preflight::probe_network_footprint(&nf.network, &peers, reject_private).await;
+                (probe, nf.network.seed_keys)
+            } else if !setup.extra_peers.is_empty() {
+                let probe = preflight::probe_network_footprint(
+                    &bsb_mesh::network::NetworkConfig::default(),
+                    &setup.extra_peers,
+                    false,
+                )
+                .await;
+                (probe, Vec::new())
+            } else {
+                (preflight::reference_mainnet_probe(), Vec::new())
+            };
+
+            let node_key_path = loaded_cfg
+                .as_ref()
+                .map(|c| c.node.node_key_path.clone())
+                .unwrap_or_else(|| target_data_dir.join("node.key"));
+            let is_seed = node_key_path
+                .exists()
+                .then(|| NodeKeyPair::load(&node_key_path).ok())
+                .flatten()
+                .is_some_and(|kp| {
+                    let pk = kp.pubkey_hex();
+                    seed_keys.iter().any(|s| s.eq_ignore_ascii_case(&pk))
+                });
+
+            let host = preflight::detect_host_specs(&target_data_dir, &db_path);
+            let report = preflight::evaluate_preflight(
+                &host,
+                &probe,
+                &selected_services,
+                is_seed,
+                hdd_index,
+                cache_mb,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.format_pretty());
+            }
+            if report.verdict == preflight::PreflightVerdict::Fail {
+                anyhow::bail!(
+                    "host preflight check failed: insufficient disk space or memory for selected configuration"
+                );
+            }
+        }
         Commands::Join {
             mainnet: _,
             network_file,
@@ -527,6 +745,7 @@ async fn main() -> Result<()> {
                 Some(path) => onboarding::JoinTarget::NetworkFile(path),
                 None => onboarding::JoinTarget::BuiltinMainnet,
             };
+            let skip_preflight = setup.skip_preflight;
             let overrides = setup.into_overrides(listen);
             let builtin = bsb_mesh::network::main_network()?;
 
@@ -553,7 +772,16 @@ async fn main() -> Result<()> {
             } else if foreground {
                 let config_path = config.unwrap_or_else(|| PathBuf::from("config.toml"));
                 let data_path = data_dir.unwrap_or_else(|| PathBuf::from("./data"));
-                let outcome = onboarding::prepare_join_config(
+                run_join_preflight_gate(
+                    &target,
+                    builtin.clone(),
+                    &data_path,
+                    &config_path,
+                    &overrides,
+                    skip_preflight,
+                )
+                .await?;
+                let mut outcome = onboarding::prepare_join_config(
                     &config_path,
                     &data_path,
                     &target,
@@ -563,6 +791,7 @@ async fn main() -> Result<()> {
                     force_config,
                     false,
                 )?;
+                outcome.cfg.skip_preflight = skip_preflight_requested(skip_preflight);
                 info!(
                     "Joined {} ({}) config={} pubkey={} enabled_services={:?}",
                     outcome.network_desc,
@@ -575,6 +804,15 @@ async fn main() -> Result<()> {
             } else {
                 let config_path = config.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_CONFIG));
                 let data_path = data_dir.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_DATA_DIR));
+                run_join_preflight_gate(
+                    &target,
+                    builtin.clone(),
+                    &data_path,
+                    &config_path,
+                    &overrides,
+                    skip_preflight,
+                )
+                .await?;
                 let req = onboarding::SystemdInstallRequest {
                     config_path,
                     data_dir: data_path,
@@ -636,6 +874,7 @@ async fn main() -> Result<()> {
             install_bin,
             setup,
         } => {
+            let skip_preflight = setup.skip_preflight;
             let overrides = setup.into_overrides(listen.clone());
             let builtin = bsb_mesh::network::main_network()?;
 
@@ -646,6 +885,15 @@ async fn main() -> Result<()> {
                 };
                 let config_path = config.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_CONFIG));
                 let data_path = data_dir.unwrap_or_else(|| PathBuf::from(onboarding::DEFAULT_SYSTEMD_DATA_DIR));
+                run_join_preflight_gate(
+                    &target,
+                    builtin.clone(),
+                    &data_path,
+                    &config_path,
+                    &overrides,
+                    skip_preflight,
+                )
+                .await?;
                 let req = onboarding::SystemdInstallRequest {
                     config_path,
                     data_dir: data_path,
@@ -676,6 +924,15 @@ async fn main() -> Result<()> {
                 };
 
                 if let Some(target) = join_target {
+                    run_join_preflight_gate(
+                        &target,
+                        builtin.clone(),
+                        &data_dir,
+                        &config,
+                        &overrides,
+                        skip_preflight,
+                    )
+                    .await?;
                     let outcome = onboarding::prepare_join_config(
                         &config,
                         &data_dir,
@@ -979,8 +1236,54 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::BootstrapGenesis { config } => {
-            let cfg = Config::load(&config)?;
+        Commands::BootstrapGenesis {
+            config,
+            skip_preflight,
+        } => {
+            let mut cfg = Config::load(&config)?;
+            cfg.skip_preflight = skip_preflight_requested(skip_preflight);
+            if !cfg.skip_preflight {
+                let data_dir = cfg
+                    .node
+                    .db_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let probe = preflight::probe_network_footprint(
+                    &cfg.network,
+                    &cfg.federation.pinned_peers,
+                    cfg.federation.reject_private_peers,
+                )
+                .await;
+                let host = preflight::detect_host_specs(data_dir, &cfg.node.db_path);
+                let is_seed = cfg
+                    .node
+                    .node_key_path
+                    .exists()
+                    .then(|| NodeKeyPair::load(&cfg.node.node_key_path).ok())
+                    .flatten()
+                    .is_some_and(|kp| {
+                        let pk = kp.pubkey_hex();
+                        cfg.network
+                            .seed_keys
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(&pk))
+                    });
+                let report = preflight::evaluate_preflight(
+                    &host,
+                    &probe,
+                    &cfg.node.enabled_services,
+                    is_seed,
+                    cfg.storage.hdd_covering_index,
+                    cfg.bsb_api.segment_cache_mb,
+                );
+                eprintln!("{}", report.format_pretty());
+                if report.verdict == preflight::PreflightVerdict::Fail {
+                    anyhow::bail!(
+                        "preflight hardware check failed before bootstrapping genesis. Adjust config, free disk space, or pass `--skip-preflight` (or `BSB_SKIP_PREFLIGHT=1`) to override."
+                    );
+                }
+            }
             let bootstrapped = db::genesis::bootstrap_genesis_for_config(&cfg)?;
             if bootstrapped.is_empty() {
                 println!("All required pinned genesis snapshots are already present locally.");
@@ -1105,9 +1408,10 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+            let skip_preflight = skip_preflight_requested(setup.skip_preflight);
             let overrides = setup.into_overrides(listen);
             let builtin = bsb_mesh::network::main_network()?;
-            let (cfg, auto_inited) = onboarding::resolve_or_init_serve_config(
+            let (mut cfg, auto_inited) = onboarding::resolve_or_init_serve_config(
                 &config,
                 data_dir.as_deref(),
                 explicit_target.as_ref(),
@@ -1116,6 +1420,7 @@ async fn main() -> Result<()> {
                 no_auto_init,
                 save,
             )?;
+            cfg.skip_preflight = skip_preflight;
             if auto_inited {
                 info!(
                     "Auto-initialized {} (enabled_services={:?}, pinned_peers={})",
@@ -2052,6 +2357,105 @@ fn print_pretty_network_status(v: &serde_json::Value) {
             );
         }
     }
+}
+
+fn skip_preflight_requested(flag: bool) -> bool {
+    flag || std::env::var("BSB_SKIP_PREFLIGHT").ok().as_deref() == Some("1")
+}
+
+async fn run_join_preflight_gate(
+    target: &onboarding::JoinTarget,
+    builtin: Option<bsb_mesh::network::NetworkFile>,
+    data_dir: &std::path::Path,
+    config_path: &std::path::Path,
+    overrides: &onboarding::NodeOverrides,
+    skip_preflight: bool,
+) -> Result<()> {
+    if skip_preflight_requested(skip_preflight) {
+        return Ok(());
+    }
+    let (net_file, _) = onboarding::resolve_join_network_file(target, builtin)?;
+    let existing_cfg = config_path
+        .exists()
+        .then(|| Config::load(config_path).ok())
+        .flatten();
+
+    let mut peers = net_file.bootstrap_peers.clone();
+    if let Some(ref existing) = existing_cfg {
+        for p in &existing.federation.pinned_peers {
+            if !peers.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                peers.push(p.clone());
+            }
+        }
+    }
+    for p in &overrides.extra_peers {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && !peers.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            peers.push(trimmed.to_string());
+        }
+    }
+
+    let db_path = existing_cfg
+        .as_ref()
+        .map(|c| c.node.db_path.clone())
+        .unwrap_or_else(|| data_dir.join("bsb-mesh.db"));
+
+    let selected_services = overrides.services.clone().unwrap_or_else(|| {
+        existing_cfg
+            .as_ref()
+            .map(|c| c.node.enabled_services.clone())
+            .unwrap_or_else(|| vec![bsb_mesh::sites::DEFAULT_SITE.to_string()])
+    });
+    let hdd_index = overrides
+        .hdd_index
+        .or_else(|| existing_cfg.as_ref().map(|c| c.storage.hdd_covering_index))
+        .unwrap_or(false);
+    let cache_mb = overrides
+        .cache_mb
+        .or_else(|| existing_cfg.as_ref().map(|c| c.bsb_api.segment_cache_mb))
+        .unwrap_or(0);
+
+    let node_key_path = existing_cfg
+        .as_ref()
+        .map(|c| c.node.node_key_path.clone())
+        .unwrap_or_else(|| data_dir.join("node.key"));
+    let is_seed = node_key_path
+        .exists()
+        .then(|| NodeKeyPair::load(&node_key_path).ok())
+        .flatten()
+        .is_some_and(|kp| {
+            let pk = kp.pubkey_hex();
+            net_file
+                .network
+                .seed_keys
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&pk))
+        });
+
+    let reject_private = matches!(target, onboarding::JoinTarget::BuiltinMainnet)
+        && overrides.extra_peers.is_empty()
+        && existing_cfg
+            .as_ref()
+            .map(|c| c.federation.reject_private_peers)
+            .unwrap_or(true);
+
+    let probe = preflight::probe_network_footprint(&net_file.network, &peers, reject_private).await;
+    let host = preflight::detect_host_specs(data_dir, &db_path);
+    let report = preflight::evaluate_preflight(
+        &host,
+        &probe,
+        &selected_services,
+        is_seed,
+        hdd_index,
+        cache_mb,
+    );
+    eprintln!("{}", report.format_pretty());
+    if report.verdict == preflight::PreflightVerdict::Fail {
+        anyhow::bail!(
+            "preflight hardware check failed (no files were modified). Adjust options or pass `--skip-preflight` (or `BSB_SKIP_PREFLIGHT=1`) to override."
+        );
+    }
+    Ok(())
 }
 
 async fn run_server(cfg: Config) -> Result<()> {

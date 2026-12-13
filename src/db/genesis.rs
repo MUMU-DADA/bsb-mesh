@@ -701,6 +701,41 @@ fn store_genesis_metadata<C: DbConn + ?Sized>(
             sql_params![k, v],
         )?;
     }
+
+    // Cache small-table per-site genesis row counts for O(1) `/fed/v1/genesis/manifest` preflight reporting.
+    let locks_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM genesis_lock_categories WHERE scope = ?1",
+            sql_params![target_service],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let vips_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM genesis_vip_users WHERE scope = ?1",
+            sql_params![target_service],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let unames_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM user_names WHERE scope = ?1",
+            sql_params![target_service],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let counts_key = format!("genesis_counts:{target_service}");
+    let counts_val = serde_json::json!({
+        "locks": locks_cnt.max(0) as u64,
+        "vips": vips_cnt.max(0) as u64,
+        "usernames": unames_cnt.max(0) as u64,
+    })
+    .to_string();
+    let _ = conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        sql_params![&counts_key, &counts_val],
+    );
     Ok(whole_db_fp)
 }
 
@@ -1918,12 +1953,80 @@ async fn read_response_bytes_bounded(mut resp: reqwest::Response, max_bytes: usi
     Ok(out)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SiteGenesisFootprint {
+    pub genesis_segments: u64,
+    pub genesis_locks: u64,
+    pub genesis_vips: u64,
+    pub genesis_usernames: u64,
+    #[serde(default)]
+    pub federated_events: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FedGenesisManifestResponse {
     pub protocol: String,
     pub network_id: String,
     pub genesis_hash: String,
     pub site_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub site_footprints: BTreeMap<String, SiteGenesisFootprint>,
+    #[serde(default)]
+    pub global_events: u64,
+}
+
+/// Inspect an existing SQLite DB (if present) without creating or blocking it:
+/// returns `(existing_db_and_wal_bytes, already_imported_genesis_sites)`.
+pub fn inspect_local_sqlite_state(db_path: &Path) -> (u64, BTreeSet<String>) {
+    let mut bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    let mut wal_os = OsString::from(db_path.as_os_str());
+    wal_os.push("-wal");
+    bytes = bytes.saturating_add(std::fs::metadata(&wal_os).map(|m| m.len()).unwrap_or(0));
+
+    let mut imported = BTreeSet::new();
+    if db_path.exists() && bytes > 0 {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if let Ok(conn) = Connection::open_with_flags(db_path, flags) {
+            let _ = conn.busy_timeout(Duration::from_millis(300));
+            if let Ok(list) = imported_genesis_services(&conn) {
+                for svc in list {
+                    imported.insert(svc);
+                }
+            }
+        }
+    }
+    (bytes, imported)
+}
+
+/// Check if an offline/startup genesis import or P2P bootstrap is currently active for `db_path`,
+/// returning `(active_lock_or_staging_present, staging_bytes_written)`.
+pub fn inspect_bootstrap_staging_progress(db_path: &Path) -> (bool, u64) {
+    let mut lock_os = OsString::from(db_path.as_os_str());
+    lock_os.push(".active.lock");
+    let lock_exists = Path::new(&lock_os).exists();
+
+    let mut staging_bytes = 0u64;
+    let mut has_staging_file = false;
+    if let (Some(parent), Some(fname)) = (
+        db_path.parent().filter(|p| !p.as_os_str().is_empty()),
+        db_path.file_name().and_then(|s| s.to_str()),
+    ) {
+        let prefix = format!("{fname}.importing.");
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for entry in rd.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with(&prefix) {
+                        has_staging_file = true;
+                        if let Ok(meta) = entry.metadata() {
+                            staging_bytes = staging_bytes.saturating_add(meta.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (lock_exists && has_staging_file, staging_bytes)
 }
 
 fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<()> {
@@ -1980,6 +2083,7 @@ pub fn build_genesis_manifest<C: DbConn + ?Sized>(
     enabled_services: &BTreeSet<String>,
 ) -> Result<FedGenesisManifestResponse> {
     let mut site_hashes = BTreeMap::new();
+    let mut site_footprints = BTreeMap::new();
     for svc in imported_genesis_services(conn)? {
         if !enabled_services.contains(&svc) {
             continue;
@@ -1997,13 +2101,90 @@ pub fn build_genesis_manifest<C: DbConn + ?Sized>(
             }
             _ => continue,
         };
-        site_hashes.insert(svc, fp);
+        let genesis_segments: u64 = conn
+            .query_opt(
+                "SELECT all_segments FROM genesis_stats_scalars WHERE scope = ?1",
+                sql_params![&svc],
+                |r| r.get::<i64>(0),
+            )
+            .ok()
+            .flatten()
+            .map(|n| n.max(0) as u64)
+            .unwrap_or_else(|| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM segments_view WHERE has_genesis_base = 1 AND service = ?1",
+                    sql_params![&svc],
+                    |r| r.get::<i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as u64
+            });
+        let counts_key = format!("genesis_counts:{svc}");
+        let cached_counts: Option<(u64, u64, u64)> = conn
+            .query_opt(
+                "SELECT value FROM meta WHERE key = ?1",
+                sql_params![&counts_key],
+                |r| r.get::<String>(0),
+            )
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|v| {
+                (
+                    v["locks"].as_u64().unwrap_or(0),
+                    v["vips"].as_u64().unwrap_or(0),
+                    v["usernames"].as_u64().unwrap_or(0),
+                )
+            });
+        let (genesis_locks, genesis_vips, genesis_usernames) = match cached_counts {
+            Some(triple) => triple,
+            None => {
+                let l = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM genesis_lock_categories WHERE scope = ?1",
+                        sql_params![&svc],
+                        |r| r.get::<i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let v = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM genesis_vip_users WHERE scope = ?1",
+                        sql_params![&svc],
+                        |r| r.get::<i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let u = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM user_names WHERE scope = ?1",
+                        sql_params![&svc],
+                        |r| r.get::<i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                (l, v, u)
+            }
+        };
+        site_hashes.insert(svc.clone(), fp);
+        site_footprints.insert(
+            svc,
+            SiteGenesisFootprint {
+                genesis_segments,
+                genesis_locks,
+                genesis_vips,
+                genesis_usernames,
+                federated_events: 0,
+            },
+        );
     }
     Ok(FedGenesisManifestResponse {
         protocol: "bsb-mesh/v1".to_string(),
         network_id: network_id.to_string(),
         genesis_hash: whole_db_genesis_hash.to_string(),
         site_hashes,
+        site_footprints,
+        global_events: 0,
     })
 }
 
@@ -2408,11 +2589,16 @@ pub(crate) fn required_missing_genesis_sites<C: DbConn + ?Sized>(
     Ok(missing)
 }
 
+#[allow(clippy::type_complexity)]
 async fn discover_genesis_peers(
     client: &reqwest::Client,
     cfg: &Config,
     missing_sites: &[(String, String)],
-) -> Result<BTreeMap<String, Vec<String>>> {
+) -> Result<(
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<String, SiteGenesisFootprint>,
+    u64,
+)> {
     let mut normalized_peers = Vec::new();
     let self_url = crate::state::normalize_peer_url(&cfg.node.public_url).unwrap_or_default();
     for raw in &cfg.federation.pinned_peers {
@@ -2449,6 +2635,8 @@ async fn discover_genesis_peers(
     };
 
     let mut per_site_peers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut discovered_footprints: BTreeMap<String, SiteGenesisFootprint> = BTreeMap::new();
+    let mut max_global_events: u64 = 0;
     for (svc, _) in missing_sites {
         per_site_peers.insert(svc.clone(), Vec::new());
     }
@@ -2492,6 +2680,7 @@ async fn discover_genesis_peers(
                 continue;
             }
         }
+        max_global_events = max_global_events.max(manifest.global_events);
         for (svc, exp_hash) in missing_sites {
             let matches_site = manifest
                 .site_hashes
@@ -2502,6 +2691,16 @@ async fn discover_genesis_peers(
             if matches_site {
                 if let Some(list) = per_site_peers.get_mut(svc) {
                     list.push(peer.clone());
+                }
+                if let Some(fp) = manifest.site_footprints.get(svc) {
+                    discovered_footprints
+                        .entry(svc.clone())
+                        .and_modify(|cur| {
+                            if fp.genesis_segments > cur.genesis_segments {
+                                *cur = fp.clone();
+                            }
+                        })
+                        .or_insert_with(|| fp.clone());
                 }
             }
         }
@@ -2516,7 +2715,7 @@ async fn discover_genesis_peers(
             );
         }
     }
-    Ok(per_site_peers)
+    Ok((per_site_peers, discovered_footprints, max_global_events))
 }
 
 async fn fetch_genesis_chunk_single_peer(
@@ -2672,11 +2871,19 @@ pub(crate) fn bootstrap_genesis_from_peers_sqlite_already_locked(
             .user_agent(format!("bsb-mesh/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
 
-        let per_site_peers = rt.block_on(discover_genesis_peers(
-            &client,
-            &cfg_owned,
-            &missing_owned,
-        ))?;
+        let (per_site_peers, discovered_footprints, global_events) =
+            rt.block_on(discover_genesis_peers(&client, &cfg_owned, &missing_owned))?;
+
+        if !cfg_owned.skip_preflight
+            && std::env::var("BSB_SKIP_PREFLIGHT").ok().as_deref() != Some("1")
+        {
+            crate::preflight::check_sqlite_bootstrap_disk_headroom(
+                &cfg_owned,
+                &missing_owned,
+                &discovered_footprints,
+                global_events,
+            )?;
+        }
 
         let db_path = &cfg_owned.node.db_path;
         if let Some(parent) = db_path.parent() {
@@ -3182,7 +3389,8 @@ pub fn bootstrap_genesis_from_peers_into_conn<C: DbConn + ?Sized>(
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("bsb-mesh/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let per_site_peers = rt.block_on(discover_genesis_peers(&client, cfg, missing_sites))?;
+    let (per_site_peers, _, _) =
+        rt.block_on(discover_genesis_peers(&client, cfg, missing_sites))?;
     let mut verified_out = Vec::with_capacity(missing_sites.len());
 
     for (svc, expected_hash) in missing_sites {

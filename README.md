@@ -25,7 +25,9 @@
    - **跳过统计汇总（Stats Rollup，`stats_root_hash`）**：各节点按 `Asia/Shanghai` 日历天汇总本地跳过计数，签发带单调版本号 `rev` 的 `SignedStatsRollup`（`v = 3`，域分离 `bsb-mesh:stats-rollup:v3:`，混合签名），跨节点按确定性全序 `(rev, updated_at, rollup_hash)` 归并并生成跳过统计根指纹 `stats_root_hash`，任意重放、乱序、多跳中继绝不重复计数。`savedMs` 永不信任远端上报（全由本地 `segments_view` 确定性重算）；仅采信锚点节点上报并按每日单片段/单节点刷量封顶；节点不再是锚点节点后，其历史上报**在所有节点同时溯源清零**；本地 `/api/viewedVideoSponsorTime` 配备 IP 令牌桶 + `(IP, UUID)` 冷却去重。
    - **节点普查与贡献统计（Node Census Rollup，`nodes_root_hash`）**：通过 `NodeHeartbeatProof`（节点公钥 + 绑定桥接公钥双向联署与每日 PoW）、锚点节点实时挑战探活（区分 `公网可达` / `NAT 出站` 与子网女巫日限额）及 `/fed/v1/stats/nodes` 长期按日同步 `SignedNodeCensusRollup`，生成节点普查根指纹 `nodes_root_hash`；公开缓存接口 `/api/nodeStats`、`/api/nodeContribution` 展示全网节点规模历史曲线与各节点（锚点节点 / 曾任锚点 / 社区节点）的桥接与原生贡献总榜与明细。
    - **五项跨节点一致性根指纹**：全网任意节点（无论 SQLite 还是 PostgreSQL）可通过 `genesis_hash`、`events_root_xor`、`stats_root_hash`、`nodes_root_hash`、`profiles_root_hash`（以及锚点链 `chain_digest`）逐字节核验一致。
-6. **内置零依赖 6 页 Web 控制台**
+6. **内置零依赖 6 页 Web 控制台 + SSH 全屏终端 TUI 向导与实时监控**
+   - **命令行全屏 TUI 控制台（`./bsb-mesh` 无参数自动进入，或 `bsb-mesh tui`）**：面向 SSH 服务器与新手零门槛部署，内置 4 个分页——`[1 实时总览]`（节点在线状态、一致性根指纹、后台 P2P 创世引导实时磁盘进度条）、`[2 节点与流量]`（近 60 分钟请求趋势柱图、安全漏斗与对等节点状态）、`[3 议会治理]`（纪元/子证书、锚点履职率与决议明细）、`[4 部署与配置向导]`（选站、反代/Cloudflare 预设、一键 `systemd` 后台安装/热重启/在线改名）。
+   - **入网前数据量探测与硬件智能预检（`bsb-mesh preflight`）**：在下载任何创世分片前先探测目标主网引导节点获取各站点实际体量，按稳态落盘 + 首次 P2P 暂存归并排序峰值磁盘与宿主机/容器 cgroup 内存进行预估；资源不足时提前拦截并自动推荐改跑单站 `Bilibili`（必要时可用 `--skip-preflight` 或 `BSB_SKIP_PREFLIGHT=1` 强制跳过）。
    - `/dashboard`（**本节点**：本机名称与身份、一致性根指纹、对等节点名称与状态、入站事件与统计上报双安全漏斗）
    - `/stats/overview`（**全网总览**，对标原主线 `/stats/overview/`：全网 KPI、近 14 天趋势图、片段分类分布）
    - `/stats`（**社区**，对标原主线 `/stats/`：今日社区动态、贡献总榜支持 **`全部 / 用户 / 节点`** 筛选、可读名称展示与可点击跳转节点详情的 `[锚点节点]`/`[曾任锚点]`/`[社区节点]` 徽章、个人历史明细）
@@ -45,10 +47,19 @@
 # 1. 编译发布版单二进制
 cargo build --release
 
-# 2. 一键加入主网并启用节点（内置主网定义已填入 networks/mainnet.toml 时适用；当前开发构建可通过 --network-file 指定网络文件）：
+# 2. 零门槛交互式部署与终端监控（推荐新手 / SSH 运维）：
+#    a) 直接无参数运行（在交互式终端中自动启动全屏 TUI 控制台：先自动探测目标主网数据量并评估本机硬件，
+#       再引导配置托管站点、Cloudflare/Nginx 反代并一键注册启用 systemd 后台服务；已有节点则直接进入实时监控面板）：
+sudo ./target/release/bsb-mesh
+#       （也可显式调用：bsb-mesh tui --config /etc/bsb-mesh/config.toml；非交互管道下无参数运行会直接输出帮助并退出）
+#    b) 仅做入网前数据量预估与本机硬件检测（不改盘，支持 --json 输出与 --services all 评估全站）：
+./target/release/bsb-mesh preflight --services Bilibili,YouTube
+
+# 3. 命令行一键加入主网并启用节点（同样内置入网前容量与硬件预检；内置主网定义已填入 networks/mainnet.toml 时适用，开发构建可附 --network-file）：
 #    a) Linux 一键加入并注册启用 systemd 后台服务（敲完即可直接关闭终端，缺省自动 P2P 拉取并校验创世数据）：
 sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilibili
 #       （也支持等价参数写法：sudo bsb-mesh init --mainnet --enable --name "社区志愿节点"）
+#       （资源受限但需强行跳过预检时可加 --skip-preflight 或设置 BSB_SKIP_PREFLIGHT=1）
 #       （查看生成的单元而不改盘：bsb-mesh join --network-file 某网络.toml --print-unit）
 #       （卸载 systemd 服务但默认保留密钥与数据库：sudo bsb-mesh uninstall-service）
 #
@@ -63,7 +74,7 @@ sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilib
 #       - 自建一个网络（本节点是首个锚点节点；创世密钥请在离线可信机器用 bsb-mesh keygen --genesis 生成）：
 ./target/release/bsb-mesh init --new-network --genesis-key <创世 key_id> --config config.toml --data-dir ./data
 
-# 3. 创世数据同步（两种方式任选其一）：
+# 4. 创世数据同步（两种方式任选其一）：
 #    - 自动 P2P 创世引导（推荐）：加入已有网络后直接启动节点（join / serve），会自动从 pinned_peers
 #      拉取所托管站点的创世快照并逐行 SHA-256 校验，无需手动找 database.zip（也可单独跑 bootstrap-genesis）。
 #    - 离线导入（自建网络或本地已有快照时）：指纹和网络定义对不上的文件会被拒绝，什么都不会写入。
@@ -71,10 +82,10 @@ sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilib
 #    查看本节点的网络定义和 network_id（两台节点的 network_id 相同才会互相同步）：
 ./target/release/bsb-mesh network --config config.toml
 
-# 4. 启动节点（同时提供 /api/* 兼容网关、/fed/v1/* 联邦同步与 /dashboard 监控看板）
+# 5. 启动节点（同时提供 /api/* 兼容网关、/fed/v1/* 联邦同步与 /dashboard 监控看板）
 ./target/release/bsb-mesh serve --config config.toml
 
-# 5. 查看分布式网络状况统计（浏览器打开 /dashboard 或命令行查询）
+# 6. 查看分布式网络状况统计（全屏 TUI、浏览器打开 /dashboard 或命令行查询）
 ./target/release/bsb-mesh status --url http://127.0.0.1:9876
 # Prometheus 指标导出：GET http://127.0.0.1:9876/metrics
 # 完整遥测 JSON：GET http://127.0.0.1:9876/fed/v1/network

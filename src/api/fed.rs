@@ -1521,8 +1521,8 @@ pub async fn get_fed_genesis_manifest(State(state): State<AppState>) -> Response
     let network_id = state.db.network.network_id.clone();
     let genesis_hash = state.db.genesis_hash.as_ref().clone();
     let primary = state.db.genesis_primary_service.as_ref().clone();
-    let enabled: std::collections::BTreeSet<String> =
-        state.effective_enabled_services().into_iter().collect();
+    let enabled_vec = state.effective_enabled_services();
+    let enabled: std::collections::BTreeSet<String> = enabled_vec.iter().cloned().collect();
 
     match state
         .db
@@ -1538,7 +1538,29 @@ pub async fn get_fed_genesis_manifest(State(state): State<AppState>) -> Response
         })
         .await
     {
-        Ok(manifest) => Json(manifest).into_response(),
+        Ok(mut manifest) => {
+            if let Ok(idx) = state.db.reconcile_index.read() {
+                manifest.global_events = idx
+                    .scope_summary(crate::sites::GLOBAL_SCOPE)
+                    .map(|s| s.0)
+                    .unwrap_or(0);
+                for svc in &enabled_vec {
+                    let ev_cnt = idx.scope_summary(svc).map(|s| s.0).unwrap_or(0);
+                    if let Some(fp) = manifest.site_footprints.get_mut(svc) {
+                        fp.federated_events = ev_cnt;
+                    } else if ev_cnt > 0 {
+                        manifest.site_footprints.insert(
+                            svc.clone(),
+                            crate::db::genesis::SiteGenesisFootprint {
+                                federated_events: ev_cnt,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            Json(manifest).into_response()
+        }
         Err(e) => {
             error!("get_fed_genesis_manifest error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()

@@ -26,6 +26,9 @@ pub struct Config {
     /// Simulated wall-clock offset in milliseconds (0 in production; shared across nodes/restarts in tests).
     #[serde(skip, default)]
     pub clock_offset_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Skip pre-download disk/RAM preflight checks during P2P genesis bootstrap (`--skip-preflight`).
+    #[serde(skip, default)]
+    pub skip_preflight: bool,
 }
 
 impl Default for Config {
@@ -40,6 +43,7 @@ impl Default for Config {
             federation: FederationConfig::default(),
             stats: StatsConfig::default(),
             clock_offset_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            skip_preflight: false,
         }
     }
 }

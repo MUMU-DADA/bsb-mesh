@@ -505,3 +505,152 @@ async fn simulated_filled_mainnet_zero_flag_serve_auto_init_p2p_bootstraps_and_c
     assert_eq!(segs.as_array().unwrap().len(), 1);
     assert_eq!(segs[0]["UUID"], json!("onb-bili-1"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_manifest_footprints_and_subprocess_preflight_json() {
+    let bin = env!("CARGO_BIN_EXE_bsb-mesh");
+    let root = temp_dir("onboarding_preflight_live");
+    let bili_dir = root.join("bili_gen");
+    let yt_dir = root.join("yt_gen");
+    write_genesis_dir(&bili_dir, "pf-bili-1", "BV1Preflight01", "YouTube", "sponsor");
+    write_genesis_dir(&yt_dir, "pf-yt-1", "dQw4w9WgXcQ", "YouTube", "hook");
+
+    let anc_dir = root.join("anchor");
+    std::fs::create_dir_all(&anc_dir).unwrap();
+    let mut anc_cfg = Config::default();
+    anc_cfg.node.db_path = anc_dir.join("bsb-mesh.db");
+    anc_cfg.node.node_key_path = anc_dir.join("node.key");
+    anc_cfg.node.bridge_key_path = anc_dir.join("bridge.key");
+    anc_cfg.node.enabled_services = vec!["Bilibili".into(), "YouTube".into()];
+    anc_cfg.federation.reject_private_peers = false;
+    let anc_kp = NodeKeyPair::load_or_create(&anc_cfg.node.node_key_path).unwrap();
+    let gen_kp = NodeKeyPair::generate_genesis();
+
+    let rep_b = bsb_mesh::db::genesis::import_database_zip_for_service(
+        &anc_cfg.node.db_path,
+        &bili_dir,
+        None,
+        "Bilibili",
+    )
+    .unwrap();
+    let rep_y = bsb_mesh::db::genesis::import_database_zip_for_service(
+        &anc_cfg.node.db_path,
+        &yt_dir,
+        None,
+        "YouTube",
+    )
+    .unwrap();
+
+    let mut genesis_hashes = BTreeMap::new();
+    genesis_hashes.insert("Bilibili".into(), rep_b.genesis_hash.clone());
+    genesis_hashes.insert("YouTube".into(), rep_y.genesis_hash.clone());
+    anc_cfg.network = NetworkConfig {
+        genesis_hash: String::new(),
+        genesis_hashes,
+        genesis_keys: vec![gen_kp.pubkey_hex()],
+        genesis_keys_required: 1,
+        seed_keys: vec![anc_kp.pubkey_hex()],
+        council_notice_secs: 0,
+        ..NetworkConfig::default()
+    };
+    let chain_path = bsb_mesh::council::ChainStore::path_for(&anc_cfg.node.db_path);
+    let def_id = bsb_mesh::network::NetworkParams::definition_id_of(&anc_cfg.network).unwrap();
+    bsb_mesh::council::ChainStore::write_file(
+        &chain_path,
+        &bsb_mesh::council::ChainState::of_a_creator(&def_id),
+    )
+    .unwrap();
+
+    let anc_state = AppState::build(anc_cfg.clone()).unwrap();
+    let anc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let anc_addr = anc_listener.local_addr().unwrap();
+    let anc_url = format!("http://{anc_addr}");
+    let anc_router = bsb_mesh::api::build_router(anc_state);
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            anc_listener,
+            anc_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 1. Direct HTTP check on `/fed/v1/genesis/manifest` confirms exact O(1) site_footprints.
+    let http = reqwest::Client::new();
+    let manifest: Value = http
+        .get(format!("{anc_url}/fed/v1/genesis/manifest"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manifest["site_footprints"]["Bilibili"]["genesis_segments"], json!(1));
+    assert_eq!(manifest["site_footprints"]["YouTube"]["genesis_segments"], json!(1));
+    assert_eq!(manifest["site_footprints"]["Bilibili"]["genesis_vips"], json!(1));
+    assert_eq!(manifest["site_footprints"]["Bilibili"]["genesis_usernames"], json!(1));
+
+    // 2. Write a temporary network file pointing at the live anchor and run `bsb-mesh preflight --json`.
+    let net_file = NetworkFile {
+        name: "preflight-live-net".into(),
+        bootstrap_peers: vec![anc_url.clone()],
+        genesis_data: String::new(),
+        network: anc_cfg.network.clone(),
+    };
+    let net_path = root.join("live_net.toml");
+    std::fs::write(&net_path, net_file.to_toml().unwrap()).unwrap();
+    let probe_data_dir = root.join("fresh_community_data");
+
+    let out = Command::new(bin)
+        .args([
+            "preflight",
+            "--network-file",
+            net_path.to_str().unwrap(),
+            "--data-dir",
+            probe_data_dir.to_str().unwrap(),
+            "--services",
+            "Bilibili,YouTube",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "preflight failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], json!("pass"));
+    assert_eq!(report["probe"]["source"]["kind"], json!("live_manifest"));
+    let sites = report["sites"].as_array().unwrap();
+    assert_eq!(sites.len(), 2);
+    assert_eq!(sites[0]["service"], json!("Bilibili"));
+    assert_eq!(sites[0]["genesis_segments"], json!(1));
+    assert_eq!(sites[1]["service"], json!("YouTube"));
+    assert_eq!(sites[1]["genesis_segments"], json!(1));
+}
+
+#[test]
+fn no_args_non_tty_prints_help_and_exits_cleanly() {
+    let bin = env!("CARGO_BIN_EXE_bsb-mesh");
+    let out = Command::new(bin)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "zero-arg non-TTY invocation should exit 0, got stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Usage: bsb-mesh"),
+        "expected CLI help output on non-TTY stdout, got: {stdout}"
+    );
+    assert!(stdout.contains("tui"));
+    assert!(stdout.contains("preflight"));
+}
