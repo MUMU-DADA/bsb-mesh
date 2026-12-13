@@ -595,3 +595,202 @@ async fn cli_council_propose_vote_list_show_and_stats_e2e() {
         assert_eq!(st["participation_rate_milli"], 1000);
     }
 }
+
+/// 5. End-to-end CLI + HTTP test of unilateral anchor self-resignation (`council resign`),
+///    notice-period cancellation (`council veto`), non-proposer vote rejection, and last-anchor floor.
+#[tokio::test]
+async fn unilateral_self_resignation_cli_and_notice_lifecycle() {
+    let bin = env!("CARGO_BIN_EXE_bsb-mesh");
+    let root = temp_dir("cli_self_resign");
+    let g = NodeKeyPair::generate_genesis();
+    let dir_a = root.join("a");
+    let dir_b = root.join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let key_a_path = dir_a.join("node.key");
+    let key_b_path = dir_b.join("node.key");
+    let kp_a = NodeKeyPair::load_or_create(&key_a_path).unwrap();
+    let kp_b = NodeKeyPair::load_or_create(&key_b_path).unwrap();
+    let net = network(&g, &[&kp_a, &kp_b], 2);
+    let clock = Arc::new(AtomicU64::new(0));
+
+    let mut cfg_a = Config::default();
+    cfg_a.node.db_path = dir_a.join("bsb-mesh.db");
+    cfg_a.node.node_key_path = key_a_path.clone();
+    cfg_a.node.listen = "127.0.0.1:0".into();
+    cfg_a.federation.enabled = false;
+    cfg_a.network = net.clone();
+    cfg_a.clock_offset_ms = clock.clone();
+    as_creator(&cfg_a);
+    let (state_a, url_a) = spawn(cfg_a.clone()).await;
+    let listen_a = url_a.strip_prefix("http://").unwrap().to_string();
+    cfg_a.node.listen = listen_a;
+    let cfg_a_path = dir_a.join("config.toml");
+    cfg_a.save(&cfg_a_path).unwrap();
+
+    let mut cfg_b = Config::default();
+    cfg_b.node.db_path = dir_b.join("bsb-mesh.db");
+    cfg_b.node.node_key_path = key_b_path.clone();
+    cfg_b.node.listen = "127.0.0.1:0".into();
+    cfg_b.federation.enabled = false;
+    cfg_b.network = net.clone();
+    let cfg_b_path = dir_b.join("config.toml");
+    cfg_b.save(&cfg_b_path).unwrap();
+    let _state_b = AppState::build(cfg_b).unwrap();
+
+    async fn run_cli(bin: &str, args: &[&str]) -> Output {
+        let bin = bin.to_string();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        tokio::task::spawn_blocking(move || Command::new(bin).args(args).output().unwrap())
+            .await
+            .unwrap()
+    }
+
+    // 1. `council resign` without `--yes` aborts with a preview/warning.
+    let out_dry = run_cli(
+        bin,
+        &["council", "resign", "--config", cfg_a_path.to_str().unwrap(), "--reason", "retiring"],
+    )
+    .await;
+    assert!(!out_dry.status.success(), "resign without --yes must abort");
+    assert!(
+        String::from_utf8_lossy(&out_dry.stderr).contains("--yes"),
+        "stderr should ask for --yes: {}",
+        String::from_utf8_lossy(&out_dry.stderr)
+    );
+
+    // 2. `council resign --yes` publishes unilateral self-resignation and enters notice immediately!
+    let out_resign1 = run_cli(
+        bin,
+        &[
+            "council",
+            "resign",
+            "--config",
+            cfg_a_path.to_str().unwrap(),
+            "--reason",
+            "retiring server",
+            "--yes",
+        ],
+    )
+    .await;
+    assert!(
+        out_resign1.status.success(),
+        "resign --yes failed: {}",
+        String::from_utf8_lossy(&out_resign1.stderr)
+    );
+    let rid1 = String::from_utf8_lossy(&out_resign1.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("  Resolution ID : "))
+        .expect("Resolution ID in stdout")
+        .trim()
+        .to_string();
+    assert!(chain(&state_a).pending.contains_key(&rid1));
+
+    // Verify /fed/v1/council?detail=1 exposes is_self_resignation=true, needed=1, status=notice.
+    let body = get_json(&format!("{url_a}/fed/v1/council?detail=1")).await;
+    let r1 = body["resolutions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resolution_id"] == rid1)
+        .unwrap();
+    assert_eq!(r1["is_self_resignation"], true);
+    assert_eq!(r1["status"], "notice");
+    assert_eq!(r1["needed"], 1);
+    assert_eq!(r1["approves_count"], 1);
+    assert_eq!(r1["ballots"].as_array().unwrap().len(), 1);
+
+    // 3. Other anchor `kp_b` cannot vote on `kp_a`'s unilateral self-resignation via CLI.
+    let out_other_vote = run_cli(
+        bin,
+        &[
+            "council",
+            "vote",
+            "--config",
+            cfg_b_path.to_str().unwrap(),
+            "--url",
+            &url_a,
+            "--force",
+            "--resolution",
+            &rid1[..12],
+            "--choice",
+            "reject",
+        ],
+    )
+    .await;
+    assert!(!out_other_vote.status.success(), "non-proposer vote on self-resignation must be refused");
+
+    // 4. `kp_a` cancels its own resignation mid-notice via `council veto`.
+    let out_cancel = run_cli(
+        bin,
+        &[
+            "council",
+            "veto",
+            "--config",
+            cfg_a_path.to_str().unwrap(),
+            "--proposal",
+            &rid1[..12],
+            "--reason",
+            "staying online",
+        ],
+    )
+    .await;
+    assert!(
+        out_cancel.status.success(),
+        "cancel via veto failed: {}",
+        String::from_utf8_lossy(&out_cancel.stderr)
+    );
+    assert!(!chain(&state_a).pending.contains_key(&rid1), "cancelled self-resignation dropped from notice");
+    assert_eq!(anchors(&state_a), keys_of(&[&kp_a, &kp_b]));
+
+    // 5. `kp_a` resigns again and lets notice + grace complete -> roster becomes [kp_b]!
+    let out_resign2 = run_cli(
+        bin,
+        &[
+            "council",
+            "resign",
+            "--config",
+            cfg_a_path.to_str().unwrap(),
+            "--reason",
+            "confirmed retirement",
+            "--yes",
+        ],
+    )
+    .await;
+    assert!(out_resign2.status.success());
+    let rid2 = String::from_utf8_lossy(&out_resign2.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("  Resolution ID : "))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(chain(&state_a).pending.contains_key(&rid2));
+
+    advance_clock(&clock, 2_500).await;
+    tick(&state_a).await;
+    advance_clock(&clock, 2_500).await;
+    tick(&state_a).await;
+    assert_eq!(anchors(&state_a), keys_of(&[&kp_b]));
+
+    // 6. Now `kp_b` is the last remaining anchor -> `council resign --yes` MUST be refused!
+    let out_last = run_cli(
+        bin,
+        &[
+            "council",
+            "resign",
+            "--config",
+            cfg_b_path.to_str().unwrap(),
+            "--url",
+            &url_a,
+            "--force",
+            "--yes",
+        ],
+    )
+    .await;
+    assert!(!out_last.status.success(), "last remaining anchor must not be allowed to resign");
+    assert!(
+        String::from_utf8_lossy(&out_last.stderr).contains("last remaining anchor"),
+        "expected last-anchor error, got: {}",
+        String::from_utf8_lossy(&out_last.stderr)
+    );
+}

@@ -186,6 +186,18 @@ current anchor list at the step in progress (at step 1: the list the epoch start
 
   Non-voters and `abstain` voters do **not** shrink the denominator `|L|`; in the tally their effect
   is identical to opposing (preventing DDoS or holiday takeovers).
+- **Unilateral anchor self-resignation (with notice period & last-anchor floor).** A resolution
+  with `add = []`, `rules_version = null`, and `remove = [proposer]` (where `proposer ∈ L`) is a
+  **pure unilateral self-resignation** (published via `bsb-mesh council resign --yes` or
+  `council propose --remove <self>`). It requires only the resigning anchor's own `approve` ballot
+  (`1/1`) and enters the network's notice period immediately without waiting for other anchors to
+  vote; other anchors cannot block or hijack it, and are neither required to vote nor penalized as
+  `missed`. It remains subject to the **last-anchor floor** (`apply_delta` forbids emptying `L`, so
+  when `|L| == 1` the sole remaining anchor cannot resign and any simultaneous resignation that
+  would leave 0 anchors becomes `moot` after an earlier resignation settles in canonical order) and
+  to the full **notice period + grace confirmation** (so the resigning anchor can still cancel via
+  `council veto` before notice ends, and operators or the genesis key have the full notice window
+  to react to a compromised key).
 - **Early notice entry & notice-period retraction cutoff.** As soon as a resolution reaches
   `>= need(|L|)` approvals before `deadline_ms`, it immediately enters the notice period without
   waiting for `deadline_ms` to elapse. New `approve` ballots are only accepted with
@@ -663,6 +675,9 @@ bsb-mesh council status                      # current anchors, open resolutions
 bsb-mesh council propose --add <node key> --voting-days 7 --reason "admit new anchor"
                                              # create an independent resolution (also --remove,
                                              # --voting-hours, --voting-secs; default 7d, mainnet 3..30d)
+bsb-mesh council resign --yes --reason "retiring server"
+                                             # unilaterally step down as an anchor (1/1 self-approved,
+                                             # enters 3d notice immediately; forbidden if last anchor)
 bsb-mesh council vote --resolution <id> --choice approve|reject|abstain --reason "..."
                                              # cast or update your ballot on a specific resolution
 bsb-mesh council sign --proposal <id>        # shorthand for `council vote --choice approve`

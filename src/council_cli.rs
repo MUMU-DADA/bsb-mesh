@@ -78,6 +78,17 @@ pub enum CouncilCommand {
         #[arg(long, conflicts_with_all = ["voting_days", "voting_hours"])]
         voting_secs: Option<u64>,
     },
+    /// Unilaterally step down as an anchor node (enters notice period immediately; forbidden if last anchor)
+    Resign {
+        #[command(flatten)]
+        at: SignArgs,
+        /// Human-readable reason for stepping down (max 512 bytes)
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Confirm unilateral resignation (aborts with a warning unless --yes is passed)
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
     /// Cast or update an explicit ballot (`approve` | `reject` | `abstain`) on a specific resolution
     Vote {
         #[command(flatten)]
@@ -204,6 +215,7 @@ pub async fn run(cmd: CouncilCommand) -> Result<()> {
                 .or_else(|| voting_days.map(|d| d.saturating_mul(86_400)));
             propose(at, add, remove, upgrade_rules_to, reason, custom_secs).await
         }
+        CouncilCommand::Resign { at, reason, yes } => resign(at, reason, yes).await,
         CouncilCommand::Vote { at, resolution, choice, reason } => {
             vote(at, resolution, choice.into(), reason).await
         }
@@ -408,8 +420,9 @@ fn print_resolution_summary(r: &ResolutionView, now_ms: u64) {
         ResolutionStatus::Passed => format!("step {} final", r.decided_seq.unwrap_or(0)),
         _ => format!("window {}", span(r.voting_secs.saturating_mul(1000))),
     };
+    let kind_tag = if r.is_self_resignation { " [SELF-RESIGN]" } else { "" };
     println!(
-        "  {}  [{:8}]  approve {}/{}  reject {}  abstain {}  missed {}  ({timing})",
+        "  {}  [{:8}]{kind_tag}  approve {}/{}  reject {}  abstain {}  missed {}  ({timing})",
         short(&r.resolution_id),
         status_str(r.status),
         r.approves_count,
@@ -578,6 +591,9 @@ async fn show_resolution(url: &str, prefix: &str, json: bool) -> Result<()> {
     println!("Resolution   : {}", r.resolution_id);
     println!("Epoch        : {}", r.epoch);
     println!("Status       : {}", status_str(r.status));
+    if r.is_self_resignation {
+        println!("Type         : unilateral self-resignation (notice period only; no other anchor votes required)");
+    }
     println!("Proposer     : {}", r.proposer);
     println!("Voting window: {}", span(r.voting_secs * 1000));
     if !r.reason.is_empty() {
@@ -786,10 +802,33 @@ async fn propose(
     )?;
     post_event(&client, &base, &ev).await?;
 
-    println!("Published independent council resolution:");
+    let is_self_resign = council::is_self_resignation(&me, &add, &remove, upgrade_rules_to);
+    println!(
+        "{}",
+        if is_self_resign {
+            "Published unilateral self-resignation (enters notice period immediately):"
+        } else {
+            "Published independent council resolution:"
+        }
+    );
     println!("  Resolution ID : {}", ev.event_id);
     println!("  Epoch         : {}", st.epoch);
-    println!("  Voting window : {} (proposer counts as 1/{} approvals)", span(voting_secs * 1000), st.needed);
+    if is_self_resign {
+        println!(
+            "  Notice period : {} (1/1 self-approved; other anchors do not need to vote)",
+            span(rules.notice_ms())
+        );
+        println!(
+            "  Cancel before : `bsb-mesh council veto --proposal {}` before the notice period ends",
+            short(&ev.event_id)
+        );
+    } else {
+        println!(
+            "  Voting window : {} (proposer counts as 1/{} approvals)",
+            span(voting_secs * 1000),
+            st.needed
+        );
+    }
     for k in &add {
         println!("  + {k}");
     }
@@ -808,6 +847,82 @@ async fn propose(
              node. Add the other anchor nodes to `[federation] pinned_peers`."
         );
     }
+    Ok(())
+}
+
+async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
+    let cfg = Config::load(&at.config)?;
+    let kp = NodeKeyPair::load(&cfg.node.node_key_path)
+        .with_context(|| format!("cannot read this node's key {}", cfg.node.node_key_path.display()))?;
+    let me = kp.pubkey_hex();
+    let base = match &at.url {
+        Some(url) => url.trim_end_matches('/').to_string(),
+        None => bsb_mesh::state::local_connect_url_for_listen(&cfg.node.listen),
+    };
+    let client = http()?;
+    let (st, _) = fetch_status(&client, &base, Some(&me), None, false).await?;
+    let rules = local_rules(&at.config)?;
+    check_signing_preconditions(&st, &rules, &base, &me, at.force)?;
+
+    if st.list.len() <= 1 {
+        bail!(
+            "cannot resign: this node ({}) is the last remaining anchor node (at least 1 anchor must remain). \
+             Use `bsb-mesh council propose --add <new-anchor> --remove {me}` to hand over authority instead.",
+            short(&me)
+        );
+    }
+
+    if !yes {
+        println!("Unilateral anchor self-resignation preview:");
+        println!("  Anchor key    : {me}");
+        println!("  Current roster: {} -> {} anchor(s)", st.list.len(), st.list.len() - 1);
+        println!("  Notice period : {}", span(rules.notice_ms()));
+        if !reason.is_empty() {
+            println!("  Reason        : {reason}");
+        }
+        println!(
+            "\nWarning: once the notice period finishes and this step finalizes, this node will stop \
+             being an anchor; its past moderation attestations will lose weight and its historical \
+             skip/census rollups will be excluded and purged."
+        );
+        bail!("re-run with `--yes` to sign and publish this unilateral resignation");
+    }
+
+    let voting_secs = rules.min_voting_secs();
+    let payload = serde_json::to_value(CouncilProposePayload {
+        network: st.network_id.clone(),
+        epoch: st.epoch,
+        add: Vec::new(),
+        remove: vec![me.clone()],
+        rules_version: None,
+        reason: reason.clone(),
+        voting_secs,
+    })?;
+    let ev = SignedEvent::build_and_sign(
+        &kp,
+        EventOrigin::Native,
+        EventKind::CouncilPropose,
+        payload,
+        now_unix_ms(),
+        cfg.network.submit_pow_bits,
+    )?;
+    post_event(&client, &base, &ev).await?;
+
+    println!("Published unilateral self-resignation:");
+    println!("  Resolution ID : {}", ev.event_id);
+    println!("  Epoch         : {}", st.epoch);
+    println!("  Removing self : {me}");
+    println!(
+        "  Notice period : {} (enters notice immediately; no other anchor votes required)",
+        span(rules.notice_ms())
+    );
+    if !reason.is_empty() {
+        println!("  Reason        : {reason}");
+    }
+    println!(
+        "  To cancel     : run `bsb-mesh council veto --proposal {}` before the notice period ends",
+        short(&ev.event_id)
+    );
     Ok(())
 }
 
@@ -844,6 +959,13 @@ async fn vote(at: SignArgs, res_prefix: String, choice: CouncilVoteChoice, reaso
             "resolution {} is already closed ({}): cannot vote on it",
             short(&res.resolution_id),
             status_str(res.status)
+        );
+    }
+    if res.is_self_resignation && res.proposer != me {
+        bail!(
+            "resolution {} is a unilateral self-resignation by {}: only the resigning anchor may withdraw or update it during the notice period",
+            short(&res.resolution_id),
+            short(&res.proposer)
         );
     }
     if choice == CouncilVoteChoice::Approve && st.now_ms > res.deadline_ms {

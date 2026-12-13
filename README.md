@@ -108,6 +108,7 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 bsb-mesh council status                                # 当前名单、进行中的决议、投票规则、告警与置顶节点一致性
 bsb-mesh council propose --add <节点公钥> --voting-days 7 --reason "接纳新锚点"
                                                        # 发起独立决议（默认 7 天，主网 3–30 天；也可 --remove）
+bsb-mesh council resign --yes --reason "主动卸任"       # 锚点单方自主退位（免他人投票，直接进 3 天公示期；最后 1 人禁退）
 bsb-mesh council vote --resolution <决议编号> --choice approve|reject|abstain --reason "..."
                                                        # 针对指定决议投票或改票（快捷别名：council sign / council veto）
 bsb-mesh council list --all                            # 查看全部独立决议（含已通过/否决/过期历史）

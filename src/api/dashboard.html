@@ -1266,21 +1266,33 @@ function renderCouncil() {
   const now = num(cd.now_ms) || Date.now();
   put('cn-res', res.length ? res.slice(0, 50).map(x => {
     const add = x.add || [], rm = x.remove || [];
-    const title = add.length && rm.length ? `增补 ${add.length} 个、移除 ${rm.length} 个锚点节点` : add.length ? `增补 ${add.length} 个锚点节点` : rm.length ? `移除 ${rm.length} 个锚点节点` : '名单不变';
+    const isSelfResign = Boolean(x.is_self_resignation) || (!add.length && !x.rules_version && rm.length === 1 && rm[0] === x.proposer);
+    const title = isSelfResign ? '锚点自主退位'
+      : add.length && rm.length ? `增补 ${add.length} 个、移除 ${rm.length} 个锚点节点`
+      : add.length ? `增补 ${add.length} 个锚点节点`
+      : rm.length ? `移除 ${rm.length} 个锚点节点`
+      : x.rules_version ? `网内规则升级至 v${int(x.rules_version)}` : '名单不变';
     const s = RES[x.status] || ['', String(x.status), ''];
     const counts = [['v-yes', num(x.approves_count), '赞成'], ['v-no', num(x.rejects_count), '反对'], ['v-abs', num(x.abstains_count), '弃权'], ['v-wait', num(x.pending_count) + num(x.missed_count), x.status === 'voting' ? '未投' : '缺席']];
     const size = Math.max(1, num(x.roster_size) || counts.reduce((a, c) => a + c[1], 0));
+    const barSize = isSelfResign ? 1 : size;
     const timing = x.status === 'voting' ? `还剩 ${dur(Math.max(0, num(x.deadline_ms) - now))}截止`
       : x.status === 'notice' ? `公示还剩 ${dur(Math.max(0, num(x.ripe_at_ms) - now))}`
       : x.decided_at_ms ? (x.status === 'passed' && x.decided_seq ? `${when(x.decided_at_ms)} 定案，成为第 ${int(x.decided_seq)} 次变更` : `${when(x.decided_at_ms)} 结束`) : '';
+    const capLeft = isSelfResign
+      ? `单方退位 · 本人确认 <b>${int(x.approves_count)}</b>/1`
+      : `<b>${int(x.approves_count)}</b> 票赞成，需要 <b>${int(x.needed)}</b> 票`;
+    const capRight = isSelfResign
+      ? `仅需走完公示期，其余锚点无需表决 · 当时名单 ${int(size)} 个`
+      : `${counts.slice(1).map(c => `${c[2]} ${int(c[1])}`).join(' · ')} · 当时名单 ${int(size)} 个`;
     return `<article class="card res">
-      <div class="top2">${badge(s[0], s[1], s[2])}<h3>${esc(title)}</h3><span class="rid mono" data-tip="${esc(x.resolution_id || '')}">${esc(shortId(x.resolution_id))}</span></div>
+      <div class="top2">${badge(s[0], s[1], s[2])}${isSelfResign ? badge('', '单方退位') : ''}<h3>${esc(title)}</h3><span class="rid mono" data-tip="${esc(x.resolution_id || '')}">${esc(shortId(x.resolution_id))}</span></div>
       <div class="delta">${add.map(k => `<span class="dc" data-tip="${esc(k)}"><b>+</b>${avatar(k, 20, false)}${esc(nm(k))}</span>`).join('')}${rm.map(k => `<span class="dc rm" data-tip="${esc(k)}"><b>−</b>${avatar(k, 20, false)}${esc(nm(k))}</span>`).join('')}</div>
       ${x.reason ? `<p class="why">${esc(x.reason)}</p>` : ''}
-      <div class="vt"><div class="cap"><span><b>${int(x.approves_count)}</b> 票赞成，需要 <b>${int(x.needed)}</b> 票</span><span>${counts.slice(1).map(c => `${c[2]} ${int(c[1])}`).join(' · ')} · 当时名单 ${int(size)} 个</span></div>
-        <div class="sbar vote" role="img" aria-label="表决结果">${counts.filter(c => c[1] > 0).map(c => `<i class="${c[0]}" style="flex:${c[1]}" data-tip="${c[2]} ${c[1]} 票"></i>`).join('')}<span class="need" style="left:calc(${(Math.min(size, num(x.needed)) / size * 100).toFixed(2)}% - 1px)" data-tip="通过线：${int(x.needed)} 票"></span></div></div>
-      <ul class="ballots">${(x.ballots || []).map(b => { const v = BALLOT[b.status] || ['', String(b.status), '']; return `<li><span class="who">${avatar(b.member, 22, false)}<span class="nm" style="font-weight:560">${esc(nm(b.member))}</span></span>${badge(v[0], v[1], v[2])}${b.is_proposer ? badge('', '发起人') : ''}<span class="rs">${esc(b.reason || '')}</span><span class="muted" style="font-size:12.5px" data-tip="${b.voted_at_ms ? esc(new Date(num(b.voted_at_ms)).toLocaleString('zh-CN')) : ''}${num(b.rev) > 1 ? `\n改过票，这是第 ${int(b.rev)} 版` : ''}">${b.voted_at_ms ? when(b.voted_at_ms) : ''}</span></li>`; }).join('')}</ul>
-      <div class="ft">${esc(nm(x.proposer))} 发起于 ${when(x.created_at_ms)} · 表决期 ${win(x.voting_secs)}${timing ? ' · ' + esc(timing) : ''}</div>
+      <div class="vt"><div class="cap"><span>${capLeft}</span><span>${capRight}</span></div>
+        <div class="sbar vote" role="img" aria-label="表决结果">${counts.filter(c => c[1] > 0).map(c => `<i class="${c[0]}" style="flex:${c[1]}" data-tip="${c[2]} ${c[1]} 票"></i>`).join('')}<span class="need" style="left:calc(${(Math.min(barSize, num(x.needed)) / barSize * 100).toFixed(2)}% - 1px)" data-tip="通过线：${int(x.needed)} 票"></span></div></div>
+      <ul class="ballots">${(x.ballots || []).map(b => { const v = BALLOT[b.status] || ['', String(b.status), '']; return `<li><span class="who">${avatar(b.member, 22, false)}<span class="nm" style="font-weight:560">${esc(nm(b.member))}</span></span>${badge(v[0], v[1], v[2])}${b.is_proposer ? badge('', isSelfResign ? '退位本人' : '发起人') : ''}<span class="rs">${esc(b.reason || '')}</span><span class="muted" style="font-size:12.5px" data-tip="${b.voted_at_ms ? esc(new Date(num(b.voted_at_ms)).toLocaleString('zh-CN')) : ''}${num(b.rev) > 1 ? `\n改过票，这是第 ${int(b.rev)} 版` : ''}">${b.voted_at_ms ? when(b.voted_at_ms) : ''}</span></li>`; }).join('')}</ul>
+      <div class="ft">${esc(nm(x.proposer))} 发起于 ${when(x.created_at_ms)}${isSelfResign ? ' · 单方自主退位' : ` · 表决期 ${win(x.voting_secs)}`}${timing ? ' · ' + esc(timing) : ''}</div>
     </article>`;
   }).join('') : `<div class="card">${empty('还没有任何名单变更决议。')}</div>`);
 }

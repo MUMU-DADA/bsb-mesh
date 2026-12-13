@@ -229,6 +229,24 @@ pub fn genesis_appointment_id_with_rules(
     hex::encode(h.finalize())
 }
 
+/// Whether a `council.propose` record is a **pure unilateral self-resignation**:
+/// no additions, no rules upgrade, and `remove` contains strictly the proposer's own key.
+///
+/// Unilateral self-resignations require only the resigning anchor's own `Approve` ballot (1/1)
+/// and immediately enter the network's notice period (`council_notice_secs`), subject to the
+/// invariant that at least one anchor node must remain (`apply_delta` rejects emptying the roster).
+/// Other anchors cannot block or hijack a self-resignation; only the resigning anchor (by
+/// retracting during the notice period) or the emergency genesis key (`council.appoint`) can halt
+/// it before settlement.
+pub fn is_self_resignation(
+    proposer: &str,
+    add: &[String],
+    remove: &[String],
+    rules_version: Option<u32>,
+) -> bool {
+    add.is_empty() && rules_version.is_none() && remove.len() == 1 && remove[0] == proposer
+}
+
 /// Apply an independent resolution's `(add, remove)` delta to a sorted anchor roster `list`.
 /// Returns `Some(next_list)` iff the resulting roster differs from `list` and has `1..=MAX_ANCHORS`
 /// members.
@@ -589,6 +607,16 @@ impl<'a> ResolutionIndex<'a> {
         }
         let (next, next_rv) =
             apply_transition(list, current_rules_v, prop.add, prop.remove, prop.rules_version)?;
+        if is_self_resignation(prop.proposer, prop.add, prop.remove, prop.rules_version) {
+            if !list.iter().any(|m| m == prop.proposer) {
+                return None;
+            }
+            let self_approved = matches!(
+                self.live_ballot(prop, prop.proposer),
+                Some(b) if b.choice == CouncilVoteChoice::Approve
+            );
+            return self_approved.then_some((prop, next, next_rv));
+        }
         let approves = list
             .iter()
             .filter(|m| {
@@ -604,7 +632,8 @@ impl<'a> ResolutionIndex<'a> {
     /// Simultaneous historical quorum check against `(list, current_rules_v)`:
     /// verifies that there existed at least one timestamp `t <= prop.deadline_ms()` at which
     /// `>= need(list.len())` distinct members of `list` *simultaneously* held `Approve` as their
-    /// highest-`rev` monotonic ballot with `created_at <= t`.
+    /// highest-`rev` monotonic ballot with `created_at <= t` (or, for unilateral self-resignation,
+    /// that `prop.proposer` was on `list` and held `Approve` at some `t <= deadline_ms`).
     fn is_borne_out_historical(
         &self,
         epoch: u64,
@@ -623,23 +652,48 @@ impl<'a> ResolutionIndex<'a> {
         let (next, next_rv) =
             apply_transition(list, current_rules_v, prop.add, prop.remove, prop.rules_version)?;
         let deadline = prop.deadline_ms();
-        let req = need(list.len());
+        let is_self_resign =
+            is_self_resignation(prop.proposer, prop.add, prop.remove, prop.rules_version);
+        if is_self_resign && !list.iter().any(|m| m == prop.proposer) {
+            return None;
+        }
+        let req = if is_self_resign { 1 } else { need(list.len()) };
 
         let mut candidate_ts = BTreeSet::new();
         if prop.created_at <= deadline {
             candidate_ts.insert(prop.created_at);
         }
-        for m in list {
-            if let Some(vs) = self.votes.get(&(prop.resolution_id, m.as_str())) {
+        if is_self_resign {
+            if let Some(vs) = self.votes.get(&(prop.resolution_id, prop.proposer)) {
                 for v in vs {
                     if v.choice == CouncilVoteChoice::Approve && v.created_at <= deadline {
                         candidate_ts.insert(v.created_at);
                     }
                 }
             }
+        } else {
+            for m in list {
+                if let Some(vs) = self.votes.get(&(prop.resolution_id, m.as_str())) {
+                    for v in vs {
+                        if v.choice == CouncilVoteChoice::Approve && v.created_at <= deadline {
+                            candidate_ts.insert(v.created_at);
+                        }
+                    }
+                }
+            }
         }
 
         let held_quorum_simultaneously = candidate_ts.into_iter().any(|t| {
+            if is_self_resign {
+                let latest = self
+                    .votes
+                    .get(&(prop.resolution_id, prop.proposer))
+                    .and_then(|vs| vs.iter().rfind(|v| v.created_at <= t));
+                return match latest {
+                    Some(v) => v.choice == CouncilVoteChoice::Approve,
+                    None => prop.created_at <= t,
+                };
+            }
             let approves_at_t = list
                 .iter()
                 .filter(|m| {
@@ -1836,6 +1890,13 @@ impl ChainState {
                 if settled.contains(prop.resolution_id) {
                     continue;
                 }
+                if is_self_resignation(prop.proposer, prop.add, prop.remove, prop.rules_version)
+                    && tip.iter().any(|m| m == prop.proposer)
+                {
+                    // An active anchor who legitimately withdrew their own resignation before a
+                    // later roster change is not a former-roster takeover attempt.
+                    continue;
+                }
                 if idx
                     .is_complete_now(self.epoch, &tip, tip_rv, &allowed, prop.resolution_id)
                     .is_some()
@@ -2088,6 +2149,8 @@ pub struct ResolutionView {
     pub remove: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_version: Option<u32>,
+    #[serde(default)]
+    pub is_self_resignation: bool,
     pub reason: String,
     pub status: ResolutionStatus,
     pub decided_seq: Option<u64>,
@@ -2197,6 +2260,8 @@ pub fn inspect_governance(
             st.last_activity_at_ms = Some(st.last_activity_at_ms.map_or(prop.created_at, |t| t.max(prop.created_at)));
         }
 
+        let is_self_resign =
+            is_self_resignation(prop.proposer, prop.add, prop.remove, prop.rules_version);
         let (roster, status, decided_seq, decided_at_ms, first_complete_at_ms, ripe_at_ms) =
             if let Some((idx_pos, step)) = decided_by_id.get(prop.resolution_id) {
                 let st = if step.is_final {
@@ -2235,19 +2300,31 @@ pub fn inspect_governance(
                 (tip.clone(), ResolutionStatus::Voting, None, None, None, None)
             } else {
                 // Closed past deadline without entering notice / settling: distinguish Rejected vs Expired.
-                let rejects = tip
-                    .iter()
-                    .filter(|m| {
-                        matches!(
-                            idx.live_ballot(prop, m.as_str()),
-                            Some(b) if b.choice == CouncilVoteChoice::Reject
-                        )
-                    })
-                    .count();
-                let st = if rejects >= reject_blocking_threshold(tip.len()) {
-                    ResolutionStatus::Rejected
+                let st = if is_self_resign {
+                    let self_rejected = matches!(
+                        idx.live_ballot(prop, prop.proposer),
+                        Some(b) if b.choice == CouncilVoteChoice::Reject
+                    );
+                    if self_rejected {
+                        ResolutionStatus::Rejected
+                    } else {
+                        ResolutionStatus::Expired
+                    }
                 } else {
-                    ResolutionStatus::Expired
+                    let rejects = tip
+                        .iter()
+                        .filter(|m| {
+                            matches!(
+                                idx.live_ballot(prop, m.as_str()),
+                                Some(b) if b.choice == CouncilVoteChoice::Reject
+                            )
+                        })
+                        .count();
+                    if rejects >= reject_blocking_threshold(tip.len()) {
+                        ResolutionStatus::Rejected
+                    } else {
+                        ResolutionStatus::Expired
+                    }
                 };
                 (tip.clone(), st, None, None, None, None)
             };
@@ -2265,14 +2342,22 @@ pub fn inspect_governance(
             }
         }
 
+        // For a unilateral self-resignation, only the resigning anchor's ballot is required
+        // (other anchors are neither required to vote nor penalized as `missed`).
+        let ballot_members: Vec<&String> = if is_self_resign {
+            roster.iter().filter(|m| m.as_str() == prop.proposer).collect()
+        } else {
+            roster.iter().collect()
+        };
+
         let mut approves_count = 0usize;
         let mut rejects_count = 0usize;
         let mut abstains_count = 0usize;
         let mut missed_count = 0usize;
         let mut pending_count = 0usize;
-        let mut ballots = Vec::with_capacity(roster.len());
+        let mut ballots = Vec::with_capacity(ballot_members.len());
 
-        for m in &roster {
+        for m in ballot_members {
             let live = idx.live_ballot(prop, m.as_str());
             let (b_status, rev, voted_at_ms, is_proposer, reason) = match live {
                 Some(b) => {
@@ -2356,6 +2441,7 @@ pub fn inspect_governance(
             add: prop.add.to_vec(),
             remove: prop.remove.to_vec(),
             rules_version: prop.rules_version,
+            is_self_resignation: is_self_resign,
             reason: prop.reason.to_string(),
             status,
             decided_seq,
@@ -2363,7 +2449,7 @@ pub fn inspect_governance(
             first_complete_at_ms,
             ripe_at_ms,
             roster_size: roster.len(),
-            needed: need(roster.len()),
+            needed: if is_self_resign { 1 } else { need(roster.len()) },
             approves_count,
             rejects_count,
             abstains_count,
@@ -2911,7 +2997,7 @@ fn log_changes(rules: &CouncilRules, before: &ChainState, after: &ChainState, no
     for (id, first) in &after.pending {
         if !before.pending.contains_key(id) || !same_epoch {
             info!(
-                "Anchor nodes: resolution {} reached >2/3 approval; notice period ends in {} s",
+                "Anchor nodes: resolution {} entered notice period; notice period ends in {} s",
                 short(id),
                 first.saturating_add(rules.notice_ms()).saturating_sub(now_ms) / 1000,
             );
@@ -3365,5 +3451,140 @@ mod tests {
         c.advance(&r, &evs, t_late + 1000, &PeerView::alone(t_late + 1000));
         assert_eq!(c.applied_list(), keys("ade"));
         assert!(c.alarms.iter().any(|al| al.resolution_id == rid("evil") && al.kind == "former_roster_quorum"));
+    }
+
+    #[test]
+    fn unilateral_self_resignation_enters_notice_without_peer_votes_and_ignores_peer_reject() {
+        let r = rules("9", "abcd", 3 * 86_400);
+        let t0 = 1_000_000_000_000u64;
+        // Anchor `a` unilaterally resigns; all other anchors vote Reject — cannot block it.
+        let evs = vec![
+            prop_ev("resign_a", 'a', t0, 0, "", "a", 3 * 86_400),
+            vote_ev("resign_a", 'b', t0 + 100, CouncilVoteChoice::Reject, 1),
+            vote_ev("resign_a", 'c', t0 + 200, CouncilVoteChoice::Reject, 1),
+            vote_ev("resign_a", 'd', t0 + 300, CouncilVoteChoice::Reject, 1),
+        ];
+        let mut c = ChainState::new(&r, true, t0);
+        c.advance(&r, &evs, t0 + 1_000, &PeerView::alone(t0 + 1_000));
+        assert!(c.pending.contains_key(&rid("resign_a")), "enters notice immediately on self-sign");
+        assert_eq!(c.applied_list(), keys("abcd"), "still active during notice period");
+
+        // Mid-notice inspection shows is_self_resignation=true, needed=1, only proposer's ballot.
+        let ov_notice = inspect_governance(&r, &c, &evs, t0 + DAY_MS, None);
+        let rv = ov_notice.resolutions.iter().find(|x| x.resolution_id == rid("resign_a")).unwrap();
+        assert!(rv.is_self_resignation);
+        assert_eq!(rv.status, ResolutionStatus::Notice);
+        assert_eq!(rv.needed, 1);
+        assert_eq!(rv.approves_count, 1);
+        assert_eq!(rv.ballots.len(), 1);
+        assert_eq!(rv.ballots[0].member, key('a'));
+
+        // Notice completes + grace completes -> finalized cleanly to [b, c, d].
+        let t_ripe = t0 + 3 * DAY_MS + 2_000;
+        c.advance(&r, &evs, t_ripe, &PeerView::alone(t_ripe));
+        assert_eq!(c.decided.len(), 1);
+        assert!(!c.decided[0].is_final);
+        let t_final = t_ripe + HOUR_MS + 1_000;
+        c.advance(&r, &evs, t_final, &PeerView::alone(t_final));
+        assert_eq!(c.final_steps(), 1);
+        assert_eq!(c.applied_list(), keys("bcd"));
+
+        // Verify mirrored chain check accepts self-resignation history and other anchors are not penalized as missed.
+        assert!(c.verify_mirrored_chain(&r, &evs));
+        let ov_done = inspect_governance(&r, &c, &evs, t_final + 1_000, None);
+        let rv_done = ov_done.resolutions.iter().find(|x| x.resolution_id == rid("resign_a")).unwrap();
+        assert_eq!(rv_done.status, ResolutionStatus::Passed);
+        assert_eq!(rv_done.missed_count, 0);
+        for other in ['b', 'c', 'd'] {
+            let st = ov_done.member_stats.iter().find(|m| m.member == key(other)).unwrap();
+            assert_eq!(st.closed_eligible, 0, "other anchors not counted as eligible voters on self-resign");
+            assert_eq!(st.missed, 0);
+            assert_eq!(st.participation_rate_milli, 1000);
+        }
+    }
+
+    #[test]
+    fn unilateral_self_resignation_retraction_cancels_cannot_be_hijacked_and_no_false_alarm() {
+        let r = rules("9", "abc", 3 * 86_400);
+        let t0 = 1_000_000_000_000u64;
+        let mut evs = vec![prop_ev("resign_a", 'a', t0, 0, "", "a", 3 * 86_400)];
+        let mut c = ChainState::new(&r, true, t0);
+        c.advance(&r, &evs, t0 + 1_000, &PeerView::alone(t0 + 1_000));
+        assert!(c.pending.contains_key(&rid("resign_a")));
+
+        // `a` withdraws mid-notice; `b` and `c` voting Approve CANNOT hijack `a`'s retracted self-resignation.
+        evs.push(vote_ev("resign_a", 'a', t0 + DAY_MS, CouncilVoteChoice::Reject, 1));
+        evs.push(vote_ev("resign_a", 'b', t0 + DAY_MS + 100, CouncilVoteChoice::Approve, 1));
+        evs.push(vote_ev("resign_a", 'c', t0 + DAY_MS + 200, CouncilVoteChoice::Approve, 1));
+        c.advance(&r, &evs, t0 + DAY_MS + 1_000, &PeerView::alone(t0 + DAY_MS + 1_000));
+        assert!(!c.pending.contains_key(&rid("resign_a")), "retraction drops self-resign from notice");
+
+        // Even past the 3d deadline, it does not settle and is marked Rejected (withdrawn).
+        let t_after = t0 + 4 * DAY_MS;
+        c.advance(&r, &evs, t_after, &PeerView::alone(t_after));
+        assert_eq!(c.applied_list(), keys("abc"));
+        let ov = inspect_governance(&r, &c, &evs, t_after, None);
+        let rv = ov.resolutions.iter().find(|x| x.resolution_id == rid("resign_a")).unwrap();
+        assert_eq!(rv.status, ResolutionStatus::Rejected);
+
+        // A subsequent unrelated roster change (admitting `d`) must NOT raise a false `former_roster_quorum` alarm!
+        evs.push(prop_ev("add_d", 'b', t_after + 1_000, 0, "d", "", 7 * 86_400));
+        evs.push(vote_ev("add_d", 'c', t_after + 2_000, CouncilVoteChoice::Approve, 1));
+        c.advance(&r, &evs, t_after + 3_000, &PeerView::alone(t_after + 3_000));
+        let t_ripe = t_after + 3 * DAY_MS + 5_000;
+        c.advance(&r, &evs, t_ripe, &PeerView::alone(t_ripe));
+        let t_fin = t_ripe + HOUR_MS + 1_000;
+        c.advance(&r, &evs, t_fin, &PeerView::alone(t_fin));
+        assert_eq!(c.applied_list(), keys("abcd"));
+        assert!(
+            c.alarms.is_empty(),
+            "withdrawn self-resignation by still-active anchor must not raise false alarm: {:?}",
+            c.alarms
+        );
+    }
+
+    #[test]
+    fn unilateral_self_resignation_last_anchor_floor_and_simultaneous_race() {
+        let t0 = 1_000_000_000_000u64;
+
+        // 1. Sole remaining anchor cannot resign.
+        let r_solo = rules("9", "a", 3 * 86_400);
+        let evs_solo = vec![prop_ev("solo_resign", 'a', t0, 0, "", "a", 3 * 86_400)];
+        let mut c_solo = ChainState::new(&r_solo, true, t0);
+        c_solo.advance(&r_solo, &evs_solo, t0 + 1_000, &PeerView::alone(t0 + 1_000));
+        assert!(c_solo.pending.is_empty());
+        c_solo.advance(&r_solo, &evs_solo, t0 + 4 * DAY_MS, &PeerView::alone(t0 + 4 * DAY_MS));
+        assert_eq!(c_solo.applied_list(), keys("a"));
+        let ov_solo = inspect_governance(&r_solo, &c_solo, &evs_solo, t0 + 4 * DAY_MS, None);
+        assert_eq!(ov_solo.resolutions[0].status, ResolutionStatus::Moot);
+
+        // 2. Last 2 anchors [a, b] resign simultaneously -> canonical order settles `a` first,
+        //    leaving `b` as the last anchor; `b`'s resignation becomes Moot (last-anchor floor!).
+        let r_pair = rules("9", "ab", 3 * 86_400);
+        let evs_pair = vec![
+            prop_ev("resign_a", 'a', t0, 0, "", "a", 3 * 86_400),
+            prop_ev("resign_b", 'b', t0 + 1_000, 0, "", "b", 3 * 86_400),
+        ];
+        let mut c_pair = ChainState::new(&r_pair, true, t0);
+        c_pair.advance(&r_pair, &evs_pair, t0 + 2_000, &PeerView::alone(t0 + 2_000));
+        assert_eq!(c_pair.pending.len(), 2, "both valid while roster has 2 anchors");
+
+        let t_ripe = t0 + 3 * DAY_MS + 5_000;
+        c_pair.advance(&r_pair, &evs_pair, t_ripe, &PeerView::alone(t_ripe));
+        assert_eq!(c_pair.decided.len(), 1);
+        assert_eq!(c_pair.decided[0].resolution_id, rid("resign_a"));
+
+        let t_fin = t_ripe + HOUR_MS + 1_000;
+        c_pair.advance(&r_pair, &evs_pair, t_fin, &PeerView::alone(t_fin));
+        assert_eq!(c_pair.final_steps(), 1);
+        assert_eq!(c_pair.applied_list(), keys("b"));
+        assert!(c_pair.pending.is_empty(), "second resignation dropped once only 1 anchor remains");
+
+        // Advancing further never empties the roster.
+        c_pair.advance(&r_pair, &evs_pair, t_fin + 5 * DAY_MS, &PeerView::alone(t_fin + 5 * DAY_MS));
+        assert_eq!(c_pair.applied_list(), keys("b"));
+        let ov_pair = inspect_governance(&r_pair, &c_pair, &evs_pair, t_fin + 1_000, None);
+        let rb = ov_pair.resolutions.iter().find(|x| x.resolution_id == rid("resign_b")).unwrap();
+        assert_eq!(rb.status, ResolutionStatus::Moot);
     }
 }

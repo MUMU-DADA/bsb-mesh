@@ -54,6 +54,7 @@
 3. **满票即进公示期**：只要在投票截止前赞成票达到门槛，该决议**立刻**进入 3 天公示期（不必傻等投票期限结束）。这期间全网都能在任何节点看到待生效决议，它还不起任何作用；投票截止前没凑够赞成票的决议会自动过期（`expired`），反对+弃权已使赞成不可能够数的会直接记为否决（`rejected`）。
 4. **确认**：公示期满，各节点再用大约 1 小时和自己置顶的节点核对同一份决议编号；置顶的节点们互相印证了同一个结论，才算最终定下来。
 5. **生效与网内规则升级**：新名单（或新的 `active_rules_version`）开始算数，各节点把这一步记进自己的档案。从此这一步谁也改写不了；若决议或创世任命将 `active_rules_version` 升至超出旧版程序支持的最高规则版本，旧节点会立刻告警（`unsupported_rules_upgrade`）并关闭写/读服务返回 `503`，提示运营者升级二进制，而无需更换 `network_id`。
+6. **锚点单方自主退位（纯自我移除）**：如果某个锚点节点决定主动下线，可以执行 `bsb-mesh council resign --yes`（或发起仅含 `--remove <自己>`、不含新增与规则升级的 `council.propose`）。这类决议**无需其他锚点投票**（本人确认 `1/1` 即刻进入 **3 天公示期 + 确认期**），其他锚点既不能阻拦也不会因此被记为缺席；公示期内本人仍可随时用 `council veto` 撤回退位。但受**“最后 1 人禁退”底线**约束：当名单仅剩 1 个锚点时禁止退位（若最后 2 个锚点同时发起退位，按确定性顺序先执行较早的一条，另一条自动失效作废，确保网络不会退成空名单）。
 
 为什么要公示期，而不是签够就生效：
 
@@ -127,6 +128,7 @@ bsb-mesh network --export > 我的网络.toml     # 发给想加入的人
 bsb-mesh council status                                # 现在的名单、进行中的决议、投票期限规则、告警
 bsb-mesh council propose --add <节点公钥> --voting-days 7 --reason "接纳社区节点"
                                                        # 发起独立决议（也支持 --remove、--voting-hours/--voting-secs）
+bsb-mesh council resign --yes --reason "服务器退役"     # 锚点单方自主退位（免他人投票，直接进 3 天公示期；最后 1 人禁退）
 bsb-mesh council vote --resolution <决议编号> --choice approve|reject|abstain --reason "核验通过"
                                                        # 针对某条决议显式投票或改票
 bsb-mesh council sign --proposal <决议编号>             # 快捷方式：投赞成票（approve）
