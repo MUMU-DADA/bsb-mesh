@@ -21,20 +21,44 @@
 # describes. Networks with different definitions share nothing.
 
 # A name for people; it is not part of the network definition.
-name = ""
+name = "bsb-mesh-mainnet"
 # Nodes to connect to first (public base URLs). Not part of the network definition.
-bootstrap_peers = []
+bootstrap_peers = [
+  "https://bsb-mesh01.mumudada.xyz",
+  "https://bsb-mesh02.mumudada.xyz",
+]
 # Where the genesis data (database.zip) can be had. Not part of the network definition; what
-# counts is the fingerprint `genesis_hash` below, which `import-genesis` checks.
+# counts is the per-site fingerprint map `[network.genesis_hashes]` below, which `import-genesis`
+# and P2P `bootstrap-genesis` cryptographically verify.
 genesis_data = ""
 
 [network]
 genesis_hash = ""
-genesis_keys = []
-genesis_keys_required = 1
-seed_keys = []
+genesis_keys = [
+  "03c80b19a82eebf9d679205c71e730e53a7fe59fb018eede12e81eefc6c35bc6",
+  "0ebb516b03ce115056ef490d689d13b8c318e89131756de97e7bc9b0a20c8513",
+  "8633de8e4db86ad09e26fdaf7ae590e165cc53dfff89c04c9a22a069983aca41",
+]
+genesis_keys_required = 2
+seed_keys = [
+  "33d25022735161333a709776b0a078a857bae012292bff53ea133d4583120df2",
+  "425a56ffd32e35c87fb1baba0628b6b4dff3f9378303148efd0c5ed76dcf25f6",
+]
 submit_pow_bits = 18
 vote_pow_bits = 14
 bridge_crowd_vote_milli = 300
 crowd_cap_milli = 1000
 council_notice_secs = 259200
+
+# Per-site v2 SHA-256 genesis fingerprints, snapshot cut-off timestamps, and upstream sources:
+# - Bilibili:
+#     Source   : Upstream BilibiliSponsorBlock (bsbsb.top) final official pre-shutdown database.zip archive
+#     Cut-off  : 2026-12-03T21:10:58Z (2026-12-04 05:10:58 CST, max timeSubmitted = 1796332258911)
+#     Rows     : 480,801 segments (472,108 visible), 318,689 videos, 52,656 visible contributors
+# - YouTube:
+#     Source   : Upstream official SponsorBlock public archive (rsync://rsync.sponsor.ajay.app/sponsorblock / https://sponsor.ajay.app/database)
+#     Snapshot : latest.txt = 1797187380657 (2026-12-13T18:43:00.657Z / 2026-12-14 02:43:00.657 CST; fetched 2026-12-13T19:30Z)
+#     Rows     : 22,723,178 segments (18,951,153 visible), 189,606 lockCategories, 132 vipUsers, 10,875,961 videos, 1,281,101 visible contributors
+[network.genesis_hashes]
+Bilibili = "3c3423b266b4baef0b3b9f5398cd33fe31cd5666a6886905b98980c8296656b5"
+YouTube = "ecfcb56d666b30765487d3db96a7955e18f499c1bebf0ca630bbcb9cb84022c0"

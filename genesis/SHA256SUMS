@@ -1,0 +1,8 @@
+# Official bsb-mesh-mainnet raw genesis archives (SHA-256 of ZIP files)
+# Verify with: shasum -a 256 -c SHA256SUMS
+9af81265bdab36681079e7fdb51952633f2aeb6a4283ba0c6de560d8a8646c9f  bilibili-genesis-20261203.zip
+af946582cb7612826a80c6488e06ce5004f298db9260ccdf3445febeb156b40e  youtube-genesis-1797187380657.zip
+
+# Corresponding bsb-mesh v2 per-site genesis fingerprints (`[network.genesis_hashes]`):
+# Bilibili = 3c3423b266b4baef0b3b9f5398cd33fe31cd5666a6886905b98980c8296656b5
+# YouTube  = ecfcb56d666b30765487d3db96a7955e18f499c1bebf0ca630bbcb9cb84022c0

@@ -14,6 +14,9 @@
 *.env
 config.toml
 database.zip
+/genesis/*.zip
+/genesis/*.zst
+/genesis/*.csv
 TODO.md
 REVIEW*.md
 loadtest-*.json
