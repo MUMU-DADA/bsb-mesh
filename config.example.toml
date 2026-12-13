@@ -18,12 +18,14 @@ genesis_hash = ""
 # [network.genesis_hashes]
 # Bilibili = ""
 # YouTube = ""
-# The genesis keys of this network (public keys). Whoever holds the private half of one can name
-# the network's anchor nodes outright (`bsb-mesh appoint`, docs/ANCHORS.md): the way out in an
-# emergency, not used in normal running; a genesis key does nothing else. They are part of the
-# network id: the same program under another genesis key is another network, unrelated to this
-# one. Make the key on a machine that is not a node (`bsb-mesh keygen`) and give `bsb-mesh init
-# --new-network --genesis-key` its public half; no node ever reads the private half.
+# The parent genesis keys of this network (public keys). Whoever holds the required threshold of
+# private halves can name the network's anchor nodes outright, enact in-network rule upgrades, and
+# authorize or revoke day-to-day child delegate certificates (`bsb-mesh appoint`, docs/ANCHORS.md):
+# the emergency backstop, not used in normal running; a genesis key does not vote, hide, ban, or
+# report statistics. They are part of the network id: the same program under another genesis key is
+# another network, unrelated to this one. Make the key on a machine that is not a node
+# (`bsb-mesh keygen --genesis`) and give `bsb-mesh init --new-network --genesis-key` its public
+# half; no node ever reads the private half.
 # Empty: nobody can override the anchor nodes.
 genesis_keys = [
   # "<64-char lower-hex hybrid key_id>",
@@ -52,9 +54,10 @@ bridge_crowd_vote_milli = 300
 # (With several anchor nodes both limits are under half of one anchor node's own.)
 crowd_cap_milli = 1000
 # The notice period, in seconds, for changes the anchor nodes make to their own list: an
-# independent resolution (`council.propose` / `council.vote`) that reaches > 2/3 approvals of all
-# current anchor nodes enters this notice period and takes effect once it has been public this
-# long without dropping below > 2/3 (docs/ANCHORS.md section 3). Default 3 days.
+# independent resolution (`council.propose` / `council.vote`) that reaches quorum of all current
+# anchor nodes (2/2 at n=2, 2/3 at n=3, > 2/3 for n>=4; or 1/1 for unilateral self-resignation)
+# enters this notice period and takes effect once it has been public this long without losing
+# quorum (docs/ANCHORS.md section 3). Default 3 days.
 # 0: no notice period; the list then follows from the records alone and old keys can rewrite it.
 # Only for tests and for private networks whose anchor keys are all in one hand.
 council_notice_secs = 259200
@@ -84,10 +87,11 @@ trusted_proxies = [
 # Header carrying the real client IP when the request comes from a trusted proxy, e.g.
 # "cf-connecting-ip" or "x-real-ip". Empty: use X-Forwarded-For, read from the right.
 client_ip_header = ""
-# Optional Bearer token for local/automated node write endpoints (/api/node/submitSegments,
-# /api/node/vote, /api/node/profile).
-# Empty (default): direct unproxied loopback (127.0.0.1 / [::1]) only; proxied traffic is rejected.
-# Non-empty: require `Authorization: Bearer <local_api_token>` (enables authenticated remote scripts).
+# Bearer token for local/automated node write endpoints (/api/node/submitSegments, /api/node/vote,
+# /api/node/profile). These endpoints ALWAYS require constant-time `Authorization: Bearer <token>`
+# authentication (no unauthenticated loopback bypass) and reject browser `Origin` / cross-site
+# `Sec-Fetch-Site` requests. `bsb-mesh init` / `join` fills this automatically; if left empty, the
+# node auto-generates a `0600` `<node_key_dir>/local_api.token` sidecar read by `bsb-mesh node`.
 local_api_token = ""
 # Built-in video sites hosted by this community node (must include at least 1 supported site:
 # "Bilibili", "YouTube"). Community nodes only sync and persist `global` + selected sites.
@@ -104,6 +108,9 @@ backend = "sqlite"
 url = ""
 # Maximum pooled read connections (0 = auto: [node] read_pool_size on SQLite, 16 on PostgreSQL)
 max_connections = 0
+# Build a covering partial index for 4-hex prefix queries on mechanical HDD storage nodes
+# (false by default to save ~2.2 GiB on SSDs; enable on large HDD archive/anchor nodes)
+hdd_covering_index = false
 
 [bsb_api]
 # Empty query HTTP status: 200 (default, matches BilibiliSponsorBlock) or 404 (YouTube SB style)
@@ -115,6 +122,8 @@ stale_while_revalidate_secs = 60
 view_flush_interval_secs = 30
 # Optional path to a local JSON file served at GET /api/ota (empty = disabled, returns 503)
 ota_file = ""
+# Optional in-process LRU response cache size in MiB for /api/skipSegments* (0 = disabled)
+segment_cache_mb = 0
 
 [legacy_bridge]
 # Allow existing unsigned BSB extensions (v0.18 / BiliFlashDrop / LSPosed) to submit & vote via this node

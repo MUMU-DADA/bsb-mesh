@@ -1,7 +1,7 @@
-//! The `bsb-mesh council` commands (rule set 7, docs/ANCHORS.md section 3):
-//! independent council resolutions (`council.propose`), per-resolution ballots (`council.vote`),
-//! full resolution audit inspection (`list`, `show`, `stats`), and chain maintenance
-//! (`adopt`, `establish`, `export`, `import`).
+//! The `bsb-mesh council` commands (rule set 8, docs/ANCHORS.md section 3):
+//! independent council resolutions (`council.propose`), unilateral self-resignation (`resign`),
+//! per-resolution ballots (`council.vote`), full resolution audit inspection (`list`, `show`,
+//! `stats`), and chain maintenance (`adopt`, `establish`, `export`, `import`).
 
 use anyhow::{anyhow, bail, Context, Result};
 use bsb_mesh::config::Config;

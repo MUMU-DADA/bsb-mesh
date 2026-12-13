@@ -1,30 +1,33 @@
-//! Who the anchor nodes of a network are (rule set 7, docs/ANCHORS.md section 3).
+//! Who the anchor nodes of a network are (rule set 8, docs/ANCHORS.md section 3).
 //!
 //! Two layers:
 //!
 //! - **Records**:
-//!   - `council.appoint` (`seq == 0`, `epoch >= 1`, signed by the network's genesis key(s)):
-//!     starts a new *epoch* and overrides everything before it (`epoch_start`).
+//!   - `council.appoint` (`seq == 0`, `epoch >= 1`, signed by the network's parent genesis key(s)
+//!     when `sub_epoch == 0`, or by authorized child delegate key(s) when `sub_epoch >= 1`):
+//!     starts a new `(epoch, sub_epoch)` and overrides everything before it (`epoch_start`).
 //!   - `council.propose` (signed by an anchor node): an independent resolution identified by its
-//!     `event_id` (`resolution_id`), proposing `add` / `remove` deltas, a human-readable `reason`,
-//!     and a custom voting window `voting_secs` (default 7 days, bounded between 3 days and 30 days
-//!     on mainnet). Multiple resolutions coexist and run in parallel without blocking or voiding
-//!     each other.
+//!     `event_id` (`resolution_id`), proposing `add` / `remove` deltas or an in-place
+//!     `rules_version` upgrade, a human-readable `reason`, and a custom voting window `voting_secs`
+//!     (default 7 days, bounded between 3 days and 30 days on mainnet). Multiple resolutions
+//!     coexist and run in parallel without blocking or voiding each other.
 //!   - `council.vote` (signed by an anchor node): an explicit ballot (`approve` / `reject` /
 //!     `abstain`, monotonic LWW `rev`) targeting a specific `resolution_id`. The proposer holds an
 //!     implicit `approve` (`rev = 0`) that they may override with an explicit vote (`rev >= 1`).
 //! - **The chain** ([`ChainState`]), persisted in a file of its own (`bsb-mesh.council.json`) next
-//!   to the database:
-//!   - A resolution reaches quorum when strictly more than two thirds (`floor(2n/3) + 1`) of the
-//!     *entire* current anchor roster hold a timely `approve` ballot (`created_at <= deadline_ms`).
+//!   to the database (and mirrored in `meta.council_chain_json`):
+//!   - A resolution reaches quorum when `>= need(|L|)` members of the *entire* current anchor
+//!     roster (`2/2` at `n = 2`, `2/3` at `n = 3`, `floor(2n/3) + 1` for `n >= 4`; or `1/1` for a
+//!     pure unilateral self-resignation) hold a timely `approve` ballot (`created_at <= deadline_ms`).
 //!     Non-voters and `abstain` ballots do NOT shrink the denominator (so tallying treats them like
 //!     opposing votes, defeating DDoS / holiday takeovers), while governance history and per-anchor
 //!     participation statistics explicitly distinguish `approve`, `reject`, `abstain`, and `missed`
 //!     (closed/expired without voting).
-//!   - As soon as a resolution reaches `> 2/3` approval before `deadline_ms`, it immediately enters
-//!     its notice period (`council_notice_secs`, 3 days on mainnet) without waiting for `deadline_ms`.
-//!     Before finalization (`is_final`), anchors may retract their vote (`rev + 1` -> `reject` or
-//!     `abstain`), even if the notice period extends past `deadline_ms`.
+//!   - As soon as a resolution reaches quorum before `deadline_ms`, it immediately enters its
+//!     notice period (`council_notice_secs`, 3 days on mainnet) without waiting for `deadline_ms`.
+//!     During the voting and notice periods, anchors may retract their vote (`rev + 1` -> `reject`
+//!     or `abstain`), even past `deadline_ms`; once the notice period finishes and the step settles
+//!     into grace confirmation, retractions are locked out.
 //!   - Each node settles ripe resolutions together with its *pinned peers* (`[federation]
 //!     pinned_peers`), backing provisional decisions to depth `FINAL_COUNT` (8) plus `grace_ms`
 //!     before applying them. Once final, a step is immutable on that node (a post-finalization
@@ -2402,15 +2405,15 @@ impl ChainState {
 pub enum ResolutionStatus {
     /// Open for voting (`now_ms < deadline_ms`, not yet complete).
     Voting,
-    /// Reached `> 2/3` approval before `deadline_ms`; waiting out `council_notice_secs`.
+    /// Reached quorum (`>= need(|L|)`) before `deadline_ms`; waiting out `council_notice_secs`.
     Notice,
     /// Provisionally decided (`!is_final`); confirming with pinned peers during grace period.
     Settling,
     /// Finalized and applied in the node's chain.
     Passed,
-    /// Closed past `deadline_ms` with active `reject` votes >= blocking threshold (`>= 1/3`).
+    /// Active `reject + abstain` ballots made reaching quorum mathematically impossible.
     Rejected,
-    /// Closed past `deadline_ms` without reaching `> 2/3` approval (timed out).
+    /// Closed past `deadline_ms` without reaching quorum (timed out).
     Expired,
     /// Delta no longer changes the current roster (superseded or invalid size).
     Moot,

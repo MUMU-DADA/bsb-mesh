@@ -11,13 +11,13 @@
 <rect x="0" y="0" width="960" height="560" rx="14" fill="#ffffff" stroke="#d1d5db"/>
 <text x="480" y="40" font-size="22" fill="#1f2937" font-weight="bold" text-anchor="middle">谁能决定什么</text>
 <rect x="40" y="70" width="880" height="84" rx="12" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
-<text x="64" y="104" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">创世密钥</text>
+<text x="64" y="104" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">创世密钥（母/子证书）</text>
 <text x="64" y="132" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">平时不出手。锚点节点串通、僵住、密钥被盗时才用。每次使用全网可见。</text>
-<text x="896" y="104" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">重新指定锚点名单，立即生效，压过一切；别的什么都不能做</text>
+<text x="896" y="104" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">紧急重设锚点名单或升级网内规则，立即生效；母证书签发/吊销子证书</text>
 <rect x="40" y="164" width="880" height="84" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
-<text x="64" y="198" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">超过三分之二的锚点节点</text>
-<text x="64" y="226" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">任一锚点可发起独立决议（默认 7 天、可设 3–30 天投票窗，多条并行互不阻塞）；赞成超 2/3 进 3 天公示期。</text>
-<text x="896" y="198" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">通过独立决议改锚点名单：接纳新锚点，换掉失联或作恶者</text>
+<text x="64" y="198" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">法定多数的锚点节点</text>
+<text x="64" y="226" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">任一锚点可发起独立决议（默认 7 天、可设 3–30 天表决期，并行互不阻塞）；达标（3 节点 2/3，4+ 超 2/3）进 3 天公示期。</text>
+<text x="896" y="198" font-size="15" fill="#1f2937" font-weight="normal" text-anchor="end">通过独立决议改锚点名单或升级网内规则（锚点亦可单方自主退位）</text>
 <rect x="40" y="258" width="880" height="84" rx="12" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
 <text x="64" y="292" font-size="17" fill="#1f2937" font-weight="bold" text-anchor="start">超过一半的锚点节点</text>
 <text x="64" y="320" font-size="13" fill="#6b7280" font-weight="normal" text-anchor="start">任何一个锚点节点单独说了不算（只有一个锚点节点的小网络除外）。</text>

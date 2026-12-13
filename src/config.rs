@@ -75,9 +75,10 @@ pub struct NodeConfig {
     /// right and skipping trusted proxies (the left-most entries are client-controlled).
     #[serde(default)]
     pub client_ip_header: String,
-    /// Optional Bearer token for local/automated node write endpoints (`/api/node/*`).
-    /// Empty (default): allow direct unproxied loopback (`127.0.0.1` / `[::1]`) requests only.
-    /// Non-empty: require `Authorization: Bearer <local_api_token>` (enables authenticated remote scripts).
+    /// Bearer token for local/automated node write endpoints (`/api/node/*`).
+    /// Always enforced via constant-time `Authorization: Bearer <token>` (no unauthenticated
+    /// loopback bypass). Auto-populated by `bsb-mesh init` / `join`; when empty in an existing
+    /// config, the node auto-generates a `0600` `<node_key_dir>/local_api.token` sidecar.
     #[serde(default)]
     pub local_api_token: String,
     /// Video sites hosted by this community node (must contain at least 1 supported built-in site,

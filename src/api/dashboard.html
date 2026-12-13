@@ -1001,7 +1001,7 @@ function renderNetwork() {
   const listText = t.appointment_seq
     ? (num(t.appointment_sub_seq)
         ? `第 ${int(t.appointment_seq)}.${int(t.appointment_sub_seq)} 期创世子证书任命`
-        : `第 ${int(t.appointment_seq)} 期创世任命`)
+        : `第 ${int(t.appointment_seq)} 期创世母证书任命`)
     : '起始名单';
   const item = (lvl, icon, text, sub) => `<li><span class="ic ${lvl}">${I[icon]}</span><div>${text}${sub ? `<div class="sub">${sub}</div>` : ''}</div></li>`;
   const checks = [
@@ -1059,7 +1059,7 @@ function renderNetwork() {
       ${fp('事件集合', '本机持有的全部签名事件。', rec.root_xor_hash)}
       ${fp('跳过统计', '各锚点节点签名上报的每日跳过汇总。', sf.stats_root_hash)}
       ${fp('节点普查', '各锚点节点见证过的在线节点记录。', sf.nodes_root_hash)}
-      ${fp('显示名称', '用户和节点自己签名的名称档案。', sf.profiles_root_hash)}
+      ${fp('展示名称', '用户和节点自己签名的名称档案。', sf.profiles_root_hash)}
     </div>
     <details data-keep="fps"${S.open.fps ? ' open' : ''}><summary>分站点指纹与对账详情</summary><div class="kv">
       ${row('全局事件（治理、信任、名称）', rec.global_root_xor)}${siteRoots}
@@ -1227,7 +1227,7 @@ function renderNodes() {
 // ---------------------------------------------------------------- 5. council
 const RES = { voting: ['acc', '投票中', 'wait'], notice: ['warn', '公示中', 'wait'], settling: ['warn', '确认中', 'wait'], passed: ['good', '已通过', 'ok'], rejected: ['bad', '已否决', 'bad'], expired: ['', '超时未通过', ''], moot: ['', '已失效', ''] };
 const BALLOT = { approve: ['good', '赞成', 'ok'], reject: ['bad', '反对', 'bad'], abstain: ['', '弃权', ''], pending: ['', '未投', 'wait'], missed: ['', '缺席', ''] };
-const ALARM = { expired_backdated_quorum: '一项已过期的决议后来凑够了倒填日期的签名', former_roster_quorum: '一份由旧名单成员签署的名单凑够了签名' };
+const ALARM = { expired_backdated_quorum: '一项已过期的决议后来凑够了倒填日期的签名', former_roster_quorum: '一份由旧名单成员签署的名单凑够了签名', unsupported_rules_upgrade: '网络已启用更高版本的规则集，请升级本节点程序' };
 function renderCouncil() {
   const d = S.net, cd = S.cn; if (!d || !cd) return;
   const t = d.trust || {}, me = d.self_node;
@@ -1241,8 +1241,8 @@ function renderCouncil() {
   const delKeys = cd.delegate_keys || [];
   const srcText = num(cd.epoch)
     ? (num(cd.sub_epoch)
-        ? `第 ${int(cd.epoch)}.${int(cd.sub_epoch)} 期子证书任命`
-        : `第 ${int(cd.epoch)} 期创世任命`)
+        ? `第 ${int(cd.epoch)}.${int(cd.sub_epoch)} 期创世子证书任命`
+        : `第 ${int(cd.epoch)} 期创世母证书任命`)
     : '起始名单';
   const delFact = delKeys.length
     ? `<div><div class="l">创世子证书</div><div class="v" data-tip="活跃子证书公钥：${esc(delKeys.map(shortId).join(', '))}">${int(cd.delegates_required || delKeys.length)} / ${int(delKeys.length)} 授权</div></div>`

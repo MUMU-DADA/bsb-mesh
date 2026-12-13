@@ -15,15 +15,20 @@ For a shorter introduction with pictures, in Chinese, see [GOVERNANCE.md](GOVERN
   through **independent resolutions** (`council.propose` + `council.vote`): each proposal is a
   standalone event with its own voting deadline (7 days by default, customizable within bounds)
   and multiple resolutions can run in parallel without blocking or voiding each other. A resolution
-  that receives `approve` ballots from more than two thirds of the entire current anchor roster
-  before its deadline immediately enters the network's **notice period** (3 days by default) and
-  takes effect once that notice period and grace confirmation complete without losing quorum.
+  that receives `approve` ballots reaching the council quorum (`2/2` at `n = 2`, `2/3` at `n = 3`,
+  and strictly more than two thirds `floor(2n/3) + 1` for `n >= 4`; or `1/1` for a pure unilateral
+  self-resignation) before its deadline immediately enters the network's **notice period** (3 days
+  by default) and takes effect once that notice period and grace confirmation complete without
+  losing quorum.
   Each node decides that together with the nodes its operator chose to trust (its pinned peers)
   and writes the outcome down; what it has written down nobody can rewrite later.
-- The **genesis key** can name the list outright, at once, overriding everything. That is all it
-  can do, and it is meant for emergencies: anchor nodes that collude, a list that is deadlocked,
+- The **genesis key** (or an authorized **child delegate certificate** issued by the parent genesis
+  key) can name the list outright or enact an in-network rule upgrade, at once, overriding
+  everything, while the parent genesis key alone can authorize or revoke child delegate
+  certificates. It is meant for emergencies: anchor nodes that collude, a list that is deadlocked,
   keys that were stolen. In normal running it is not used and not needed. It does not vote, hide,
-  ban, or report statistics, and no node needs it to run. Its private half belongs offline.
+  ban, or report statistics, and no node needs it to run. The parent genesis key's private half
+  belongs offline in cold storage.
 - Anchor nodes hold authority **together**: with more than one anchor node, no single one can hide
   a segment, ban a user or take a segment out of service with votes of its own.
 - Everything a node computes FROM the list of anchor nodes (which segments are served, votes,
@@ -400,7 +405,7 @@ no anchor nodes as far as it is concerned), serves no segments or statistics (`5
 - **The chain is a file of its own** next to the database (for `bsb-mesh.db`:
   `bsb-mesh.council.json`; deleting `bsb-mesh.db*` to rebuild a database leaves it alone), and is
   also automatically mirrored to `meta.council_chain_json` inside the database (SQLite or
-  (SQLite or PostgreSQL, leaving the four immutable genesis tables untouched). When `.council.json`
+  PostgreSQL, leaving the four immutable genesis tables untouched). When `.council.json`
   is absent, the mirrored JSON is restored automatically only after `verify_mirrored_chain` verifies
   its `network_id`, `epoch_start`, and that every finalized step is historically borne out by the
   node's own signed event log (so a tampered database mirror cannot forge an anchor roster). A
@@ -441,9 +446,10 @@ With `T > 0`, for honest nodes:
   an old list that fall into the wrong hands later, and members that were removed, can sign what
   they like: an alarm, nothing more.
 - **No list without the current members.** A resolution only settles with timely `approve` ballots
-  of more than two thirds of the entire list in force at that step, as the deciding node knows it.
-  Fewer cannot pass a resolution (and non-voters never shrink the threshold). Pinned peers cannot
-  invent a list either: what they report counts only where the node's own records bear it out.
+  meeting the required quorum (`need(|L|)`, section 3.3) of the entire list in force at that step,
+  as the deciding node knows it. Fewer cannot pass a resolution (and non-voters never shrink the
+  threshold). Pinned peers cannot invent a list either: what they report counts only where the
+  node's own records bear it out.
 - **Fewer than half of a node's pinned peers, lying or silent, cannot make it take an
   outcome.**
 - **An ordinary change goes through by itself** on every node for which more than half of its
@@ -639,9 +645,12 @@ statements apply at once, its unit's votes are not limited, a legacy user is "th
 through any of its bridges (also for genesis segments), and submissions by its own key pass a
 locked category. None of this holds for an anchor node that is one of several.
 
-## 5. The genesis key
+## 5. The genesis key (parent & child certificates)
 
-**What it can do**: name the anchor nodes of its own network, at once (section 3.2). Nothing else.
+**What it can do**: name the anchor nodes of its own network and optionally raise the in-place
+`rules_version`, at once (section 3.2); in addition, the root **parent genesis key(s)** can
+authorize, rotate, or revoke day-to-day **child delegate certificates** (`delegate_keys`). It does
+not vote, hide, ban, or report statistics.
 
 **What it is for**: emergencies. The anchor nodes look after their own list; a network that needed
 its genesis key for everyday changes would not be run by its community. The genesis key is the
@@ -665,11 +674,15 @@ appointment need more than one holder (for example 2 of 3). This has to be decid
 network is started, since it is part of the network id.
 
 **If it is lost**: nothing changes in normal running. The anchor nodes go on changing their own
-list; the network has lost its emergency exit.
+list (and any previously authorized child delegate keys remain active in the current parent epoch,
+though they can no longer be rotated or revoked if the parent keys are lost).
 
-**If it is stolen**: the thief can appoint. An appointment by the rightful holder with a higher
-number undoes it, and the thief can do the same again; there is no way to revoke a genesis key
-inside its network. The way out is a new network definition (section 7).
+**If it is stolen**: if a **child delegate key** is stolen, the offline **parent genesis key(s)**
+simply sign parent epoch `epoch + 1` with `--revoke-delegates` (or new `--delegate-keys`),
+revoking the compromised child key and overriding all of its appointments in-network without
+changing `network_id`. If the root **parent genesis key(s)** listed in `[network] genesis_keys`
+are stolen up to `genesis_keys_required`, there is no way to revoke a root parent genesis key
+inside its network; the way out is a new network definition (section 7).
 
 **Numbers only go up, and each is used once.** An appointment can only be replaced by one with a
 higher number, and the highest possible number can never be replaced. Count up by one. A second
@@ -732,15 +745,17 @@ bsb-mesh council stats                       # per-anchor participation stats (a
 
 - Multiple resolutions can be proposed and voted on in parallel. The proposer starts with an
   implicit `approve` (`rev = 0`) and can later override it with `council vote` (`rev >= 1`).
-- Once more than two thirds of the entire current anchor roster have `approve` ballots with
-  timestamps `<= deadline_ms`, the resolution immediately enters the notice period (`T`, 3 days on
-  mainnet) and then takes effect after grace confirmation (`G`) on every node whose pinned peers
-  answer (3.8, limits 5 and 6).
-- **Changing a vote / mid-notice retraction**: An anchor can update its ballot on an open
+- Once `>= need(|L|)` members of the entire current anchor roster (`2/2` at `n = 2`, `2/3` at
+  `n = 3`, `floor(2n/3) + 1` for `n >= 4`; or `1/1` for self-resignation) have `approve` ballots
+  with timestamps `<= deadline_ms`, the resolution immediately enters the notice period (`T`, 3
+  days on mainnet) and then takes effect after grace confirmation (`G`) on every node whose pinned
+  peers answer (3.8, limits 5 and 6).
+- **Changing a vote / notice-period retraction**: An anchor can update its ballot on an open
   resolution (`rev` increments automatically up to 32). New `approve` ballots are refused after
-  `deadline_ms`, while `reject` and `abstain` ballots remain accepted until finalization — if
-  approvals drop below `> 2/3` during the notice or grace period, the resolution is withdrawn from
-  pending/settling.
+  `deadline_ms`, while `reject` and `abstain` retraction ballots remain accepted during the voting
+  and notice periods — if approvals drop below `need(|L|)` before the notice period completes, the
+  resolution is withdrawn from `pending`. Once the notice period finishes and the step enters grace
+  confirmation (`decided`), retractions are locked out (section 3.3).
 - The commands refuse to sign through a node that is not established, that is on another
   network than `--config`, and (without `--force`) through a node that is not the signing key's
   own, or that decided a step differently from one of its pinned peers.
@@ -815,8 +830,9 @@ databases; the new definition's `seed_keys` name the anchor nodes to go on with,
 appointments and list changes, made for the old network id, are void. Nodes that do not follow
 stay on the old network and are no longer synced with.
 
-This is the only way to replace a genesis key, and it needs the operators' agreement, not the old
-key's.
+This is the only way to replace a root parent genesis key (`[network] genesis_keys`), and it needs
+the operators' agreement, not the old key's. (Child delegate keys, by contrast, are rotated or
+revoked in-network by the parent genesis key without changing the network definition; section 5.)
 
 Under a new definition every node's chain starts again, and with a notice period the nodes are
 then not established. The way to start: the operators who switch at the start run

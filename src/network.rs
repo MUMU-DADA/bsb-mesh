@@ -77,9 +77,9 @@ pub struct NetworkConfig {
     /// (1000 = one vote). A segment stops being served at -2000.
     #[serde(default = "default_crowd_cap_milli")]
     pub crowd_cap_milli: u32,
-    /// The notice period for changes the anchor nodes make to their own list, in seconds: a
-    /// change more than two thirds of them signed takes effect once it has been known for this
-    /// long without a second complete proposal turning up (docs/ANCHORS.md section 3).
+    /// The notice period for changes the anchor nodes make to their own list, in seconds: an
+    /// independent resolution that reaches council quorum enters this notice period and takes
+    /// effect once it has been public this long without losing quorum (docs/ANCHORS.md section 3).
     /// 0: no notice period, the list follows from the records alone; for tests and for private
     /// networks whose anchor keys are all in one hand.
     #[serde(default = "default_council_notice_secs")]

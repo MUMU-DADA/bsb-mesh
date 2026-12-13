@@ -18,7 +18,7 @@ use tracing::info;
 #[command(
     name = "bsb-mesh",
     version,
-    about = "Decentralized federated SponsorBlock-compatible node for Bilibili"
+    about = "Decentralized federated SponsorBlock-compatible node (Bilibili & YouTube)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -348,7 +348,7 @@ enum Commands {
         action: String,
         #[arg(long)]
         category: Option<String>,
-        /// Target site for `video_category` (defaults to Bilibili) or optional site for `segment`
+        /// Target site for `video_category` locks (defaults to Bilibili; omitted/forbidden for global `pubkey`, `legacy_user`, and `segment` subjects)
         #[arg(long)]
         service: Option<String>,
         #[arg(long, default_value = "")]
@@ -361,14 +361,14 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
-    /// Sign an appointment with a genesis key: name the anchor nodes of a network, overriding
-    /// whatever list is in force. This is the genesis key's whole job, and it is meant for
-    /// emergencies: in normal running the anchor nodes change their own list
-    /// (`bsb-mesh council`). Prints the event as JSON; POST it to any node's `/fed/v1/events` to
-    /// publish it network-wide. With several genesis keys, each signs the same `--number` and
-    /// `--anchors`. Needs no network access. The network is taken from `--config` (the node's
-    /// config file, or a copy of it), or named directly with `--network-id` on a machine that
-    /// has neither config nor database.
+    /// Sign an emergency appointment (`council.appoint`) with a parent genesis key or authorized
+    /// child delegate key: name the anchor nodes of a network (and optionally raise its in-place
+    /// `rules_version` or authorize/revoke child delegate certificates), overriding whatever list
+    /// is in force. In normal running the anchor nodes change their own list (`bsb-mesh council`).
+    /// Prints the event as JSON; POST it to any node's `/fed/v1/events` to publish it network-wide.
+    /// With M-of-N parent or child keys, `M` holders sign the exact same parameters. Needs no
+    /// network access. The network is taken from `--config`, or named directly with `--network-id`
+    /// on an air-gapped machine that has neither config nor database.
     Appoint {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
@@ -441,7 +441,7 @@ enum NodeCliCommand {
         /// Optional node base URL override (default: local loopback derived from `[node] listen`)
         #[arg(long)]
         url: Option<String>,
-        /// Optional Bearer token override (default: `[node] local_api_token`)
+        /// Optional Bearer token override (default: `[node] local_api_token` or `<node_key_dir>/local_api.token`)
         #[arg(long)]
         token: Option<String>,
         /// Optional JSON file matching `/api/node/submitSegments` body for batch submission
