@@ -869,6 +869,7 @@ async fn scenario4_smooth_promotion_backfills_missing_sites_during_notice_window
         serde_json::to_value(CouncilProposePayload {
             network: net_id.clone(),
             epoch: 0,
+            sub_epoch: 0,
             add: vec![cand_kp.pubkey_hex()],
             remove: vec![],
             rules_version: None,

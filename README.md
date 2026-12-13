@@ -125,13 +125,20 @@ bsb-mesh sign-profile --key ./author.key --name "独立贡献者" --rev 1     # 
 # 离线低开销流式导出上游兼容 database.zip 快照（严格只读、分块限速，不阻塞线上 serve）
 bsb-mesh export-snapshot --config config.toml --service Bilibili --out ./bilibili-database.zip --write-sha256
 
-# 出事时用创世密钥重新指定锚点名单（在保管创世密钥的机器上执行，不需要联网；
-# --number 比当前生效的编号大 1，立即生效并压过锚点节点此前的决定）
-bsb-mesh appoint --network-id <network_id> --key /安全的地方/genesis.key \
-  --number 1 --anchors <节点公钥>,<节点公钥> --out appointment.json
-# 同样推送到任意一个节点；各节点的 /fed/v1/network-definition 会显示生效的编号和锚点节点
+# 出事时用创世母证书/子证书重新指定锚点名单（在保管密钥的机器上执行，不需要联网；立即生效并压过此前决定）
+# 1) 离线母证书指定名单并签发子证书（--delegate-keys 支持 1-of-1 或 M-of-N）：
+bsb-mesh appoint --network-id <network_id> --key /安全冷存/genesis.key \
+  --number 1 --anchors <节点公钥>,<节点公钥> \
+  --delegate-keys <子证书公钥1>,<子证书公钥2> --delegates-required 1 --out parent-1.json
+# 2) 日常由子证书代为行使创世救火权（--sub-number >= 1，禁止子生孙）：
+bsb-mesh appoint --network-id <network_id> --key /温备/child1.key \
+  --number 1 --sub-number 1 --anchors <节点公钥>,<新节点公钥> --out child-1-1.json
+# 3) 若子证书泄露，用离线母证书签发下一期 --number 2 --revoke-delegates 即可一键吊销并覆盖：
+bsb-mesh appoint --network-id <network_id> --key /安全冷存/genesis.key \
+  --number 2 --anchors <节点公钥>,<新节点公钥> --revoke-delegates --out parent-2.json
+# 推送到任意一个节点；各节点的 /fed/v1/network-definition 与 /fed/v1/council 会显示生效的纪元与活跃子证书
 curl -X POST http://127.0.0.1:9876/fed/v1/events \
-  -H 'Content-Type: application/json' -d @appointment.json
+  -H 'Content-Type: application/json' -d @parent-1.json
 ```
 
 ## 全网统一一个结果
@@ -144,7 +151,7 @@ curl -X POST http://127.0.0.1:9876/fed/v1/events \
 | --- | --- |
 | `genesis_hash` | 创世数据的指纹。创世数据是唯一的根，所有节点都从它往后记。 |
 | `genesis_hashes` | 可选的按站点独立创世指纹表（`[network.genesis_hashes]`），非空时计入 `network_id`。 |
-| `genesis_keys` | 创世公钥：持有对应私钥的人可以在出事时重新指定锚点名单，除此之外什么都不能做。 |
+| `genesis_keys` | 创世母证书公钥（支持多签）：离线保管，可在紧急情况下重设锚点名单、升级网内规则版本，以及签发/轮换/吊销日常创世子证书。 |
 | `genesis_keys_required` | 一次指定需要几把创世密钥签同样的内容（默认 1；可以设成例如 3 把里签 2 把）。 |
 | `seed_keys` | 起始锚点节点（节点公钥）。此后由锚点节点自己改名单。 |
 | `council_notice_secs` | 锚点节点改名单的公示期（秒），默认 259200 即 3 天。0 表示不设公示期，只适合测试和密钥都在一个人手里的私网。 |

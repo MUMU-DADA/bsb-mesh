@@ -113,8 +113,11 @@ where
                             author: key.clone(),
                             network: p.network,
                             epoch: p.epoch,
+                            sub_epoch: p.sub_epoch,
                             anchors: p.anchors,
                             rules_version: p.rules_version,
+                            delegate_keys: p.delegate_keys,
+                            delegates_required: p.delegates_required,
                         });
                     }
                 }
@@ -148,8 +151,11 @@ pub fn load_all_council_records<C: DbConn + ?Sized>(conn: &C) -> Result<Vec<Coun
                                 author,
                                 network: p.network,
                                 epoch: p.epoch,
+                                sub_epoch: p.sub_epoch,
                                 anchors: p.anchors,
                                 rules_version: p.rules_version,
+                                delegate_keys: p.delegate_keys,
+                                delegates_required: p.delegates_required,
                             });
                         }
                     }
@@ -162,6 +168,7 @@ pub fn load_all_council_records<C: DbConn + ?Sized>(conn: &C) -> Result<Vec<Coun
                             created_at,
                             network: p.network,
                             epoch: p.epoch,
+                            sub_epoch: p.sub_epoch,
                             add: p.add,
                             remove: p.remove,
                             rules_version: p.rules_version,
@@ -263,7 +270,7 @@ pub fn load_council_wanted<C: DbConn + ?Sized>(
     let [(_, genesis_sql), (_, propose_sql), (_, vote_sql)] =
         council_statements_for_dialect(conn.dialect());
 
-    // 1. Genesis appointments (`seq == 0`, `epoch >= 1`).
+    // 1a. Parent/root genesis appointments (`seq == 0`, `epoch >= 1`, `sub_epoch == 0`).
     for key in &w.genesis_keys {
         conn.query_each(&genesis_sql, sql_params![key], |r| {
             let raw: String = r.get(2)?;
@@ -274,8 +281,45 @@ pub fn load_council_wanted<C: DbConn + ?Sized>(
                         author: key.clone(),
                         network: p.network,
                         epoch: p.epoch,
+                        sub_epoch: p.sub_epoch,
                         anchors: p.anchors,
                         rules_version: p.rules_version,
+                        delegate_keys: p.delegate_keys,
+                        delegates_required: p.delegates_required,
+                    });
+                }
+            }
+            Ok(())
+        })?;
+    }
+
+    // 1b. Two-phase child/delegate appointment discovery: load appointments authored by the
+    //     `delegate_keys` authorized by the winning root appointment (handles out-of-order sync
+    //     where a child record arrived before its parent delegation certificate).
+    let active_delegates = crate::council::active_delegate_keys_from_root_records(
+        &w.network_id,
+        &w.genesis_keys,
+        w.genesis_required,
+        &out,
+    );
+    for dkey in &active_delegates {
+        if w.genesis_keys.iter().any(|gk| gk == dkey) {
+            continue;
+        }
+        conn.query_each(&genesis_sql, sql_params![dkey], |r| {
+            let raw: String = r.get(2)?;
+            if let Ok(p) = serde_json::from_str::<CouncilAppointPayload>(&raw) {
+                if p.seq == 0 && p.epoch >= 1 {
+                    out.push(CouncilEvent::Appoint {
+                        event_id: r.get(0)?,
+                        author: dkey.clone(),
+                        network: p.network,
+                        epoch: p.epoch,
+                        sub_epoch: p.sub_epoch,
+                        anchors: p.anchors,
+                        rules_version: p.rules_version,
+                        delegate_keys: p.delegate_keys,
+                        delegates_required: p.delegates_required,
                     });
                 }
             }
@@ -302,6 +346,7 @@ pub fn load_council_wanted<C: DbConn + ?Sized>(
                                 created_at,
                                 network: p.network,
                                 epoch: p.epoch,
+                                sub_epoch: p.sub_epoch,
                                 add: p.add,
                                 remove: p.remove,
                                 rules_version: p.rules_version,
@@ -342,6 +387,7 @@ pub fn load_council_wanted<C: DbConn + ?Sized>(
                         created_at: r.2,
                         network: p.network,
                         epoch: p.epoch,
+                        sub_epoch: p.sub_epoch,
                         add: p.add,
                         remove: p.remove,
                         rules_version: p.rules_version,
@@ -394,7 +440,9 @@ pub fn load_council_history<C: DbConn + ?Sized>(
     let w = crate::council::Wanted {
         network_id: rules.network_id.clone(),
         genesis_keys: rules.genesis_keys.clone(),
+        genesis_required: rules.required.max(1),
         epoch: chain.epoch,
+        sub_epoch: chain.sub_epoch,
         members: chain.member_keys(),
         min_created_at_ms: 0,
         pinned_resolutions: pinned,
@@ -687,6 +735,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
                         &ev.author,
                         &p.network,
                         p.epoch,
+                        p.sub_epoch,
                         &ev.event_id,
                     ) {
                         trust_changed = true;

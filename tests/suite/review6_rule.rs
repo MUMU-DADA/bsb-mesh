@@ -49,6 +49,7 @@ fn res(tag: &str, signers: &str, epoch: u64, add: &str, remove: &str, created_at
         created_at,
         network: "net-1".into(),
         epoch,
+        sub_epoch: 0,
         add: keys(add),
         remove: keys(remove),
         rules_version: None,
@@ -76,8 +77,11 @@ fn appoint(author: char, epoch: u64, anchors: &str) -> CouncilEvent {
         author: key(author),
         network: "net-1".into(),
         epoch,
+        sub_epoch: 0,
         anchors: keys(anchors),
         rules_version: None,
+        delegate_keys: vec![],
+        delegates_required: 0,
     }
 }
 

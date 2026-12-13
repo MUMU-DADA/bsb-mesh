@@ -298,6 +298,12 @@ struct StatusResponse {
     established: bool,
     epoch: u64,
     #[serde(default)]
+    sub_epoch: u64,
+    #[serde(default)]
+    delegate_keys: Vec<String>,
+    #[serde(default)]
+    delegates_required: u32,
+    #[serde(default)]
     decided: Vec<council::StepReport>,
     #[serde(default)]
     notice_secs: u64,
@@ -373,6 +379,14 @@ async fn fetch_status(
     let raw: serde_json::Value = resp.json().await?;
     let parsed: StatusResponse = serde_json::from_value(raw.clone())?;
     Ok((parsed, raw))
+}
+
+fn fmt_epoch(epoch: u64, sub_epoch: u64) -> String {
+    if sub_epoch > 0 {
+        format!("{epoch}.{sub_epoch}")
+    } else {
+        epoch.to_string()
+    }
 }
 
 fn span(ms: u64) -> String {
@@ -454,11 +468,28 @@ async fn status(url: &str, json: bool) -> Result<()> {
         "Anchor list      : {}, {} finalized resolution(s) since",
         if st.epoch == 0 {
             "the definition's own list".to_string()
+        } else if st.sub_epoch == 0 {
+            format!("parent appointment no. {} by the genesis key(s)", st.epoch)
         } else {
-            format!("appointment no. {} by the genesis key(s)", st.epoch)
+            format!(
+                "child appointment no. {}.{} by the authorized delegate key(s)",
+                st.epoch, st.sub_epoch
+            )
         },
         st.decided.iter().filter(|d| d.is_final).count()
     );
+    if !st.delegate_keys.is_empty() {
+        println!(
+            "Child delegates  : {}/{} required ({})",
+            st.delegates_required.max(1),
+            st.delegate_keys.len(),
+            st.delegate_keys
+                .iter()
+                .map(|k| format!("{}…", short(k)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if !st.established {
         println!(
             "\nThis node is NOT ESTABLISHED: it applies no anchor list yet.\n  {}",
@@ -523,7 +554,7 @@ async fn status(url: &str, json: bool) -> Result<()> {
         for al in &st.alarms {
             println!(
                 "  epoch {} step {} [{}]: resolution {}",
-                al.epoch,
+                fmt_epoch(al.epoch, al.sub_epoch),
                 al.seq,
                 al.kind,
                 short(&al.resolution_id)
@@ -589,7 +620,7 @@ async fn show_resolution(url: &str, prefix: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     println!("Resolution   : {}", r.resolution_id);
-    println!("Epoch        : {}", r.epoch);
+    println!("Epoch        : {}", fmt_epoch(r.epoch, r.sub_epoch));
     println!("Status       : {}", status_str(r.status));
     if r.is_self_resignation {
         println!("Type         : unilateral self-resignation (notice period only; no other anchor votes required)");
@@ -648,7 +679,7 @@ async fn show_stats(url: &str, json: bool) -> Result<()> {
     }
     println!(
         "Council Governance Statistics (epoch {}, {} total resolutions: {} passed, {} rejected, {} expired, {} open):",
-        st.epoch,
+        fmt_epoch(st.epoch, st.sub_epoch),
         st.totals.total_resolutions,
         st.totals.passed,
         st.totals.rejected,
@@ -786,6 +817,7 @@ async fn propose(
     let payload = serde_json::to_value(CouncilProposePayload {
         network: st.network_id.clone(),
         epoch: st.epoch,
+        sub_epoch: st.sub_epoch,
         add: add.clone(),
         remove: remove.clone(),
         rules_version: upgrade_rules_to,
@@ -812,7 +844,7 @@ async fn propose(
         }
     );
     println!("  Resolution ID : {}", ev.event_id);
-    println!("  Epoch         : {}", st.epoch);
+    println!("  Epoch         : {}", fmt_epoch(st.epoch, st.sub_epoch));
     if is_self_resign {
         println!(
             "  Notice period : {} (1/1 self-approved; other anchors do not need to vote)",
@@ -892,6 +924,7 @@ async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
     let payload = serde_json::to_value(CouncilProposePayload {
         network: st.network_id.clone(),
         epoch: st.epoch,
+        sub_epoch: st.sub_epoch,
         add: Vec::new(),
         remove: vec![me.clone()],
         rules_version: None,
@@ -910,7 +943,7 @@ async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
 
     println!("Published unilateral self-resignation:");
     println!("  Resolution ID : {}", ev.event_id);
-    println!("  Epoch         : {}", st.epoch);
+    println!("  Epoch         : {}", fmt_epoch(st.epoch, st.sub_epoch));
     println!("  Removing self : {me}");
     println!(
         "  Notice period : {} (enters notice immediately; no other anchor votes required)",
@@ -1085,7 +1118,7 @@ fn establish(config: &Path, yes: bool) -> Result<()> {
     }
     println!(
         "Established chain at epoch {} ({} anchor node(s); digest {}).",
-        chain.epoch,
+        fmt_epoch(chain.epoch, chain.sub_epoch),
         chain.applied_list().len(),
         short(&chain.digest()),
     );

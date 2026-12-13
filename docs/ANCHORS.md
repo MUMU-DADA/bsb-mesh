@@ -79,17 +79,38 @@ Three signed event kinds (`origin = native`) govern the anchor list. All three c
 network id) and are void in every other network, though like every record they are stored and
 passed on by every node whether or not they count.
 
-1. **`council.appoint`** (proof-of-work as for a submission; emergency genesis appointments and optional in-network rule upgrades):
+1. **`council.appoint`** (proof-of-work as for a submission; emergency parent/child genesis appointments and optional in-network rule upgrades):
 
    ```json
-   { "network": "<network id>", "epoch": 2, "seq": 0, "anchors": ["<node key>", "..."], "rules_version": 9 }
+   {
+     "network": "<network id>",
+     "epoch": 2,
+     "sub_epoch": 0,
+     "seq": 0,
+     "anchors": ["<node key>", "..."],
+     "rules_version": 9,
+     "delegate_keys": ["<child delegate key>", "..."],
+     "delegates_required": 2
+   }
    ```
 
    - `anchors`: 1 to 32 node keys, lowercase hex, sorted, without duplicates (always the complete
-     list that starts the epoch).
+     list that starts the epoch or sub-epoch).
+   - `epoch`: `1 ..= 2^53 - 1` (the parent root epoch number).
+   - `sub_epoch`: optional `0 ..= 2^53 - 1` (default `0`, omitted when `0`).
+     - `sub_epoch == 0` is a **parent (root) appointment** signed by `genesis_keys_required` keys
+       from `[network] genesis_keys`. Only a parent appointment may set `delegate_keys` (`0 ..= 16`
+       sorted unique 64-hex public keys, omitted when empty) and `delegates_required` (`1 ..= |delegate_keys|`,
+       or `0` / omitted when `delegate_keys` is empty). Setting `delegate_keys = []` revokes all
+       child delegate certificates for that epoch.
+     - `sub_epoch >= 1` is a **child (delegate) appointment** under parent `epoch`, signed by
+       `delegates_required` keys from that active parent epoch's `delegate_keys`. A child
+       appointment **must not** carry `delegate_keys` or `delegates_required` (sub-delegation is
+       rejected at wire validation).
    - `rules_version`: optional `u32` (`RULES_VERSION ..= 1000`) setting the epoch's active rule
-     version in-place without changing `network_id`.
-   - `seq` must be `0`, and `epoch` is `1 ..= 2^53 - 1`. It counts when its author is a genesis key.
+     version in-place without changing `network_id` (a child appointment may keep or raise the
+     parent epoch's `rules_version`, never downgrade it).
+   - `seq` must be `0`.
    - Its `created_at` plays no part in epoch calculation, and a node never declines a
      `council.appoint` record for future timestamp skew.
 
@@ -108,7 +129,9 @@ passed on by every node whether or not they count.
    ```
 
    - An independent resolution identified by `resolution_id = event_id`.
-   - `epoch`: `0 ..= 2^53 - 1`, naming the epoch the resolution belongs to.
+   - `epoch`: `0 ..= 2^53 - 1`, and optional `sub_epoch`: `0 ..= 2^53 - 1` (default `0`, omitted
+     when `0`; `sub_epoch > 0` requires `epoch >= 1`), binding the resolution strictly to the exact
+     `(epoch, sub_epoch)` pair so proposals from `(epoch, 0)` never replay into `(epoch, 1)`.
    - `add`, `remove`: disjoint sorted unique lists of 64-hex node keys (each at most 32 entries).
    - `rules_version`: optional `u32` (`RULES_VERSION + 1 ..= 1000`) proposing an in-network rule
      upgrade (must strictly exceed the current `active_rules_version`). At least one of `add`,
@@ -143,25 +166,34 @@ passed on by every node whether or not they count.
    - The resolution's proposer holds an **implicit `approve` (`rev = 0`, timestamp `propose.created_at`)**
      which they may override with an explicit `council.vote` (`rev >= 1`).
 
-### 3.2 Epochs: what the genesis key says
+### 3.2 Epochs: parent genesis certificates & child delegate certificates
 
 Input: the network definition and the `council.appoint` records a node holds.
 
-1. Only records with `seq = 0`, `epoch >= 1`, an author among `genesis_keys` and this network's id
-   count here.
-2. They are grouped by `(epoch, anchors)`. A group is **complete** when `genesis_keys_required`
-   different genesis keys signed it.
-3. The complete group with the highest `epoch` **starts the epoch** a node is in: its list is the
-   list of anchor nodes, immediately, and whatever the anchor nodes did before is history. If
-   genesis keys completed two lists under the same number, the one that sorts first counts (key by
-   key; a list before a longer list it is the beginning of).
-4. No complete group: epoch 0, which starts from `seed_keys`.
+1. **Stage 1 — Parent (Root) Epoch (`sub_epoch == 0`):**
+   - Only records with `seq = 0`, `epoch >= 1`, `sub_epoch = 0`, an author among `genesis_keys`,
+     and this network's id count here.
+   - They are grouped by `(epoch, anchors, rules_version, delegate_keys, delegates_required)`. A
+     group is **complete** when `genesis_keys_required` different genesis keys signed it.
+   - The complete group with the highest `epoch` wins as the active parent appointment (ties under
+     the same `epoch` break deterministically by lowest canonical tuple).
+   - No complete parent group: `(epoch = 0, sub_epoch = 0)`, starting from `seed_keys` with no
+     child delegate keys.
+2. **Stage 2 — Child (Delegate) Sub-Epoch (`sub_epoch >= 1` under the winning parent `epoch`):**
+   - If the winning parent appointment authorized non-empty `delegate_keys` (threshold
+     `M = delegates_required`), records with `seq = 0`, `epoch == root.epoch`, `sub_epoch >= 1`,
+     empty `delegate_keys`, an author among `root.delegate_keys`, and effective
+     `rules_version >= root.rules_version` are grouped by `(sub_epoch, anchors, rules_version)`.
+   - A child group is **complete** when `M` distinct keys from `root.delegate_keys` signed it.
+   - If at least one child group is complete under `root.epoch`, the one with the highest
+     `sub_epoch` starts `(root.epoch, sub_epoch)` (inheriting `root.delegate_keys` / `M`);
+     otherwise `(root.epoch, 0)` applies directly.
 
-This is a function of the set of records, not of when or in what order they arrived. A node moves
-to a higher epoch (or, under one number, to the list that sorts first) the moment it holds the
-records, and never moves back. A second list under a used number therefore throws away what the
-anchor nodes decided in that epoch; only the genesis key can do that, and `bsb-mesh appoint`
-refuses to.
+Because epochs compare lexicographically by `(epoch, sub_epoch)`, a single offline parent
+appointment at `(epoch + 1, 0)` **immediately overrides and revokes** any compromised child
+delegate keys from `epoch` — even if an attacker pre-signed `(epoch, 2^53 - 1)`. Two-phase database
+loading ensures nodes converge to the exact same `(epoch, sub_epoch)` regardless of whether the
+parent or child record arrives first over federation.
 
 ### 3.3 Independent resolutions: what the anchor nodes say
 
@@ -647,9 +679,20 @@ records (with `--config` on a machine that holds the database), and says so wher
 An appointment that was signed and never published stays valid until a higher number is in
 force: destroy the file, or use the number.
 
-**A genesis key cannot be handed over inside its network.** A record "from now on key B" could
-always be answered by the old key with an earlier-numbered story of its own. A new holder means
-a new network definition (section 7).
+**Parent & child certificates (delegation and revocation inside the network).** While the root
+`genesis_keys` listed in `[network]` are immutable (part of `network_id`), operators can keep the
+parent root key(s) in deep offline cold storage (for example 2-of-3 paper/hardware shards) and use
+a parent appointment (`--sub-number 0 --delegate-keys <child1>,<child2> --delegates-required <M>`)
+to authorize 1-of-1 or M-of-N **child delegate keys** for day-to-day emergency response:
+
+- Child keys can sign child appointments (`--number <parent_epoch> --sub-number 1, 2, ...`) to
+  reset the anchor list or enact non-downgrading `rules_version` upgrades under that active parent
+  epoch, without ever touching the cold parent key(s).
+- Child keys **cannot** sub-delegate or modify `delegate_keys`.
+- If a child key is ever lost or compromised, the offline parent key(s) sign `--number <parent_epoch + 1>`
+  with `--revoke-delegates` (or rotated `--delegate-keys`), immediately revoking all old child keys
+  and overriding any `(parent_epoch, sub_epoch)` records the compromised child key signed, **without
+  changing `network_id`**.
 
 ## 6. Operating
 
@@ -704,17 +747,34 @@ bsb-mesh council stats                       # per-anchor participation stats (a
 - `council propose` on the only anchor node of a network warns that the node needs pinned peers
   once the proposed list is in force (3.4, the last paragraph).
 
-**The genesis key, in an emergency.** On the machine that holds it; no network access needed.
+**The genesis key (parent & child certificates), in an emergency.** On the machine that holds it;
+no network access needed.
 
 ```bash
-bsb-mesh appoint --network-id <network id> --key /safe/place/genesis.key \
-  --number 1 --anchors <node key>,<node key> --out appointment.json
+# 1. Parent root key appoints anchors AND issues 2-of-3 child delegate certificates (parent epoch 1):
+bsb-mesh appoint --network-id <network id> --key /cold/parent1.key \
+  --number 1 --anchors <node1>,<node2> \
+  --delegate-keys <child1>,<child2>,<child3> --delegates-required 2 \
+  --out parent-1.json
+
+# 2. Later emergency: authorized child keys reset anchors under parent epoch 1 (epoch 1.1) without touching cold storage:
+bsb-mesh appoint --network-id <network id> --key /warm/child1.key \
+  --number 1 --sub-number 1 --anchors <node1>,<node3> --out child-1-1a.json
+bsb-mesh appoint --network-id <network id> --key /warm/child2.key \
+  --number 1 --sub-number 1 --anchors <node1>,<node3> --out child-1-1b.json
+
+# 3. Revoke or rotate compromised child certificates using the cold parent key(s) (parent epoch 2 overrides all 1.*):
+bsb-mesh appoint --network-id <network id> --key /cold/parent1.key \
+  --number 2 --anchors <node1>,<node3> --revoke-delegates --out parent-2-revoke.json
+
 curl -X POST https://any-node.example/fed/v1/events \
-  -H 'Content-Type: application/json' -d @appointment.json
+  -H 'Content-Type: application/json' -d @parent-1.json
 ```
 
-`--number` is one more than `appointment_seq` in `/fed/v1/network-definition`. With several
-genesis keys each holder runs `appoint` with the same `--number` and `--anchors`.
+For a parent appointment, `--number` is one more than `appointment_seq` in `/fed/v1/network-definition`.
+For a child appointment, `--number` equals the active parent `appointment_seq` and `--sub-number` is
+one more than `appointment_sub_seq` (starting at `1`). With M-of-N keys, `M` holders sign the exact
+same parameters and POST each signed JSON event.
 
 **A node's own record of the list** (its chain, section 3.5):
 

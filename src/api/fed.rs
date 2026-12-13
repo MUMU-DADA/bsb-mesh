@@ -555,10 +555,13 @@ pub async fn get_fed_network_definition(State(state): State<AppState>) -> Respon
         "genesis_keys_required": net.genesis_keys_required,
         "seed_keys": net.seed_keys,
         "council_notice_secs": net.council_notice_secs,
-        // The appointment by the genesis key(s) the list goes back to (0: the definition's own
-        // list), and the steps the anchor nodes have taken since.
+        // The appointment by the genesis key(s) (or authorized child delegate key(s)) the list
+        // goes back to (0: the definition's own list), and the steps the anchor nodes have taken since.
         "appointment_seq": trust.council.epoch,
+        "appointment_sub_seq": trust.council.sub_epoch,
         "appointment_signers": trust.council.signers.iter().cloned().collect::<Vec<_>>(),
+        "delegate_keys": trust.council.delegate_keys,
+        "delegates_required": trust.council.delegates_required,
         "council_steps": trust.council.steps,
         "council": council_summary(&state, state.now_ms()),
         "anchors": trust.anchors.iter().cloned().collect::<Vec<_>>(),
@@ -602,7 +605,10 @@ fn council_summary(state: &AppState, now_ms: u64) -> serde_json::Value {
     serde_json::json!({
         "established": chain.established,
         "epoch": chain.epoch,
+        "sub_epoch": chain.sub_epoch,
         "epoch_start": chain.epoch_start,
+        "delegate_keys": chain.delegate_keys,
+        "delegates_required": chain.delegates_required,
         "active_rules_version": chain.applied_rules_version(),
         "max_supported_rules_version": crate::network::MAX_SUPPORTED_RULES_VERSION,
         "step_in_progress": chain.step_in_progress(),
@@ -634,6 +640,9 @@ pub async fn get_fed_council(
     let notice_ms = m.council.notice_ms();
     let mut body = serde_json::to_value(&report).unwrap_or_default();
     let mut extra = serde_json::json!({
+        "sub_epoch": chain.sub_epoch,
+        "delegate_keys": chain.delegate_keys,
+        "delegates_required": chain.delegates_required,
         "notice_secs": m.council.notice_secs,
         "grace_secs": m.council.grace_ms() / 1000,
         "default_voting_secs": m.council.default_voting_secs(),
@@ -735,6 +744,7 @@ pub async fn get_fed_council(
     }
     let trust_for_names = state.db.current_trust();
     let mut name_pks: Vec<String> = list.clone();
+    name_pks.extend(chain.delegate_keys.iter().cloned());
     if let Some(arr) = extra.get("resolutions").and_then(|v| v.as_array()) {
         for r in arr {
             if let Some(k) = r.get("proposer").and_then(|v| v.as_str()) {

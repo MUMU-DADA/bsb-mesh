@@ -260,36 +260,63 @@ pub const MAX_COUNCIL_REASON_BYTES: usize = 512;
 /// Maximum UTF-8 byte length of a council vote rationale.
 pub const MAX_COUNCIL_VOTE_REASON_BYTES: usize = 256;
 
-/// `council.appoint`: an emergency appointment by a network's genesis key(s) (docs/ANCHORS.md).
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// `council.appoint`: an emergency appointment by a network's root genesis key(s) (`sub_epoch == 0`)
+/// or by active child/delegate genesis key(s) (`sub_epoch >= 1`) authorized by the winning root
+/// appointment at `epoch` (docs/ANCHORS.md).
 ///
-/// Must have `seq == 0` and `epoch >= 1`. It starts a new epoch and overrides everything before it.
+/// Must have `seq == 0` and `epoch >= 1`. It starts a new `(epoch, sub_epoch)` and overrides
+/// everything before it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CouncilAppointPayload {
     /// The id of the network this is for. It is void anywhere else.
     pub network: String,
-    /// The number of the genesis appointment (from 1).
+    /// Root (parent) epoch number (`1..=MAX_APPOINT_SEQ`).
     pub epoch: u64,
+    /// Sub-epoch number (`0` for root/parent certificate appointments; `1..=MAX_APPOINT_SEQ` for
+    /// child/delegate certificate appointments under `epoch`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sub_epoch: u64,
     /// Must be 0 (genesis appointment).
     pub seq: u64,
     /// The node keys of the anchor nodes: the complete list, lowercase hex, sorted, no duplicates.
     pub anchors: Vec<String>,
-    /// Optional in-network rules version activated by this genesis appointment (preserves `network_id`).
+    /// Optional in-network rules version activated by this appointment (preserves `network_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_version: Option<u32>,
+    /// Optional sorted unique 64-hex child/delegate genesis keys (`0..=16`) authorized for `epoch`
+    /// by a root appointment (`sub_epoch == 0`). Empty (`[]`) revokes/omits child certificates;
+    /// forbidden when `sub_epoch > 0` (child certificates cannot sub-delegate).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegate_keys: Vec<String>,
+    /// Number of distinct `delegate_keys` required to enact a child appointment (`sub_epoch >= 1`)
+    /// under `epoch`. `0` (omitted) when `delegate_keys` is empty; `1..=delegate_keys.len()` otherwise.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub delegates_required: u32,
 }
 
 /// `council.propose`: an independent council resolution proposing additions and/or removals of
-/// anchor nodes (and/or an in-network rules version upgrade) within `epoch`, with a custom voting
-/// window `voting_secs`. Its `event_id` is the unique `resolution_id`. The proposer holds an
-/// implicit initial `approve` ballot (`rev = 0`).
+/// anchor nodes (and/or an in-network rules version upgrade) within `(epoch, sub_epoch)`, with a
+/// custom voting window `voting_secs`. Its `event_id` is the unique `resolution_id`. The proposer
+/// holds an implicit initial `approve` ballot (`rev = 0`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CouncilProposePayload {
     /// Network id this resolution belongs to (64-hex).
     pub network: String,
-    /// Epoch number this resolution belongs to (0 before any genesis appointment; >= 1 after).
+    /// Root epoch number this resolution belongs to (0 before any genesis appointment; >= 1 after).
     pub epoch: u64,
+    /// Sub-epoch number this resolution belongs to (0 under root epoch / definition; >= 1 after a child appointment).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sub_epoch: u64,
     /// Node keys to add (0..=MAX_ANCHORS, sorted, unique, lowercase 64-hex).
     #[serde(default)]
     pub add: Vec<String>,
@@ -791,13 +818,49 @@ pub fn validate_payload(
             if !is_hex_key(&p.network) {
                 return Err(ProtocolError::InvalidPayload(kind_str, "invalid network id".into()));
             }
-            if p.seq != 0 || p.epoch == 0 || p.epoch > MAX_APPOINT_SEQ {
+            if p.seq != 0 || p.epoch == 0 || p.epoch > MAX_APPOINT_SEQ || p.sub_epoch > MAX_APPOINT_SEQ {
                 return Err(ProtocolError::InvalidPayload(
                     kind_str,
                     format!(
-                        "council.appoint is reserved for genesis appointments (seq must be 0 and epoch in 1..={MAX_APPOINT_SEQ})"
+                        "council.appoint requires seq=0, epoch in 1..={MAX_APPOINT_SEQ}, and sub_epoch in 0..={MAX_APPOINT_SEQ}"
                     ),
                 ));
+            }
+            if p.sub_epoch > 0 {
+                if !p.delegate_keys.is_empty() || p.delegates_required != 0 {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        "child appointments (sub_epoch >= 1) cannot authorize or modify delegate_keys".into(),
+                    ));
+                }
+            } else if p.delegate_keys.is_empty() {
+                if p.delegates_required != 0 {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        "delegates_required must be 0 when delegate_keys is empty".into(),
+                    ));
+                }
+            } else {
+                let max_del = crate::network::MAX_GENESIS_KEYS;
+                let valid_delegates = p.delegate_keys.len() <= max_del
+                    && p.delegate_keys.iter().all(|k| is_hex_key(k))
+                    && p.delegate_keys.windows(2).all(|w| w[0] < w[1]);
+                if !valid_delegates {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        format!("delegate_keys must be 1..={max_del} sorted unique 64-hex keys"),
+                    ));
+                }
+                if p.delegates_required == 0 || (p.delegates_required as usize) > p.delegate_keys.len() {
+                    return Err(ProtocolError::InvalidPayload(
+                        kind_str,
+                        format!(
+                            "delegates_required must be in 1..={} (got {})",
+                            p.delegate_keys.len(),
+                            p.delegates_required
+                        ),
+                    ));
+                }
             }
             let well_formed = !p.anchors.is_empty()
                 && p.anchors.len() <= MAX_ANCHORS
@@ -834,10 +897,16 @@ pub fn validate_payload(
             if !is_hex_key(&p.network) {
                 return Err(ProtocolError::InvalidPayload(kind_str, "invalid network id".into()));
             }
-            if p.epoch > MAX_APPOINT_SEQ {
+            if p.epoch > MAX_APPOINT_SEQ || p.sub_epoch > MAX_APPOINT_SEQ {
                 return Err(ProtocolError::InvalidPayload(
                     kind_str,
-                    format!("epoch must be at most {MAX_APPOINT_SEQ}"),
+                    format!("epoch and sub_epoch must each be at most {MAX_APPOINT_SEQ}"),
+                ));
+            }
+            if p.epoch == 0 && p.sub_epoch > 0 {
+                return Err(ProtocolError::InvalidPayload(
+                    kind_str,
+                    "sub_epoch must be 0 when epoch is 0".into(),
                 ));
             }
             if p.add.is_empty() && p.remove.is_empty() && p.rules_version.is_none() {
@@ -2849,9 +2918,25 @@ mod tests {
             p
         };
         assert!(build(EventOrigin::Native, with("epoch", json!(MAX_APPOINT_SEQ))).is_ok());
+        // Valid parent delegation & valid child sub_epoch
+        let mut parent_del = ok.clone();
+        parent_del["delegate_keys"] = json!([a.clone(), b.clone()]);
+        parent_del["delegates_required"] = json!(2);
+        assert!(build(EventOrigin::Native, parent_del).is_ok());
+        assert!(build(EventOrigin::Native, with("sub_epoch", json!(1))).is_ok());
+
+        // Child appointment attempting sub-delegation is rejected at wire level
+        let mut bad_sub_del = ok.clone();
+        bad_sub_del["sub_epoch"] = json!(1);
+        bad_sub_del["delegate_keys"] = json!([a.clone()]);
+        bad_sub_del["delegates_required"] = json!(1);
+        assert!(build(EventOrigin::Native, bad_sub_del).is_err());
+
         for bad in [
             with("epoch", json!(0)),
             with("epoch", json!(MAX_APPOINT_SEQ + 1)),
+            with("sub_epoch", json!(MAX_APPOINT_SEQ + 1)),
+            with("delegates_required", json!(1)), // empty delegate_keys with required > 0
             with("seq", json!(1)),
             with("seq", json!(MAX_APPOINT_SEQ)),
             with("network", json!("net")),

@@ -122,7 +122,7 @@ fn appoint(genesis: &NodeKeyPair, network_id: &str, seq: u64, anchors: &[&NodeKe
         genesis,
         EventOrigin::Native,
         EventKind::CouncilAppoint,
-        serde_json::to_value(CouncilAppointPayload { network: network_id.to_string(), epoch: seq, seq: 0, anchors: list, rules_version: None }).unwrap(),
+        serde_json::to_value(CouncilAppointPayload { network: network_id.to_string(), epoch: seq, sub_epoch: 0, seq: 0, anchors: list, rules_version: None, delegate_keys: vec![], delegates_required: 0 }).unwrap(),
         now_unix_ms(),
         SUBMIT_BITS,
     )

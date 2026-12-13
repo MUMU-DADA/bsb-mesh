@@ -145,14 +145,17 @@ impl CouncilRules {
 /// One stored governance record (`council.appoint`, `council.propose`, or `council.vote`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CouncilEvent {
-    /// Emergency genesis-key appointment (`seq == 0`, `epoch >= 1`).
+    /// Emergency genesis-key (`sub_epoch == 0`) or child-delegate (`sub_epoch >= 1`) appointment (`seq == 0`, `epoch >= 1`).
     Appoint {
         event_id: String,
         author: String,
         network: String,
         epoch: u64,
+        sub_epoch: u64,
         anchors: Vec<String>,
         rules_version: Option<u32>,
+        delegate_keys: Vec<String>,
+        delegates_required: u32,
     },
     /// Independent council resolution (`resolution_id == event_id`).
     Propose {
@@ -161,6 +164,7 @@ pub enum CouncilEvent {
         created_at: u64,
         network: String,
         epoch: u64,
+        sub_epoch: u64,
         add: Vec<String>,
         remove: Vec<String>,
         rules_version: Option<u32>,
@@ -216,6 +220,20 @@ pub fn genesis_appointment_id_with_rules(
     anchors: &[String],
     rules_version: Option<u32>,
 ) -> String {
+    genesis_appointment_id_full(network, epoch, 0, anchors, rules_version, &[], 0)
+}
+
+/// Deterministic id for any root (`sub_epoch == 0`) or child (`sub_epoch >= 1`) appointment,
+/// preserving byte-identical IDs for legacy root appointments without `delegate_keys`.
+pub fn genesis_appointment_id_full(
+    network: &str,
+    epoch: u64,
+    sub_epoch: u64,
+    anchors: &[String],
+    rules_version: Option<u32>,
+    delegate_keys: &[String],
+    delegates_required: u32,
+) -> String {
     let mut h = Sha256::new();
     h.update(b"bsb-mesh:council:v1\n");
     h.update(network.as_bytes());
@@ -225,6 +243,12 @@ pub fn genesis_appointment_id_with_rules(
         if rv > crate::network::RULES_VERSION {
             h.update(format!("\nrv={rv}").as_bytes());
         }
+    }
+    if sub_epoch > 0 {
+        h.update(format!("\nsub={sub_epoch}").as_bytes());
+    }
+    if !delegate_keys.is_empty() {
+        h.update(format!("\ndel={delegates_required}:{}", delegate_keys.join(",")).as_bytes());
     }
     hex::encode(h.finalize())
 }
@@ -305,32 +329,133 @@ pub fn apply_transition(
     Some((next_list, next_v))
 }
 
-/// Where an epoch starts.
+/// Where an `(epoch, sub_epoch)` starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochStart {
     pub epoch: u64,
-    /// The appointment's id; `"definition"` for epoch 0.
+    pub sub_epoch: u64,
+    /// The appointment's id; `"definition"` for `(0, 0)`.
     pub id: String,
     pub list: Vec<String>,
     /// Active rules version set by this epoch start (`>= RULES_VERSION`).
     pub rules_version: u32,
-    /// The genesis keys that signed it.
+    /// The root genesis keys (`sub_epoch == 0`) or child delegate keys (`sub_epoch >= 1`) that signed it.
     pub signers: BTreeSet<String>,
+    /// Child/delegate genesis keys authorized by the active root epoch (`empty` when none / revoked).
+    pub delegate_keys: Vec<String>,
+    /// Threshold of `delegate_keys` required to enact a child appointment (`0` when `delegate_keys` is empty).
+    pub delegates_required: u32,
 }
 
-/// The newest complete appointment by the genesis keys; without one, the definition's own list.
-/// A pure function of the records: among several lists completed under the highest number, the
-/// one that sorts first (key by key, a shorter list before the longer one it starts).
-pub fn epoch_start(rules: &CouncilRules, events: &[CouncilEvent]) -> EpochStart {
-    let required = rules.required.max(1);
-    let mut signed: BTreeMap<(u64, &[String], u32), BTreeSet<&str>> = BTreeMap::new();
+type RootGroupKey<'a> = (u64, &'a [String], u32, &'a [String], u32);
+
+fn valid_delegate_group(delegate_keys: &[String], delegates_required: u32) -> bool {
+    if delegate_keys.is_empty() {
+        delegates_required == 0
+    } else {
+        delegate_keys.len() <= crate::network::MAX_GENESIS_KEYS
+            && delegates_required >= 1
+            && (delegates_required as usize) <= delegate_keys.len()
+            && delegate_keys.iter().all(|k| is_id(k))
+            && delegate_keys.windows(2).all(|w| w[0] < w[1])
+    }
+}
+
+/// Extract the `delegate_keys` authorized by the highest complete parent (`sub_epoch == 0`)
+/// appointment among `events` (used by two-phase DB loading so child records are fetched even when
+/// they arrived out-of-order before their parent certificate).
+pub fn active_delegate_keys_from_root_records(
+    network_id: &str,
+    genesis_keys: &[String],
+    genesis_required: usize,
+    events: &[CouncilEvent],
+) -> Vec<String> {
+    let required = genesis_required.max(1);
+    let mut signed: BTreeMap<RootGroupKey<'_>, BTreeSet<&str>> = BTreeMap::new();
     for ev in events {
-        let CouncilEvent::Appoint { author, network, epoch, anchors, rules_version, .. } = ev else {
+        let CouncilEvent::Appoint {
+            author,
+            network,
+            epoch,
+            sub_epoch,
+            anchors,
+            rules_version,
+            delegate_keys,
+            delegates_required,
+            ..
+        } = ev
+        else {
             continue;
         };
         if *epoch == 0
+            || *sub_epoch != 0
+            || network != network_id
+            || anchors.is_empty()
+            || !valid_delegate_group(delegate_keys, *delegates_required)
+            || !genesis_keys.iter().any(|k| k == author)
+        {
+            continue;
+        }
+        let rv = rules_version
+            .unwrap_or(crate::network::RULES_VERSION)
+            .max(crate::network::RULES_VERSION);
+        if rv > crate::network::MAX_FUTURE_RULES_VERSION {
+            continue;
+        }
+        signed
+            .entry((
+                *epoch,
+                anchors.as_slice(),
+                rv,
+                delegate_keys.as_slice(),
+                *delegates_required,
+            ))
+            .or_default()
+            .insert(author.as_str());
+    }
+    let mut best: Option<(u64, &[String])> = None;
+    for ((epoch, _, _, del_keys, _), signers) in &signed {
+        if signers.len() >= required && best.map(|(e, _)| *epoch > e).unwrap_or(true) {
+            best = Some((*epoch, *del_keys));
+        }
+    }
+    best.map(|(_, ks)| ks.to_vec()).unwrap_or_default()
+}
+
+/// Two-stage parent/child `(epoch, sub_epoch)` resolution:
+/// 1. Find the complete root appointment (`sub_epoch == 0`, signed by `>= required` keys in
+///    `rules.genesis_keys`) with the highest `epoch` (tie-breaking canonically). Without one,
+///    `(epoch = 0, sub_epoch = 0)` starts from `rules.seeds` with no child delegates.
+/// 2. If the winning root appointment authorizes `delegate_keys` (`delegates_required >= 1`), look
+///    for complete child appointments (`epoch == root.epoch`, `sub_epoch >= 1`, `delegate_keys == []`,
+///    `rules_version >= root.rules_version`, signed by `>= delegates_required` keys in
+///    `root.delegate_keys`) and pick the highest `sub_epoch` (tie-breaking canonically).
+///    Because `root.epoch` dominates lexicographically, signing `root.epoch + 1` with the root
+///    certificate(s) immediately revokes/rotates all child keys regardless of how high `sub_epoch`
+///    a compromised child key signed.
+pub fn epoch_start(rules: &CouncilRules, events: &[CouncilEvent]) -> EpochStart {
+    let required = rules.required.max(1);
+    let mut root_signed: BTreeMap<RootGroupKey<'_>, BTreeSet<&str>> = BTreeMap::new();
+    for ev in events {
+        let CouncilEvent::Appoint {
+            author,
+            network,
+            epoch,
+            sub_epoch,
+            anchors,
+            rules_version,
+            delegate_keys,
+            delegates_required,
+            ..
+        } = ev
+        else {
+            continue;
+        };
+        if *epoch == 0
+            || *sub_epoch != 0
             || network != &rules.network_id
             || anchors.is_empty()
+            || !valid_delegate_group(delegate_keys, *delegates_required)
             || !rules.genesis_keys.iter().any(|k| k == author)
         {
             continue;
@@ -341,34 +466,125 @@ pub fn epoch_start(rules: &CouncilRules, events: &[CouncilEvent]) -> EpochStart 
         if rv > crate::network::MAX_FUTURE_RULES_VERSION {
             continue;
         }
-        signed.entry((*epoch, anchors.as_slice(), rv)).or_default().insert(author.as_str());
+        root_signed
+            .entry((
+                *epoch,
+                anchors.as_slice(),
+                rv,
+                delegate_keys.as_slice(),
+                *delegates_required,
+            ))
+            .or_default()
+            .insert(author.as_str());
     }
-    let mut best: Option<(u64, &[String], u32, &BTreeSet<&str>)> = None;
-    for ((epoch, anchors, rv), signers) in &signed {
-        if signers.len() >= required && best.map(|(e, _, _, _)| *epoch > e).unwrap_or(true) {
-            best = Some((*epoch, anchors, *rv, signers));
+    let mut best_root: Option<(RootGroupKey<'_>, &BTreeSet<&str>)> = None;
+    for (&k, signers) in &root_signed {
+        if signers.len() >= required && best_root.map(|(bk, _)| k.0 > bk.0).unwrap_or(true) {
+            best_root = Some((k, signers));
         }
     }
-    match best {
-        Some((epoch, anchors, rv, signers)) => EpochStart {
-            epoch,
-            id: genesis_appointment_id_with_rules(&rules.network_id, epoch, anchors, Some(rv)),
-            list: anchors.to_vec(),
-            rules_version: rv,
-            signers: signers.iter().map(|s| s.to_string()).collect(),
-        },
-        None => {
-            let mut list = rules.seeds.clone();
-            list.sort();
-            list.dedup();
-            EpochStart {
-                epoch: 0,
-                id: "definition".into(),
-                list,
-                rules_version: crate::network::RULES_VERSION,
-                signers: BTreeSet::new(),
+
+    let Some(((root_epoch, root_anchors, root_rv, del_keys, del_req), root_signers)) = best_root
+    else {
+        let mut list = rules.seeds.clone();
+        list.sort();
+        list.dedup();
+        return EpochStart {
+            epoch: 0,
+            sub_epoch: 0,
+            id: "definition".into(),
+            list,
+            rules_version: crate::network::RULES_VERSION,
+            signers: BTreeSet::new(),
+            delegate_keys: Vec::new(),
+            delegates_required: 0,
+        };
+    };
+
+    if !del_keys.is_empty() && del_req >= 1 {
+        let child_req = del_req as usize;
+        let mut child_signed: BTreeMap<(u64, &[String], u32), BTreeSet<&str>> = BTreeMap::new();
+        for ev in events {
+            let CouncilEvent::Appoint {
+                author,
+                network,
+                epoch,
+                sub_epoch,
+                anchors,
+                rules_version,
+                delegate_keys,
+                delegates_required,
+                ..
+            } = ev
+            else {
+                continue;
+            };
+            if *epoch != root_epoch
+                || *sub_epoch == 0
+                || network != &rules.network_id
+                || anchors.is_empty()
+                || !delegate_keys.is_empty()
+                || *delegates_required != 0
+                || !del_keys.iter().any(|k| k == author)
+            {
+                continue;
+            }
+            let rv = rules_version.unwrap_or(root_rv).max(crate::network::RULES_VERSION);
+            if rv < root_rv || rv > crate::network::MAX_FUTURE_RULES_VERSION {
+                continue;
+            }
+            child_signed
+                .entry((*sub_epoch, anchors.as_slice(), rv))
+                .or_default()
+                .insert(author.as_str());
+        }
+        let mut best_child: Option<((u64, &[String], u32), &BTreeSet<&str>)> = None;
+        for (&ck, signers) in &child_signed {
+            if signers.len() >= child_req
+                && best_child.map(|(bck, _)| ck.0 > bck.0).unwrap_or(true)
+            {
+                best_child = Some((ck, signers));
             }
         }
+        if let Some(((sub_ep, child_anchors, child_rv), child_signers)) = best_child {
+            return EpochStart {
+                epoch: root_epoch,
+                sub_epoch: sub_ep,
+                id: genesis_appointment_id_full(
+                    &rules.network_id,
+                    root_epoch,
+                    sub_ep,
+                    child_anchors,
+                    Some(child_rv),
+                    del_keys,
+                    del_req,
+                ),
+                list: child_anchors.to_vec(),
+                rules_version: child_rv,
+                signers: child_signers.iter().map(|s| s.to_string()).collect(),
+                delegate_keys: del_keys.to_vec(),
+                delegates_required: del_req,
+            };
+        }
+    }
+
+    EpochStart {
+        epoch: root_epoch,
+        sub_epoch: 0,
+        id: genesis_appointment_id_full(
+            &rules.network_id,
+            root_epoch,
+            0,
+            root_anchors,
+            Some(root_rv),
+            del_keys,
+            del_req,
+        ),
+        list: root_anchors.to_vec(),
+        rules_version: root_rv,
+        signers: root_signers.iter().map(|s| s.to_string()).collect(),
+        delegate_keys: del_keys.to_vec(),
+        delegates_required: del_req,
     }
 }
 
@@ -378,6 +594,7 @@ struct PropRef<'a> {
     proposer: &'a str,
     created_at: u64,
     epoch: u64,
+    sub_epoch: u64,
     add: &'a [String],
     remove: &'a [String],
     rules_version: Option<u32>,
@@ -416,7 +633,7 @@ struct LiveBallot<'a> {
 /// Indexed view of `council.propose` and `council.vote` events for one network.
 struct ResolutionIndex<'a> {
     props: BTreeMap<&'a str, PropRef<'a>>,
-    by_epoch: HashMap<u64, Vec<&'a str>>,
+    by_epoch: HashMap<(u64, u64), Vec<&'a str>>,
     votes: HashMap<(&'a str, &'a str), Vec<VoteRef<'a>>>,
 }
 
@@ -425,7 +642,7 @@ impl<'a> ResolutionIndex<'a> {
         let min_v = rules.min_voting_secs();
         let max_v = rules.max_voting_secs();
         let mut props: BTreeMap<&'a str, PropRef<'a>> = BTreeMap::new();
-        let mut by_epoch: HashMap<u64, Vec<&'a str>> = HashMap::new();
+        let mut by_epoch: HashMap<(u64, u64), Vec<&'a str>> = HashMap::new();
         let mut votes: HashMap<(&'a str, &'a str), Vec<VoteRef<'a>>> = HashMap::new();
 
         for ev in events {
@@ -437,6 +654,7 @@ impl<'a> ResolutionIndex<'a> {
                     created_at,
                     network,
                     epoch,
+                    sub_epoch,
                     add,
                     remove,
                     rules_version,
@@ -444,6 +662,7 @@ impl<'a> ResolutionIndex<'a> {
                     voting_secs,
                 } => {
                     if network != &rules.network_id
+                        || (*epoch == 0 && *sub_epoch > 0)
                         || *voting_secs < min_v
                         || *voting_secs > max_v
                         || (add.is_empty() && remove.is_empty() && rules_version.is_none())
@@ -458,6 +677,7 @@ impl<'a> ResolutionIndex<'a> {
                         proposer: proposer.as_str(),
                         created_at: *created_at,
                         epoch: *epoch,
+                        sub_epoch: *sub_epoch,
                         add: add.as_slice(),
                         remove: remove.as_slice(),
                         rules_version: *rules_version,
@@ -465,7 +685,7 @@ impl<'a> ResolutionIndex<'a> {
                         voting_secs: *voting_secs,
                     };
                     props.insert(pr.resolution_id, pr);
-                    by_epoch.entry(*epoch).or_default().push(pr.resolution_id);
+                    by_epoch.entry((*epoch, *sub_epoch)).or_default().push(pr.resolution_id);
                 }
                 CouncilEvent::Vote {
                     event_id,
@@ -538,9 +758,9 @@ impl<'a> ResolutionIndex<'a> {
         self.props.get(resolution_id).copied()
     }
 
-    fn epoch_resolutions(&self, epoch: u64) -> Vec<PropRef<'a>> {
+    fn epoch_resolutions(&self, epoch_pair: (u64, u64)) -> Vec<PropRef<'a>> {
         self.by_epoch
-            .get(&epoch)
+            .get(&epoch_pair)
             .map(|ids| ids.iter().filter_map(|id| self.props.get(id).copied()).collect())
             .unwrap_or_default()
     }
@@ -592,7 +812,7 @@ impl<'a> ResolutionIndex<'a> {
     /// the notice period).
     fn is_complete_now(
         &self,
-        epoch: u64,
+        epoch_pair: (u64, u64),
         list: &[String],
         current_rules_v: u32,
         allowed_proposers: &BTreeSet<String>,
@@ -602,7 +822,7 @@ impl<'a> ResolutionIndex<'a> {
             return None;
         }
         let prop = self.get(resolution_id)?;
-        if prop.epoch != epoch || !allowed_proposers.contains(prop.proposer) {
+        if (prop.epoch, prop.sub_epoch) != epoch_pair || !allowed_proposers.contains(prop.proposer) {
             return None;
         }
         let (next, next_rv) =
@@ -636,7 +856,7 @@ impl<'a> ResolutionIndex<'a> {
     /// that `prop.proposer` was on `list` and held `Approve` at some `t <= deadline_ms`).
     fn is_borne_out_historical(
         &self,
-        epoch: u64,
+        epoch_pair: (u64, u64),
         list: &[String],
         current_rules_v: u32,
         allowed_proposers: &BTreeSet<String>,
@@ -646,7 +866,7 @@ impl<'a> ResolutionIndex<'a> {
             return None;
         }
         let prop = self.get(resolution_id)?;
-        if prop.epoch != epoch || !allowed_proposers.contains(prop.proposer) {
+        if (prop.epoch, prop.sub_epoch) != epoch_pair || !allowed_proposers.contains(prop.proposer) {
             return None;
         }
         let (next, next_rv) =
@@ -716,7 +936,7 @@ impl<'a> ResolutionIndex<'a> {
     /// sorted canonically by `(created_at, resolution_id)`.
     fn complete_unsettled(
         &self,
-        epoch: u64,
+        epoch_pair: (u64, u64),
         list: &[String],
         current_rules_v: u32,
         allowed_proposers: &BTreeSet<String>,
@@ -726,12 +946,12 @@ impl<'a> ResolutionIndex<'a> {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for prop in self.epoch_resolutions(epoch) {
+        for prop in self.epoch_resolutions(epoch_pair) {
             if settled.contains(prop.resolution_id) {
                 continue;
             }
             if let Some(hit) = self.is_complete_now(
-                epoch,
+                epoch_pair,
                 list,
                 current_rules_v,
                 allowed_proposers,
@@ -766,9 +986,15 @@ pub struct DecidedStep {
     pub is_final: bool,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alarm {
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sub_epoch: u64,
     pub seq: u64,
     pub resolution_id: String,
     /// `"expired_backdated_quorum"` or `"former_roster_quorum"`.
@@ -791,6 +1017,8 @@ pub struct PeerReport {
     pub network_id: String,
     pub established: bool,
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sub_epoch: u64,
     pub epoch_start: String,
     /// Its decided transitions, in order from seq 1.
     #[serde(default)]
@@ -811,6 +1039,8 @@ impl PeerReport {
     /// Is this an answer an honest node could have given?
     pub fn is_well_formed(&self) -> bool {
         (self.epoch_start == "definition" || is_id(&self.epoch_start))
+            && !(self.epoch == 0 && self.sub_epoch > 0)
+            && self.sub_epoch <= crate::protocol::MAX_APPOINT_SEQ
             && self.network_id.len() <= 64
             && self.decided.len() <= MAX_REPORT_STEPS
             && self
@@ -849,7 +1079,11 @@ impl PeerView {
 
     fn on_same_epoch<'a>(&'a self, c: &'a ChainState) -> impl Iterator<Item = &'a PeerReport> + 'a {
         self.reports.iter().filter(move |r| {
-            r.established && r.network_id == c.network_id && r.epoch == c.epoch && r.epoch_start == c.epoch_start
+            r.established
+                && r.network_id == c.network_id
+                && r.epoch == c.epoch
+                && r.sub_epoch == c.sub_epoch
+                && r.epoch_start == c.epoch_start
         })
     }
 
@@ -1006,8 +1240,16 @@ pub struct ChainState {
     pub network_id: String,
     pub established: bool,
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sub_epoch: u64,
     pub epoch_start: String,
     pub epoch_signers: Vec<String>,
+    /// Active child/delegate public keys authorized by the active parent epoch (`sub_epoch == 0`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegate_keys: Vec<String>,
+    /// Required M-of-N threshold of `delegate_keys` (`0` when `delegate_keys` is empty).
+    #[serde(default)]
+    pub delegates_required: u32,
     /// The list the epoch started with.
     pub base: Vec<String>,
     /// Rules version the epoch started with (`0` defaults to `RULES_VERSION`).
@@ -1035,8 +1277,11 @@ pub struct ChainState {
 pub struct Council {
     pub anchors: BTreeSet<String>,
     pub epoch: u64,
+    pub sub_epoch: u64,
     pub steps: u64,
     pub signers: BTreeSet<String>,
+    pub delegate_keys: Vec<String>,
+    pub delegates_required: u32,
     pub established: bool,
     /// Active in-network rules version (`>= RULES_VERSION`).
     pub active_rules_version: u32,
@@ -1047,8 +1292,11 @@ impl Default for Council {
         Self {
             anchors: BTreeSet::new(),
             epoch: 0,
+            sub_epoch: 0,
             steps: 0,
             signers: BTreeSet::new(),
+            delegate_keys: Vec::new(),
+            delegates_required: 0,
             established: false,
             active_rules_version: crate::network::RULES_VERSION,
         }
@@ -1068,7 +1316,9 @@ pub fn resolve(rules: &CouncilRules, events: &[CouncilEvent]) -> Council {
 pub struct Wanted {
     pub network_id: String,
     pub genesis_keys: Vec<String>,
+    pub genesis_required: usize,
     pub epoch: u64,
+    pub sub_epoch: u64,
     /// Anchor keys (current & historical in this epoch) whose `council.propose` / `council.vote`
     /// records are loaded.
     pub members: BTreeSet<String>,
@@ -1087,8 +1337,11 @@ impl ChainState {
             network_id: rules.network_id.clone(),
             established,
             epoch: start.epoch,
+            sub_epoch: start.sub_epoch,
             epoch_start: start.id,
             epoch_signers: Vec::new(),
+            delegate_keys: start.delegate_keys,
+            delegates_required: start.delegates_required,
             base: start.list,
             base_rules_version: start.rules_version,
             decided: Vec::new(),
@@ -1099,6 +1352,10 @@ impl ChainState {
             recheck: BTreeSet::new(),
             creator_of: String::new(),
         }
+    }
+
+    pub fn epoch_pair(&self) -> (u64, u64) {
+        (self.epoch, self.sub_epoch)
     }
 
     pub fn of_a_creator(definition: &str) -> Self {
@@ -1183,8 +1440,11 @@ impl ChainState {
         Council {
             anchors: self.applied_list().into_iter().collect(),
             epoch: self.epoch,
+            sub_epoch: self.sub_epoch,
             steps: self.final_steps() as u64,
             signers: self.epoch_signers.iter().cloned().collect(),
+            delegate_keys: self.delegate_keys.clone(),
+            delegates_required: self.delegates_required,
             established: self.established,
             active_rules_version: self.applied_rules_version(),
         }
@@ -1200,9 +1460,12 @@ impl ChainState {
         let expected_base_rv = start.rules_version.max(crate::network::RULES_VERSION);
         let mirrored_base_rv = self.base_rules_version.max(crate::network::RULES_VERSION);
         if self.epoch != start.epoch
+            || self.sub_epoch != start.sub_epoch
             || self.epoch_start != start.id
             || self.base != start.list
             || mirrored_base_rv != expected_base_rv
+            || self.delegate_keys != start.delegate_keys
+            || self.delegates_required != start.delegates_required
         {
             return false;
         }
@@ -1216,7 +1479,7 @@ impl ChainState {
                 return false;
             }
             let Some((prop, next_list, next_rv)) = idx.is_borne_out_historical(
-                self.epoch,
+                self.epoch_pair(),
                 &cur_list,
                 cur_rv,
                 &allowed,
@@ -1259,6 +1522,7 @@ impl ChainState {
             network_id: self.network_id.clone(),
             established: self.established,
             epoch: self.epoch,
+            sub_epoch: self.sub_epoch,
             epoch_start: self.epoch_start.clone(),
             decided: if self.established {
                 self.decided
@@ -1288,16 +1552,30 @@ impl ChainState {
 
     pub fn digest(&self) -> String {
         let mut h = Sha256::new();
-        h.update(
-            format!(
-                "{}\n{}\n{}\n{}\n",
-                self.network_id,
-                self.epoch,
-                self.epoch_start,
-                u8::from(self.established)
-            )
-            .as_bytes(),
-        );
+        if self.sub_epoch == 0 {
+            h.update(
+                format!(
+                    "{}\n{}\n{}\n{}\n",
+                    self.network_id,
+                    self.epoch,
+                    self.epoch_start,
+                    u8::from(self.established)
+                )
+                .as_bytes(),
+            );
+        } else {
+            h.update(
+                format!(
+                    "{}\n{}.{}\n{}\n{}\n",
+                    self.network_id,
+                    self.epoch,
+                    self.sub_epoch,
+                    self.epoch_start,
+                    u8::from(self.established)
+                )
+                .as_bytes(),
+            );
+        }
         for s in self.decided.iter().take(self.final_steps()) {
             h.update(format!("{}:{}\n", s.seq, s.resolution_id).as_bytes());
         }
@@ -1310,7 +1588,7 @@ impl ChainState {
             if !r.established || r.network_id != self.network_id {
                 continue;
             }
-            if r.epoch != self.epoch || r.epoch_start != self.epoch_start {
+            if r.epoch != self.epoch || r.sub_epoch != self.sub_epoch || r.epoch_start != self.epoch_start {
                 a.elsewhere += 1;
                 continue;
             }
@@ -1348,18 +1626,28 @@ impl ChainState {
         let per_step = self
             .alarms
             .iter()
-            .filter(|a| a.epoch == self.epoch && a.seq == seq && a.kind == kind)
+            .filter(|a| {
+                a.epoch == self.epoch
+                    && a.sub_epoch == self.sub_epoch
+                    && a.seq == seq
+                    && a.kind == kind
+            })
             .count();
         if per_step >= MAX_ALARMS_PER_STEP {
             return;
         }
         if self.alarms.iter().any(|a| {
-            a.epoch == self.epoch && a.seq == seq && a.resolution_id == resolution_id && a.kind == kind
+            a.epoch == self.epoch
+                && a.sub_epoch == self.sub_epoch
+                && a.seq == seq
+                && a.resolution_id == resolution_id
+                && a.kind == kind
         }) {
             return;
         }
         self.alarms.push(Alarm {
             epoch: self.epoch,
+            sub_epoch: self.sub_epoch,
             seq,
             resolution_id: resolution_id.to_string(),
             kind: kind.to_string(),
@@ -1415,17 +1703,18 @@ impl ChainState {
         let grace = rules.deadline_grace_ms();
 
         // Drop anything settled, moot, or retracted below quorum.
+        let ep = self.epoch_pair();
         self.pending.retain(|id, _| {
             !settled.contains(id.as_str())
-                && (idx.is_complete_now(self.epoch, &tip, tip_rv, &allowed, id).is_some()
+                && (idx.is_complete_now(ep, &tip, tip_rv, &allowed, id).is_some()
                     || (has_fresh
                         && idx
-                            .is_complete_now(self.epoch, &applied, applied_rv, &allowed, id)
+                            .is_complete_now(ep, &applied, applied_rv, &allowed, id)
                             .is_some()))
         });
 
         // Add newly-complete resolutions whose voting deadline has not already passed.
-        let complete = idx.complete_unsettled(self.epoch, &tip, tip_rv, &allowed, &settled);
+        let complete = idx.complete_unsettled(ep, &tip, tip_rv, &allowed, &settled);
         let cur_seq = self.step_in_progress();
         for (prop, _, _) in complete {
             if self.pending.contains_key(prop.resolution_id) {
@@ -1451,13 +1740,18 @@ impl ChainState {
         let idx = ResolutionIndex::new(rules, events);
         let mut waiting = None;
 
-        // 1. Emergency genesis appointments: immediate epoch reset.
+        // 1. Emergency genesis appointments (parent root or authorized child delegate): immediate epoch reset.
         let start = epoch_start(rules, events);
-        let newer = start.epoch > self.epoch
-            || (start.epoch == self.epoch && start.id != self.epoch_start && start.list < self.base);
+        let newer = (start.epoch, start.sub_epoch) > (self.epoch, self.sub_epoch)
+            || ((start.epoch, start.sub_epoch) == (self.epoch, self.sub_epoch)
+                && start.id != self.epoch_start
+                && start.list < self.base);
         if newer {
             self.epoch = start.epoch;
+            self.sub_epoch = start.sub_epoch;
             self.epoch_start = start.id.clone();
+            self.delegate_keys = start.delegate_keys.clone();
+            self.delegates_required = start.delegates_required;
             self.base = start.list.clone();
             self.base_rules_version = start.rules_version;
             self.decided.clear();
@@ -1467,8 +1761,12 @@ impl ChainState {
             self.alarms.clear();
             self.recheck.clear();
         }
-        if start.epoch == self.epoch && start.id == self.epoch_start {
+        if (start.epoch, start.sub_epoch) == (self.epoch, self.sub_epoch)
+            && start.id == self.epoch_start
+        {
             self.epoch_signers = start.signers.into_iter().collect();
+            self.delegate_keys = start.delegate_keys;
+            self.delegates_required = start.delegates_required;
             if self.base_rules_version < start.rules_version {
                 self.base_rules_version = start.rules_version;
             }
@@ -1509,9 +1807,10 @@ impl ChainState {
         let mut cur_rv = self.base_rules_version.max(crate::network::RULES_VERSION);
         let mut allowed: BTreeSet<String> = self.base.iter().cloned().collect();
         let mut settled_owned: BTreeSet<String> = BTreeSet::new();
+        let ep = self.epoch_pair();
         loop {
             let settled: BTreeSet<&str> = settled_owned.iter().map(String::as_str).collect();
-            let complete = idx.complete_unsettled(self.epoch, &list, cur_rv, &allowed, &settled);
+            let complete = idx.complete_unsettled(ep, &list, cur_rv, &allowed, &settled);
             let Some((prop, next, next_rv)) = complete.into_iter().next() else {
                 break;
             };
@@ -1572,13 +1871,15 @@ impl ChainState {
             let rv_before = self.rules_version_after(i);
             let allowed = self.member_keys();
 
+            let ep = self.epoch_pair();
+
             // 1. Majority-FINAL from pinned peers always wins (verified historically).
             if view.pinned_total > 0 {
                 if let Some(fin_id) = view.final_majority(self, seq) {
                     if fin_id == own {
                         if idx
                             .is_borne_out_historical(
-                                self.epoch,
+                                ep,
                                 &list_before,
                                 rv_before,
                                 &allowed,
@@ -1593,7 +1894,7 @@ impl ChainState {
                             continue;
                         }
                     } else if let Some((prop, next, next_rv)) = idx.is_borne_out_historical(
-                        self.epoch,
+                        ep,
                         &list_before,
                         rv_before,
                         &allowed,
@@ -1622,7 +1923,7 @@ impl ChainState {
             //    unbacked minority provisional decision so it does not stall in `!is_final`.
             if view.pinned_total > 0
                 && idx
-                    .is_complete_now(self.epoch, &list_before, rv_before, &allowed, &own)
+                    .is_complete_now(ep, &list_before, rv_before, &allowed, &own)
                     .is_none()
             {
                 let rep = view.reporting(self, seq, &own);
@@ -1645,7 +1946,7 @@ impl ChainState {
                 if let Some((maj_id, _)) = view.majority_outcome(self, seq) {
                     if maj_id != own {
                         if let Some(hit) = idx.is_borne_out_historical(
-                            self.epoch,
+                            ep,
                             &list_before,
                             rv_before,
                             &allowed,
@@ -1672,7 +1973,7 @@ impl ChainState {
                                 continue;
                             }
                             if let Some((prop, next, next_rv)) = idx.is_borne_out_historical(
-                                self.epoch,
+                                ep,
                                 &list_before,
                                 rv_before,
                                 &allowed,
@@ -1738,6 +2039,7 @@ impl ChainState {
             if self.established {
                 self.sync_pending(rules, idx, now_ms);
             }
+            let ep = self.epoch_pair();
             let seq = self.step_in_progress();
             let tip = self.tip_list();
             let tip_rv = self.tip_rules_version();
@@ -1766,7 +2068,7 @@ impl ChainState {
                     .iter()
                     .filter(|(_, first)| now_ms.saturating_sub(**first) >= notice)
                     .filter_map(|(id, _)| {
-                        idx.is_complete_now(self.epoch, &tip, tip_rv, &allowed, id)
+                        idx.is_complete_now(ep, &tip, tip_rv, &allowed, id)
                     })
                     .collect();
                 ripe_candidates.sort_by_key(|(p, _, _)| p.canonical_key());
@@ -1781,7 +2083,7 @@ impl ChainState {
             //     historical quorum bears it out (even if a late post-notice retraction arrived).
             if let Some((maj_id, majority_final)) = view.majority_outcome(self, seq) {
                 let borne =
-                    idx.is_borne_out_historical(self.epoch, &tip, tip_rv, &allowed, &maj_id);
+                    idx.is_borne_out_historical(ep, &tip, tip_rv, &allowed, &maj_id);
                 let Some((prop, next, next_rv)) = borne else {
                     return Some(format!(
                         "step {seq}: more than half of the pinned peers decided resolution {}; the records are still on their way",
@@ -1820,7 +2122,7 @@ impl ChainState {
                         return None;
                     }
                     let (prop, next, next_rv) =
-                        idx.is_complete_now(self.epoch, &tip, tip_rv, &allowed, id)?;
+                        idx.is_complete_now(ep, &tip, tip_rv, &allowed, id)?;
                     Some((prop, next, next_rv, ripe_at))
                 })
                 .collect();
@@ -1879,6 +2181,7 @@ impl ChainState {
         let settled_owned = self.settled_ids();
         let settled: BTreeSet<&str> = settled_owned.iter().map(String::as_str).collect();
 
+        let ep = self.epoch_pair();
         for i in 0..finals {
             let old_list = self.list_after(i);
             let old_rv = self.rules_version_after(i);
@@ -1886,7 +2189,7 @@ impl ChainState {
                 continue;
             }
             let seq = self.decided[i].seq;
-            for prop in idx.epoch_resolutions(self.epoch) {
+            for prop in idx.epoch_resolutions(ep) {
                 if settled.contains(prop.resolution_id) {
                     continue;
                 }
@@ -1898,14 +2201,14 @@ impl ChainState {
                     continue;
                 }
                 if idx
-                    .is_complete_now(self.epoch, &tip, tip_rv, &allowed, prop.resolution_id)
+                    .is_complete_now(ep, &tip, tip_rv, &allowed, prop.resolution_id)
                     .is_some()
                 {
                     continue;
                 }
                 if idx
                     .is_borne_out_historical(
-                        self.epoch,
+                        ep,
                         &old_list,
                         old_rv,
                         &allowed,
@@ -1939,7 +2242,9 @@ impl ChainState {
         Wanted {
             network_id: rules.network_id.clone(),
             genesis_keys: rules.genesis_keys.clone(),
+            genesis_required: rules.required.max(1),
             epoch: self.epoch,
+            sub_epoch: self.sub_epoch,
             members: self.member_keys(),
             min_created_at_ms,
             pinned_resolutions,
@@ -1980,19 +2285,26 @@ impl ChainState {
             bail!("that node is not established itself");
         }
         let start = epoch_start(rules, events);
-        if (start.epoch, start.id.as_str()) != (report.epoch, report.epoch_start.as_str()) {
+        if (start.epoch, start.sub_epoch, start.id.as_str())
+            != (report.epoch, report.sub_epoch, report.epoch_start.as_str())
+        {
             bail!(
-                "that node is in epoch {} ({}), the records this node holds give epoch {} ({}): let this node finish pulling records first",
+                "that node is in epoch {}.{} ({}), the records this node holds give epoch {}.{} ({}): let this node finish pulling records first",
                 report.epoch,
+                report.sub_epoch,
                 short(&report.epoch_start),
                 start.epoch,
+                start.sub_epoch,
                 short(&start.id),
             );
         }
         let idx = ResolutionIndex::new(rules, events);
         let mut chain = ChainState::new(rules, true, now_ms);
         chain.epoch = start.epoch;
+        chain.sub_epoch = start.sub_epoch;
         chain.epoch_start = start.id;
+        chain.delegate_keys = start.delegate_keys;
+        chain.delegates_required = start.delegates_required;
         chain.base = start.list;
         chain.base_rules_version = start.rules_version;
         chain.epoch_signers = start.signers.into_iter().collect();
@@ -2007,7 +2319,7 @@ impl ChainState {
             let tip_rv = chain.tip_rules_version();
             let allowed = chain.member_keys();
             let Some((prop, next, next_rv)) = idx.is_borne_out_historical(
-                chain.epoch,
+                chain.epoch_pair(),
                 &tip,
                 tip_rv,
                 &allowed,
@@ -2020,7 +2332,8 @@ impl ChainState {
             };
             chain.decide(prop, next, next_rv, now_ms, true);
         }
-        let same_epoch = (self.epoch, &self.epoch_start) == (chain.epoch, &chain.epoch_start);
+        let same_epoch =
+            (self.epoch, self.sub_epoch, &self.epoch_start) == (chain.epoch, chain.sub_epoch, &chain.epoch_start);
         let replaced: Vec<u64> = if same_epoch {
             self.decided
                 .iter()
@@ -2061,7 +2374,9 @@ impl ChainState {
         other.pending.clear();
         other.counts.clear();
         other.step_started_at_ms = now_ms;
-        if (self.epoch, &self.epoch_start) == (other.epoch, &other.epoch_start) {
+        if (self.epoch, self.sub_epoch, &self.epoch_start)
+            == (other.epoch, other.sub_epoch, &other.epoch_start)
+        {
             for a in std::mem::take(&mut self.alarms) {
                 if other.alarms.len() < MAX_ALARMS && !other.alarms.contains(&a) {
                     other.alarms.push(a);
@@ -2141,6 +2456,8 @@ pub struct MemberBallotView {
 pub struct ResolutionView {
     pub resolution_id: String,
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sub_epoch: u64,
     pub proposer: String,
     pub created_at_ms: u64,
     pub voting_secs: u64,
@@ -2250,7 +2567,7 @@ pub fn inspect_governance(
     let mut totals = GovernanceTotals::default();
     let mut voter_ballots = BTreeMap::new();
 
-    for prop in idx.epoch_resolutions(chain.epoch) {
+    for prop in idx.epoch_resolutions(chain.epoch_pair()) {
         if !allowed.contains(prop.proposer) {
             continue;
         }
@@ -2434,6 +2751,7 @@ pub fn inspect_governance(
         resolutions.push(ResolutionView {
             resolution_id: prop.resolution_id.to_string(),
             epoch: prop.epoch,
+            sub_epoch: prop.sub_epoch,
             proposer: prop.proposer.to_string(),
             created_at_ms: prop.created_at,
             voting_secs: prop.voting_secs,
@@ -2778,13 +3096,13 @@ impl ChainStore {
             }
             g.waiting = out.waiting;
             let next = g.chain.wanted(rules, now_ms, &view);
-            if next.epoch == wanted.epoch
+            if (next.epoch, next.sub_epoch) == (wanted.epoch, wanted.sub_epoch)
                 && next.members.is_subset(&wanted.members)
                 && next.pinned_resolutions.is_subset(&wanted.pinned_resolutions)
             {
                 break;
             }
-            if next.epoch != wanted.epoch {
+            if (next.epoch, next.sub_epoch) != (wanted.epoch, wanted.sub_epoch) {
                 wanted = next;
             } else {
                 wanted.members.extend(next.members);
@@ -2863,7 +3181,13 @@ impl ChainStore {
 
     /// Does a newly stored `council.appoint` call for a council pass right now?
     pub fn concerns_appoint(&self, rules: &CouncilRules, author: &str, network: &str) -> bool {
-        network == rules.network_id && rules.genesis_keys.iter().any(|k| k == author)
+        if network != rules.network_id {
+            return false;
+        }
+        if rules.genesis_keys.iter().any(|k| k == author) {
+            return true;
+        }
+        self.lock().chain.delegate_keys.iter().any(|k| k == author)
     }
 
     /// Does a newly stored `council.propose` call for a council pass right now?
@@ -2873,13 +3197,14 @@ impl ChainStore {
         author: &str,
         network: &str,
         epoch: u64,
+        sub_epoch: u64,
         resolution_id: &str,
     ) -> bool {
         if network != rules.network_id {
             return false;
         }
         let mut g = self.lock();
-        if epoch != g.chain.epoch {
+        if (epoch, sub_epoch) != g.chain.epoch_pair() {
             return false;
         }
         if !g.chain.member_keys().contains(author) {
@@ -2962,8 +3287,8 @@ impl ChainStore {
 pub fn nothing_signed_in_epoch(rules: &CouncilRules, events: &[CouncilEvent]) -> bool {
     let start = epoch_start(rules, events);
     !events.iter().any(|ev| match ev {
-        CouncilEvent::Propose { proposer, network, epoch, .. } => {
-            *epoch == start.epoch
+        CouncilEvent::Propose { proposer, network, epoch, sub_epoch, .. } => {
+            (*epoch, *sub_epoch) == (start.epoch, start.sub_epoch)
                 && network == &rules.network_id
                 && start.list.contains(proposer)
         }
@@ -2976,13 +3301,24 @@ pub fn short(id: &str) -> String {
 }
 
 fn log_changes(rules: &CouncilRules, before: &ChainState, after: &ChainState, now_ms: u64) {
-    let same_epoch = (before.epoch, &before.epoch_start) == (after.epoch, &after.epoch_start);
+    let same_epoch = (before.epoch, before.sub_epoch, &before.epoch_start)
+        == (after.epoch, after.sub_epoch, &after.epoch_start);
     if !same_epoch && after.epoch > 0 {
-        info!(
-            "Anchor nodes: appointment no. {} by the genesis key(s) is in force ({} anchor node(s))",
-            after.epoch,
-            after.base.len()
-        );
+        if after.sub_epoch == 0 {
+            info!(
+                "Anchor nodes: appointment no. {} by the parent genesis key(s) is in force ({} anchor node(s), {} delegate key(s))",
+                after.epoch,
+                after.base.len(),
+                after.delegate_keys.len()
+            );
+        } else {
+            info!(
+                "Anchor nodes: child appointment no. {}.{} by the authorized delegate key(s) is in force ({} anchor node(s))",
+                after.epoch,
+                after.sub_epoch,
+                after.base.len()
+            );
+        }
     }
     if rules.immediate() || rules.names_nobody() {
         return;
@@ -3073,8 +3409,11 @@ mod tests {
             author: key(author),
             network: NET.into(),
             epoch,
+            sub_epoch: 0,
             anchors: keys(anchors),
             rules_version: None,
+            delegate_keys: Vec::new(),
+            delegates_required: 0,
         }
     }
 
@@ -3093,6 +3432,7 @@ mod tests {
             created_at,
             network: NET.into(),
             epoch,
+            sub_epoch: 0,
             add: keys(add),
             remove: keys(remove),
             rules_version: None,
@@ -3586,5 +3926,122 @@ mod tests {
         let ov_pair = inspect_governance(&r_pair, &c_pair, &evs_pair, t_fin + 1_000, None);
         let rb = ov_pair.resolutions.iter().find(|x| x.resolution_id == rid("resign_b")).unwrap();
         assert_eq!(rb.status, ResolutionStatus::Moot);
+    }
+
+    #[test]
+    fn parent_child_certificates_multisig_delegation_rules_floor_and_root_revocation() {
+        let mut r = rules("789", "abc", 0);
+        r.required = 2; // 2-of-3 parent root multisig
+        let base_rv = crate::network::RULES_VERSION + 1;
+        let child_rv = crate::network::RULES_VERSION + 2;
+
+        let parent_app = |author: char, epoch: u64, anchors: &str, rv: Option<u32>, dels: &str, dreq: u32| {
+            let dk = keys(dels);
+            CouncilEvent::Appoint {
+                event_id: rid(&format!("p:{author}:{epoch}:{anchors}:{rv:?}:{dels}:{dreq}")),
+                author: key(author),
+                network: NET.into(),
+                epoch,
+                sub_epoch: 0,
+                anchors: keys(anchors),
+                rules_version: rv,
+                delegate_keys: dk,
+                delegates_required: dreq,
+            }
+        };
+        let child_app = |author: char, epoch: u64, sub_epoch: u64, anchors: &str, rv: Option<u32>, bad_dels: &str| {
+            let dk = keys(bad_dels);
+            let dr = if dk.is_empty() { 0 } else { 1 };
+            CouncilEvent::Appoint {
+                event_id: rid(&format!("c:{author}:{epoch}.{sub_epoch}:{anchors}:{rv:?}:{bad_dels}")),
+                author: key(author),
+                network: NET.into(),
+                epoch,
+                sub_epoch,
+                anchors: keys(anchors),
+                rules_version: rv,
+                delegate_keys: dk,
+                delegates_required: dr,
+            }
+        };
+        let prop_sub = |id: &str, proposer: char, created_at: u64, epoch: u64, sub_epoch: u64, add: &str| {
+            CouncilEvent::Propose {
+                resolution_id: rid(id),
+                proposer: key(proposer),
+                created_at,
+                network: NET.into(),
+                epoch,
+                sub_epoch,
+                add: keys(add),
+                remove: Vec::new(),
+                rules_version: None,
+                reason: format!("res {id}"),
+                voting_secs: DEFAULT_RESOLUTION_VOTING_SECS,
+            }
+        };
+
+        // 1. Parent 2-of-3 ('7' + '8') authorizes 2-of-3 child keys ('1', '2', '3') at (1, 0) with base_rv.
+        let mut evs = vec![
+            parent_app('7', 1, "abc", Some(base_rv), "123", 2),
+            parent_app('8', 1, "abc", Some(base_rv), "123", 2),
+            // Resolution in (1, 0) by a + b adding d:
+            prop_sub("r_1_0", 'a', 1_000, 1, 0, "d"),
+            vote_ev("r_1_0", 'b', 1_100, CouncilVoteChoice::Approve, 1),
+        ];
+        let c10 = resolve(&r, &evs);
+        assert_eq!((c10.epoch, c10.sub_epoch), (1, 0));
+        assert_eq!(c10.anchors, keys("abcd").into_iter().collect());
+        assert_eq!(c10.active_rules_version, base_rv);
+        assert_eq!(c10.delegate_keys, keys("123"));
+        assert_eq!(c10.delegates_required, 2);
+
+        // 2. Single child signature ('1' alone), sub-delegation attempt ("子生孙"), or rules_version downgrade (< base_rv) are all ignored!
+        evs.push(child_app('1', 1, 1, "abe", None, ""));
+        evs.push(child_app('1', 1, 2, "abe", None, "4"));
+        evs.push(child_app('2', 1, 2, "abe", None, "4"));
+        evs.push(child_app('1', 1, 3, "abe", Some(crate::network::RULES_VERSION), ""));
+        evs.push(child_app('2', 1, 3, "abe", Some(crate::network::RULES_VERSION), ""));
+        let c_unchanged = resolve(&r, &evs);
+        assert_eq!((c_unchanged.epoch, c_unchanged.sub_epoch), (1, 0));
+        assert_eq!(c_unchanged.anchors, keys("abcd").into_iter().collect());
+
+        // 3. Valid 2-of-3 child appointment ('1' + '2') at (1, 1) resets anchors to [a, b, e], inherits base_rv,
+        //    and DOES NOT replay old (1, 0) proposal `r_1_0` even though `a` and `b` are 2/3 of [a, b, e]!
+        evs.push(child_app('2', 1, 1, "abe", None, "")); // co-signs (1, 1) with '1' above (inherits parent base_rv)
+        let c11_inherit = resolve(&r, &evs);
+        assert_eq!((c11_inherit.epoch, c11_inherit.sub_epoch), (1, 1));
+        assert_eq!(c11_inherit.anchors, keys("abe").into_iter().collect());
+        assert_eq!(c11_inherit.active_rules_version, base_rv);
+        assert_eq!(c11_inherit.steps, 0, "old (1, 0) proposal must never replay into (1, 1)");
+
+        // Child (1, 4) upgrades rules_version to child_rv, and a new (1, 4) council resolution passes cleanly.
+        evs.push(child_app('1', 1, 4, "abe", Some(child_rv), ""));
+        evs.push(child_app('3', 1, 4, "abe", Some(child_rv), ""));
+        evs.push(prop_sub("r_1_4", 'a', 2_000, 1, 4, "f"));
+        evs.push(vote_ev("r_1_4", 'e', 2_100, CouncilVoteChoice::Approve, 1));
+        let mut chain14 = ChainState::new(&r, true, 3_000);
+        chain14.advance(&r, &evs, 3_000, &PeerView::alone(3_000));
+        assert_eq!(chain14.epoch_pair(), (1, 4));
+        assert_eq!(chain14.applied_list(), keys("abef"));
+        assert_eq!(chain14.applied_rules_version(), child_rv);
+        assert!(chain14.verify_mirrored_chain(&r, &evs));
+
+        // 4. Compromised child keys ('1' + '2') sign maximum possible sub_epoch (1, MAX_APPOINT_SEQ) ->
+        //    offline parent keys ('7' + '9') sign (2, 0) with empty delegate_keys -> immediately revokes & overrides!
+        evs.push(child_app('1', 1, crate::protocol::MAX_APPOINT_SEQ, "0", None, ""));
+        evs.push(child_app('2', 1, crate::protocol::MAX_APPOINT_SEQ, "0", None, ""));
+        assert_eq!(resolve(&r, &evs).anchors, keys("0").into_iter().collect());
+
+        evs.push(parent_app('7', 2, "abc", Some(child_rv), "", 0));
+        evs.push(parent_app('9', 2, "abc", Some(child_rv), "", 0));
+        // Compromised child keys also try signing (2, 1) under parent epoch 2 -> dead!
+        evs.push(child_app('1', 2, 1, "0", None, ""));
+        evs.push(child_app('2', 2, 1, "0", None, ""));
+
+        let c20 = resolve(&r, &evs);
+        assert_eq!((c20.epoch, c20.sub_epoch), (2, 0));
+        assert_eq!(c20.anchors, keys("abc").into_iter().collect());
+        assert!(c20.delegate_keys.is_empty());
+        assert_eq!(c20.delegates_required, 0);
     }
 }

@@ -154,6 +154,7 @@ fn p0_1_council_quorum_retraction_lockout_and_historical_quorum() {
         created_at: t0,
         network: net_id.clone(),
         epoch: 0,
+        sub_epoch: 0,
         add: vec![d.clone()],
         remove: vec![],
         rules_version: None,
@@ -213,6 +214,7 @@ fn p0_1_council_quorum_retraction_lockout_and_historical_quorum() {
         network_id: net_id.clone(),
         established: true,
         epoch: 0,
+        sub_epoch: 0,
         epoch_start: "definition".into(),
         decided: vec![],
         ripe: BTreeSet::from([res_id.clone()]),
@@ -234,6 +236,7 @@ fn p0_1_council_quorum_retraction_lockout_and_historical_quorum() {
         network_id: net_id.clone(),
         established: true,
         epoch: 0,
+        sub_epoch: 0,
         epoch_start: "definition".into(),
         decided: vec![StepReport {
             seq: 1,
@@ -352,6 +355,7 @@ async fn p0_1_and_sec3_3_in_network_rules_upgrade_propose_and_appoint_fail_close
         serde_json::to_value(CouncilProposePayload {
             network: expected_net_id.clone(),
             epoch: 0,
+            sub_epoch: 0,
             add: vec![],
             remove: vec![],
             rules_version: Some(target_rv),
@@ -431,9 +435,12 @@ async fn p0_1_and_sec3_3_in_network_rules_upgrade_propose_and_appoint_fail_close
         serde_json::to_value(CouncilAppointPayload {
             network: expected_net_id.clone(),
             epoch: 1,
+            sub_epoch: 0,
             seq: 0,
             anchors: sorted_keys(&[&a1, &a2, &a3]),
             rules_version: Some(target_rv),
+            delegate_keys: vec![],
+            delegates_required: 0,
         })
         .unwrap(),
         st_b.now_ms(),
@@ -732,6 +739,7 @@ async fn p0_3_4_5_6_multisite_pinning_control_chars_orphan_votes_and_overlap_ran
             serde_json::to_value(CouncilProposePayload {
                 network: "1".repeat(64),
                 epoch: 0,
+                sub_epoch: 0,
                 add: vec!["2".repeat(64)],
                 remove: vec![],
                 rules_version: None,
@@ -1132,9 +1140,12 @@ async fn p0_7_stats_date_bounds_and_demoted_anchor_physical_purge() {
         serde_json::to_value(CouncilAppointPayload {
             network: net_id,
             epoch: 1,
+            sub_epoch: 0,
             seq: 0,
             anchors: vec![a1.pubkey_hex()],
             rules_version: None,
+            delegate_keys: vec![],
+            delegates_required: 0,
         })
         .unwrap(),
         now + 10,

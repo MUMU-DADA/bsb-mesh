@@ -109,6 +109,7 @@ fn propose_raw(
         serde_json::to_value(CouncilProposePayload {
             network: network.into(),
             epoch,
+            sub_epoch: 0,
             add,
             remove,
             rules_version: None,
@@ -164,9 +165,12 @@ fn appoint(genesis: &NodeKeyPair, network: &str, number: u64, anchors: &[&NodeKe
         serde_json::to_value(CouncilAppointPayload {
             network: network.into(),
             epoch: number,
+            sub_epoch: 0,
             seq: 0,
             anchors: keys_of(anchors),
             rules_version: None,
+            delegate_keys: vec![],
+            delegates_required: 0,
         })
         .unwrap(),
         now_unix_ms(),

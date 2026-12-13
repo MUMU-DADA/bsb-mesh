@@ -799,8 +799,11 @@ mod tests {
             author: key('9'),
             network: "net".into(),
             epoch: 1,
+            sub_epoch: 0,
             anchors: vec![key('b')],
             rules_version: None,
+            delegate_keys: Vec::new(),
+            delegates_required: 0,
         });
         let after = log.compile(&r);
         assert_eq!(after.anchors.iter().cloned().collect::<Vec<_>>(), vec![key('b')]);

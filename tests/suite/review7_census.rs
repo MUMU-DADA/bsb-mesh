@@ -52,6 +52,7 @@ fn make_resolution(tag: &str, proposer: char, approvers: &str, add: &str, remove
         created_at,
         network: "net-1".into(),
         epoch: 0,
+        sub_epoch: 0,
         add: keys(add),
         remove: keys(remove),
         rules_version: None,

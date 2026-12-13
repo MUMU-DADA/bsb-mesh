@@ -152,6 +152,10 @@ pub struct PeerStatusDto {
     pub bad_score: u32,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Serialize)]
 pub struct TrustSummaryStats {
     pub trusted_pubkeys: usize,
@@ -161,8 +165,15 @@ pub struct TrustSummaryStats {
     pub locked_categories: usize,
     /// Rule set the results are computed with.
     pub rules_version: u32,
-    /// Number of the appointment in force; 0 while the starting list of the definition applies.
+    /// Number of the parent appointment in force; 0 while the starting list of the definition applies.
     pub appointment_seq: u64,
+    /// Child sub-appointment number under `appointment_seq` (`0` when parent appointment applies directly).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub appointment_sub_seq: u64,
+    /// Number of active child delegate keys authorized by the active parent epoch (`0` when none).
+    pub delegate_keys_count: usize,
+    /// Required M-of-N threshold of active child delegate keys (`0` when none).
+    pub delegates_required: u32,
     /// Steps the anchor nodes have taken with their own list since that appointment.
     pub council_steps: u64,
     /// False: this node applies no anchor list yet (it waits for its pinned peers).
@@ -488,6 +499,9 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             locked_categories: trust_snap.locked_video_categories.len(),
             rules_version: crate::network::RULES_VERSION,
             appointment_seq: trust_snap.council.epoch,
+            appointment_sub_seq: trust_snap.council.sub_epoch,
+            delegate_keys_count: trust_snap.council.delegate_keys.len(),
+            delegates_required: trust_snap.council.delegates_required,
             council_steps: trust_snap.council.steps,
             established: trust_snap.council.established,
             council_pending: chain.pending.len(),

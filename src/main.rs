@@ -376,19 +376,30 @@ enum Commands {
         /// `/fed/v1/network-definition`). With it, `--config` is not read.
         #[arg(long)]
         network_id: Option<String>,
-        /// The genesis key file.
+        /// The parent genesis key file (when `--sub-number 0`) or authorized child delegate key file (when `--sub-number >= 1`).
         #[arg(long)]
         key: PathBuf,
-        /// Number of this appointment: one more than the one in force (`appointment_seq` in
-        /// `/fed/v1/network-definition`). Never reuse a number for another list.
+        /// Parent epoch number: one more than the parent epoch in force (`appointment_seq`), or the active parent epoch when signing a child appointment (`--sub-number >= 1`).
         #[arg(long, alias = "seq")]
         number: u64,
+        /// Child sub-appointment number under `--number` (`0` = parent/root certificate; `>= 1` = child delegate certificate).
+        #[arg(long, alias = "sub-epoch", default_value_t = 0)]
+        sub_number: u64,
         /// The node public keys of the anchor nodes, comma-separated.
         #[arg(long, value_delimiter = ',')]
         anchors: Vec<String>,
-        /// Optional in-network rules version activated by this genesis appointment (preserves `network_id`)
+        /// Optional in-network rules version activated by this appointment (preserves `network_id`)
         #[arg(long)]
         rules_version: Option<u32>,
+        /// Parent certificate only (`--sub-number 0`): authorize child delegate public keys (comma-separated, up to 16).
+        #[arg(long, value_delimiter = ',')]
+        delegate_keys: Vec<String>,
+        /// Parent certificate only (`--sub-number 0`): required M-of-N threshold of `--delegate-keys` (defaults to all `--delegate-keys`).
+        #[arg(long)]
+        delegates_required: Option<u32>,
+        /// Parent certificate only (`--sub-number 0`): explicitly revoke all child delegate keys (`delegate_keys = []`).
+        #[arg(long, conflicts_with_all = ["delegate_keys", "delegates_required"])]
+        revoke_delegates: bool,
         /// Proof-of-work bits. Default: the network's level from `--config`, or 18 with `--network-id`.
         #[arg(long)]
         pow_bits: Option<u32>,
@@ -1356,24 +1367,93 @@ async fn main() -> Result<()> {
             network_id,
             key,
             number: seq,
+            sub_number,
             anchors,
             rules_version,
+            delegate_keys,
+            delegates_required,
+            revoke_delegates,
             pow_bits,
             out,
         } => {
+            if seq == 0 || seq > protocol::MAX_APPOINT_SEQ {
+                anyhow::bail!("--number must be in 1..={}", protocol::MAX_APPOINT_SEQ);
+            }
+            if sub_number > protocol::MAX_APPOINT_SEQ {
+                anyhow::bail!("--sub-number must be in 0..={}", protocol::MAX_APPOINT_SEQ);
+            }
+            if sub_number > 0
+                && (!delegate_keys.is_empty() || delegates_required.is_some() || revoke_delegates)
+            {
+                anyhow::bail!(
+                    "--delegate-keys / --delegates-required / --revoke-delegates are only allowed on a parent appointment (--sub-number 0); child certificates cannot sub-delegate"
+                );
+            }
             let kp = NodeKeyPair::load(&key)?;
-            // (network id, proof-of-work bits, how many genesis keys have to sign)
-            let mut list: Vec<String> = anchors.iter().map(|k| k.trim().to_ascii_lowercase()).collect();
+            let mut list: Vec<String> = anchors
+                .iter()
+                .map(|k| k.trim().to_ascii_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect();
             list.sort();
             list.dedup();
+            if list.is_empty() {
+                anyhow::bail!("--anchors must name at least one 64-character hex anchor public key");
+            }
+            for k in &list {
+                if k.len() != 64 || bsb_mesh::crypto::parse_hex_32(k).is_err() {
+                    anyhow::bail!("anchor key '{k}' is not a 64-character hex public key");
+                }
+            }
+
+            let mut del_list: Vec<String> = if revoke_delegates {
+                Vec::new()
+            } else {
+                delegate_keys
+                    .iter()
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            };
+            del_list.sort();
+            del_list.dedup();
+            if del_list.len() > bsb_mesh::network::MAX_GENESIS_KEYS {
+                anyhow::bail!(
+                    "--delegate-keys may contain at most {} child delegate keys",
+                    bsb_mesh::network::MAX_GENESIS_KEYS
+                );
+            }
+            for k in &del_list {
+                if k.len() != 64 || bsb_mesh::crypto::parse_hex_32(k).is_err() {
+                    anyhow::bail!("delegate key '{k}' is not a 64-character hex public key");
+                }
+            }
+            let resolved_delegates_required = if del_list.is_empty() {
+                if delegates_required.is_some() {
+                    anyhow::bail!("--delegates-required requires at least one key in --delegate-keys");
+                }
+                0
+            } else {
+                let req = delegates_required.unwrap_or(del_list.len() as u32);
+                if req == 0 || req as usize > del_list.len() {
+                    anyhow::bail!(
+                        "--delegates-required ({req}) must be in 1..={} (number of --delegate-keys)",
+                        del_list.len()
+                    );
+                }
+                req
+            };
+
             let (network_id, bits, required) = if let Some(id) = network_id {
                 let id = id.trim().to_ascii_lowercase();
                 if id.len() != 64 || bsb_mesh::crypto::parse_hex_32(&id).is_err() {
                     anyhow::bail!("--network-id must be the 64-character hex id of the network");
                 }
                 eprintln!(
-                    "NOTE: without a database this command cannot check that appointment no. {seq} is unused. \
-                     A second list under a used number throws away whatever the anchor nodes decided since."
+                    "NOTE: without a database this command cannot check that appointment no. {}{} is unused. \
+                     A second list under a used number throws away whatever the anchor nodes decided since.",
+                    seq,
+                    if sub_number > 0 { format!(".{sub_number}") } else { String::new() }
                 );
                 (id, pow_bits.unwrap_or(18), 1)
             } else {
@@ -1381,36 +1461,31 @@ async fn main() -> Result<()> {
                 // The genesis fingerprint is part of the network id: read it from the database,
                 // or, where there is no database (a machine that only holds the key), from the
                 // config that pins it.
-                let (used, from_db) = db::backend::run_outside_tokio(|| {
-                    let conn_opt = db::backend::open_cli_conn(&cfg).ok().flatten();
-                    let used = match &conn_opt {
-                        Some(conn) => db::repo::load_council_records(
-                            conn.as_ref(),
-                            &cfg.network
-                                .genesis_keys
-                                .iter()
-                                .map(|k| k.trim().to_ascii_lowercase())
-                                .collect::<Vec<_>>(),
-                        )?,
-                        None => Vec::new(),
-                    };
-                    let fp = conn_opt.map(|conn| {
-                        db::genesis::read_or_compute_genesis_fingerprint_readonly(conn.as_ref())
-                            .ok()
-                            .filter(|s| s != "none")
-                    });
-                    Ok::<_, anyhow::Error>((used, fp))
+                let from_db_fp = db::backend::run_outside_tokio({
+                    let cfg_clone = cfg.clone();
+                    move || {
+                        let conn_opt = db::backend::open_cli_conn(&cfg_clone).ok().flatten();
+                        let fp = conn_opt.map(|conn| {
+                            db::genesis::read_or_compute_genesis_fingerprint_readonly(conn.as_ref())
+                                .ok()
+                                .filter(|s| s != "none")
+                        });
+                        Ok::<_, anyhow::Error>(fp)
+                    }
                 })?;
-                if from_db.is_none() {
+                if from_db_fp.is_none() {
                     eprintln!(
-                        "NOTE: no database at {}, so this command cannot check that appointment no. {seq} is \
+                        "NOTE: no database at {}, so this command cannot check that appointment no. {}{} is \
                          unused. A second list under a used number throws away whatever the anchor nodes \
                          decided since.",
-                        cfg.node.db_path.display()
+                        cfg.node.db_path.display(),
+                        seq,
+                        if sub_number > 0 { format!(".{sub_number}") } else { String::new() }
                     );
                 }
                 let pinned = cfg.network.genesis_hash.trim().to_ascii_lowercase();
-                let genesis = match from_db {
+                let has_db = from_db_fp.is_some();
+                let genesis = match from_db_fp {
                     Some(found) => found.unwrap_or_else(|| "none".to_string()),
                     None if !pinned.is_empty() => pinned,
                     None if !cfg.network.genesis_hashes.is_empty() => "none".to_string(),
@@ -1426,59 +1501,180 @@ async fn main() -> Result<()> {
                     }
                 };
                 let net = bsb_mesh::network::NetworkParams::resolve(&cfg.network, &genesis)?;
-                if !net.genesis_keys.contains(&kp.pubkey_hex()) {
-                    anyhow::bail!(
-                        "{} is not a genesis key of the network this config describes ({})",
-                        kp.pubkey_hex(),
-                        net.network_id
-                    );
-                }
-                // A number is used once: for one list. (Several genesis keys sign the same
-                // number AND list; that is the one reuse there is.)
                 let rules = bsb_mesh::trust::MembershipRules::from_network(&net).council;
+                let used = if has_db {
+                    let wanted = bsb_mesh::council::Wanted {
+                        network_id: net.network_id.clone(),
+                        genesis_keys: net.genesis_keys.clone(),
+                        genesis_required: net.genesis_keys_required.max(1) as usize,
+                        ..Default::default()
+                    };
+                    db::backend::run_outside_tokio(move || {
+                        let conn_opt = db::backend::open_cli_conn(&cfg).ok().flatten();
+                        match conn_opt {
+                            Some(conn) => db::repo::load_council_wanted(conn.as_ref(), &wanted),
+                            None => Ok(Vec::new()),
+                        }
+                    })?
+                } else {
+                    Vec::new()
+                };
                 let in_force = bsb_mesh::council::epoch_start(&rules, &used);
-                let other_list_under_it = used.iter().any(|r| {
-                    matches!(
-                        r,
-                        bsb_mesh::council::CouncilEvent::Appoint { network, epoch, anchors, .. }
-                            if network == &net.network_id && *epoch == seq && anchors != &list
-                    )
-                });
-                if seq > in_force.epoch + 1 {
+
+                let required_sigs = if sub_number == 0 {
+                    if !net.genesis_keys.contains(&kp.pubkey_hex()) {
+                        anyhow::bail!(
+                            "{} is not a parent genesis key of the network this config describes ({})",
+                            kp.pubkey_hex(),
+                            net.network_id
+                        );
+                    }
+                    let other_list_under_it = used.iter().any(|r| {
+                        matches!(
+                            r,
+                            bsb_mesh::council::CouncilEvent::Appoint {
+                                author,
+                                network,
+                                epoch,
+                                sub_epoch: 0,
+                                anchors: a,
+                                rules_version: rv,
+                                delegate_keys: dk,
+                                delegates_required: dr,
+                                ..
+                            } if net.genesis_keys.contains(author)
+                                && network == &net.network_id
+                                && *epoch == seq
+                                && (a != &list
+                                    || rv != &rules_version
+                                    || dk != &del_list
+                                    || *dr != resolved_delegates_required)
+                        )
+                    });
+                    if seq > in_force.epoch + 1 {
+                        eprintln!(
+                            "WARNING: appointment no. {} is in force; the next parent epoch is no. {}, not {seq}. Numbers only \
+                             go up, so every number skipped is gone.",
+                            in_force.epoch,
+                            in_force.epoch + 1
+                        );
+                    }
+                    if seq < in_force.epoch
+                        || (seq == in_force.epoch && in_force.sub_epoch > 0)
+                        || other_list_under_it
+                    {
+                        anyhow::bail!(
+                            "parent appointment no. {seq} is used already (epoch {}.{} is in force). Use --number {} or higher: a \
+                             new parent epoch supersedes any active child sub-epoch and revokes or rotates child delegate keys.",
+                            in_force.epoch,
+                            in_force.sub_epoch,
+                            in_force.epoch + 1
+                        );
+                    }
+                    if !in_force.delegate_keys.is_empty() && del_list.is_empty() && !revoke_delegates {
+                        eprintln!(
+                            "NOTE: neither --delegate-keys nor --revoke-delegates was passed, so parent appointment no. {seq} \
+                             authorizes NO child delegate keys (revoking the {} previous delegate key(s)). Pass --delegate-keys to carry over or rotate child keys.",
+                            in_force.delegate_keys.len()
+                        );
+                    }
+                    net.genesis_keys_required
+                } else if has_db {
+                    if in_force.epoch == 0 || in_force.delegate_keys.is_empty() {
+                        anyhow::bail!(
+                            "no child delegate keys are authorized in active parent epoch {} (parent genesis key(s) must first publish an appointment with --delegate-keys)",
+                            in_force.epoch
+                        );
+                    }
+                    if seq != in_force.epoch {
+                        anyhow::bail!(
+                            "active parent epoch is {}, so a child appointment must pass --number {} (got {seq})",
+                            in_force.epoch,
+                            in_force.epoch
+                        );
+                    }
+                    if !in_force.delegate_keys.contains(&kp.pubkey_hex()) {
+                        anyhow::bail!(
+                            "{} is not an authorized child delegate key for active parent epoch {}",
+                            kp.pubkey_hex(),
+                            in_force.epoch
+                        );
+                    }
+                    if let Some(rv) = rules_version {
+                        if rv < in_force.rules_version {
+                            anyhow::bail!(
+                                "child appointment cannot downgrade rules_version ({rv}) below active parent epoch rules_version ({})",
+                                in_force.rules_version
+                            );
+                        }
+                    }
+                    let other_child_under_it = used.iter().any(|r| {
+                        matches!(
+                            r,
+                            bsb_mesh::council::CouncilEvent::Appoint {
+                                author,
+                                network,
+                                epoch,
+                                sub_epoch,
+                                anchors: a,
+                                rules_version: rv,
+                                ..
+                            } if in_force.delegate_keys.contains(author)
+                                && network == &net.network_id
+                                && *epoch == seq
+                                && *sub_epoch == sub_number
+                                && (a != &list || rv != &rules_version)
+                        )
+                    });
+                    if sub_number > in_force.sub_epoch + 1 {
+                        eprintln!(
+                            "WARNING: child sub-epoch {}.{} is in force; the next child sub-number is {}, not {sub_number}.",
+                            in_force.epoch,
+                            in_force.sub_epoch,
+                            in_force.sub_epoch + 1
+                        );
+                    }
+                    if sub_number < in_force.sub_epoch || other_child_under_it {
+                        anyhow::bail!(
+                            "child appointment no. {seq}.{sub_number} is used already (epoch {}.{} is in force). Use --sub-number {} or higher.",
+                            in_force.epoch,
+                            in_force.sub_epoch,
+                            in_force.sub_epoch + 1
+                        );
+                    }
+                    in_force.delegates_required.max(1)
+                } else {
                     eprintln!(
-                        "WARNING: appointment no. {} is in force; the next one is no. {}, not {seq}. Numbers only \
-                         go up, so every number skipped is gone.",
-                        in_force.epoch,
-                        in_force.epoch + 1
+                        "NOTE: without a local database this command cannot verify active delegate_keys for parent epoch {seq}; \
+                         nodes will only accept this child appointment if parent epoch {seq} is active and authorizes {}.",
+                        kp.pubkey_hex()
                     );
-                }
-                if seq < in_force.epoch || other_list_under_it {
-                    anyhow::bail!(
-                        "appointment no. {seq} is used already (no. {} is in force). Use a higher number: a \
-                         second list under a used number throws away whatever the anchor nodes decided since.",
-                        in_force.epoch
-                    );
-                }
+                    1
+                };
                 (
                     net.network_id.clone(),
                     pow_bits.unwrap_or(net.submit_pow_bits),
-                    net.genesis_keys_required,
+                    required_sigs,
                 )
             };
-            if seq > 1_000_000 {
+            if seq > 1_000_000 || sub_number > 1_000_000 {
                 eprintln!(
-                    "WARNING: appointment number {seq} is unusually high. Numbers only go up: once it \
+                    "WARNING: appointment number {seq}{} is unusually high. Numbers only go up: once it \
                      is published, every later appointment needs a higher one, and the highest \
                      possible number ({}) can never be replaced.",
+                    if sub_number > 0 { format!(".{sub_number}") } else { String::new() },
                     protocol::MAX_APPOINT_SEQ
                 );
             }
             let payload = serde_json::to_value(protocol::CouncilAppointPayload {
                 network: network_id.clone(),
                 epoch: seq,
+                sub_epoch: sub_number,
                 seq: 0,
                 anchors: list.clone(),
                 rules_version,
+                delegate_keys: del_list.clone(),
+                delegates_required: resolved_delegates_required,
             })?;
             let ev = SignedEvent::build_and_sign(
                 &kp,
@@ -1494,16 +1690,42 @@ async fn main() -> Result<()> {
             } else {
                 println!("{json}");
             }
-            eprintln!(
-                "Appointment no. {seq} for network {network_id}: {} anchor node(s), signed by {}.{}",
-                list.len(),
-                ev.author,
-                if required > 1 {
-                    format!(" It counts once {required} genesis keys have signed the same number and list.")
+            if sub_number == 0 {
+                let del_note = if del_list.is_empty() {
+                    if revoke_delegates {
+                        " (all child delegate keys revoked)".to_string()
+                    } else {
+                        String::new()
+                    }
                 } else {
-                    String::new()
-                }
-            );
+                    format!(
+                        " (authorizing {}/{} child delegate key(s))",
+                        resolved_delegates_required,
+                        del_list.len()
+                    )
+                };
+                eprintln!(
+                    "Parent appointment no. {seq} for network {network_id}: {} anchor node(s){del_note}, signed by {}.{}",
+                    list.len(),
+                    ev.author,
+                    if required > 1 {
+                        format!(" It counts once {required} parent genesis keys have signed the exact same appointment.")
+                    } else {
+                        String::new()
+                    }
+                );
+            } else {
+                eprintln!(
+                    "Child appointment no. {seq}.{sub_number} for network {network_id}: {} anchor node(s), signed by delegate {}.{}",
+                    list.len(),
+                    ev.author,
+                    if required > 1 {
+                        format!(" It counts once {required} authorized child delegate keys have signed the exact same appointment.")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
         }
         Commands::SignProfile {
             key,
@@ -1777,12 +1999,19 @@ fn print_pretty_network_status(v: &serde_json::Value) {
         sf["views_deduped_or_limited"].as_u64().unwrap_or(0),
         sec["adaptive_pow_active"].as_bool().unwrap_or(false),
     );
+    let app_seq = trust["appointment_seq"].as_u64().unwrap_or(0);
+    let app_sub = trust["appointment_sub_seq"].as_u64().unwrap_or(0);
+    let app_str = if app_sub > 0 {
+        format!("{app_seq}.{app_sub}")
+    } else {
+        app_seq.to_string()
+    };
     println!(
         "Authority    : established={} alarms={} anchor_nodes={} (appointment no. {}, steps={}) banned_pk={} banned_legacy={} hidden_seg={} | this node is {}an anchor node, its bridge's users {}count in full",
         trust["established"].as_bool().unwrap_or(false),
         trust["council_alarms"].as_u64().unwrap_or(0),
         trust["anchor_nodes"].as_array().map(|a| a.len()).unwrap_or(0),
-        trust["appointment_seq"].as_u64().unwrap_or(0),
+        app_str,
         trust["council_steps"].as_u64().unwrap_or(0),
         trust["banned_pubkeys"].as_u64().unwrap_or(0),
         trust["banned_legacy_users"].as_u64().unwrap_or(0),

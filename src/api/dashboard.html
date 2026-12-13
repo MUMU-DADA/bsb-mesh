@@ -998,7 +998,11 @@ function renderNetwork() {
   const lag = Math.max(0, ...list.map(x => num(x.lag_events)));
   const gDiff = list.filter(x => x.genesis_match === false).length;
   const sites = S.sites;
-  const listText = t.appointment_seq ? `第 ${int(t.appointment_seq)} 期创世任命` : '起始名单';
+  const listText = t.appointment_seq
+    ? (num(t.appointment_sub_seq)
+        ? `第 ${int(t.appointment_seq)}.${int(t.appointment_sub_seq)} 期创世子证书任命`
+        : `第 ${int(t.appointment_seq)} 期创世任命`)
+    : '起始名单';
   const item = (lvl, icon, text, sub) => `<li><span class="ic ${lvl}">${I[icon]}</span><div>${text}${sub ? `<div class="sub">${sub}</div>` : ''}</div></li>`;
   const checks = [
     t.established === false
@@ -1234,12 +1238,22 @@ function renderCouncil() {
   const st = !cd.established ? ['warn', 'wait', '正在确立名单', cd.waiting || '正在向置顶节点核对。']
     : alarms.length ? ['bad', 'bad', `有 ${alarms.length} 条名单告警`, '请运营者核查下面的告警。']
     : ['good', 'ok', '名单已确立，没有告警', num(pp.pinned) ? `${int(pp.agree)} / ${int(pp.pinned)} 个置顶节点报告的名单与本机一致。` : '本机没有置顶节点，按自己的记录确立。'];
+  const delKeys = cd.delegate_keys || [];
+  const srcText = num(cd.epoch)
+    ? (num(cd.sub_epoch)
+        ? `第 ${int(cd.epoch)}.${int(cd.sub_epoch)} 期子证书任命`
+        : `第 ${int(cd.epoch)} 期创世任命`)
+    : '起始名单';
+  const delFact = delKeys.length
+    ? `<div><div class="l">创世子证书</div><div class="v" data-tip="活跃子证书公钥：${esc(delKeys.map(shortId).join(', '))}">${int(cd.delegates_required || delKeys.length)} / ${int(delKeys.length)} 授权</div></div>`
+    : (num(cd.epoch) ? `<div><div class="l">创世子证书</div><div class="v">未签发 / 已吊销</div></div>` : '');
   put('cn-hero', `<div class="st ${st[0]}"><div class="st-ic">${I[st[1]]}</div><div>
       <div class="st-t">${roster.length > 1 ? `${roster.length} 个锚点节点共同治理` : roster.length ? '由 1 个锚点节点治理' : '这个网络目前没有锚点节点'}</div>
       <div class="st-d">${roster.length > 1 ? `修改锚点名单需要其中 <b>${int(cd.needed)}</b> 个同意。` : roster.length ? '它自己就能修改名单。' : '所有投票按匿名人群计。'}${esc(st[2])}。${esc(st[3])}</div>
     </div></div>
     <div class="facts">
-      <div><div class="l">名单来源</div><div class="v">${num(cd.epoch) ? `第 ${int(cd.epoch)} 期创世任命` : '起始名单'}</div></div>
+      <div><div class="l">名单来源</div><div class="v">${srcText}</div></div>
+      ${delFact}
       <div><div class="l">已定案的变更</div><div class="v">${int(steps)} 次</div></div>
       <div><div class="l">表决期</div><div class="v" data-tip="发起人可在 ${win(cd.min_voting_secs)} 到 ${win(cd.max_voting_secs)} 之间选择">默认 ${win(cd.default_voting_secs)}</div></div>
       <div><div class="l">公示期 / 宽限期</div><div class="v">${win(cd.notice_secs)} / ${win(cd.grace_secs)}</div></div>

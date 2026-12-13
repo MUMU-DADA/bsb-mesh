@@ -107,6 +107,7 @@ fn propose_at(
         serde_json::to_value(CouncilProposePayload {
             network: network.into(),
             epoch,
+            sub_epoch: 0,
             add: keys_of(add),
             remove: keys_of(remove),
             rules_version: None,
@@ -161,9 +162,12 @@ fn appoint_at(
         serde_json::to_value(CouncilAppointPayload {
             network: network.into(),
             epoch,
+            sub_epoch: 0,
             seq: 0,
             anchors: keys_of(anchors),
             rules_version: None,
+            delegate_keys: vec![],
+            delegates_required: 0,
         })
         .unwrap(),
         created_at,
@@ -793,4 +797,513 @@ async fn unilateral_self_resignation_cli_and_notice_lifecycle() {
         "expected last-anchor error, got: {}",
         String::from_utf8_lossy(&out_last.stderr)
     );
+}
+
+#[tokio::test]
+async fn parent_child_certificates_e2e_cli_out_of_order_sync_and_revocation() {
+    let bin = env!("CARGO_BIN_EXE_bsb-mesh");
+    let root = temp_dir("parent_child_certs");
+    let clock = Arc::new(AtomicU64::new(0));
+
+    // 2-of-2 cold parent root certificates + 3 warm child delegate certificates + 3 anchor nodes.
+    let gen1 = NodeKeyPair::generate_genesis();
+    let gen2 = NodeKeyPair::generate_genesis();
+    let child1 = NodeKeyPair::generate_genesis();
+    let child2 = NodeKeyPair::generate_genesis();
+    let child3 = NodeKeyPair::generate_genesis();
+    let kp_a = NodeKeyPair::generate();
+    let kp_b = NodeKeyPair::generate();
+    let kp_c = NodeKeyPair::generate();
+
+    let gen1_path = root.as_path().join("gen1.key");
+    let gen2_path = root.as_path().join("gen2.key");
+    let child1_path = root.as_path().join("child1.key");
+    let child2_path = root.as_path().join("child2.key");
+    let child3_path = root.as_path().join("child3.key");
+    gen1.save_to_file(&gen1_path).unwrap();
+    gen2.save_to_file(&gen2_path).unwrap();
+    child1.save_to_file(&child1_path).unwrap();
+    child2.save_to_file(&child2_path).unwrap();
+    child3.save_to_file(&child3_path).unwrap();
+
+    let net = NetworkConfig {
+        genesis_keys: keys_of(&[&gen1, &gen2]),
+        genesis_keys_required: 2,
+        seed_keys: keys_of(&[&kp_a]),
+        submit_pow_bits: SUBMIT_BITS,
+        vote_pow_bits: VOTE_BITS,
+        council_notice_secs: 2,
+        ..NetworkConfig::default()
+    };
+
+    let mut cfg_a = node_cfg(root.as_path(), "node_a", &net);
+    let mut cfg_b = node_cfg(root.as_path(), "node_b", &net);
+    cfg_a.federation.enabled = false;
+    cfg_b.federation.enabled = false;
+    kp_a.save_to_file(&cfg_a.node.node_key_path).unwrap();
+    kp_b.save_to_file(&cfg_b.node.node_key_path).unwrap();
+    cfg_a.clock_offset_ms = clock.clone();
+    cfg_b.clock_offset_ms = clock.clone();
+    as_creator(&cfg_a);
+    as_creator(&cfg_b);
+
+    let (state_a, url_a) = spawn(cfg_a.clone()).await;
+    let (state_b, url_b) = spawn(cfg_b.clone()).await;
+    // Pin each other so 2-anchor council steps can finalize.
+    state_a.db.membership.chain.configure_peers(&[url_b.clone()], false);
+    state_b.db.membership.chain.configure_peers(&[url_a.clone()], false);
+
+    cfg_a.node.listen = url_a.strip_prefix("http://").unwrap().to_string();
+    cfg_b.node.listen = url_b.strip_prefix("http://").unwrap().to_string();
+    cfg_a.federation.pinned_peers = vec![url_b.clone()];
+    cfg_b.federation.pinned_peers = vec![url_a.clone()];
+    let cfg_a_path = root.as_path().join("node_a").join("config.toml");
+    let cfg_b_path = root.as_path().join("node_b").join("config.toml");
+    cfg_a.save(&cfg_a_path).unwrap();
+    cfg_b.save(&cfg_b_path).unwrap();
+
+    let net_id = state_a.db.network.network_id.clone();
+
+    async fn run_cli(bin: &str, args: &[&str]) -> Output {
+        let bin = bin.to_string();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        tokio::task::spawn_blocking(move || Command::new(bin).args(args).output().unwrap())
+            .await
+            .unwrap()
+    }
+    fn parse_signed(out: &Output) -> SignedEvent {
+        assert!(
+            out.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    // 1. CLI guard: child certificate attempting to sub-delegate (`--sub-number 1 --delegate-keys ...`) is rejected!
+    let bad_sub = run_cli(
+        bin,
+        &[
+            "appoint",
+            "--network-id",
+            &net_id,
+            "--key",
+            child1_path.to_str().unwrap(),
+            "--number",
+            "1",
+            "--sub-number",
+            "1",
+            "--anchors",
+            &kp_a.pubkey_hex(),
+            "--delegate-keys",
+            &child3.pubkey_hex(),
+            "--pow-bits",
+            "8",
+        ],
+    )
+    .await;
+    assert!(!bad_sub.status.success(), "child sub-delegation must fail");
+    assert!(String::from_utf8_lossy(&bad_sub.stderr).contains("cannot sub-delegate"));
+
+    // 2. Parent 2-of-2 signs epoch (1, 0) appointing [a, b, c] and authorizing 2-of-3 child keys [child1, child2, child3].
+    let anchors_1_0 = format!("{},{},{}", kp_a.pubkey_hex(), kp_b.pubkey_hex(), kp_c.pubkey_hex());
+    let delegates_arg = format!(
+        "{},{},{}",
+        child1.pubkey_hex(),
+        child2.pubkey_hex(),
+        child3.pubkey_hex()
+    );
+    let p1_g1 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--config",
+                cfg_a_path.to_str().unwrap(),
+                "--key",
+                gen1_path.to_str().unwrap(),
+                "--number",
+                "1",
+                "--anchors",
+                &anchors_1_0,
+                "--delegate-keys",
+                &delegates_arg,
+                "--delegates-required",
+                "2",
+            ],
+        )
+        .await,
+    );
+    let p1_g2 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--config",
+                cfg_a_path.to_str().unwrap(),
+                "--key",
+                gen2_path.to_str().unwrap(),
+                "--number",
+                "1",
+                "--anchors",
+                &anchors_1_0,
+                "--delegate-keys",
+                &delegates_arg,
+                "--delegates-required",
+                "2",
+            ],
+        )
+        .await,
+    );
+
+    // 3. Offline child 2-of-3 signs (1, 1) resetting anchors to [a, b].
+    let anchors_1_1 = format!("{},{}", kp_a.pubkey_hex(), kp_b.pubkey_hex());
+    let c11_s1 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--network-id",
+                &net_id,
+                "--key",
+                child1_path.to_str().unwrap(),
+                "--number",
+                "1",
+                "--sub-number",
+                "1",
+                "--anchors",
+                &anchors_1_1,
+                "--pow-bits",
+                "8",
+            ],
+        )
+        .await,
+    );
+    let c11_s2 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--network-id",
+                &net_id,
+                "--key",
+                child2_path.to_str().unwrap(),
+                "--number",
+                "1",
+                "--sub-number",
+                "1",
+                "--anchors",
+                &anchors_1_1,
+                "--pow-bits",
+                "8",
+            ],
+        )
+        .await,
+    );
+
+    // 4. OUT-OF-ORDER INGESTION:
+    //    - Node A receives Child(1, 1) BEFORE Parent(1, 0)!
+    //    - Node B receives Parent(1, 0) BEFORE Child(1, 1)!
+    state_a
+        .verify_and_ingest_batch(vec![c11_s1.clone()], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    state_a
+        .verify_and_ingest_batch(vec![c11_s2.clone()], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert_eq!(chain(&state_a).epoch_pair(), (0, 0), "child without active parent has zero effect");
+    assert_eq!(anchors(&state_a), keys_of(&[&kp_a]));
+
+    // Only 1 of 2 parent signatures arrives on Node A -> still (0, 0).
+    state_a
+        .verify_and_ingest_batch(vec![p1_g1.clone()], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert_eq!(chain(&state_a).epoch_pair(), (0, 0));
+
+    // Second parent signature arrives on Node A -> Phase 1a + Phase 1b immediately resolves straight to (1, 1)!
+    state_a
+        .verify_and_ingest_batch(vec![p1_g2.clone()], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert_eq!(chain(&state_a).epoch_pair(), (1, 1));
+    assert_eq!(anchors(&state_a), keys_of(&[&kp_a, &kp_b]));
+
+    // Node B receives Parent(1, 0) first -> (1, 0) [a, b, c], then Child(1, 1) -> (1, 1) [a, b].
+    state_b
+        .verify_and_ingest_batch(vec![p1_g1, p1_g2], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert_eq!(chain(&state_b).epoch_pair(), (1, 0));
+    assert_eq!(anchors(&state_b), keys_of(&[&kp_a, &kp_b, &kp_c]));
+
+    // Also verify `--config` child validation against Node B's live DB: unauthorized key `kp_c` is refused!
+    let bad_signer = run_cli(
+        bin,
+        &[
+            "appoint",
+            "--config",
+            cfg_b_path.to_str().unwrap(),
+            "--key",
+            cfg_a.node.node_key_path.to_str().unwrap(),
+            "--number",
+            "1",
+            "--sub-number",
+            "1",
+            "--anchors",
+            &anchors_1_1,
+        ],
+    )
+    .await;
+    assert!(!bad_signer.status.success());
+    assert!(String::from_utf8_lossy(&bad_signer.stderr).contains("not an authorized child delegate key"));
+
+    state_b
+        .verify_and_ingest_batch(vec![c11_s1, c11_s2], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert_eq!(chain(&state_b).epoch_pair(), (1, 1));
+    assert_eq!(anchors(&state_b), keys_of(&[&kp_a, &kp_b]));
+    assert_eq!(
+        chain(&state_a).digest(),
+        chain(&state_b).digest(),
+        "both arrival orders must produce byte-identical chain_digest"
+    );
+
+    // Check `/fed/v1/network-definition` & `/fed/v1/council` expose sub-epoch & active delegate keys.
+    let net_def = get_json(&format!("{url_a}/fed/v1/network-definition")).await;
+    assert_eq!(net_def["appointment_seq"], 1);
+    assert_eq!(net_def["appointment_sub_seq"], 1);
+    assert_eq!(net_def["delegates_required"], 2);
+    assert_eq!(net_def["delegate_keys"].as_array().unwrap().len(), 3);
+
+    // 5. Inside child sub-epoch (1, 1): old (1, 0) proposal by a+b cannot replay, while a real CLI
+    //    `council propose` binds `sub_epoch = 1` and passes cleanly across Node A & Node B!
+    let t_now = clock_now(&clock);
+    let stale_1_0_prop = propose_at(&kp_a, &net_id, 1, &[&kp_c], &[], "stale 1.0", 3600, t_now);
+    let stale_1_0_vote = vote_at(
+        &kp_b,
+        &net_id,
+        &stale_1_0_prop.event_id,
+        CouncilVoteChoice::Approve,
+        1,
+        "stale approve",
+        t_now + 10,
+    );
+    state_a
+        .verify_and_ingest_batch(vec![stale_1_0_prop, stale_1_0_vote], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert!(chain(&state_a).pending.is_empty(), "epoch (1, 0) proposal must not enter pending in (1, 1)");
+
+    let out_prop = run_cli(
+        bin,
+        &[
+            "council",
+            "propose",
+            "--config",
+            cfg_a_path.to_str().unwrap(),
+            "--add",
+            &kp_c.pubkey_hex(),
+            "--reason",
+            "re-admit c in 1.1",
+        ],
+    )
+    .await;
+    assert!(
+        out_prop.status.success(),
+        "council propose in 1.1 failed: {}",
+        String::from_utf8_lossy(&out_prop.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_prop.stdout).contains("Epoch         : 1.1"));
+    let rid_11 = String::from_utf8_lossy(&out_prop.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("  Resolution ID : "))
+        .unwrap()
+        .trim()
+        .to_string();
+    let _ = sync_one_peer_fast(&state_b, &url_a).await;
+    let out_vote = run_cli(
+        bin,
+        &[
+            "council",
+            "sign",
+            "--config",
+            cfg_b_path.to_str().unwrap(),
+            "--proposal",
+            &rid_11[..12],
+        ],
+    )
+    .await;
+    assert!(
+        out_vote.status.success(),
+        "council sign in 1.1 failed: {}",
+        String::from_utf8_lossy(&out_vote.stderr)
+    );
+
+    let _ = sync_one_peer_fast(&state_a, &url_b).await;
+    let _ = sync_one_peer_fast(&state_b, &url_a).await;
+    assert!(chain(&state_a).pending.contains_key(&rid_11));
+    assert!(chain(&state_b).pending.contains_key(&rid_11));
+
+    // Advance past 2s notice + FINAL_COUNT (8) backing rounds -> both finalize [a, b, c] at (1, 1) step 1!
+    advance_clock(&clock, 2_500).await;
+    for _ in 0..12 {
+        advance_clock(&clock, 1_500).await;
+        let _ = sync_one_peer_fast(&state_a, &url_b).await;
+        let _ = sync_one_peer_fast(&state_b, &url_a).await;
+        tick(&state_a).await;
+        tick(&state_b).await;
+    }
+    assert_eq!(anchors(&state_a), keys_of(&[&kp_a, &kp_b, &kp_c]));
+    assert_eq!(anchors(&state_b), keys_of(&[&kp_a, &kp_b, &kp_c]));
+
+    // 6. COMPROMISED CHILD KEYS & COLD PARENT REVOCATION:
+    //    Suppose child2 + child3 are compromised and sign (1, 999) hijacking anchors to [kp_c] only!
+    let hijack_s2 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--config",
+                cfg_a_path.to_str().unwrap(),
+                "--key",
+                child2_path.to_str().unwrap(),
+                "--number",
+                "1",
+                "--sub-number",
+                "999",
+                "--anchors",
+                &kp_c.pubkey_hex(),
+            ],
+        )
+        .await,
+    );
+    let hijack_s3 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--config",
+                cfg_a_path.to_str().unwrap(),
+                "--key",
+                child3_path.to_str().unwrap(),
+                "--number",
+                "1",
+                "--sub-number",
+                "999",
+                "--anchors",
+                &kp_c.pubkey_hex(),
+            ],
+        )
+        .await,
+    );
+    state_a
+        .verify_and_ingest_batch(vec![hijack_s2, hijack_s3], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert_eq!(chain(&state_a).epoch_pair(), (1, 999));
+    assert_eq!(anchors(&state_a), keys_of(&[&kp_c]));
+
+    // Offline cold parent keys gen1 + gen2 sign parent epoch 2 (`--number 2 --revoke-delegates`)!
+    let revoke_g1 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--config",
+                cfg_a_path.to_str().unwrap(),
+                "--key",
+                gen1_path.to_str().unwrap(),
+                "--number",
+                "2",
+                "--anchors",
+                &anchors_1_1,
+                "--revoke-delegates",
+            ],
+        )
+        .await,
+    );
+    let revoke_g2 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--config",
+                cfg_a_path.to_str().unwrap(),
+                "--key",
+                gen2_path.to_str().unwrap(),
+                "--number",
+                "2",
+                "--anchors",
+                &anchors_1_1,
+                "--revoke-delegates",
+            ],
+        )
+        .await,
+    );
+    state_a
+        .verify_and_ingest_batch(vec![revoke_g1, revoke_g2], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    let _ = sync_one_peer_fast(&state_b, &url_a).await;
+
+    // Both nodes immediately override (1, 999) -> (2, 0), restore [a, b], and revoke ALL child certificates!
+    for st in [&state_a, &state_b] {
+        assert_eq!(chain(st).epoch_pair(), (2, 0));
+        assert!(chain(st).delegate_keys.is_empty());
+        assert_eq!(chain(st).delegates_required, 0);
+        assert_eq!(anchors(st), keys_of(&[&kp_a, &kp_b]));
+    }
+
+    // Revoked child keys signing (2, 1) offline are completely powerless!
+    let dead_s2 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--network-id",
+                &net_id,
+                "--key",
+                child2_path.to_str().unwrap(),
+                "--number",
+                "2",
+                "--sub-number",
+                "1",
+                "--anchors",
+                &kp_c.pubkey_hex(),
+                "--pow-bits",
+                "8",
+            ],
+        )
+        .await,
+    );
+    let dead_s3 = parse_signed(
+        &run_cli(
+            bin,
+            &[
+                "appoint",
+                "--network-id",
+                &net_id,
+                "--key",
+                child3_path.to_str().unwrap(),
+                "--number",
+                "2",
+                "--sub-number",
+                "1",
+                "--anchors",
+                &kp_c.pubkey_hex(),
+                "--pow-bits",
+                "8",
+            ],
+        )
+        .await,
+    );
+    state_a
+        .verify_and_ingest_batch(vec![dead_s2, dead_s3], IngestSource::DirectPost)
+        .await
+        .unwrap();
+    assert_eq!(chain(&state_a).epoch_pair(), (2, 0));
+    assert_eq!(anchors(&state_a), keys_of(&[&kp_a, &kp_b]));
 }
