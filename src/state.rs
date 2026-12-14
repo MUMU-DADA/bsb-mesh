@@ -38,7 +38,7 @@ const MAX_RATE_LIMIT_BUCKETS: usize = 100_000;
 const RATE_LIMIT_STALE_SECS: u64 = 120;
 const MAX_VIEW_BUFFER_ENTRIES: usize = 50_000;
 const MAX_USER_HASH_CACHE: usize = 10_000;
-const MAX_STATS_CACHE_ENTRIES: usize = 128;
+const MAX_STATS_CACHE_ENTRIES: usize = 4_096;
 const SURGE_STICKY_COOLDOWN_SECS: u64 = 30;
 /// Maximum invalid direct-post signatures per client IP per minute before throttling (`docs/SIGNATURES.md` §5).
 pub const MAX_BAD_SIGS_PER_IP_PER_MIN: u32 = 20;

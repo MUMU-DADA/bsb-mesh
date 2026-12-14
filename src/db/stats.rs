@@ -11,10 +11,37 @@ use crate::protocol::{
 use crate::sql_params;
 use crate::trust::{normalize_legacy_user_id, TrustSnapshot};
 use anyhow::Result;
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, RwLock,
+};
+
+const MAX_GENESIS_LOOKUP_CACHE_ENTRIES: usize = 250_000;
+const MEGA_CONTRIBUTOR_GENESIS_PROBE_CAP: i64 = 5_000;
+
+/// Parse an opaque keyset pagination cursor `"<time_submitted_ms>:<segment_id>"`.
+pub fn parse_segment_cursor(raw: Option<&str>) -> Option<(i64, String)> {
+    let s = raw?.trim();
+    if s.is_empty() || s.len() > 192 {
+        return None;
+    }
+    let (ts_str, seg_id) = s.split_once(':')?;
+    let ts: i64 = ts_str.parse().ok()?;
+    let id = seg_id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return None;
+    }
+    Some((ts, id.to_string()))
+}
+
+#[inline]
+pub fn format_segment_cursor(time_submitted_ms: i64, segment_id: &str) -> String {
+    format!("{time_submitted_ms}:{segment_id}")
+}
 
 const MAX_VALID_SEG_DURATION_MS: i64 = 86_400_000;
 /// A valid date that sorts before every day a report can be about.
@@ -435,6 +462,16 @@ pub struct BsbContributionStatsResponse {
     pub lifetime: BsbContributionLifetime,
     #[serde(rename = "recentSubmissions")]
     pub recent_submissions: Vec<BsbRecentSubmission>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(rename = "mainnetSubmissions")]
+    pub mainnet_submissions: u64,
+    #[serde(rename = "totalListedSubmissions")]
+    pub total_listed_submissions: u64,
+    #[serde(rename = "genesisCapped", default, skip_serializing_if = "std::ops::Not::not")]
+    pub genesis_capped: bool,
 }
 
 /// Deterministic duration contributing to `savedMs` (only `action_type == "skip"` saves watch time).
@@ -460,7 +497,7 @@ pub(crate) fn effective_contributor_id(contributor_id: String, author: String) -
 
 /// Lookup one immutable genesis display name by `public_user_id` via PK/secondary index (O(log N)),
 /// eliminating the need to hold hundreds of thousands of `user_names` rows in memory.
-fn lookup_genesis_user_name<C: DbConn + ?Sized>(
+pub(crate) fn lookup_genesis_user_name<C: DbConn + ?Sized>(
     conn: &C,
     public_user_id: &str,
     service_filter: Option<&str>,
@@ -549,6 +586,14 @@ pub struct GenesisStatsBaseline {
     /// duplicating them under `""`, cutting contributor summary disk space in half.
     sole_site_scope: Option<String>,
     empty_scope: ScopeStatsBaseline,
+    /// Immutable `(scope_key, video_id) -> (all_genesis_cnt, visible_genesis_cnt)` lookup memo,
+    /// eliminating thousands of random 4KB page reads into 23M-row `segments_view` on cache misses.
+    genesis_video_counts: DashMap<(String, String), (i32, i32)>,
+    /// Immutable `(scope_key, contributor_id) -> Option<(vis_subs, base_skips, base_saved_ms)>` memo.
+    genesis_contrib_totals: DashMap<(String, String), Option<(u64, u64, u64)>>,
+    /// Epoch-keyed `scope_key -> (stats_epoch, Arc<ViewDelta>)` memo when attached to `DbHandles`.
+    view_delta_cache: DashMap<String, (u64, Arc<ViewDelta>)>,
+    stats_epoch: RwLock<Option<Arc<AtomicU64>>>,
 }
 
 impl GenesisStatsBaseline {
@@ -564,7 +609,95 @@ impl GenesisStatsBaseline {
             scopes,
             sole_site_scope,
             empty_scope: ScopeStatsBaseline::default(),
+            genesis_video_counts: DashMap::new(),
+            genesis_contrib_totals: DashMap::new(),
+            view_delta_cache: DashMap::new(),
+            stats_epoch: RwLock::new(None),
         }
+    }
+
+    pub fn attach_stats_epoch(&self, epoch: Arc<AtomicU64>) {
+        *self.stats_epoch.write().unwrap() = Some(epoch);
+    }
+
+    fn current_attached_epoch(&self) -> u64 {
+        self.stats_epoch
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|e| e.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn cached_view_delta<C: DbConn + ?Sized>(
+        &self,
+        conn: &C,
+        service_filter: Option<&str>,
+    ) -> Result<Arc<ViewDelta>> {
+        let epoch = self.current_attached_epoch();
+        let key = service_filter.unwrap_or("");
+        if epoch > 0 {
+            if let Some(entry) = self.view_delta_cache.get(key) {
+                let (ce, ref delta) = *entry.value();
+                if ce == epoch {
+                    return Ok(delta.clone());
+                }
+            }
+        }
+        let computed = Arc::new(collect_view_delta_for_service(conn, service_filter)?);
+        if epoch > 0 {
+            self.view_delta_cache
+                .insert(key.to_string(), (epoch, computed.clone()));
+        }
+        Ok(computed)
+    }
+
+    pub(crate) fn lookup_genesis_video_counts<C: DbConn + ?Sized>(
+        &self,
+        conn: &C,
+        scope_key: &str,
+        vid: &str,
+    ) -> Result<(i32, i32)> {
+        let key = (scope_key.to_string(), vid.to_string());
+        if let Some(hit) = self.genesis_video_counts.get(&key) {
+            return Ok(*hit.value());
+        }
+        let counts = ViewDelta::query_genesis_video_counts(conn, scope_key, vid)?;
+        if self.genesis_video_counts.len() >= MAX_GENESIS_LOOKUP_CACHE_ENTRIES {
+            self.genesis_video_counts.clear();
+        }
+        self.genesis_video_counts.insert(key, counts);
+        Ok(counts)
+    }
+
+    pub(crate) fn lookup_genesis_contrib_totals<C: DbConn + ?Sized>(
+        &self,
+        conn: &C,
+        scope_key: &str,
+        uid: &str,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        let key = (scope_key.to_string(), uid.to_string());
+        if let Some(hit) = self.genesis_contrib_totals.get(&key) {
+            return Ok(*hit.value());
+        }
+        let base_opt = conn.query_opt(
+            "SELECT visible_submissions, base_skips, base_saved_ms
+             FROM genesis_stats_contributors
+             WHERE scope = ?1 AND contributor_id = ?2",
+            sql_params![scope_key, uid],
+            |r| {
+                Ok((
+                    r.get::<i64>(0)?.max(0) as u64,
+                    r.get::<i64>(1)?.max(0) as u64,
+                    r.get::<i64>(2)?.max(0) as u64,
+                ))
+            },
+        )?;
+        if self.genesis_contrib_totals.len() >= MAX_GENESIS_LOOKUP_CACHE_ENTRIES {
+            self.genesis_contrib_totals.clear();
+        }
+        self.genesis_contrib_totals.insert(key, base_opt);
+        Ok(base_opt)
     }
 }
 
@@ -1096,6 +1229,10 @@ impl GenesisStatsBaseline {
             scopes,
             sole_site_scope,
             empty_scope: ScopeStatsBaseline::default(),
+            genesis_video_counts: DashMap::new(),
+            genesis_contrib_totals: DashMap::new(),
+            view_delta_cache: DashMap::new(),
+            stats_epoch: RwLock::new(None),
         })))
     }
 
@@ -1141,7 +1278,7 @@ impl GenesisStatsBaseline {
 }
 
 /// Exact delta from `GenesisStatsBaseline` to the live `segments_view` state inside one snapshot.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ViewDelta {
     pub federated_total_count: u64,
     pub d_not_hidden_segments: i64,
@@ -1252,18 +1389,22 @@ impl ViewDelta {
         Ok((all_cnt, vis_cnt))
     }
 
-    pub(crate) fn adjust_all_videos<C: DbConn + ?Sized>(
+    pub(crate) fn adjust_all_videos_cached<C: DbConn + ?Sized>(
         &self,
         conn: &C,
         scope_key: &str,
         baseline: &ScopeStatsBaseline,
+        memo: Option<&GenesisStatsBaseline>,
     ) -> Result<u64> {
         let mut total = baseline.all_videos_count as i64;
         for (vid, &(d_all, _)) in &self.video_deltas {
             if d_all == 0 {
                 continue;
             }
-            let (base, _) = Self::query_genesis_video_counts(conn, scope_key, vid)?;
+            let (base, _) = match memo {
+                Some(m) => m.lookup_genesis_video_counts(conn, scope_key, vid)?,
+                None => Self::query_genesis_video_counts(conn, scope_key, vid)?,
+            };
             let after = base + d_all;
             if base == 0 && after > 0 {
                 total += 1;
@@ -1274,18 +1415,22 @@ impl ViewDelta {
         Ok(total.max(0) as u64)
     }
 
-    pub(crate) fn adjust_visible_videos<C: DbConn + ?Sized>(
+    pub(crate) fn adjust_visible_videos_cached<C: DbConn + ?Sized>(
         &self,
         conn: &C,
         scope_key: &str,
         baseline: &ScopeStatsBaseline,
+        memo: Option<&GenesisStatsBaseline>,
     ) -> Result<u64> {
         let mut total = baseline.visible_videos_count as i64;
         for (vid, &(_, d_vis)) in &self.video_deltas {
             if d_vis == 0 {
                 continue;
             }
-            let (_, base) = Self::query_genesis_video_counts(conn, scope_key, vid)?;
+            let (_, base) = match memo {
+                Some(m) => m.lookup_genesis_video_counts(conn, scope_key, vid)?,
+                None => Self::query_genesis_video_counts(conn, scope_key, vid)?,
+            };
             let after = base + d_vis;
             if base == 0 && after > 0 {
                 total += 1;
@@ -1296,25 +1441,32 @@ impl ViewDelta {
         Ok(total.max(0) as u64)
     }
 
-    pub(crate) fn adjust_contributors<C: DbConn + ?Sized>(
+    pub(crate) fn adjust_contributors_cached<C: DbConn + ?Sized>(
         &self,
         conn: &C,
         scope_key: &str,
         baseline: &ScopeStatsBaseline,
+        memo: Option<&GenesisStatsBaseline>,
     ) -> Result<u64> {
         let mut total = baseline.visible_contributors_count as i64;
         for (uid, &(d_sub, _, _)) in &self.contrib_deltas {
             if d_sub == 0 {
                 continue;
             }
-            let base: i64 = conn
-                .query_opt(
-                    "SELECT visible_submissions FROM genesis_stats_contributors
-                     WHERE scope = ?1 AND contributor_id = ?2",
-                    sql_params![scope_key, uid],
-                    |r| r.get::<i64>(0),
-                )?
-                .unwrap_or(0);
+            let base: i64 = match memo {
+                Some(m) => m
+                    .lookup_genesis_contrib_totals(conn, scope_key, uid)?
+                    .map(|t| t.0 as i64)
+                    .unwrap_or(0),
+                None => conn
+                    .query_opt(
+                        "SELECT visible_submissions FROM genesis_stats_contributors
+                         WHERE scope = ?1 AND contributor_id = ?2",
+                        sql_params![scope_key, uid],
+                        |r| r.get::<i64>(0),
+                    )?
+                    .unwrap_or(0),
+            };
             let after = base + d_sub;
             if base == 0 && after > 0 {
                 total += 1;
@@ -1328,10 +1480,6 @@ impl ViewDelta {
 
 /// Collect exact delta between `genesis_segments` baseline and current `segments_view` rows
 /// without scanning untouched genesis rows.
-pub(crate) fn collect_view_delta<C: DbConn + ?Sized>(conn: &C) -> Result<ViewDelta> {
-    collect_view_delta_for_service(conn, None)
-}
-
 pub(crate) fn collect_view_delta_for_service<C: DbConn + ?Sized>(
     conn: &C,
     service_filter: Option<&str>,
@@ -1924,7 +2072,7 @@ pub fn query_total_stats_for_service<C: DbConn + ?Sized>(
     if let Some((b_all, base)) = baseline.and_then(|b| b.scope_for(service_filter).map(|s| (b, s))) {
         let contrib_scope_key = b_all.contributors_scope_key(service_filter);
         let _snap = ReadSnapshotGuard::enter(conn)?;
-        let delta = collect_view_delta_for_service(conn, service_filter)?;
+        let delta = b_all.cached_view_delta(conn, service_filter)?;
         let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
 
         let mut extra_skips = 0u64;
@@ -1967,9 +2115,9 @@ pub fn query_total_stats_for_service<C: DbConn + ?Sized>(
         };
 
         return Ok(TotalStatsSummary {
-            contributors: delta.adjust_contributors(conn, contrib_scope_key, base)?,
+            contributors: delta.adjust_contributors_cached(conn, contrib_scope_key, base, Some(b_all))?,
             segments,
-            videos: delta.adjust_visible_videos(conn, scope_key, base)?,
+            videos: delta.adjust_visible_videos_cached(conn, scope_key, base, Some(b_all))?,
             skips: base_skips.saturating_add(extra_skips),
             saved_ms: base_saved.saturating_add(extra_saved_ms),
             total_events: total_events as u64,
@@ -2115,7 +2263,7 @@ pub fn query_bsb_overview_for_service<C: DbConn + ?Sized>(
 
         let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
         let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
-        let delta = collect_view_delta_for_service(conn, service_filter)?;
+        let delta = b_all.cached_view_delta(conn, service_filter)?;
 
         let mut seg_dur_cache: HashMap<String, Option<u64>> = HashMap::new();
         let mut extra_skips = 0u64;
@@ -2252,9 +2400,9 @@ pub fn query_bsb_overview_for_service<C: DbConn + ?Sized>(
             api_version: 1,
             generated_at: unix_ms_to_rfc3339_utc(now_ms),
             totals: BsbOverviewTotals {
-                contributors: delta.adjust_contributors(conn, contrib_scope_key, base)?,
+                contributors: delta.adjust_contributors_cached(conn, contrib_scope_key, base, Some(b_all))?,
                 segments: total_segments,
-                videos: delta.adjust_visible_videos(conn, scope_key, base)?,
+                videos: delta.adjust_visible_videos_cached(conn, scope_key, base, Some(b_all))?,
                 skips: base_skips.saturating_add(extra_skips),
                 saved_ms: base_saved.saturating_add(extra_saved_ms),
             },
@@ -2532,7 +2680,8 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
         let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
         let daily_by_seg = load_eligible_skips_by_segment(conn, policy, service_filter)?;
         let node_ids = load_known_node_identities(conn, &policy.trust, Some(&policy.self_pubkey))?;
-        let mut delta = collect_view_delta_for_service(conn, service_filter)?;
+        let base_delta = b_all.cached_view_delta(conn, service_filter)?;
+        let mut contrib_deltas = base_delta.contrib_deltas.clone();
 
         for (seg_id, sk) in &daily_by_seg {
             let row_opt = conn.query_opt(
@@ -2563,7 +2712,7 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
             }
             let dur = skip_duration_ms(&act, start_ms, end_ms);
             let saved = sk.saturating_mul(dur);
-            let e = delta.contrib_deltas.entry(contrib).or_insert((0, 0, 0));
+            let e = contrib_deltas.entry(contrib).or_insert((0, 0, 0));
             e.1 += *sk as i128;
             e.2 += saved as i128;
         }
@@ -2573,23 +2722,11 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
             if filter == LeaderboardFilter::Nodes {
                 let mut list: Vec<(String, u64, u64, u64)> = Vec::new();
                 for uid in node_ids.keys() {
-                    let (b_sub, b_sk, b_sv) = conn
-                        .query_opt(
-                            "SELECT visible_submissions, base_skips, base_saved_ms
-                             FROM genesis_stats_contributors
-                             WHERE scope = ?1 AND contributor_id = ?2",
-                            sql_params![scope_key, uid],
-                            |r| {
-                                Ok((
-                                    r.get::<i64>(0)?.max(0) as u64,
-                                    r.get::<i64>(1)?.max(0) as u64,
-                                    r.get::<i64>(2)?.max(0) as u64,
-                                ))
-                            },
-                        )?
+                    let (b_sub, b_sk, b_sv) = b_all
+                        .lookup_genesis_contrib_totals(conn, scope_key, uid)?
                         .unwrap_or((0, 0, 0));
                     let (subs, skips, saved_ms) = if let Some(&(d_sub, d_sk, d_sv)) =
-                        delta.contrib_deltas.get(uid)
+                        contrib_deltas.get(uid)
                     {
                         (
                             (b_sub as i64 + d_sub).max(0) as u64,
@@ -2617,14 +2754,9 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
                 let mut total_i64 = base.visible_contributors_count as i64;
                 if filter == LeaderboardFilter::Users {
                     for n_uid in node_ids.keys() {
-                        let has_base = conn
-                            .query_opt(
-                                "SELECT 1 FROM genesis_stats_contributors
-                                 WHERE scope = ?1 AND contributor_id = ?2",
-                                sql_params![scope_key, n_uid],
-                                |_| Ok(true),
-                            )?
-                            .unwrap_or(false);
+                        let has_base = b_all
+                            .lookup_genesis_contrib_totals(conn, scope_key, n_uid)?
+                            .is_some();
                         if has_base {
                             total_i64 -= 1;
                         }
@@ -2632,23 +2764,11 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
                 }
 
                 let mut modified: Vec<(String, u64, u64, u64)> = Vec::new();
-                for (uid, &(d_sub, d_sk, d_sv)) in &delta.contrib_deltas {
+                for (uid, &(d_sub, d_sk, d_sv)) in &contrib_deltas {
                     if !filter.matches(node_ids.contains_key(uid)) {
                         continue;
                     }
-                    let base_opt = conn.query_opt(
-                        "SELECT visible_submissions, base_skips, base_saved_ms
-                         FROM genesis_stats_contributors
-                         WHERE scope = ?1 AND contributor_id = ?2",
-                        sql_params![scope_key, uid],
-                        |r| {
-                            Ok((
-                                r.get::<i64>(0)?.max(0) as u64,
-                                r.get::<i64>(1)?.max(0) as u64,
-                                r.get::<i64>(2)?.max(0) as u64,
-                            ))
-                        },
-                    )?;
+                    let base_opt = b_all.lookup_genesis_contrib_totals(conn, scope_key, uid)?;
                     let had_base = base_opt.map(|b| b.0 > 0).unwrap_or(false);
                     let (b_sub, b_sk, b_sv) = base_opt.unwrap_or((0, 0, 0));
                     let subs = (b_sub as i64 + d_sub).max(0) as u64;
@@ -2697,7 +2817,7 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
                 };
                 let sql_limit = offset
                     .saturating_add(limit)
-                    .saturating_add(delta.contrib_deltas.len())
+                    .saturating_add(contrib_deltas.len())
                     .saturating_add(node_ids.len())
                     .saturating_add(1) as i64;
                 let mut page_items: Vec<(String, u64, u64, u64)> = Vec::with_capacity(limit);
@@ -2710,7 +2830,7 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
                         return Ok(());
                     }
                     let uid = r.get_str(0)?;
-                    if delta.contrib_deltas.contains_key(uid)
+                    if contrib_deltas.contains_key(uid)
                         || !filter.matches(node_ids.contains_key(uid))
                     {
                         return Ok(());
@@ -3570,6 +3690,33 @@ fn query_eligible_skips_for_one_segment<C: DbConn + ?Sized>(
     Ok(total)
 }
 
+pub(crate) fn load_clamped_skips_map<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+) -> Result<HashMap<String, u64>> {
+    let mut map: HashMap<String, u64> = HashMap::new();
+    conn.query_each(
+        "SELECT segment_id, node_pubkey, skip_count
+         FROM daily_skip_counters
+         WHERE skip_count > 0",
+        sql_params![],
+        |r| {
+            let node_pk: String = r.get(1)?;
+            if !policy.is_node_eligible(&node_pk) {
+                return Ok(());
+            }
+            let seg_id: String = r.get(0)?;
+            let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(2)?.max(0) as u64);
+            if cnt > 0 {
+                let e = map.entry(seg_id).or_insert(0);
+                *e = e.saturating_add(cnt);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(map)
+}
+
 pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
@@ -3577,8 +3724,34 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
     door_alias: &str,
     now_ms: u64,
 ) -> Result<BsbContributionStatsResponse> {
+    query_bsb_contribution_stats_paginated(
+        conn,
+        policy,
+        public_user_id,
+        door_alias,
+        now_ms,
+        None,
+        None,
+        20,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_bsb_contribution_stats_paginated<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    public_user_id: &str,
+    door_alias: &str,
+    now_ms: u64,
+    baseline: Option<&GenesisStatsBaseline>,
+    cursor: Option<&(i64, String)>,
+    limit: usize,
+) -> Result<BsbContributionStatsResponse> {
+    let _snap = ReadSnapshotGuard::enter(conn)?;
+    let limit = limit.clamp(1, 50);
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
+    let skips_map = load_clamped_skips_map(conn, policy)?;
 
     let mut today_submissions = 0u64;
     let mut lifetime = BsbContributionLifetime {
@@ -3589,89 +3762,342 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
         saved_ms: 0,
         positive_segments: 0,
     };
-    let mut recent_submissions = Vec::new();
+    let mut recent_submissions = Vec::with_capacity(limit);
+    let mut has_more = false;
+    let mut next_cursor: Option<String> = None;
+    let mut mainnet_submissions = 0u64;
+    let mut total_listed_submissions = 0u64;
+    let mut genesis_capped = false;
 
-    conn.query_each(
-        "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
-                votes, hidden, views, time_submitted_ms
-         FROM (
-             SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
-                    votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE contributor_id = ?1
-             UNION
-             SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
-                    votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE author = ?1 AND origin != 'genesis'
-             UNION
-             SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
-                    votes, hidden, views, time_submitted_ms
-             FROM segments_view WHERE contributor_id = ?2
-         ) AS u
-         ORDER BY time_submitted_ms DESC, segment_id ASC",
-        sql_params![public_user_id, door_alias],
-        |r| {
-            let uuid: String = r.get(0)?;
-            let video_id: String = r.get(1)?;
-            let cid: String = r.get(2)?;
-            let start_ms: i64 = r.get(3)?;
-            let end_ms: i64 = r.get(4)?;
-            let category: String = r.get(5)?;
-            let action_type: String = r.get(6)?;
-            let votes: i64 = r.get(7)?;
-            let hidden: i64 = r.get(8)?;
-            let base_views = r.get::<i64>(9)?.max(0) as u64;
-            let time_submitted: i64 = r.get(10)?;
+    // Fast index-only probe: check whether this account is a 5,000+ segment genesis mega-account
+    // (such as 770k-segment YouTube importers) so we avoid 770k random heap page reads.
+    let probe_cnt: i64 = if baseline.is_some() {
+        conn.query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM segments_view WHERE contributor_id = ?1 LIMIT ?2
+             ) AS p",
+            sql_params![public_user_id, MEGA_CONTRIBUTOR_GENESIS_PROBE_CAP + 1],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
 
-            let visible = hidden == 0 && votes > -2;
-            let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &uuid)?;
-            let eff_skips = base_views.saturating_add(fed_skips);
-            let dur = skip_duration_ms(&action_type, start_ms, end_ms);
+    let push_sub_row = |uuid: String,
+                        video_id: String,
+                        cid: String,
+                        start_ms: i64,
+                        end_ms: i64,
+                        category: String,
+                        action_type: String,
+                        votes: i64,
+                        hidden: i64,
+                        eff_skips: u64,
+                        time_submitted: i64|
+     -> BsbRecentSubmission {
+        let status = if hidden != 0 {
+            "hidden"
+        } else if votes <= -2 {
+            "downvoted"
+        } else {
+            "visible"
+        };
+        BsbRecentSubmission {
+            uuid,
+            video_id,
+            cid,
+            start_time: start_ms as f64 / 1000.0,
+            end_time: end_ms as f64 / 1000.0,
+            category,
+            title: None,
+            part: None,
+            time_submitted,
+            action_type,
+            skips: eff_skips,
+            status: status.to_string(),
+            positive: votes > 0,
+        }
+    };
 
-            if visible {
-                lifetime.submissions += 1;
-                if action_type == "skip" {
-                    lifetime.skip_segments += 1;
-                }
-                if eff_skips > 0 {
-                    lifetime.used_segments += 1;
-                }
-                if votes > 0 {
-                    lifetime.positive_segments += 1;
-                }
-                lifetime.skips = lifetime.skips.saturating_add(eff_skips);
-                lifetime.saved_ms = lifetime.saved_ms.saturating_add(eff_skips.saturating_mul(dur));
-                if time_submitted >= today_start_ms && time_submitted < today_end_ms {
-                    today_submissions += 1;
+    if let (true, Some(b_all)) = (probe_cnt > MEGA_CONTRIBUTOR_GENESIS_PROBE_CAP, baseline) {
+        // O(1) precomputed genesis summary + exact mainnet non-genesis scan via partial index
+        let scope_key = b_all.contributors_scope_key(None);
+        let (b_sub, b_sk, b_sv) = b_all
+            .lookup_genesis_contrib_totals(conn, scope_key, public_user_id)?
+            .unwrap_or((0, 0, 0));
+        let delta = b_all.cached_view_delta(conn, None)?;
+        let (d_sub1, d_sk1, d_sv1) = delta
+            .contrib_deltas
+            .get(public_user_id)
+            .copied()
+            .unwrap_or((0, 0, 0));
+        let (d_sub2, d_sk2, d_sv2) = if door_alias != public_user_id {
+            delta.contrib_deltas.get(door_alias).copied().unwrap_or((0, 0, 0))
+        } else {
+            (0, 0, 0)
+        };
+
+        let mut fed_extra_skips = 0u64;
+        let mut fed_extra_saved_ms = 0u64;
+        for (seg_id, &sk) in &skips_map {
+            if sk == 0 {
+                continue;
+            }
+            if let Some((act, s_ms, e_ms, hid, vt, c_id, auth, orig)) = conn.query_opt(
+                "SELECT action_type, start_ms, end_ms, hidden, votes, contributor_id, author, origin
+                 FROM segments_view WHERE segment_id = ?1",
+                sql_params![seg_id],
+                |r| {
+                    Ok((
+                        r.get::<String>(0)?,
+                        r.get::<i64>(1)?,
+                        r.get::<i64>(2)?,
+                        r.get::<i64>(3)?,
+                        r.get::<i64>(4)?,
+                        r.get::<String>(5)?,
+                        r.get::<String>(6)?,
+                        r.get::<String>(7)?,
+                    ))
+                },
+            )? {
+                let belongs = c_id == public_user_id
+                    || c_id == door_alias
+                    || (orig != "genesis" && auth == public_user_id);
+                if belongs && hid == 0 && vt > -2 {
+                    fed_extra_skips = fed_extra_skips.saturating_add(sk);
+                    let dur = skip_duration_ms(&act, s_ms, e_ms);
+                    fed_extra_saved_ms = fed_extra_saved_ms.saturating_add(sk.saturating_mul(dur));
                 }
             }
+        }
 
-            if recent_submissions.len() < 20 {
-                let status = if hidden != 0 {
-                    "hidden"
-                } else if votes <= -2 {
-                    "downvoted"
-                } else {
-                    "visible"
+        let tot_subs = (b_sub as i64 + d_sub1 + d_sub2).max(0) as u64;
+        let tot_skips = ((b_sk as i128 + d_sk1 + d_sk2).max(0) as u64).saturating_add(fed_extra_skips);
+        let tot_saved =
+            ((b_sv as i128 + d_sv1 + d_sv2).max(0) as u64).saturating_add(fed_extra_saved_ms);
+        lifetime.submissions = tot_subs;
+        lifetime.skip_segments = tot_subs;
+        lifetime.used_segments = if tot_skips > 0 { tot_subs.min(tot_skips) } else { 0 };
+        lifetime.skips = tot_skips;
+        lifetime.saved_ms = tot_saved;
+
+        // Scan ONLY mainnet (`origin != 'genesis'`) rows via partial indexes
+        conn.query_each(
+            "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                    votes, hidden, views, time_submitted_ms
+             FROM (
+                 SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        votes, hidden, views, time_submitted_ms
+                 FROM segments_view WHERE origin != 'genesis' AND contributor_id = ?1
+                 UNION
+                 SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        votes, hidden, views, time_submitted_ms
+                 FROM segments_view WHERE origin != 'genesis' AND author = ?1
+                 UNION
+                 SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        votes, hidden, views, time_submitted_ms
+                 FROM segments_view WHERE origin != 'genesis' AND contributor_id = ?2
+             ) AS u
+             ORDER BY time_submitted_ms DESC, segment_id ASC",
+            sql_params![public_user_id, door_alias],
+            |r| {
+                let uuid: String = r.get(0)?;
+                let video_id: String = r.get(1)?;
+                let cid: String = r.get(2)?;
+                let start_ms: i64 = r.get(3)?;
+                let end_ms: i64 = r.get(4)?;
+                let category: String = r.get(5)?;
+                let action_type: String = r.get(6)?;
+                let votes: i64 = r.get(7)?;
+                let hidden: i64 = r.get(8)?;
+                let base_views = r.get::<i64>(9)?.max(0) as u64;
+                let time_submitted: i64 = r.get(10)?;
+
+                mainnet_submissions += 1;
+                let visible = hidden == 0 && votes > -2;
+                if visible {
+                    if votes > 0 {
+                        lifetime.positive_segments += 1;
+                    }
+                    if time_submitted >= today_start_ms && time_submitted < today_end_ms {
+                        today_submissions += 1;
+                    }
+                }
+
+                let after_cursor = match cursor {
+                    None => true,
+                    Some((c_ts, ref c_id)) => {
+                        time_submitted < *c_ts
+                            || (time_submitted == *c_ts && uuid.as_str() > c_id.as_str())
+                    }
                 };
-                recent_submissions.push(BsbRecentSubmission {
-                    uuid,
-                    video_id,
-                    cid,
-                    start_time: start_ms as f64 / 1000.0,
-                    end_time: end_ms as f64 / 1000.0,
-                    category,
-                    title: None,
-                    part: None,
-                    time_submitted,
-                    action_type,
-                    skips: eff_skips,
-                    status: status.to_string(),
-                    positive: votes > 0,
-                });
+                if after_cursor {
+                    if recent_submissions.len() < limit {
+                        let eff_skips = base_views
+                            .saturating_add(skips_map.get(&uuid).copied().unwrap_or(0));
+                        recent_submissions.push(push_sub_row(
+                            uuid,
+                            video_id,
+                            cid,
+                            start_ms,
+                            end_ms,
+                            category,
+                            action_type,
+                            votes,
+                            hidden,
+                            eff_skips,
+                            time_submitted,
+                        ));
+                    } else if !has_more {
+                        has_more = true;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        if has_more {
+            if let Some(last) = recent_submissions.last() {
+                next_cursor = Some(format_segment_cursor(last.time_submitted, &last.uuid));
             }
-            Ok(())
-        },
-    )?;
+        }
+
+        // On page 1, if mainnet submissions < limit, fill remaining preview slots from genesis in O(limit)
+        genesis_capped = b_sub > 0;
+        let mut preview_added = 0u64;
+        if cursor.is_none() && recent_submissions.len() < limit {
+            let need = (limit - recent_submissions.len()) as i64;
+            conn.query_each(
+                "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        votes, hidden, views, time_submitted_ms
+                 FROM segments_view
+                 WHERE contributor_id = ?1 AND origin = 'genesis'
+                 LIMIT ?2",
+                sql_params![public_user_id, need],
+                |r| {
+                    let uuid: String = r.get(0)?;
+                    let base_views = r.get::<i64>(9)?.max(0) as u64;
+                    let eff_skips =
+                        base_views.saturating_add(skips_map.get(&uuid).copied().unwrap_or(0));
+                    recent_submissions.push(push_sub_row(
+                        uuid,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        eff_skips,
+                        r.get(10)?,
+                    ));
+                    preview_added += 1;
+                    Ok(())
+                },
+            )?;
+        }
+        total_listed_submissions = if mainnet_submissions > 0 {
+            mainnet_submissions
+        } else {
+            preview_added
+        };
+    } else {
+        conn.query_each(
+            "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                    votes, hidden, views, time_submitted_ms, origin
+             FROM (
+                 SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        votes, hidden, views, time_submitted_ms, origin
+                 FROM segments_view WHERE contributor_id = ?1
+                 UNION
+                 SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        votes, hidden, views, time_submitted_ms, origin
+                 FROM segments_view WHERE author = ?1 AND origin != 'genesis'
+                 UNION
+                 SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        votes, hidden, views, time_submitted_ms, origin
+                 FROM segments_view WHERE contributor_id = ?2
+             ) AS u
+             ORDER BY time_submitted_ms DESC, segment_id ASC",
+            sql_params![public_user_id, door_alias],
+            |r| {
+                let uuid: String = r.get(0)?;
+                let video_id: String = r.get(1)?;
+                let cid: String = r.get(2)?;
+                let start_ms: i64 = r.get(3)?;
+                let end_ms: i64 = r.get(4)?;
+                let category: String = r.get(5)?;
+                let action_type: String = r.get(6)?;
+                let votes: i64 = r.get(7)?;
+                let hidden: i64 = r.get(8)?;
+                let base_views = r.get::<i64>(9)?.max(0) as u64;
+                let time_submitted: i64 = r.get(10)?;
+                let origin: String = r.get(11)?;
+
+                total_listed_submissions += 1;
+                if origin != "genesis" {
+                    mainnet_submissions += 1;
+                }
+
+                let visible = hidden == 0 && votes > -2;
+                let fed_skips = skips_map.get(&uuid).copied().unwrap_or(0);
+                let eff_skips = base_views.saturating_add(fed_skips);
+                let dur = skip_duration_ms(&action_type, start_ms, end_ms);
+
+                if visible {
+                    lifetime.submissions += 1;
+                    if action_type == "skip" {
+                        lifetime.skip_segments += 1;
+                    }
+                    if eff_skips > 0 {
+                        lifetime.used_segments += 1;
+                    }
+                    if votes > 0 {
+                        lifetime.positive_segments += 1;
+                    }
+                    lifetime.skips = lifetime.skips.saturating_add(eff_skips);
+                    lifetime.saved_ms = lifetime.saved_ms.saturating_add(eff_skips.saturating_mul(dur));
+                    if time_submitted >= today_start_ms && time_submitted < today_end_ms {
+                        today_submissions += 1;
+                    }
+                }
+
+                let after_cursor = match cursor {
+                    None => true,
+                    Some((c_ts, ref c_id)) => {
+                        time_submitted < *c_ts
+                            || (time_submitted == *c_ts && uuid.as_str() > c_id.as_str())
+                    }
+                };
+                if after_cursor {
+                    if recent_submissions.len() < limit {
+                        recent_submissions.push(push_sub_row(
+                            uuid,
+                            video_id,
+                            cid,
+                            start_ms,
+                            end_ms,
+                            category,
+                            action_type,
+                            votes,
+                            hidden,
+                            eff_skips,
+                            time_submitted,
+                        ));
+                    } else if !has_more {
+                        has_more = true;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if has_more {
+            if let Some(last) = recent_submissions.last() {
+                next_cursor = Some(format_segment_cursor(last.time_submitted, &last.uuid));
+            }
+        }
+    }
 
     let user_name = query_bsb_username_with_local(
         conn,
@@ -3696,6 +4122,11 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
         today_submissions,
         lifetime,
         recent_submissions,
+        has_more,
+        next_cursor,
+        mainnet_submissions,
+        total_listed_submissions,
+        genesis_capped,
     })
 }
 
@@ -3793,6 +4224,7 @@ pub fn query_bsb_user_info<C: DbConn + ?Sized>(
     let mut ignored_view_count = 0u64;
     let mut saved_ms = 0u64;
     let mut last_segment_id: Option<String> = None;
+    let skips_map = load_clamped_skips_map(conn, policy)?;
 
     conn.query_each(
         "SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
@@ -3819,7 +4251,7 @@ pub fn query_bsb_user_info<C: DbConn + ?Sized>(
             let votes: i64 = r.get(4)?;
             let hidden: i64 = r.get(5)?;
             let base_views = r.get::<i64>(6)?.max(0) as u64;
-            let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &seg_id)?;
+            let fed_skips = skips_map.get(&seg_id).copied().unwrap_or(0);
             let eff_skips = base_views.saturating_add(fed_skips);
 
             if hidden == 0 && votes > -2 {
@@ -3887,6 +4319,7 @@ pub fn query_bsb_user_views_and_saved<C: DbConn + ?Sized>(
     let mut view_count = 0u64;
     let mut has_saved_row = false;
     let mut saved_ms = 0u64;
+    let skips_map = load_clamped_skips_map(conn, policy)?;
 
     conn.query_each(
         "SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, base_shadow_hidden
@@ -3910,7 +4343,7 @@ pub fn query_bsb_user_views_and_saved<C: DbConn + ?Sized>(
             let hidden: i64 = r.get(5)?;
             let base_views = r.get::<i64>(6)?.max(0) as u64;
             let shadow_hidden: i64 = r.get(7)?;
-            let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &seg_id)?;
+            let fed_skips = skips_map.get(&seg_id).copied().unwrap_or(0);
             let eff_skips = base_views.saturating_add(fed_skips);
 
             has_views_row = true;
@@ -4682,6 +5115,7 @@ pub fn query_bsb_user_stats<C: DbConn + ?Sized>(
         .collect();
     let mut segment_count = 0u64;
     let mut saved_ms = 0u64;
+    let skips_map = load_clamped_skips_map(conn, policy)?;
 
     conn.query_each(
         "SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
@@ -4708,7 +5142,7 @@ pub fn query_bsb_user_stats<C: DbConn + ?Sized>(
                 return Ok(());
             }
             let base_views = r.get::<i64>(7)?.max(0) as u64;
-            let fed_skips = query_eligible_skips_for_one_segment(conn, policy, &seg_id)?;
+            let fed_skips = skips_map.get(&seg_id).copied().unwrap_or(0);
             let eff_skips = base_views.saturating_add(fed_skips);
 
             segment_count += 1;

@@ -2468,7 +2468,7 @@ pub fn query_events_by_ids<C: DbConn + ?Sized>(conn: &C, ids: &[String]) -> Resu
 pub fn query_recent_events<C: DbConn + ?Sized>(conn: &C, limit: usize) -> Result<Vec<RecentEventRow>> {
     let limit = limit.clamp(1, 200);
     conn.query_collect(
-        "SELECT ingest_seq, event_id, kind, origin, author, created_at, received_at, video_id, target_uuid
+        "SELECT ingest_seq, event_id, kind, origin, author, legacy_user_hash, created_at, received_at, video_id, target_uuid
          FROM events
          ORDER BY ingest_seq DESC
          LIMIT ?1",
@@ -2480,10 +2480,11 @@ pub fn query_recent_events<C: DbConn + ?Sized>(conn: &C, limit: usize) -> Result
                 kind: r.get(2)?,
                 origin: r.get(3)?,
                 author: r.get(4)?,
-                created_at: r.get::<i64>(5)?.max(0) as u64,
-                received_at: r.get::<i64>(6)?.max(0) as u64,
-                video_id: r.get(7)?,
-                target_uuid: r.get(8)?,
+                legacy_user_hash: r.get(5)?,
+                created_at: r.get::<i64>(6)?.max(0) as u64,
+                received_at: r.get::<i64>(7)?.max(0) as u64,
+                video_id: r.get(8)?,
+                target_uuid: r.get(9)?,
             })
         },
     )
@@ -2674,15 +2675,15 @@ pub fn query_network_breakdown_with_baseline<C: DbConn + ?Sized>(
     baseline: Option<&crate::db::stats::GenesisStatsBaseline>,
 ) -> Result<DbNetworkBreakdown> {
     let mut b = DbNetworkBreakdown::default();
-    if let Some(base) = baseline.and_then(|b| b.global_scope()) {
+    if let Some((b_all, base)) = baseline.and_then(|b| b.global_scope().map(|s| (b, s))) {
         let _snap = crate::db::stats::ReadSnapshotGuard::enter(conn)?;
-        let delta = crate::db::stats::collect_view_delta(conn)?;
+        let delta = b_all.cached_view_delta(conn, None)?;
         let total_segs = base.all_segments.saturating_add(delta.federated_total_count);
         let vis = (base.not_hidden_segments as i64 + delta.d_not_hidden_segments).max(0) as u64;
         b.visible_segments = vis;
         b.hidden_segments = total_segs.saturating_sub(vis);
         b.total_views = (base.all_base_views + delta.d_all_views).max(0) as u64;
-        b.unique_videos = delta.adjust_all_videos(conn, "", base)?;
+        b.unique_videos = delta.adjust_all_videos_cached(conn, "", base, Some(b_all))?;
         b.genesis_segments = base.all_segments;
         b.federated_segments = delta.federated_total_count;
     } else {

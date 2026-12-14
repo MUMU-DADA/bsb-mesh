@@ -240,7 +240,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
     let enabled_for_cache = enabled_services.clone();
     let cache_key = format!("internal:network_db_snapshot:{}", enabled_services.join(","));
     let cached_db = state
-        .get_or_compute_cached_json(&cache_key, 10, true, move || async move {
+        .get_or_compute_cached_json(&cache_key, 60, true, move || async move {
             let policy = st_clone.stats_policy();
             let policy2 = policy.clone();
             let policy3 = policy.clone();
@@ -787,6 +787,13 @@ pub struct LocalMonitorEventDto {
     pub origin: String,
     pub author: String,
     pub author_name: String,
+    pub actor_kind: &'static str,
+    pub actor_id: String,
+    pub actor_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_node_pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_node_name: Option<String>,
     pub created_at: u64,
     pub received_at: u64,
     pub video_id: Option<String>,
@@ -892,37 +899,159 @@ pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
         }
     };
 
-    let trust = state.db.current_trust();
+    let policy = state.stats_policy();
     let self_pk = state.node_kp.pubkey_hex();
+    let self_bridge_pk = state.bridge_kp.pubkey_hex();
     let self_pk_q = self_pk.clone();
     let (self_node_name, recent_events) = match state
         .db
         .reader
         .with_db(move |conn| {
             let list = repo::query_recent_events(conn, 40)?;
-            let mut pks: Vec<String> = Vec::with_capacity(list.len() + 1);
+            let (mut census_nodes, mut bridge_owners) =
+                db_census::resolve_census_nodes_and_bridges(conn, &policy)?;
+            if !policy.trust.is_banned(&self_pk_q) {
+                census_nodes.insert(self_pk_q.clone());
+                if self_bridge_pk != self_pk_q && !policy.trust.is_banned(&self_bridge_pk) {
+                    bridge_owners
+                        .entry(self_bridge_pk.clone())
+                        .or_insert_with(|| self_pk_q.clone());
+                }
+            }
+
+            let mut pks: Vec<String> = Vec::with_capacity(list.len() * 2 + 1);
+            let mut legacy_ids: Vec<String> = Vec::with_capacity(list.len());
             pks.push(self_pk_q.clone());
             for r in &list {
                 pks.push(r.author.clone());
+                if let Some(owner_pk) = bridge_owners.get(&r.author) {
+                    pks.push(owner_pk.clone());
+                }
+                if let Some(ref lh) = r.legacy_user_hash {
+                    let trimmed = lh.trim();
+                    if !trimmed.is_empty() {
+                        legacy_ids.push(trimmed.to_string());
+                    }
+                }
             }
-            let profiles =
-                db_profiles::load_display_profiles_for_subjects(conn, &trust, None, &pks, &[])?;
+
+            let profiles = db_profiles::load_display_profiles_for_subjects(
+                conn,
+                &policy.trust,
+                Some(&self_bridge_pk),
+                &pks,
+                &legacy_ids,
+            )?;
             let self_name = profiles.resolve_node_name(&self_pk_q);
+
+            let mut gen_name_memo: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
+
             let mapped = list
                 .into_iter()
                 .map(|r| {
-                    let author_name = profiles.resolve_pubkey_name(&r.author);
-                    LocalMonitorEventDto {
-                        ingest_seq: r.ingest_seq,
-                        event_id: r.event_id,
-                        kind: r.kind,
-                        origin: r.origin,
-                        author: r.author,
-                        author_name,
-                        created_at: r.created_at,
-                        received_at: r.received_at,
-                        video_id: r.video_id,
-                        target_uuid: r.target_uuid,
+                    let owner_node_pk = bridge_owners.get(&r.author).cloned();
+                    let raw_author_name = profiles.resolve_pubkey_name(&r.author);
+                    let legacy_uid = r
+                        .legacy_user_hash
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+
+                    if let Some(uid) = legacy_uid {
+                        let gen_fb = match gen_name_memo.get(&uid) {
+                            Some(cached) => cached.clone(),
+                            None => {
+                                let looked =
+                                    db_stats::lookup_genesis_user_name(conn, &uid, None)
+                                        .ok()
+                                        .flatten();
+                                gen_name_memo.insert(uid.clone(), looked.clone());
+                                looked
+                            }
+                        };
+                        let (disp, has_custom) =
+                            profiles.resolve_user_display(&uid, gen_fb.as_deref());
+                        let actor_name = if has_custom { disp } else { String::new() };
+                        let relay_pk = owner_node_pk.or_else(|| {
+                            census_nodes.contains(&r.author).then(|| r.author.clone())
+                        });
+                        let relay_name = relay_pk.as_deref().and_then(|npk| {
+                            let n = profiles.resolve_node_name(npk);
+                            (!n.is_empty()).then_some(n)
+                        });
+                        let author_name = if !actor_name.is_empty() {
+                            actor_name.clone()
+                        } else if !raw_author_name.is_empty() {
+                            raw_author_name
+                        } else {
+                            relay_name.clone().unwrap_or_default()
+                        };
+                        LocalMonitorEventDto {
+                            ingest_seq: r.ingest_seq,
+                            event_id: r.event_id,
+                            kind: r.kind,
+                            origin: r.origin,
+                            author: r.author,
+                            author_name,
+                            actor_kind: "user",
+                            actor_id: uid,
+                            actor_name,
+                            via_node_pubkey: relay_pk,
+                            via_node_name: relay_name,
+                            created_at: r.created_at,
+                            received_at: r.received_at,
+                            video_id: r.video_id,
+                            target_uuid: r.target_uuid,
+                        }
+                    } else {
+                        let eff_node_pk = owner_node_pk
+                            .filter(|npk| census_nodes.contains(npk))
+                            .or_else(|| census_nodes.contains(&r.author).then(|| r.author.clone()));
+                        if let Some(npk) = eff_node_pk {
+                            let n_name = profiles.resolve_node_name(&npk);
+                            let actor_name = if !n_name.is_empty() {
+                                n_name
+                            } else {
+                                raw_author_name.clone()
+                            };
+                            LocalMonitorEventDto {
+                                ingest_seq: r.ingest_seq,
+                                event_id: r.event_id,
+                                kind: r.kind,
+                                origin: r.origin,
+                                author: r.author,
+                                author_name: actor_name.clone(),
+                                actor_kind: "node",
+                                actor_id: npk,
+                                actor_name,
+                                via_node_pubkey: None,
+                                via_node_name: None,
+                                created_at: r.created_at,
+                                received_at: r.received_at,
+                                video_id: r.video_id,
+                                target_uuid: r.target_uuid,
+                            }
+                        } else {
+                            LocalMonitorEventDto {
+                                ingest_seq: r.ingest_seq,
+                                event_id: r.event_id,
+                                kind: r.kind,
+                                origin: r.origin,
+                                author: r.author.clone(),
+                                author_name: raw_author_name.clone(),
+                                actor_kind: "user",
+                                actor_id: r.author,
+                                actor_name: raw_author_name,
+                                via_node_pubkey: None,
+                                via_node_name: None,
+                                created_at: r.created_at,
+                                received_at: r.received_at,
+                                video_id: r.video_id,
+                                target_uuid: r.target_uuid,
+                            }
+                        }
                     }
                 })
                 .collect::<Vec<_>>();

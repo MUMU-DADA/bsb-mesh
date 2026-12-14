@@ -698,6 +698,30 @@ pub fn spawn_background_loops(state: AppState) {
         });
     }
 
+    // 1d. Proactive in-memory dashboard stats cache pre-warmer: warms standard dashboard views at
+    //     startup and immediately whenever `stats_epoch` increments (or before TTL expiry) so
+    //     human UI interactions hit pre-serialized RAM entries in <1 ms instead of cold DB scans.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let mut last_epoch = 0u64;
+            let mut last_warm_at = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(300))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut ticker = tokio::time::interval(Duration::from_millis(1200));
+            loop {
+                ticker.tick().await;
+                let cur_epoch = st.db.stats_epoch.load(Ordering::Acquire);
+                if cur_epoch != last_epoch || last_warm_at.elapsed() >= Duration::from_secs(45) {
+                    crate::api::stats::warm_dashboard_caches_once(&st).await;
+                    last_epoch = st.db.stats_epoch.load(Ordering::Acquire);
+                    last_warm_at = std::time::Instant::now();
+                }
+            }
+        });
+    }
+
     // 2. An anchor node signs for its own bridge.
     if state.config.legacy_bridge.enabled {
         let st = state.clone();

@@ -1085,6 +1085,8 @@ fn drop_bulk_secondary_indexes_sqlite(conn: &Connection) -> Result<()> {
          DROP INDEX IF EXISTS idx_seg_service_vis;
          DROP INDEX IF EXISTS idx_seg_contributor_all;
          DROP INDEX IF EXISTS idx_seg_author_all;
+         DROP INDEX IF EXISTS idx_seg_contrib_fed_time;
+         DROP INDEX IF EXISTS idx_seg_author_fed_time;
          DROP INDEX IF EXISTS idx_seg_video_all;
          DROP INDEX IF EXISTS idx_glc_video;
          DROP INDEX IF EXISTS idx_gvip_uid;
@@ -2343,6 +2345,14 @@ fn pg_commit_segments_bulk_stage<C: DbConn + ?Sized>(
              CREATE INDEX IF NOT EXISTS idx_seg_service_vis
                  ON segments_view(service) WHERE hidden = 0 AND votes > -2;
              CREATE INDEX IF NOT EXISTS idx_seg_contributor_all ON segments_view(contributor_id);
+             CREATE INDEX IF NOT EXISTS idx_seg_author_all
+                 ON segments_view(author) WHERE origin != 'genesis';
+             CREATE INDEX IF NOT EXISTS idx_seg_contrib_fed_time
+                 ON segments_view(contributor_id, time_submitted_ms DESC, segment_id ASC)
+                 WHERE origin != 'genesis';
+             CREATE INDEX IF NOT EXISTS idx_seg_author_fed_time
+                 ON segments_view(author, time_submitted_ms DESC, segment_id ASC)
+                 WHERE origin != 'genesis';
              CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid);",
         )?;
     }

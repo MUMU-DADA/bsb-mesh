@@ -438,6 +438,12 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
             ON segments_view(segment_id) WHERE origin != 'genesis';
         CREATE INDEX IF NOT EXISTS idx_seg_author_all
             ON segments_view(author) WHERE origin != 'genesis';
+        CREATE INDEX IF NOT EXISTS idx_seg_contrib_fed_time
+            ON segments_view(contributor_id, time_submitted_ms DESC, segment_id ASC)
+            WHERE origin != 'genesis';
+        CREATE INDEX IF NOT EXISTS idx_seg_author_fed_time
+            ON segments_view(author, time_submitted_ms DESC, segment_id ASC)
+            WHERE origin != 'genesis';
 
         CREATE INDEX IF NOT EXISTS idx_rollups_date ON stats_rollups(stat_date);
         CREATE INDEX IF NOT EXISTS idx_rollups_service_date ON stats_rollups(service, stat_date);
@@ -2642,6 +2648,9 @@ impl DbHandle {
         let known_keys = Arc::new(RwLock::new(keys_cache));
         let latest_seq = Arc::new(AtomicU64::new(max_seq));
         let stats_epoch = Arc::new(AtomicU64::new(1));
+        if let Some(ref base) = genesis_baseline_opt {
+            base.attach_stats_epoch(stats_epoch.clone());
+        }
         let segment_epochs = Arc::new(SegmentEpochTracker::new());
         let stats_collection_started_date = Arc::new(RwLock::new(started_date));
 
@@ -4121,6 +4130,9 @@ fn writer_loop(
                         let trust = trust_snapshot.read().unwrap().clone();
                         let _ = repo::repair_view_fully(conn.as_ref(), &trust, &mat)?;
                         if let Ok(reloaded) = stats::GenesisStatsBaseline::load_persisted(conn.as_ref()) {
+                            if let Some(ref base) = reloaded {
+                                base.attach_stats_epoch(stats_epoch.clone());
+                            }
                             *genesis_baseline.write().unwrap() = reloaded;
                         }
                         {

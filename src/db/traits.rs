@@ -35,6 +35,7 @@ pub struct RecentEventRow {
     pub kind: String,
     pub origin: String,
     pub author: String,
+    pub legacy_user_hash: Option<String>,
     pub created_at: u64,
     pub received_at: u64,
     pub video_id: Option<String>,

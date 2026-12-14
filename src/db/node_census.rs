@@ -292,6 +292,12 @@ pub struct NodeContributionResponse {
     pub history: Vec<NodeDailyContribRow>,
     #[serde(rename = "recentSegments")]
     pub recent_segments: Vec<NodeRecentSegment>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(rename = "totalSegments")]
+    pub total_segments: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,6 +1625,96 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
     })
 }
 
+/// Lightweight lookup of witnessed census node pubkeys and canonical `bridge_pubkey -> owner_node_pubkey`
+/// mappings (used by `/api/localMonitor` to resolve bridge event authors & clickable drawer targets).
+pub fn resolve_census_nodes_and_bridges<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+) -> Result<(HashSet<String>, HashMap<String, String>)> {
+    let mut known_nodes: HashSet<String> = HashSet::new();
+    for a in &policy.trust.anchors {
+        if !policy.trust.is_banned(a) {
+            known_nodes.insert(a.clone());
+        }
+    }
+    for s in &policy.trust.seed_pubkeys {
+        if !policy.trust.is_banned(s) {
+            known_nodes.insert(s.clone());
+        }
+    }
+    let mut bridge_claims: HashMap<String, (String, u64, String)> = HashMap::new();
+    let mut verified_binds: HashMap<(String, String, String), bool> = HashMap::new();
+    conn.query_each(
+        "SELECT stat_date, anchor_pubkey, node_pubkey, bridge_pubkey,
+                last_seen_ms, bridge_pubkey_b64, bridge_bind_sig
+         FROM daily_node_census
+         ORDER BY stat_date ASC, anchor_pubkey ASC, node_pubkey ASC",
+        sql_params![],
+        |r| {
+            let stat_date: String = r.get(0)?;
+            let anchor_pk: String = r.get(1)?;
+            if !policy.is_node_eligible(&anchor_pk) {
+                return Ok(());
+            }
+            let node_pk: String = r.get(2)?;
+            let bridge_pk: String = r.get(3)?;
+            if policy.trust.is_banned(&node_pk) || policy.trust.is_banned(&bridge_pk) {
+                return Ok(());
+            }
+            known_nodes.insert(node_pk.clone());
+            let last_seen_ms = r.get::<i64>(4)?.max(0) as u64;
+            let bridge_pk_b64: String = r.get(5)?;
+            let bridge_bind_sig: String = r.get(6)?;
+            if !bridge_pk.is_empty() && !policy.trust.is_anchor(&bridge_pk) {
+                let vouched_unit = policy
+                    .trust
+                    .unit_of
+                    .get(&bridge_pk)
+                    .map(String::as_str)
+                    == Some(node_pk.as_str());
+                let bind_verified = vouched_unit
+                    || (!bridge_pk_b64.is_empty()
+                        && !bridge_bind_sig.is_empty()
+                        && !policy.network_id.is_empty()
+                        && *verified_binds
+                            .entry((bridge_pk.clone(), node_pk.clone(), bridge_bind_sig.clone()))
+                            .or_insert_with(|| {
+                                verify_node_bridge_bind(
+                                    &bridge_pk_b64,
+                                    &bridge_pk,
+                                    &policy.network_id,
+                                    &node_pk,
+                                    &bridge_bind_sig,
+                                )
+                                .is_ok()
+                            }));
+                if bind_verified {
+                    let cand = (stat_date, last_seen_ms, node_pk);
+                    let replace = match bridge_claims.get(&bridge_pk) {
+                        None => true,
+                        Some(cur) => cand > *cur,
+                    };
+                    if replace {
+                        bridge_claims.insert(bridge_pk, cand);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    let mut bridge_owner: HashMap<String, String> = HashMap::new();
+    for (bpk, (_, _, npk)) in bridge_claims {
+        bridge_owner.insert(bpk, npk);
+    }
+    for (key, anchor) in &policy.trust.unit_of {
+        if key != anchor && !policy.trust.is_banned(key) && !policy.trust.is_banned(anchor) {
+            bridge_owner.insert(key.clone(), anchor.clone());
+        }
+    }
+    Ok((known_nodes, bridge_owner))
+}
+
 pub fn query_node_contribution<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
@@ -1626,8 +1722,21 @@ pub fn query_node_contribution<C: DbConn + ?Sized>(
     now_ms: u64,
     days: usize,
 ) -> Result<Option<NodeContributionResponse>> {
+    query_node_contribution_paginated(conn, policy, node_pubkey, now_ms, days, None, 20)
+}
+
+pub fn query_node_contribution_paginated<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    node_pubkey: &str,
+    now_ms: u64,
+    days: usize,
+    cursor: Option<&(i64, String)>,
+    limit: usize,
+) -> Result<Option<NodeContributionResponse>> {
     let _snap = ReadSnapshotGuard::enter(conn)?;
     let days = days.clamp(1, 90);
+    let limit = limit.clamp(1, 50);
     let today = unix_ms_to_cst_date(now_ms);
     let dates = last_n_cst_dates(now_ms, days);
     let (nodes, _) = build_all_node_aggregates(conn, policy)?;
@@ -1669,75 +1778,99 @@ pub fn query_node_contribution<C: DbConn + ?Sized>(
         author_keys.insert(b.clone());
     }
 
+    let skips_map = crate::db::stats::load_clamped_skips_map(conn, policy)?;
+    let mut total_segments = 0u64;
+    let fetch_per_key = (limit + 1) as i64;
     let mut recent_segments: Vec<NodeRecentSegment> = Vec::new();
-    for key in &author_keys {
-        conn.query_each(
-            "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
-                    origin, votes, hidden, views, time_submitted_ms
-             FROM segments_view
-             WHERE origin != 'genesis' AND author = ?1
-             ORDER BY time_submitted_ms DESC, segment_id ASC
-             LIMIT 25",
-            sql_params![key],
-            |r| {
-                let uuid: String = r.get(0)?;
-                let video_id: String = r.get(1)?;
-                let cid: String = r.get(2)?;
-                let start_ms: i64 = r.get(3)?;
-                let end_ms: i64 = r.get(4)?;
-                let category: String = r.get(5)?;
-                let action_type: String = r.get(6)?;
-                let origin: String = r.get(7)?;
-                let votes: i64 = r.get(8)?;
-                let hidden: i64 = r.get(9)?;
-                let base_views = r.get::<i64>(10)?.max(0) as u64;
-                let time_submitted: i64 = r.get(11)?;
 
-                let mut fed_skips = 0u64;
-                conn.query_each(
-                    "SELECT node_pubkey, skip_count FROM daily_skip_counters
-                     WHERE segment_id = ?1 AND skip_count > 0",
-                    sql_params![&uuid],
-                    |sr| {
-                        let npk: String = sr.get(0)?;
-                        if policy.is_node_eligible(&npk) {
-                            fed_skips = fed_skips.saturating_add(
-                                policy.clamp_skips(&npk, sr.get::<i64>(1)?.max(0) as u64),
-                            );
-                        }
-                        Ok(())
-                    },
-                )?;
-                let status = if hidden != 0 {
-                    "hidden"
-                } else if votes <= -2 {
-                    "downvoted"
-                } else {
-                    "visible"
-                };
-                recent_segments.push(NodeRecentSegment {
-                    uuid,
-                    video_id,
-                    cid,
-                    start_time: start_ms as f64 / 1000.0,
-                    end_time: end_ms as f64 / 1000.0,
-                    category,
-                    action_type,
-                    origin,
-                    time_submitted,
-                    skips: base_views.saturating_add(fed_skips),
-                    status: status.to_string(),
-                });
-                Ok(())
-            },
+    for key in &author_keys {
+        let cnt_for_key: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM segments_view WHERE origin != 'genesis' AND author = ?1",
+            sql_params![key],
+            |r| r.get(0),
         )?;
+        total_segments = total_segments.saturating_add(cnt_for_key.max(0) as u64);
+
+        let mut push_row = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+            let uuid: String = r.get(0)?;
+            let video_id: String = r.get(1)?;
+            let cid: String = r.get(2)?;
+            let start_ms: i64 = r.get(3)?;
+            let end_ms: i64 = r.get(4)?;
+            let category: String = r.get(5)?;
+            let action_type: String = r.get(6)?;
+            let origin: String = r.get(7)?;
+            let votes: i64 = r.get(8)?;
+            let hidden: i64 = r.get(9)?;
+            let base_views = r.get::<i64>(10)?.max(0) as u64;
+            let time_submitted: i64 = r.get(11)?;
+
+            let fed_skips = skips_map.get(&uuid).copied().unwrap_or(0);
+            let status = if hidden != 0 {
+                "hidden"
+            } else if votes <= -2 {
+                "downvoted"
+            } else {
+                "visible"
+            };
+            recent_segments.push(NodeRecentSegment {
+                uuid,
+                video_id,
+                cid,
+                start_time: start_ms as f64 / 1000.0,
+                end_time: end_ms as f64 / 1000.0,
+                category,
+                action_type,
+                origin,
+                time_submitted,
+                skips: base_views.saturating_add(fed_skips),
+                status: status.to_string(),
+            });
+            Ok(())
+        };
+
+        if let Some((c_ts, ref c_id)) = cursor {
+            conn.query_each(
+                "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        origin, votes, hidden, views, time_submitted_ms
+                 FROM segments_view
+                 WHERE origin != 'genesis'
+                   AND author = ?1
+                   AND time_submitted_ms <= ?2
+                   AND (time_submitted_ms < ?2 OR segment_id > ?3)
+                 ORDER BY time_submitted_ms DESC, segment_id ASC
+                 LIMIT ?4",
+                sql_params![key, *c_ts, c_id, fetch_per_key],
+                &mut push_row,
+            )?;
+        } else {
+            conn.query_each(
+                "SELECT segment_id, video_id, cid, start_ms, end_ms, category, action_type,
+                        origin, votes, hidden, views, time_submitted_ms
+                 FROM segments_view
+                 WHERE origin != 'genesis' AND author = ?1
+                 ORDER BY time_submitted_ms DESC, segment_id ASC
+                 LIMIT ?2",
+                sql_params![key, fetch_per_key],
+                &mut push_row,
+            )?;
+        }
     }
+
     recent_segments.sort_by(|a, b| {
         b.time_submitted
             .cmp(&a.time_submitted)
             .then(a.uuid.cmp(&b.uuid))
     });
-    recent_segments.truncate(20);
+    let has_more = recent_segments.len() > limit;
+    recent_segments.truncate(limit);
+    let next_cursor = if has_more {
+        recent_segments
+            .last()
+            .map(|last| crate::db::stats::format_segment_cursor(last.time_submitted, &last.uuid))
+    } else {
+        None
+    };
 
     let node_name = profiles.resolve_node_name(&agg.node_pubkey);
     Ok(Some(NodeContributionResponse {
@@ -1747,5 +1880,8 @@ pub fn query_node_contribution<C: DbConn + ?Sized>(
         total_active_anchors: policy.trust.anchors.len(),
         history,
         recent_segments,
+        has_more,
+        next_cursor,
+        total_segments,
     }))
 }

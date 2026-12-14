@@ -1829,7 +1829,13 @@ pub mod pg {
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_seg_author_all
-                ON segments_view(author) WHERE origin != 'genesis';",
+                ON segments_view(author) WHERE origin != 'genesis';
+             CREATE INDEX IF NOT EXISTS idx_seg_contrib_fed_time
+                ON segments_view(contributor_id, time_submitted_ms DESC, segment_id ASC)
+                WHERE origin != 'genesis';
+             CREATE INDEX IF NOT EXISTS idx_seg_author_fed_time
+                ON segments_view(author, time_submitted_ms DESC, segment_id ASC)
+                WHERE origin != 'genesis';",
         )?;
         // Upgrade pre-scope genesis tables to include leading `scope` PK column (idempotent).
         let primary_scope = crate::db::genesis::read_genesis_primary_service(conn);

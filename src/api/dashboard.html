@@ -326,7 +326,12 @@
   .dt .tile:nth-child(2n) { border-right: 0; } .dt .tile:nth-last-child(-n+2) { border-bottom: 0; }
   .dt .tile .v { font-size: 22px; }
   .drawer h3 { font-size: 14.5px; font-weight: 660; margin: 24px 0 12px; }
+  .drawer .dh3 { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 24px 0 12px; flex-wrap: wrap; }
+  .drawer .dh3 h3 { margin: 0; }
   .strip { display: grid; grid-template-columns: repeat(30, minmax(0, 1fr)); gap: 3px; }
+  .ev-via { font-size: 11.5px; color: var(--ink3); border: 0; background: none; padding: 0; cursor: pointer; text-align: left; line-height: 1.3; }
+  .ev-via:hover { color: var(--accent-ink); text-decoration: underline; }
+  .busy-pane { opacity: .6; transition: opacity .12s; pointer-events: none; }
   .strip i { display: block; aspect-ratio: 1; border-radius: 3px; background: var(--mute); }
   .strip i.on { background: var(--s1); } .strip i.na { background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
   .strip-cap { display: flex; justify-content: space-between; color: var(--ink3); font-size: 12px; margin-top: 6px; }
@@ -1060,9 +1065,11 @@ const I18N = {
     'mon.ev.col.id': 'Event ID',
     'mon.ev.all': 'All {n}',
     'mon.ev.recent': 'Latest 12 of {n}',
+    'mon.ev.via': 'via {node}',
     'mon.ev.empty': 'No signed events received by this node yet.',
 
     // drawer
+    'btn.first': 'First',
     'dr.user': 'Contributor',
     'dr.node': 'Node',
     'dr.loading': 'Loading…',
@@ -1070,11 +1077,14 @@ const I18N = {
     'dr.failNode': 'This node has not been witnessed by an anchor node yet — no record available.',
     'dr.viewNode': 'View Node Record',
     'dr.segSkips': '{n} {unit}',
+    'dr.pager': 'Page {page} · {total} {unit}',
     'dr.u.subs': 'Segments Submitted',
     'dr.u.subsSub': '{used} used · {today} today',
     'dr.u.saved': 'Time Saved',
     'dr.u.savedSub': 'Skipped {skips} times',
     'dr.u.recent': 'Recent Submissions',
+    'dr.u.hist': 'Submission History ({n})',
+    'dr.u.genNote': 'All mainnet records can be paged; genesis records show a preview slice (lifetime totals above include all genesis data).',
     'dr.u.recentEmpty': 'No recent submissions.',
     'dr.n.suite': 'Suite {suite}',
     'dr.n.days': 'Online Days',
@@ -1086,12 +1096,17 @@ const I18N = {
     'dr.n.votes': 'Votes Relayed',
     'dr.n.votesSub': '{c} {cUnit} · {v} {vUnit}',
     'dr.n.stripH': 'Online (Last 30 Days)',
+    'dr.n.stripH90': 'Online (Last 90 Days)',
     'dr.n.stripL': '30d ago',
+    'dr.n.stripL90': '90d ago',
+    'dr.n.days30': '30d',
+    'dr.n.days90': '90d',
     'dr.n.stripOn': 'Online · {reach} · witnessed by {w} anchor {unit}',
     'dr.n.stripOff': 'Not witnessed online',
     'dr.n.stripTip': '{date}\n{state}\nSubmitted {sub} · Votes {vt}\nSkips {sk} · Saved {dur}',
     'dr.n.bridges': 'Bound Bridges',
     'dr.n.recent': 'Recent Segments Written',
+    'dr.n.hist': 'Segments Written ({n})',
     'dr.n.recentEmpty': 'This node has not written any segments yet.',
   },
   'zh-CN': {
@@ -1586,9 +1601,11 @@ const I18N = {
     'mon.ev.col.id': '事件 ID',
     'mon.ev.all': '全部 {n} 条',
     'mon.ev.recent': '最近 12 条，共 {n} 条',
+    'mon.ev.via': '经 {node}',
     'mon.ev.empty': '这个节点还没有收到签名事件。',
 
     // drawer
+    'btn.first': '首页',
     'dr.user': '贡献者',
     'dr.node': '节点',
     'dr.loading': '加载中…',
@@ -1596,11 +1613,14 @@ const I18N = {
     'dr.failNode': '这个节点还没有被锚点节点见证过，暂时没有记录。',
     'dr.viewNode': '查看节点记录',
     'dr.segSkips': '被跳过 {n} 次',
+    'dr.pager': '第 {page} 页 · 共 {total} 条',
     'dr.u.subs': '提交的片段',
     'dr.u.subsSub': '其中 {used} 个被用上过 · 今天 {today} 个',
     'dr.u.saved': '为大家节省',
     'dr.u.savedSub': '片段被跳过 {skips} 次',
     'dr.u.recent': '最近提交',
+    'dr.u.hist': '提交历史（{n}）',
+    'dr.u.genNote': '主网提交记录支持无限翻页；创世期老数据仅展示部分预览（上方生涯总计已完整包含全部创世历史）。',
     'dr.u.recentEmpty': '没有最近的提交。',
     'dr.n.suite': '套件 {suite}',
     'dr.n.days': '在线天数',
@@ -1612,12 +1632,17 @@ const I18N = {
     'dr.n.votes': '转发的投票',
     'dr.n.votesSub': '服务 {c} 人 · {v} 个视频',
     'dr.n.stripH': '近 30 天在线',
+    'dr.n.stripH90': '近 90 天在线',
     'dr.n.stripL': '30 天前',
+    'dr.n.stripL90': '90 天前',
+    'dr.n.days30': '30天',
+    'dr.n.days90': '90天',
     'dr.n.stripOn': '在线 · {reach} · {w} 个锚点节点见证',
     'dr.n.stripOff': '未被见证在线',
     'dr.n.stripTip': '{date}\n{state}\n提交 {sub} · 投票 {vt}\n跳过 {sk} 次 · 节省 {dur}',
     'dr.n.bridges': '绑定桥',
     'dr.n.recent': '最近写入的片段',
+    'dr.n.hist': '写入的片段（{n}）',
     'dr.n.recentEmpty': '这个节点还没有写入过片段。',
   },
 };
@@ -1917,7 +1942,9 @@ function drawChart(id, cfg) {
   const host = $(id); if (!host) return;
   if (cfg) charts.set(id, cfg); else cfg = charts.get(id);
   if (!cfg) return;
-  const W = Math.max(260, Math.floor(host.clientWidth || 640));
+  const cw = Math.floor(host.clientWidth || 0);
+  if (cw <= 0) return;
+  const W = Math.max(260, cw);
   const sig = S.lang + '|' + W + '|' + (S.tables[id] ? 't' : 'c') + '|' + JSON.stringify(cfg.cols) + '|' + (cfg.unit || '');
   if (host.dataset.sig === sig) return;
   host.dataset.sig = sig;
@@ -1969,11 +1996,19 @@ function drawChart(id, cfg) {
   });
   host.innerHTML = s + '</svg>';
 }
+let lastResizeW = window.innerWidth || 0;
+const onViewportWidthChange = () => {
+  const w = window.innerWidth || 0;
+  if (w !== lastResizeW) {
+    lastResizeW = w;
+    charts.forEach((_, id) => drawChart(id));
+  }
+};
 if (window.ResizeObserver) {
-  const ro = new ResizeObserver(() => charts.forEach((_, id) => drawChart(id)));
-  ro.observe(document.body);
+  const ro = new ResizeObserver(onViewportWidthChange);
+  ro.observe(document.documentElement);
 } else {
-  window.addEventListener('resize', () => charts.forEach((_, id) => drawChart(id)));
+  window.addEventListener('resize', onViewportWidthChange);
 }
 
 // ---------------------------------------------------------------- tooltip
@@ -2014,26 +2049,63 @@ document.addEventListener('pointerout', e => { if (!e.relatedTarget) hideTip(); 
 window.addEventListener('scroll', hideTip, { passive: true });
 window.addEventListener('blur', hideTip);
 
-// ---------------------------------------------------------------- data
-async function api(path) {
-  const r = await fetch(path, { headers: { accept: 'application/json' } });
-  if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
-  return r.json();
+// ---------------------------------------------------------------- data (parallelized + client SWR memo + click preemption)
+const apiMemo = new Map();
+const MEMO_MAX = 256;
+function memoSet(path, data) {
+  if (path === '/api/localMonitor') return;
+  if (apiMemo.size >= MEMO_MAX) {
+    const first = apiMemo.keys().next().value;
+    if (first !== undefined) apiMemo.delete(first);
+  }
+  apiMemo.set(path, { data, ts: Date.now() });
 }
+function memoGet(path, maxAgeMs) {
+  const hit = apiMemo.get(path);
+  if (!hit) return null;
+  if (maxAgeMs && (Date.now() - hit.ts) > maxAgeMs) return null;
+  return hit.data;
+}
+async function api(path, signal) {
+  const r = await fetch(path, { headers: { accept: 'application/json' }, signal });
+  if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
+  const data = await r.json();
+  memoSet(path, data);
+  return data;
+}
+const isAbort = e => Boolean(e && (e.name === 'AbortError' || e.code === 20));
 const sq = lead => S.site !== 'all' ? `${lead}service=${encodeURIComponent(S.site)}` : '';
+const ovUrl = () => '/api/overview?days=14' + sq('&');
+const cmUrl = () => '/api/communityStats' + sq('?');
+const lbUrl = () => `/api/leaderboard?sort=${encodeURIComponent(S.lbSort)}&filter=${encodeURIComponent(S.lbFilter)}&page=${S.lbPage}&limit=20${sq('&')}`;
+const ndUrl = () => `/api/nodeStats?days=14&sort=${encodeURIComponent(S.ndSort)}&page=${S.ndPage}&limit=20`;
+const cnUrl = () => '/fed/v1/council?detail=1&include_closed=1';
+
+function paintMemoForTab(tab) {
+  if (tab === 'network' && S.net) { renderNetwork(); }
+  else if (tab === 'overview') { const m = memoGet(ovUrl(), 180000); if (m) { S.ov = m; renderOverview(); } }
+  else if (tab === 'community') {
+    const mc = memoGet(cmUrl(), 180000); if (mc) { S.cm = mc; renderCommunity(); }
+    const ml = memoGet(lbUrl(), 180000); if (ml) { S.lb = ml; renderLeaderboard(); }
+  }
+  else if (tab === 'nodes') { const m = memoGet(ndUrl(), 180000); if (m) { S.nd = m; renderNodes(); } }
+  else if (tab === 'council') { const m = memoGet(cnUrl(), 180000); if (m && S.net) { S.cn = m; renderCouncil(); } }
+}
 
 const LOAD = {
   async network() { renderNetwork(); },
-  async overview() { S.ov = await api('/api/overview?days=14' + sq('&')); renderOverview(); },
-  async community() {
-    S.cm = await api('/api/communityStats' + sq('?')); renderCommunity();
-    S.lb = await api(`/api/leaderboard?sort=${encodeURIComponent(S.lbSort)}&filter=${encodeURIComponent(S.lbFilter)}&page=${S.lbPage}&limit=20${sq('&')}`);
-    renderLeaderboard();
+  async overview(sig) { S.ov = await api(ovUrl(), sig); renderOverview(); },
+  async community(sig) {
+    const [cm, lb] = await Promise.all([
+      api(cmUrl(), sig).then(d => { S.cm = d; renderCommunity(); return d; }),
+      api(lbUrl(), sig).then(d => { S.lb = d; renderLeaderboard(); return d; }),
+    ]);
+    return [cm, lb];
   },
-  async nodes() { S.nd = await api(`/api/nodeStats?days=14&sort=${encodeURIComponent(S.ndSort)}&page=${S.ndPage}&limit=20`); renderNodes(); },
-  async council() { S.cn = await api('/fed/v1/council?detail=1&include_closed=1'); renderCouncil(); },
-  async monitor() {
-    const d = await api('/api/localMonitor'), tr = d.traffic || {}, p = S.prevMon;
+  async nodes(sig) { S.nd = await api(ndUrl(), sig); renderNodes(); },
+  async council(sig) { S.cn = await api(cnUrl(), sig); if (S.net) renderCouncil(); },
+  async monitor(sig) {
+    const d = await api('/api/localMonitor', sig), tr = d.traffic || {}, p = S.prevMon;
     if (p && d.now_ms > p.now_ms && num(tr.total_requests) >= p.req) {
       const dt = (d.now_ms - p.now_ms) / 1000;
       S.rate = { rps: (num(tr.total_requests) - p.req) / dt, bps: Math.max(0, num(tr.total_bytes_out) - p.out) / dt, avg: false };
@@ -2058,29 +2130,104 @@ function renderTabErr() {
   put('tab-err', `<div class="nt warn"><span class="ic warn">${I.warn}</span><div>${body}</div></div>`);
 }
 
-async function refresh() {
-  if (S.busy) { S.again = true; return; }
-  S.busy = true;
+let activeCtrl = null;
+let activeIsBg = false;
+let refreshSeq = 0;
+let lastFullRefreshAt = 0;
+
+async function refresh(background) {
+  if (background && activeCtrl && !activeIsBg) return;
+  if (activeCtrl) {
+    if (background) return;
+    try { activeCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = window.AbortController ? new AbortController() : null;
+  const sig = ctrl ? ctrl.signal : undefined;
+  activeCtrl = ctrl;
+  activeIsBg = Boolean(background);
+  const mySeq = ++refreshSeq;
+  if (!background) paintMemoForTab(S.tab);
+
   try {
-    S.net = await api('/fed/v1/network');
-    renderShell();
     let tabErr = null;
-    try {
-      try { await LOAD[S.tab](); } catch (e) {
-        // A site that this node does not host (any more): fall back to all sites once.
-        if (e.status === 400 && S.site !== 'all') { S.site = 'all'; syncControls(); await LOAD[S.tab](); } else throw e;
+    const netPromise = api('/fed/v1/network', sig).then(net => {
+      if (mySeq !== refreshSeq) return net;
+      S.net = net;
+      renderShell();
+      if (S.tab === 'network') renderNetwork();
+      if (S.tab === 'council' && S.cn) renderCouncil();
+      return net;
+    });
+    const tabPromise = (async () => {
+      if (S.tab === 'network') return;
+      try {
+        await LOAD[S.tab](sig);
+      } catch (e) {
+        if (isAbort(e)) throw e;
+        if (e.status === 400 && S.site !== 'all') {
+          S.site = 'all';
+          syncControls();
+          await LOAD[S.tab](sig);
+        } else {
+          tabErr = e;
+        }
       }
-    } catch (e) { tabErr = e; }
-    // The node itself answers, only this page's data did not come: say why instead of "disconnected".
+    })();
+    await Promise.all([netPromise, tabPromise]);
+    if (mySeq !== refreshSeq) return;
+    lastFullRefreshAt = Date.now();
     S.tabErr = tabErr;
     renderTabErr();
     $('view-' + S.tab).classList.toggle('dimmed', Boolean(tabErr));
     online(true);
   } catch (e) {
+    if (isAbort(e) || mySeq !== refreshSeq) return;
     online(false);
   } finally {
-    S.busy = false;
-    if (S.again) { S.again = false; refresh(); }
+    if (activeCtrl === ctrl) { activeCtrl = null; activeIsBg = false; }
+  }
+}
+
+let subListCtrl = null;
+async function refreshLeaderboardOnly() {
+  const url = lbUrl();
+  const cached = memoGet(url, 180000);
+  if (cached) { S.lb = cached; renderLeaderboard(); }
+  else { const el = $('lb-body'); if (el) el.classList.add('busy-pane'); }
+  if (subListCtrl) { try { subListCtrl.abort(); } catch (_) {} }
+  const ctrl = window.AbortController ? new AbortController() : null;
+  subListCtrl = ctrl;
+  try {
+    const d = await api(url, ctrl ? ctrl.signal : undefined);
+    if (subListCtrl !== ctrl) return;
+    S.lb = d;
+    renderLeaderboard();
+  } catch (e) {
+    if (!isAbort(e)) { S.tabErr = e; renderTabErr(); }
+  } finally {
+    const el = $('lb-body'); if (el) el.classList.remove('busy-pane');
+    if (subListCtrl === ctrl) subListCtrl = null;
+  }
+}
+
+async function refreshNodesOnly() {
+  const url = ndUrl();
+  const cached = memoGet(url, 180000);
+  if (cached) { S.nd = cached; renderNodes(); }
+  else { const el = $('nd-lb'); if (el) el.classList.add('busy-pane'); }
+  if (subListCtrl) { try { subListCtrl.abort(); } catch (_) {} }
+  const ctrl = window.AbortController ? new AbortController() : null;
+  subListCtrl = ctrl;
+  try {
+    const d = await api(url, ctrl ? ctrl.signal : undefined);
+    if (subListCtrl !== ctrl) return;
+    S.nd = d;
+    renderNodes();
+  } catch (e) {
+    if (!isAbort(e)) { S.tabErr = e; renderTabErr(); }
+  } finally {
+    const el = $('nd-lb'); if (el) el.classList.remove('busy-pane');
+    if (subListCtrl === ctrl) subListCtrl = null;
   }
 }
 
@@ -2546,6 +2693,19 @@ function renderCouncil() {
 }
 
 // ---------------------------------------------------------------- 6. local traffic
+function evAuthorCell(e) {
+  const kind = e.actor_kind === 'node' ? 'node' : 'user';
+  const id = String(e.actor_id || e.author || '');
+  const nm = String(e.actor_name != null ? e.actor_name : (e.author_name || '')).trim();
+  const main = `<button class="who" data-${kind}="${esc(id)}">${avatar(id, 22, kind === 'user')}<span class="wt"><span class="nm${nm ? '' : ' mono'}" data-tip="${esc(id)}"${nm ? ' style="font-weight:560"' : ''}>${esc(nm || shortId(id))}</span></span></button>`;
+  if (e.via_node_pubkey && String(e.via_node_pubkey) !== id) {
+    const vpk = String(e.via_node_pubkey);
+    const vnm = String(e.via_node_name || '').trim() || shortId(vpk);
+    return `<div style="display:grid;gap:2px;justify-items:start">${main}<button class="ev-via" data-node="${esc(vpk)}" data-tip="${esc(vpk)}">${esc(t('mon.ev.via', { node: vnm }))}</button></div>`;
+  }
+  return main;
+}
+
 function renderMonitor() {
   const d = S.mon; if (!d) return;
   const tr = d.traffic || {}, cats = tr.categories || {}, st = tr.statuses || {}, c = d.cache || {}, res = d.resources || {}, r = S.rate;
@@ -2582,7 +2742,7 @@ function renderMonitor() {
         <td data-tip="${esc(new Date(num(e.received_at || e.created_at)).toLocaleString(localeTag()))}">${esc(ago(e.received_at || e.created_at))}</td>
         <td><span data-tip="${esc(e.kind)}">${esc(kindName(e.kind))}</span></td>
         <td>${originBadge(e.origin)}</td>
-        <td><span class="who">${avatar(e.author, 22, false)}<span class="nm${e.author_name ? '' : ' mono'}" data-tip="${esc(e.author)}"${e.author_name ? ' style="font-weight:560"' : ''}>${esc((e.author_name || '').trim() || shortId(e.author))}</span></span></td>
+        <td>${evAuthorCell(e)}</td>
         <td class="hs">${e.video_id ? videoLink(e.video_id) : (e.target_uuid ? `<span class="mono muted">${esc(shortId(e.target_uuid))}</span>` : '<span class="muted">—</span>')}</td>
         <td class="hs mono muted" data-tip="${esc(e.event_id)}">${esc(shortId(e.event_id))}</td></tr>`).join('')
     + '</tbody></table></div>' + (evs.length > 12 ? `<div class="pager"><span>${esc(t(S.open.events ? 'mon.ev.all' : 'mon.ev.recent', { n: int(evs.length) }))}</span><button class="btn" data-act="more" data-val="events">${esc(t(S.open.events ? 'btn.collapse' : 'btn.showAll'))}</button></div>` : '') : empty(t('mon.ev.empty')));
@@ -2590,44 +2750,108 @@ function renderMonitor() {
 function bigBytes(b) { const s = bytes(b).split(' '); return `${esc(s[0])}<small>${esc(s[1] || '')}</small>`; }
 
 // ---------------------------------------------------------------- drawer (one person / one node)
+let drawerCtrl = null;
+function drawerUrl(dr) {
+  const cq = dr.cursor ? `&cursor=${encodeURIComponent(dr.cursor)}` : '';
+  return dr.kind === 'user'
+    ? `/api/contributionStats?publicUserID=${encodeURIComponent(dr.id)}&limit=20${cq}`
+    : `/api/nodeContribution?nodePubkey=${encodeURIComponent(dr.id)}&days=${dr.days || 30}&limit=20${cq}`;
+}
 function renderDrawer() {
   const dr = S.drawer; if (!dr) return;
   $('drawer-ttl').textContent = t(dr.kind === 'user' ? 'dr.user' : 'dr.node');
-  if (dr.state === 'loading') { $('drawer-b').innerHTML = `<div class="empty">${esc(t('dr.loading'))}</div>`; return; }
-  if (dr.state === 'error') { $('drawer-b').innerHTML = empty(t(dr.kind === 'user' ? 'dr.failUser' : 'dr.failNode')); return; }
-  $('drawer-b').innerHTML = dr.kind === 'user' ? userDrawer(dr.id, dr.data) : nodeDrawer(dr.data);
+  if (dr.state === 'loading' && !dr.data) { $('drawer-b').innerHTML = `<div class="empty">${esc(t('dr.loading'))}</div>`; return; }
+  if (dr.state === 'error' && !dr.data) { $('drawer-b').innerHTML = empty(t(dr.kind === 'user' ? 'dr.failUser' : 'dr.failNode')); return; }
+  $('drawer-b').innerHTML = dr.kind === 'user' ? userDrawer(dr.id, dr.data, dr) : nodeDrawer(dr.data, dr);
+}
+function fetchDrawer(isPageTurn) {
+  const dr = S.drawer; if (!dr) return;
+  const url = drawerUrl(dr);
+  const cached = memoGet(url, 120000);
+  if (cached) {
+    dr.data = cached;
+    dr.state = 'ready';
+    dr.paging = false;
+    renderDrawer();
+    if (isPageTurn) {
+      const sh = $('dr-segs-h'), db = $('drawer-b');
+      if (sh && db && db.scrollTop > sh.offsetTop) db.scrollTop = Math.max(0, sh.offsetTop - 16);
+    }
+  } else if (dr.data) {
+    dr.paging = true;
+    renderDrawer();
+  }
+  if (drawerCtrl) { try { drawerCtrl.abort(); } catch (_) {} }
+  const ctrl = window.AbortController ? new AbortController() : null;
+  drawerCtrl = ctrl;
+  const { kind, id, cursor, days } = dr;
+  api(url, ctrl ? ctrl.signal : undefined).then(
+    data => {
+      if (drawerCtrl !== ctrl || !S.drawer || S.drawer.kind !== kind || S.drawer.id !== id || S.drawer.cursor !== cursor || S.drawer.days !== days) return;
+      S.drawer.state = 'ready';
+      S.drawer.paging = false;
+      S.drawer.data = data;
+      renderDrawer();
+      if (!cached && isPageTurn) {
+        const sh = $('dr-segs-h'), db = $('drawer-b');
+        if (sh && db && db.scrollTop > sh.offsetTop) db.scrollTop = Math.max(0, sh.offsetTop - 16);
+      }
+    },
+    err => {
+      if (isAbort(err) || drawerCtrl !== ctrl || !S.drawer || S.drawer.kind !== kind || S.drawer.id !== id) return;
+      S.drawer.paging = false;
+      if (!S.drawer.data) S.drawer.state = 'error';
+      renderDrawer();
+    }
+  ).finally(() => { if (drawerCtrl === ctrl) drawerCtrl = null; });
 }
 function openDrawer(kind, id) {
-  S.drawer = { kind, id, state: 'loading', data: null };
+  if (drawerCtrl) { try { drawerCtrl.abort(); } catch (_) {} drawerCtrl = null; }
+  S.drawer = { kind, id, state: 'loading', paging: false, data: null, cursor: null, prevStack: [], days: 30 };
   renderDrawer();
   hideTip();
   $('scrim').classList.add('on'); $('drawer').classList.add('on');
   $('drawer').focus({ preventScroll: true });
-  const done = data => { if (S.drawer && S.drawer.kind === kind && S.drawer.id === id) { S.drawer.state = 'ready'; S.drawer.data = data; renderDrawer(); } };
-  const fail = () => { if (S.drawer && S.drawer.kind === kind && S.drawer.id === id) { S.drawer.state = 'error'; renderDrawer(); } };
-  if (kind === 'user') api(`/api/contributionStats?publicUserID=${encodeURIComponent(id)}`).then(done, fail);
-  else api(`/api/nodeContribution?nodePubkey=${encodeURIComponent(id)}&days=30`).then(done, fail);
+  const db = $('drawer-b'); if (db) db.scrollTop = 0;
+  fetchDrawer(false);
 }
-function closeDrawer() { S.drawer = null; $('scrim').classList.remove('on'); $('drawer').classList.remove('on'); }
-const segList = (segs, withOrigin) => '<ol class="list">' + segs.map(s => `<li><div class="grow"><div>${videoLink(s.videoID, s.startTime)} ${catChip(s.category)} ${withOrigin ? originBadge(s.origin) : ''}</div><div class="sub muted" style="margin-top:3px;font-size:12.5px"><span class="mono">${range(s.startTime, s.endTime)}</span>${s.actionType && s.actionType !== 'skip' ? ' · ' + esc(s.actionType) : ''}${s.timeSubmitted ? ' · ' + esc(ago(s.timeSubmitted)) : ''}</div></div><div class="r"><div>${stateBadge(SEG, s.status)}</div><div class="muted" style="font-size:12.5px;margin-top:3px">${esc(t('dr.segSkips', { n: int(s.skips), unit: pl(s.skips, 'skip') }))}</div></div></li>`).join('') + '</ol>';
-function userDrawer(uid, d) {
+function closeDrawer() {
+  if (drawerCtrl) { try { drawerCtrl.abort(); } catch (_) {} drawerCtrl = null; }
+  S.drawer = null; $('scrim').classList.remove('on'); $('drawer').classList.remove('on');
+}
+function drawerPager(dr, total) {
+  const d = dr.data || {}, page = (dr.prevStack ? dr.prevStack.length : 0) + 1;
+  const hasPrev = page > 1, hasMore = Boolean(d.hasMore && d.nextCursor);
+  if (!hasPrev && !hasMore) return '';
+  const dis = dr.paging ? ' disabled' : '';
+  return `<div class="pager"><span>${esc(t('dr.pager', { page: int(page), total: int(total) }))}</span><span class="pg">${page > 2 ? `<button class="btn" data-act="drFirst"${dis}>${esc(t('btn.first'))}</button>` : ''}<button class="btn" data-act="drPrev"${!hasPrev || dr.paging ? ' disabled' : ''}>${esc(t('btn.prev'))}</button><button class="btn" data-act="drNext"${!hasMore || dr.paging ? ' disabled' : ''}>${esc(t('btn.next'))}</button></span></div>`;
+}
+const segList = (segs, withOrigin, busy) => `<ol class="list${busy ? ' busy-pane' : ''}" id="dr-segs">` + segs.map(s => `<li><div class="grow"><div>${videoLink(s.videoID, s.startTime)} ${catChip(s.category)} ${withOrigin ? originBadge(s.origin) : ''}</div><div class="sub muted" style="margin-top:3px;font-size:12.5px"><span class="mono">${range(s.startTime, s.endTime)}</span>${s.actionType && s.actionType !== 'skip' ? ' · ' + esc(s.actionType) : ''}${s.timeSubmitted ? ' · ' + esc(ago(s.timeSubmitted)) : ''}</div></div><div class="r"><div>${stateBadge(SEG, s.status)}</div><div class="muted" style="font-size:12.5px;margin-top:3px">${esc(t('dr.segSkips', { n: int(s.skips), unit: pl(s.skips, 'skip') }))}</div></div></li>`).join('') + '</ol>';
+function userDrawer(uid, d, dr) {
   const lt = d.lifetime || {}, named = d.hasCustomName && d.userName && d.userName !== uid, rec = d.recentSubmissions || [];
+  const totalListed = d.totalListedSubmissions != null ? num(d.totalListedSubmissions) : Math.max(num(lt.submissions), rec.length);
+  const pager = drawerPager(dr, totalListed);
   return `<div class="dh">${avatar(uid, 52, true)}<div style="min-width:0"><div class="nm">${esc(named ? d.userName : shortId(uid))}</div><div class="id"><span>${esc(shortId(uid))}</span>${copyBtn(uid)}</div></div></div>
     ${d.isNode ? `<p style="margin-top:14px">${roleBadge(d.nodeRole || 'community', d.isSeed)} <button class="btn" data-node="${esc(uid)}" style="margin-left:6px">${esc(t('dr.viewNode'))}</button></p>` : ''}
     <div class="dt">
       <div class="tile"><div class="l">${esc(t('dr.u.subs'))}</div><div class="v" title="${int(lt.submissions)}">${big(lt.submissions)}</div><div class="s">${esc(t('dr.u.subsSub', { used: compact(lt.usedSegments), today: int(d.todaySubmissions) }))}</div></div>
       <div class="tile"><div class="l">${esc(t('dr.u.saved'))}</div><div class="v">${bigDur(lt.savedMs)}</div><div class="s">${esc(t('dr.u.savedSub', { skips: compact(lt.skips) }))}</div></div>
     </div>
-    <h3>${esc(t('dr.u.recent'))}</h3>${rec.length ? segList(rec, false) : empty(t('dr.u.recentEmpty'))}`;
+    <div class="dh3" id="dr-segs-h"><h3>${esc(totalListed > 0 ? t('dr.u.hist', { n: int(totalListed) }) : t('dr.u.recent'))}</h3></div>
+    ${d.genesisCapped ? `<p class="note" style="margin:0 0 12px">${esc(t('dr.u.genNote'))}</p>` : ''}
+    ${rec.length ? segList(rec, false, dr.paging) + pager : empty(t('dr.u.recentEmpty'))}`;
 }
-function nodeDrawer(d) {
+function nodeDrawer(d, dr) {
   const n = d.node || {}, hist = d.history || [], segs = d.recentSegments || [];
-  const pad = Math.max(0, 30 - hist.length);
-  const cells = Array.from({ length: pad }, () => '<i class="na"></i>').join('') + hist.slice(-30).map(h => {
+  const winDays = dr.days === 90 ? 90 : 30;
+  const pad = Math.max(0, winDays - hist.length);
+  const cells = Array.from({ length: pad }, () => '<i class="na"></i>').join('') + hist.slice(-winDays).map(h => {
     const stateStr = h.online ? t('dr.n.stripOn', { reach: reachLabel(h.reachability), w: int(h.witnessCount), unit: pl(h.witnessCount, 'node') }) : t('dr.n.stripOff');
     const tip = t('dr.n.stripTip', { date: h.date, state: stateStr, sub: int(h.submissions), vt: int(h.votes), sk: int(h.skips), dur: dur(h.savedMs) });
     return `<i class="${h.online ? 'on' : ''}" data-tip="${esc(tip)}"></i>`;
   }).join('');
+  const totalSegs = d.totalSegments != null ? num(d.totalSegments) : Math.max(num(n.validSubmissions), segs.length);
+  const pager = drawerPager(dr, totalSegs);
   return `<div class="dh">${avatar(n.nodePubkey, 52, false)}<div style="min-width:0"><div class="nm">${esc((n.nodeName || '').trim() || shortId(n.nodePubkey))}</div><div class="id"><span>${esc(shortId(n.nodePubkey))}</span>${copyBtn(n.nodePubkey)}</div></div></div>
     <p style="margin-top:14px">${roleBadge(n.role, n.isSeed)} ${reachBadge(n.reachability)} ${badge('', `v${n.version}`)} ${badge('', t('dr.n.suite', { suite: n.suite }))}</p>
     <p class="meta mono" style="overflow-wrap:anywhere">${esc(n.publicUrl || t('nd.noPublicUrl'))}</p>
@@ -2637,9 +2861,11 @@ function nodeDrawer(d) {
       <div class="tile"><div class="l">${esc(t('dr.n.skips'))}</div><div class="v" title="${int(n.skipsReported)}">${big(n.skipsReported)}</div><div class="s">${esc(t('dr.n.skipsSub', { dur: dur(n.savedMsReported) }))}</div></div>
       <div class="tile"><div class="l">${esc(t('dr.n.votes'))}</div><div class="v">${big(n.votesRelayed)}</div><div class="s">${esc(t('dr.n.votesSub', { c: int(n.contributorsServed), cUnit: pl(n.contributorsServed, 'user'), v: int(n.videosCovered), vUnit: pl(n.videosCovered, 'video') }))}</div></div>
     </div>
-    <h3>${esc(t('dr.n.stripH'))}</h3><div class="strip">${cells}</div><div class="strip-cap"><span>${esc(t('dr.n.stripL'))}</span><span>${esc(t('today'))}</span></div>
+    <div class="dh3"><h3>${esc(t(winDays === 90 ? 'dr.n.stripH90' : 'dr.n.stripH'))}</h3><span class="seg"><button data-act="drDays" data-val="30" aria-pressed="${winDays === 30}">${esc(t('dr.n.days30'))}</button><button data-act="drDays" data-val="90" aria-pressed="${winDays === 90}">${esc(t('dr.n.days90'))}</button></span></div>
+    <div class="strip${dr.paging ? ' busy-pane' : ''}">${cells}</div><div class="strip-cap"><span>${esc(t(winDays === 90 ? 'dr.n.stripL90' : 'dr.n.stripL'))}</span><span>${esc(t('today'))}</span></div>
     ${(n.boundBridges || []).length ? `<h3>${esc(t('dr.n.bridges'))}</h3>` + n.boundBridges.map(b => `<div class="id mono" style="display:flex;gap:6px;align-items:center;color:var(--ink2)"><span style="overflow-wrap:anywhere">${esc(b)}</span>${copyBtn(b)}</div>`).join('') : ''}
-    <h3>${esc(t('dr.n.recent'))}</h3>${segs.length ? segList(segs, true) : empty(t('dr.n.recentEmpty'))}`;
+    <div class="dh3" id="dr-segs-h"><h3>${esc(totalSegs > 0 ? t('dr.n.hist', { n: int(totalSegs) }) : t('dr.n.recent'))}</h3></div>
+    ${segs.length ? segList(segs, true, dr.paging) + pager : empty(t('dr.n.recentEmpty'))}`;
 }
 
 // ---------------------------------------------------------------- actions, routing, boot
@@ -2653,8 +2879,9 @@ function setTab(tab, push) {
     else { try { location.hash = path; } catch (_) {} }
     window.scrollTo(0, 0);
   }
+  paintMemoForTab(tab);
   charts.forEach((_, id) => drawChart(id));
-  refresh();
+  refresh(false);
 }
 function tabFromLocation() {
   const p = location.pathname.replace(/\/+$/, '') || '/';
@@ -2662,12 +2889,38 @@ function tabFromLocation() {
 }
 const ACT = {
   ovMetric(v) { S.ovMetric = v; syncControls(); renderOverview(); },
-  site(v) { S.site = v; S.lbPage = 1; syncControls(); refresh(); },
-  lbSort(v) { S.lbSort = v; S.lbPage = 1; syncControls(); refresh(); },
-  lbFilter(v) { S.lbFilter = v; S.lbPage = 1; syncControls(); refresh(); },
-  lbPage(v) { const n = S.lbPage + Number(v); if (n >= 1 && n <= (S.lbPages || 1)) { S.lbPage = n; refresh(); } },
-  ndSort(v) { S.ndSort = v; S.ndPage = 1; syncControls(); refresh(); },
-  ndPage(v) { const n = S.ndPage + Number(v); if (n >= 1 && n <= (S.ndPages || 1)) { S.ndPage = n; refresh(); } },
+  site(v) { S.site = v; S.lbPage = 1; syncControls(); refresh(false); },
+  lbSort(v) { S.lbSort = v; S.lbPage = 1; syncControls(); refreshLeaderboardOnly(); },
+  lbFilter(v) { S.lbFilter = v; S.lbPage = 1; syncControls(); refreshLeaderboardOnly(); },
+  lbPage(v) { const n = S.lbPage + Number(v); if (n >= 1 && n <= (S.lbPages || 1)) { S.lbPage = n; refreshLeaderboardOnly(); } },
+  ndSort(v) { S.ndSort = v; S.ndPage = 1; syncControls(); refreshNodesOnly(); },
+  ndPage(v) { const n = S.ndPage + Number(v); if (n >= 1 && n <= (S.ndPages || 1)) { S.ndPage = n; refreshNodesOnly(); } },
+  drNext() {
+    const dr = S.drawer;
+    if (!dr || dr.paging || !dr.data || !dr.data.hasMore || !dr.data.nextCursor) return;
+    dr.prevStack.push(dr.cursor);
+    dr.cursor = dr.data.nextCursor;
+    fetchDrawer(true);
+  },
+  drPrev() {
+    const dr = S.drawer;
+    if (!dr || dr.paging || !dr.prevStack.length) return;
+    dr.cursor = dr.prevStack.pop() || null;
+    fetchDrawer(true);
+  },
+  drFirst() {
+    const dr = S.drawer;
+    if (!dr || dr.paging || !dr.prevStack.length) return;
+    dr.prevStack = [];
+    dr.cursor = null;
+    fetchDrawer(true);
+  },
+  drDays(v) {
+    const dr = S.drawer, d = Number(v) === 90 ? 90 : 30;
+    if (!dr || dr.kind !== 'node' || dr.paging || dr.days === d) return;
+    dr.days = d;
+    fetchDrawer(false);
+  },
   table(v) { S.tables[v] = !S.tables[v]; syncControls(); drawChart(v); },
   more(v) { S.open[v] = !S.open[v]; renderMonitor(); },
   lang() {
@@ -2724,7 +2977,7 @@ document.addEventListener('toggle', ev => { const el = ev.target; if (el instanc
 document.addEventListener('keydown', ev => { if (ev.key === 'Escape' && S.drawer) closeDrawer(); });
 window.addEventListener('popstate', () => setTab(tabFromLocation(), false));
 window.addEventListener('hashchange', () => { const tab = tabFromLocation(); if (tab !== S.tab) setTab(tab, false); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
 if (window.matchMedia) {
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
   const follow = () => { let th = null; try { th = localStorage.getItem('bsb-theme'); } catch (_) {} if (th !== 'light' && th !== 'dark') { document.documentElement.setAttribute('data-theme', mq.matches ? 'dark' : 'light'); syncControls(); } };
@@ -2732,7 +2985,11 @@ if (window.matchMedia) {
 }
 applyStaticI18n();
 setTab(tabFromLocation(), false);
-setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+setInterval(() => {
+  if (document.hidden) return;
+  const minGap = S.tab === 'monitor' ? 4800 : 14500;
+  if (Date.now() - lastFullRefreshAt >= minGap) refresh(true);
+}, 5000);
 })();
 </script>
 </body>

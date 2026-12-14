@@ -11,7 +11,7 @@ use axum::{
 use serde::Deserialize;
 use tracing::error;
 
-const STATS_CACHE_TTL_SECS: u64 = 30;
+const STATS_CACHE_TTL_SECS: u64 = 120;
 const MAX_LEADERBOARD_PAGE: usize = 200;
 
 fn json_bytes_response(state: &AppState, serialized: Vec<u8>) -> Response {
@@ -263,9 +263,12 @@ pub async fn get_community_stats(
 pub struct ContributionStatsQuery {
     #[serde(rename = "publicUserID")]
     pub public_user_id: Option<String>,
+    pub cursor: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
 }
 
-/// Mainline BSB compatible `GET /api/contributionStats?publicUserID=<id>`.
+/// Mainline BSB compatible `GET /api/contributionStats?publicUserID=<id>[&cursor=<ts:uuid>&limit=20]`.
 pub async fn get_contribution_stats(
     State(state): State<AppState>,
     Query(q): Query<ContributionStatsQuery>,
@@ -277,20 +280,38 @@ pub async fn get_contribution_stats(
     else {
         return (StatusCode::BAD_REQUEST, "publicUserID is required").into_response();
     };
-
-    let cache_key = format!("user:contributionStats:{uid}");
+    let parsed_cursor = match q.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match db_stats::parse_segment_cursor(Some(raw)) {
+            Some(c) => Some(c),
+            None => return (StatusCode::BAD_REQUEST, "invalid cursor").into_response(),
+        },
+    };
+    let limit = q.limit.clamp(1, 50);
+    let allow_cache = parsed_cursor.is_none() && (limit == 20 || limit == 10 || limit == 50);
+    let cache_key = format!("user:contributionStats:{uid}:{limit}");
     let st = state.clone();
     let res = state
-        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, true, move || async move {
+        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, allow_cache, move || async move {
             let policy = st.stats_policy();
             let now_ms = st.now_ms();
+            let baseline = st.db.current_genesis_baseline();
             // Submissions this node's own bridge filed for the user while no anchor node answers for the bridge.
             let door_alias = repo::bridge_namespaced_id(&st.bridge_kp.pubkey_hex(), &uid);
             let cs = st
                 .db
                 .reader
                 .with_db(move |conn| {
-                    db_stats::query_bsb_contribution_stats(conn, &policy, &uid, &door_alias, now_ms)
+                    db_stats::query_bsb_contribution_stats_paginated(
+                        conn,
+                        &policy,
+                        &uid,
+                        &door_alias,
+                        now_ms,
+                        baseline.as_deref(),
+                        parsed_cursor.as_ref(),
+                        limit,
+                    )
                 })
                 .await?;
             Ok(serde_json::to_vec(&cs)?)
@@ -376,6 +397,9 @@ pub struct NodeContributionQuery {
     pub node_pubkey: Option<String>,
     #[serde(default = "default_node_contrib_days")]
     pub days: usize,
+    pub cursor: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
 }
 
 fn default_node_contrib_days() -> usize {
@@ -384,7 +408,7 @@ fn default_node_contrib_days() -> usize {
 
 const NODE_NOT_FOUND_SENTINEL: &str = "__BSB_NODE_NOT_FOUND__";
 
-/// Single-node daily history & recent relayed segments (`GET /api/nodeContribution?nodePubkey=<hex>&days=30`).
+/// Single-node daily history & cursor-paginated relayed segments (`GET /api/nodeContribution?nodePubkey=<hex>&days=30[&cursor=<ts:uuid>&limit=20]`).
 pub async fn get_node_contribution(
     State(state): State<AppState>,
     Query(q): Query<NodeContributionQuery>,
@@ -400,9 +424,18 @@ pub async fn get_node_contribution(
         )
             .into_response();
     };
+    let parsed_cursor = match q.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match db_stats::parse_segment_cursor(Some(raw)) {
+            Some(c) => Some(c),
+            None => return (StatusCode::BAD_REQUEST, "invalid cursor").into_response(),
+        },
+    };
     let days = q.days.clamp(1, 90);
-    let allow_cache = matches!(days, 7 | 14 | 30 | 90);
-    let cache_key = format!("user:nodeContribution:{node_pk}:{days}");
+    let limit = q.limit.clamp(1, 50);
+    let allow_cache =
+        parsed_cursor.is_none() && matches!(days, 7 | 14 | 30 | 90) && matches!(limit, 10 | 20 | 50);
+    let cache_key = format!("user:nodeContribution:{node_pk}:{days}:{limit}");
     let st = state.clone();
 
     let res = state
@@ -414,7 +447,15 @@ pub async fn get_node_contribution(
                 .db
                 .reader
                 .with_db(move |conn| {
-                    db_census::query_node_contribution(conn, &policy, &pk, now_ms, days)
+                    db_census::query_node_contribution_paginated(
+                        conn,
+                        &policy,
+                        &pk,
+                        now_ms,
+                        days,
+                        parsed_cursor.as_ref(),
+                        limit,
+                    )
                 })
                 .await?;
             match found {
@@ -593,5 +634,65 @@ pub async fn get_top_category_users(
             error!("get_top_category_users error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
+    }
+}
+
+/// Proactively warm all standard dashboard cache entries in memory so human tab switches,
+/// site filters, and sort toggles hit pre-serialized RAM bytes in <1 ms instead of cold DB scans.
+pub async fn warm_dashboard_caches_once(state: &AppState) {
+    let _ = crate::api::telemetry::build_network_stats(state).await;
+
+    let enabled = state.effective_enabled_services();
+    let mut service_opts: Vec<Option<String>> = vec![None];
+    if enabled.len() > 1 {
+        for s in &enabled {
+            service_opts.push(Some(s.clone()));
+        }
+    }
+
+    for svc in &service_opts {
+        let _ = get_overview(
+            State(state.clone()),
+            Query(OverviewQuery {
+                days: 14,
+                service: svc.clone(),
+            }),
+        )
+        .await;
+        let _ = get_community_stats(
+            State(state.clone()),
+            Query(CommunityStatsQuery {
+                service: svc.clone(),
+            }),
+        )
+        .await;
+        for sort in ["submissions", "saved", "skips"] {
+            for filter in ["all", "users", "nodes"] {
+                let _ = get_leaderboard(
+                    State(state.clone()),
+                    Query(LeaderboardQuery {
+                        sort: Some(sort.to_string()),
+                        filter: Some(filter.to_string()),
+                        service: svc.clone(),
+                        page: 1,
+                        limit: 20,
+                    }),
+                )
+                .await;
+            }
+        }
+    }
+
+    for sort in ["skips", "submissions", "active_days"] {
+        let _ = get_node_stats(
+            State(state.clone()),
+            Query(NodeStatsQuery {
+                days: 14,
+                sort: Some(sort.to_string()),
+                page: 1,
+                limit: 20,
+            }),
+        )
+        .await;
     }
 }

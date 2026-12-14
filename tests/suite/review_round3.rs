@@ -930,3 +930,359 @@ async fn cursor_zero_with_matching_roots_advances_all_three_cursors_without_refe
     h_a.abort();
     h_b.abort();
 }
+
+#[tokio::test]
+async fn dashboard_v012_pagination_mega_contributor_monitor_and_cache_warmup() {
+    use bsb_mesh::protocol::{
+        NodeCensusEntry, NodeReachability, SignedDisplayProfile, SignedNodeCensusRollup,
+    };
+
+    let root = temp_dir("v012_dash");
+    let cfg_init = node_cfg(&root, "a");
+    let key_a = NodeKeyPair::load_or_create(&cfg_init.node.node_key_path).unwrap();
+    let seeds = vec![key_a.pubkey_hex()];
+    let cfg_a = member_node_cfg(&root, "a", &seeds);
+
+    // 1. Seed >5,000 genesis segments (5,100) for `mega_uid` so it exercises the >5,000-row
+    // O(1) `genesis_stats_contributors` + cached `ViewDelta` fast-path!
+    let mega_uid = hex_id(0xdead_beef);
+    let mut csv_body = String::from(SPONSOR_TIMES_HEADER);
+    for i in 0..5_100u32 {
+        csv_body.push_str(&format!(
+            "BVmega{:04},0.0,20.0,1,0,gen-mega-{i:04},{mega_uid},1700000000000,10,sponsor,skip,Bilibili,600.0,0,0,,100,\n",
+            i % 200
+        ));
+    }
+    let zip_path = root.join("mega_genesis.zip");
+    write_zip(
+        &zip_path,
+        &[
+            ("sponsorTimes.csv", csv_body),
+            (
+                "userNames.csv",
+                format!("userID,userName\n{mega_uid},创世超级标注王\n"),
+            ),
+        ],
+    );
+    import_database_zip(&cfg_a.node.db_path, &zip_path, None).unwrap();
+
+    let (a, url_a, h_a) = spawn_test_node(cfg_a).await;
+    let base_now = a.now_ms();
+    let today = unix_ms_to_cst_date(base_now);
+
+    // 2. Register node `a` + its bound bridge in daily node census, plus signed display profiles
+    // for node `a` ("bsb-mesh02") and bridged legacy contributor `bot_uid` ("主网自动标注bot").
+    let mut cr = SignedNodeCensusRollup::build_and_sign(
+        &a.node_kp,
+        today,
+        1,
+        base_now,
+        vec![NodeCensusEntry {
+            node_pubkey: a.node_kp.pubkey_hex(),
+            bridge_pubkey: a.bridge_kp.pubkey_hex(),
+            suite: a.node_kp.suite(),
+            version: "0.1.2".into(),
+            reachability: NodeReachability::Public,
+            public_url: "https://mesh02.example.com".into(),
+            last_seen_ms: base_now,
+            bridge_pubkey_b64: a.bridge_kp.public_key_b64().to_string(),
+            bridge_bind_sig: a.own_bridge_bind_sig.clone(),
+        }],
+        0,
+    )
+    .unwrap();
+    cr.pubkey = Some(a.node_kp.public_key_b64().to_string());
+    assert_eq!(
+        a.verify_and_merge_node_census_rollups(vec![cr])
+            .await
+            .unwrap()
+            .accepted,
+        1
+    );
+
+    // Vouch node `a`'s bridge key as a trusted bridge unit (same as mainnet anchors)
+    assert_eq!(
+        ingest(
+            &a,
+            vec![attest(
+                &a.node_kp,
+                TrustSubjectType::Pubkey,
+                &a.bridge_kp.pubkey_hex(),
+                TrustAction::Trust,
+            )],
+        )
+        .await,
+        (1, 0)
+    );
+
+    let mut prof_node =
+        SignedDisplayProfile::build_and_sign_pubkey(&a.node_kp, "bsb-mesh02", 1, base_now, a.profile_pow_bits())
+            .unwrap();
+    prof_node.pubkey = Some(a.node_kp.public_key_b64().to_string());
+    let bot_priv = "private-auto-labeler-secret-key-01";
+    let mut prof_bot = SignedDisplayProfile::build_and_sign_legacy_user(
+        &a.node_kp,
+        bot_priv,
+        "主网自动标注bot",
+        1,
+        base_now,
+        a.profile_pow_bits(),
+    )
+    .unwrap();
+    prof_bot.pubkey = Some(a.node_kp.public_key_b64().to_string());
+    let bot_uid = prof_bot.subject_id.clone();
+    let prof_res = a
+        .verify_and_merge_remote_display_profiles(vec![prof_node, prof_bot])
+        .await
+        .unwrap();
+    assert_eq!(prof_res.accepted, 2, "profile errors: {:?}", prof_res.errors);
+
+    // 3. Submit 5 mainnet bridged segments for `mega_uid` (including an exact timestamp tie to test
+    // keyset tie-breaking `(time_submitted_ms DESC, segment_id ASC)`), plus 1 bridged segment for `bot_uid`
+    // and 1 native segment signed directly by `a.node_kp` (total 7 mainnet segments relayed/authored by node `a`).
+    let mk_bridged = |uid: &str, vid: &str, start_ms: u64, ts_ms: u64| {
+        SignedEvent::build_and_sign(
+            &a.bridge_kp,
+            EventOrigin::Bridge,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: vid.into(),
+                cid: "100".into(),
+                start_ms,
+                end_ms: start_ms + 15_000,
+                video_duration_ms: 600_000,
+                category: "sponsor".into(),
+                action_type: "skip".into(),
+                description: String::new(),
+                service: "Bilibili".into(),
+                legacy_user_hash: Some(uid.to_string()),
+            })
+            .unwrap(),
+            ts_ms,
+            SUBMIT_BITS,
+        )
+        .unwrap()
+    };
+
+    let t0 = base_now.saturating_sub(50_000);
+    let mega_evs = vec![
+        mk_bridged(&mega_uid, "BVmain01", 10_000, t0 + 1_000),
+        mk_bridged(&mega_uid, "BVmain02", 20_000, t0 + 2_000),
+        mk_bridged(&mega_uid, "BVmain03a", 30_000, t0 + 3_000),
+        mk_bridged(&mega_uid, "BVmain03b", 40_000, t0 + 3_000), // exact timestamp tie!
+        mk_bridged(&mega_uid, "BVmain04", 50_000, t0 + 4_000),
+    ];
+    assert_eq!(ingest(&a, mega_evs.clone()).await, (5, 0));
+
+    let bot_ev = mk_bridged(&bot_uid, "BVbot999", 12_000, t0 + 5_000);
+    let native_ev = SignedEvent::build_and_sign(
+        &a.node_kp,
+        EventOrigin::Native,
+        EventKind::SegmentSubmit,
+        serde_json::to_value(SegmentSubmitPayload {
+            video_id: "BVnative1".into(),
+            cid: "100".into(),
+            start_ms: 5_000,
+            end_ms: 25_000,
+            video_duration_ms: 600_000,
+            category: "intro".into(),
+            action_type: "skip".into(),
+            description: String::new(),
+            service: "Bilibili".into(),
+            legacy_user_hash: None,
+        })
+        .unwrap(),
+        t0 + 6_000,
+        SUBMIT_BITS,
+    )
+    .unwrap();
+    assert_eq!(ingest(&a, vec![bot_ev.clone(), native_ev.clone()]).await, (2, 0));
+
+    // 4. Test Mega-Contributor (>5,000 genesis rows) fast-path + multi-page cursor pagination!
+    let mut seen_mega_uuids = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        let cq = cursor
+            .as_ref()
+            .map(|c| format!("&cursor={c}"))
+            .unwrap_or_default();
+        let resp: serde_json::Value = a
+            .http
+            .get(format!(
+                "{url_a}/api/contributionStats?publicUserID={mega_uid}&limit=2{cq}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        pages += 1;
+        assert_eq!(resp["userName"], "创世超级标注王");
+        assert_eq!(resp["hasCustomName"], true);
+        assert_eq!(resp["genesisCapped"], true);
+        assert_eq!(resp["mainnetSubmissions"], 5);
+        assert_eq!(resp["totalListedSubmissions"], 5);
+        assert_eq!(resp["lifetime"]["submissions"], 5_105);
+        assert_eq!(resp["lifetime"]["skips"], 51_000);
+        // 5,100 genesis segments * 10 views * 20,000 ms = 1,020,000,000 ms
+        assert_eq!(resp["lifetime"]["savedMs"], 1_020_000_000u64);
+
+        let arr = resp["recentSubmissions"].as_array().unwrap();
+        for item in arr {
+            seen_mega_uuids.push(item["uuid"].as_str().unwrap().to_string());
+        }
+        if resp["hasMore"].as_bool().unwrap() {
+            cursor = Some(resp["nextCursor"].as_str().unwrap().to_string());
+        } else {
+            assert!(resp.get("nextCursor").is_none());
+            break;
+        }
+    }
+    assert_eq!(pages, 3, "5 mainnet items at limit=2 must span 3 pages (2+2+1)");
+    let mut expected_mega = mega_evs.clone();
+    expected_mega.sort_by(|x, y| {
+        y.created_at
+            .cmp(&x.created_at)
+            .then_with(|| x.event_id.cmp(&y.event_id))
+    });
+    let expected_mega_ids: Vec<String> = expected_mega.iter().map(|e| e.event_id.clone()).collect();
+    assert_eq!(seen_mega_uuids, expected_mega_ids);
+
+    // Invalid cursor must return 400 Bad Request
+    let bad_cs = a
+        .http
+        .get(format!(
+            "{url_a}/api/contributionStats?publicUserID={mega_uid}&cursor=badcursor"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cs.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5. Test Node Contribution cursor pagination across mixed native + bound-bridge segments & days=90!
+    let node_pk = a.node_kp.pubkey_hex();
+    let mut seen_node_uuids = Vec::new();
+    let mut node_cursor: Option<String> = None;
+    let mut node_pages = 0usize;
+    loop {
+        let cq = node_cursor
+            .as_ref()
+            .map(|c| format!("&cursor={c}"))
+            .unwrap_or_default();
+        let resp: serde_json::Value = a
+            .http
+            .get(format!(
+                "{url_a}/api/nodeContribution?nodePubkey={node_pk}&days=90&limit=3{cq}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        node_pages += 1;
+        assert_eq!(resp["history"].as_array().unwrap().len(), 90);
+        assert_eq!(resp["totalSegments"], 7);
+        assert_eq!(resp["node"]["nodeName"], "bsb-mesh02");
+        for item in resp["recentSegments"].as_array().unwrap() {
+            seen_node_uuids.push(item["uuid"].as_str().unwrap().to_string());
+        }
+        if resp["hasMore"].as_bool().unwrap() {
+            node_cursor = Some(resp["nextCursor"].as_str().unwrap().to_string());
+        } else {
+            assert!(resp.get("nextCursor").is_none());
+            break;
+        }
+    }
+    assert_eq!(node_pages, 3, "7 node segments at limit=3 must span 3 pages (3+3+1)");
+    let mut expected_node = mega_evs;
+    expected_node.push(bot_ev.clone());
+    expected_node.push(native_ev.clone());
+    expected_node.sort_by(|x, y| {
+        y.created_at
+            .cmp(&x.created_at)
+            .then_with(|| x.event_id.cmp(&y.event_id))
+    });
+    let expected_node_ids: Vec<String> = expected_node.iter().map(|e| e.event_id.clone()).collect();
+    assert_eq!(seen_node_uuids, expected_node_ids);
+
+    // 6. Test Local Monitor (`GET /api/localMonitor`) recent_events author & relay bridge resolution!
+    let mon: serde_json::Value = a
+        .http
+        .get(format!("{url_a}/api/localMonitor"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mon["version"], "0.1.2");
+    assert_eq!(mon["node_name"], "bsb-mesh02");
+    let rec_evs = mon["recent_events"].as_array().unwrap();
+    let bot_dto = rec_evs
+        .iter()
+        .find(|e| e["event_id"] == bot_ev.event_id)
+        .expect("bridged bot event present in localMonitor");
+    assert_eq!(bot_dto["actor_kind"], "user");
+    assert_eq!(bot_dto["actor_id"], bot_uid);
+    assert_eq!(bot_dto["actor_name"], "主网自动标注bot");
+    assert_eq!(bot_dto["author_name"], "主网自动标注bot");
+    assert_eq!(bot_dto["via_node_pubkey"], node_pk);
+    assert_eq!(bot_dto["via_node_name"], "bsb-mesh02");
+
+    let mega_dto = rec_evs
+        .iter()
+        .find(|e| e["video_id"] == "BVmain04")
+        .expect("bridged genesis-named user event present in localMonitor");
+    assert_eq!(mega_dto["actor_kind"], "user");
+    assert_eq!(mega_dto["actor_id"], mega_uid);
+    assert_eq!(mega_dto["actor_name"], "创世超级标注王");
+    assert_eq!(mega_dto["via_node_pubkey"], node_pk);
+    assert_eq!(mega_dto["via_node_name"], "bsb-mesh02");
+
+    let nat_dto = rec_evs
+        .iter()
+        .find(|e| e["event_id"] == native_ev.event_id)
+        .expect("native node event present in localMonitor");
+    assert_eq!(nat_dto["actor_kind"], "node");
+    assert_eq!(nat_dto["actor_id"], node_pk);
+    assert_eq!(nat_dto["actor_name"], "bsb-mesh02");
+    assert!(nat_dto.get("via_node_pubkey").is_none());
+
+    // 7. Test background pre-warmer & immediate `stats_epoch` invalidation on `GenesisStatsBaseline` ViewDelta cache!
+    bsb_mesh::api::stats::warm_dashboard_caches_once(&a).await;
+    assert!(
+        a.stats_cache.len() >= 10,
+        "pre-warmer must populate hot dashboard cache keys (got {})",
+        a.stats_cache.len()
+    );
+    let ov1: serde_json::Value = a
+        .http
+        .get(format!("{url_a}/api/overview?days=14"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov1["totals"]["segments"], 5_107);
+
+    // Ingesting one more segment bumps `stats_epoch`, which must immediately invalidate both
+    // `AppState::stats_cache` and `GenesisStatsBaseline::view_delta_cache`!
+    let extra_ev = mk_bridged(&bot_uid, "BVfresh01", 8_000, base_now);
+    assert_eq!(ingest(&a, vec![extra_ev]).await, (1, 0));
+    let ov2: serde_json::Value = a
+        .http
+        .get(format!("{url_a}/api/overview?days=14"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov2["totals"]["segments"], 5_108);
+
+    h_a.abort();
+}
