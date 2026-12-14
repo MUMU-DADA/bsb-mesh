@@ -1,0 +1,26 @@
+[Unit]
+Description=BSB-Mesh Daily Upstream Incremental Segment Sync
+Documentation=https://github.com/MUMU-DADA/bsb-mesh
+After=network-online.target bsb-mesh.service
+Wants=network-online.target
+Requires=bsb-mesh.service
+
+[Service]
+Type=oneshot
+User=bsb-mesh
+Group=bsb-mesh
+StateDirectory=bsb-upstream-sync
+StateDirectoryMode=0750
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/bsb-mesh/upstream-sync.env
+ExecStart=/usr/bin/python3 /usr/local/lib/bsb-upstream-sync/sync_upstream.py --bsb-config /etc/bsb-mesh/config.toml --state-dir /var/lib/bsb-upstream-sync
+Nice=19
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUQuota=50%
+MemoryMax=384M
+TimeoutStartSec=12h
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
