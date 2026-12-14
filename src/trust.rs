@@ -431,6 +431,32 @@ impl TrustSnapshot {
         hex::encode(h.finalize())
     }
 
+    /// Canonical digest of every trust set that governs `display_profiles` eligibility
+    /// (`anchors`, `trusted_pubkeys` including bound bridges, `banned_pubkeys`, and `banned_legacy_users`).
+    pub fn profiles_trust_digest(&self) -> String {
+        let mut h = Sha256::new();
+        let anchors: Vec<&String> = self.anchors.iter().collect();
+        let mut trusted: Vec<&String> = self.trusted_pubkeys.iter().collect();
+        trusted.sort();
+        let mut banned_pk: Vec<&String> = self.banned_pubkeys.iter().collect();
+        banned_pk.sort();
+        let mut banned_legacy: Vec<&String> = self.banned_legacy_users.iter().collect();
+        banned_legacy.sort();
+        for (tag, items) in [
+            ("anchors", anchors),
+            ("trusted", trusted),
+            ("banned_pk", banned_pk),
+            ("banned_legacy", banned_legacy),
+        ] {
+            h.update(tag.as_bytes());
+            h.update((items.len() as u64).to_le_bytes());
+            for it in items {
+                h.update(it.as_bytes());
+            }
+        }
+        hex::encode(h.finalize())
+    }
+
     pub fn standing(&self, pubkey: &str) -> AuthorStanding {
         self.pubkey_standing
             .get(pubkey)

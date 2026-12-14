@@ -111,6 +111,8 @@ pub struct FedNodeCensusPage {
     pub has_more: bool,
     #[serde(default)]
     pub anchors_digest: String,
+    #[serde(default)]
+    pub snapshot_atomic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +125,10 @@ pub struct FedProfilesPage {
     pub latest_seq: u64,
     #[serde(default)]
     pub has_more: bool,
+    #[serde(default)]
+    pub trust_digest: String,
+    #[serde(default)]
+    pub snapshot_atomic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +273,8 @@ pub struct FedStatsRollupsPage {
     /// reports of those, so when this changes, reports it skipped before may be on offer now.
     #[serde(default)]
     pub anchors_digest: String,
+    #[serde(default)]
+    pub snapshot_atomic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +414,8 @@ struct WireStatsRollupsPage {
     has_more: bool,
     #[serde(default)]
     anchors_digest: String,
+    #[serde(default)]
+    snapshot_atomic: bool,
 }
 
 #[derive(Debug)]
@@ -416,6 +426,7 @@ struct DecodedRollupsPage {
     latest_seq: u64,
     has_more: bool,
     anchors_digest: String,
+    snapshot_atomic: bool,
 }
 
 fn decode_wire_rollups_page(raw: WireStatsRollupsPage) -> Result<DecodedRollupsPage> {
@@ -471,6 +482,7 @@ fn decode_wire_rollups_page(raw: WireStatsRollupsPage) -> Result<DecodedRollupsP
         latest_seq: raw.latest_seq,
         has_more: raw.has_more,
         anchors_digest: raw.anchors_digest,
+        snapshot_atomic: raw.snapshot_atomic,
     })
 }
 
@@ -486,6 +498,8 @@ struct WireNodeCensusPage {
     has_more: bool,
     #[serde(default)]
     anchors_digest: String,
+    #[serde(default)]
+    snapshot_atomic: bool,
 }
 
 #[derive(Debug)]
@@ -496,6 +510,7 @@ struct DecodedNodeCensusPage {
     latest_seq: u64,
     has_more: bool,
     anchors_digest: String,
+    snapshot_atomic: bool,
 }
 
 fn decode_wire_node_census_page(raw: WireNodeCensusPage) -> Result<DecodedNodeCensusPage> {
@@ -551,6 +566,7 @@ fn decode_wire_node_census_page(raw: WireNodeCensusPage) -> Result<DecodedNodeCe
         latest_seq: raw.latest_seq,
         has_more: raw.has_more,
         anchors_digest: raw.anchors_digest,
+        snapshot_atomic: raw.snapshot_atomic,
     })
 }
 
@@ -1622,11 +1638,27 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
     let own_view = state.db.current_trust().members_digest();
     let mut members = own_view.clone();
     let mut full_read_pending = cursor == 0;
+    let mut is_first_page = true;
+    let init_policy = state.stats_policy();
+    let init_shared = shared_services.clone();
+    let initial_local_root = state
+        .db
+        .reader
+        .with_db(move |conn| {
+            db_stats::query_stats_root_hash_for_services(conn, &init_policy, Some(&init_shared))
+        })
+        .await?;
 
-    for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
-        let url = format!(
-            "{peer_url}/fed/v1/stats/rollups?since_date={since_date}&since_seq={cursor}&services={services_csv}"
-        );
+    for _ in 0..MAX_ROLLUP_SYNC_PAGES {
+        let url = if is_first_page && !initial_local_root.is_empty() {
+            format!(
+                "{peer_url}/fed/v1/stats/rollups?since_date={since_date}&since_seq={cursor}&services={services_csv}&if_none_match_root={initial_local_root}&expect_view={own_view}"
+            )
+        } else {
+            format!(
+                "{peer_url}/fed/v1/stats/rollups?since_date={since_date}&since_seq={cursor}&services={services_csv}"
+            )
+        };
         let resp = state.http.get(&url).send().await?.error_for_status()?;
         let wire: WireStatsRollupsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
         let page = decode_wire_rollups_page(wire)?;
@@ -1637,6 +1669,7 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
             cursor = 0;
             state.peers.set_rollup_cursor(peer_url, 0);
             full_read_pending = true;
+            is_first_page = true;
             continue;
         }
         if full_read_pending {
@@ -1644,19 +1677,37 @@ async fn sync_stats_rollups_pass(state: &AppState, peer_url: &str) -> Result<(us
             state.peers.note_rollup_full_read(peer_url, ROLLUP_FULL_REREAD_MS, &members);
             full_read_pending = false;
         }
+        let first_page = std::mem::replace(&mut is_first_page, false);
 
-        if page_no == 0 && !page.stats_root_hash.is_empty() {
-            let policy = state.stats_policy();
-            let shared_for_db = shared_services.clone();
-            let local_root = state
-                .db
-                .reader
-                .with_db(move |conn| {
-                    db_stats::query_stats_root_hash_for_services(conn, &policy, Some(&shared_for_db))
-                })
-                .await?;
-            if page.stats_root_hash == local_root {
-                return Ok((0, false));
+        if first_page && !page.stats_root_hash.is_empty() {
+            let matches_local = if page.stats_root_hash == initial_local_root {
+                true
+            } else {
+                let policy = state.stats_policy();
+                let shared_for_db = shared_services.clone();
+                let fresh_root = state
+                    .db
+                    .reader
+                    .with_db(move |conn| {
+                        db_stats::query_stats_root_hash_for_services(
+                            conn,
+                            &policy,
+                            Some(&shared_for_db),
+                        )
+                    })
+                    .await?;
+                page.stats_root_hash == fresh_root
+            };
+            if matches_local {
+                if page.snapshot_atomic && page.anchors_digest == own_view {
+                    if page.latest_seq > cursor {
+                        state.peers.set_rollup_cursor(peer_url, page.latest_seq);
+                    }
+                    return Ok((0, false));
+                }
+                if cursor >= page.latest_seq {
+                    return Ok((0, false));
+                }
             }
         }
 
@@ -1962,9 +2013,22 @@ async fn sync_node_census_pass(state: &AppState, peer_url: &str) -> Result<(usiz
     let own_view = state.db.current_trust().members_digest();
     let mut members = own_view.clone();
     let mut full_read_pending = cursor == 0;
+    let mut is_first_page = true;
+    let init_policy = state.stats_policy();
+    let initial_local_root = state
+        .db
+        .reader
+        .with_db(move |conn| db_census::query_nodes_root_hash(conn, &init_policy))
+        .await?;
 
-    for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
-        let url = format!("{peer_url}/fed/v1/stats/nodes?since_date={since_date}&since_seq={cursor}");
+    for _ in 0..MAX_ROLLUP_SYNC_PAGES {
+        let url = if is_first_page && !initial_local_root.is_empty() {
+            format!(
+                "{peer_url}/fed/v1/stats/nodes?since_date={since_date}&since_seq={cursor}&if_none_match_root={initial_local_root}&expect_view={own_view}"
+            )
+        } else {
+            format!("{peer_url}/fed/v1/stats/nodes?since_date={since_date}&since_seq={cursor}")
+        };
         let resp = state.http.get(&url).send().await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             // Peer runs an older binary before node census existed; skip cleanly without penalty.
@@ -1979,6 +2043,7 @@ async fn sync_node_census_pass(state: &AppState, peer_url: &str) -> Result<(usiz
             cursor = 0;
             state.peers.set_census_cursor(peer_url, 0);
             full_read_pending = true;
+            is_first_page = true;
             continue;
         }
         if full_read_pending {
@@ -1987,16 +2052,30 @@ async fn sync_node_census_pass(state: &AppState, peer_url: &str) -> Result<(usiz
                 .note_census_full_read(peer_url, ROLLUP_FULL_REREAD_MS, &members);
             full_read_pending = false;
         }
+        let first_page = std::mem::replace(&mut is_first_page, false);
 
-        if page_no == 0 && !page.nodes_root_hash.is_empty() {
-            let policy = state.stats_policy();
-            let local_root = state
-                .db
-                .reader
-                .with_db(move |conn| db_census::query_nodes_root_hash(conn, &policy))
-                .await?;
-            if page.nodes_root_hash == local_root {
-                return Ok((0, false));
+        if first_page && !page.nodes_root_hash.is_empty() {
+            let matches_local = if page.nodes_root_hash == initial_local_root {
+                true
+            } else {
+                let policy = state.stats_policy();
+                let fresh_root = state
+                    .db
+                    .reader
+                    .with_db(move |conn| db_census::query_nodes_root_hash(conn, &policy))
+                    .await?;
+                page.nodes_root_hash == fresh_root
+            };
+            if matches_local {
+                if page.snapshot_atomic && page.anchors_digest == own_view {
+                    if page.latest_seq > cursor {
+                        state.peers.set_census_cursor(peer_url, page.latest_seq);
+                    }
+                    return Ok((0, false));
+                }
+                if cursor >= page.latest_seq {
+                    return Ok((0, false));
+                }
             }
         }
 
@@ -2081,9 +2160,24 @@ async fn sync_profiles_pass(state: &AppState, peer_url: &str) -> Result<(usize, 
     let mut total_accepted = 0usize;
     let mut caught_up = false;
     let mut full_read_pending = cursor == 0;
+    let mut is_first_page = true;
+    let init_trust = state.db.current_trust();
+    let own_trust = init_trust.profiles_trust_digest();
+    let mut trust_pair = own_trust.clone();
+    let (_, initial_local_root) = state
+        .db
+        .reader
+        .with_db(move |conn| db_profiles::query_profiles_summary(conn, &init_trust))
+        .await?;
 
-    for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
-        let url = format!("{peer_url}/fed/v1/profiles?since_seq={cursor}&limit=200");
+    for _ in 0..MAX_ROLLUP_SYNC_PAGES {
+        let url = if is_first_page && !initial_local_root.is_empty() {
+            format!(
+                "{peer_url}/fed/v1/profiles?since_seq={cursor}&limit=200&if_none_match_root={initial_local_root}&expect_view={own_trust}"
+            )
+        } else {
+            format!("{peer_url}/fed/v1/profiles?since_seq={cursor}&limit=200")
+        };
         let resp = state.http.get(&url).send().await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok((0, false));
@@ -2091,28 +2185,47 @@ async fn sync_profiles_pass(state: &AppState, peer_url: &str) -> Result<(usize, 
         let resp = resp.error_for_status()?;
         let page: FedProfilesPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
 
+        trust_pair = format!("{own_trust}|{}", page.trust_digest);
         if page.latest_seq < cursor {
             cursor = 0;
             state.peers.set_profiles_cursor(peer_url, 0);
             full_read_pending = true;
+            is_first_page = true;
             continue;
         }
         if full_read_pending {
             state
                 .peers
-                .note_profiles_full_read(peer_url, ROLLUP_FULL_REREAD_MS);
+                .note_profiles_full_read(peer_url, ROLLUP_FULL_REREAD_MS, &trust_pair);
             full_read_pending = false;
         }
+        let first_page = std::mem::replace(&mut is_first_page, false);
 
-        if page_no == 0 && !page.profiles_root_hash.is_empty() {
-            let trust = state.db.current_trust();
-            let (_, local_root) = state
-                .db
-                .reader
-                .with_db(move |conn| db_profiles::query_profiles_summary(conn, &trust))
-                .await?;
-            if page.profiles_root_hash == local_root {
-                return Ok((0, false));
+        if first_page && !page.profiles_root_hash.is_empty() {
+            let matches_local = if page.profiles_root_hash == initial_local_root {
+                true
+            } else {
+                let trust = state.db.current_trust();
+                let (_, fresh_root) = state
+                    .db
+                    .reader
+                    .with_db(move |conn| db_profiles::query_profiles_summary(conn, &trust))
+                    .await?;
+                page.profiles_root_hash == fresh_root
+            };
+            if matches_local {
+                if page.snapshot_atomic
+                    && !page.trust_digest.is_empty()
+                    && page.trust_digest == own_trust
+                {
+                    if page.latest_seq > cursor {
+                        state.peers.set_profiles_cursor(peer_url, page.latest_seq);
+                    }
+                    return Ok((0, false));
+                }
+                if cursor >= page.latest_seq {
+                    return Ok((0, false));
+                }
             }
         }
 
@@ -2145,7 +2258,7 @@ async fn sync_profiles_pass(state: &AppState, peer_url: &str) -> Result<(usize, 
     if caught_up {
         rewound = state
             .peers
-            .rewind_profiles_cursor(peer_url, ROLLUP_RESCAN_MIN_GAP_MS);
+            .rewind_profiles_cursor(peer_url, ROLLUP_RESCAN_MIN_GAP_MS, &trust_pair);
     }
     Ok((total_accepted, rewound))
 }

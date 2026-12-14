@@ -528,6 +528,7 @@ pub struct PeerEntry {
     /// Cursor (`recv_seq` on the peer) up to which this peer's signed display profiles were pulled.
     pub profiles_cursor_seq: u64,
     pub profiles_rescan_after_ms: u64,
+    pub profiles_reread_trust: Option<String>,
     pub profiles_full_reread_after_ms: u64,
 }
 
@@ -565,6 +566,7 @@ impl PeerEntry {
             census_full_reread_after_ms: 0,
             profiles_cursor_seq: 0,
             profiles_rescan_after_ms: 0,
+            profiles_reread_trust: None,
             profiles_full_reread_after_ms: 0,
         }
     }
@@ -968,16 +970,21 @@ impl PeerRegistry {
         }
     }
 
-    pub fn note_profiles_full_read(&self, url: &str, full_gap_ms: u64) {
+    pub fn note_profiles_full_read(&self, url: &str, full_gap_ms: u64, trust_digest: &str) {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.profiles_reread_trust = Some(trust_digest.to_string());
             p.profiles_full_reread_after_ms = self.now_ms().saturating_add(full_gap_ms);
         }
     }
 
-    pub fn rewind_profiles_cursor(&self, url: &str, min_gap_ms: u64) -> bool {
+    pub fn rewind_profiles_cursor(&self, url: &str, min_gap_ms: u64, trust_digest: &str) -> bool {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             let now = self.now_ms();
-            if now < p.profiles_rescan_after_ms || now < p.profiles_full_reread_after_ms {
+            if now < p.profiles_rescan_after_ms {
+                return false;
+            }
+            let trust_unchanged = p.profiles_reread_trust.as_deref() == Some(trust_digest);
+            if trust_unchanged && now < p.profiles_full_reread_after_ms {
                 return false;
             }
             p.profiles_cursor_seq = 0;

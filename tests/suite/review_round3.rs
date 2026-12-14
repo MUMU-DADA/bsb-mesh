@@ -698,3 +698,235 @@ async fn an_upgraded_node_does_not_count_an_old_report_of_its_own_that_no_peer_a
         res.accepted, res.rejected, res.errors
     );
 }
+
+#[tokio::test]
+async fn cursor_zero_with_matching_roots_advances_all_three_cursors_without_refetching() {
+    use bsb_mesh::federation::{
+        sync_one_peer_node_census, sync_one_peer_profiles, FedNodeCensusPage, FedProfilesPage,
+        FedStatsRollupsPage,
+    };
+    use bsb_mesh::protocol::{
+        DailySkipEntry, NodeCensusEntry, NodeReachability, SignedDisplayProfile,
+        SignedNodeCensusRollup,
+    };
+
+    let root = temp_dir("cursor0_match");
+    let key_a = NodeKeyPair::load_or_create(&node_cfg(&root, "a").node.node_key_path).unwrap();
+    let key_b = NodeKeyPair::load_or_create(&node_cfg(&root, "b").node.node_key_path).unwrap();
+    let seeds = vec![key_a.pubkey_hex(), key_b.pubkey_hex()];
+    let (a, url_a, h_a) = spawn_test_node(member_node_cfg(&root, "a", &seeds)).await;
+    let (b, _url_b, h_b) = spawn_test_node(member_node_cfg(&root, "b", &seeds)).await;
+
+    let seg = submit(&NodeKeyPair::generate(), "BVcursor0", 30_000);
+    for n in [&a, &b] {
+        assert_eq!(ingest(n, vec![seg.clone()]).await, (1, 0));
+    }
+
+    let base_now = now_unix_ms();
+    for d in 1..=5i64 {
+        let ts = base_now.saturating_sub(((d + 10) as u64) * 86_400_000);
+        let stat_day = unix_ms_to_cst_date(ts);
+        let sr = SignedStatsRollup::build_and_sign(
+            &a.node_kp,
+            stat_day.clone(),
+            1,
+            ts,
+            vec![DailySkipEntry {
+                segment_id: seg.event_id.clone(),
+                skips: 5,
+            }],
+            0,
+        )
+        .unwrap();
+        assert!(a
+            .db
+            .store_local_rollup(
+                sr,
+                a.node_kp.suite(),
+                a.node_kp.public_key_bytes().to_vec(),
+            )
+            .await
+            .unwrap());
+
+        let mut cr = SignedNodeCensusRollup::build_and_sign(
+            &a.node_kp,
+            stat_day,
+            1,
+            ts,
+            vec![NodeCensusEntry {
+                node_pubkey: a.node_kp.pubkey_hex(),
+                bridge_pubkey: a.bridge_kp.pubkey_hex(),
+                suite: a.node_kp.suite(),
+                version: "0.1.1".into(),
+                reachability: NodeReachability::Public,
+                public_url: "https://a.example.com".into(),
+                last_seen_ms: ts,
+                bridge_pubkey_b64: String::new(),
+                bridge_bind_sig: String::new(),
+            }],
+            0,
+        )
+        .unwrap();
+        cr.pubkey = Some(a.node_kp.public_key_b64().to_string());
+        assert_eq!(
+            a.verify_and_merge_node_census_rollups(vec![cr])
+                .await
+                .unwrap()
+                .accepted,
+            1
+        );
+    }
+
+    let prof_a =
+        SignedDisplayProfile::build_and_sign_pubkey(&a.node_kp, "anchor-a", 1, base_now, SUBMIT_BITS)
+            .unwrap();
+    let prof_b =
+        SignedDisplayProfile::build_and_sign_pubkey(&b.node_kp, "anchor-b", 1, base_now, SUBMIT_BITS)
+            .unwrap();
+    assert_eq!(
+        a.verify_and_merge_remote_display_profiles(vec![prof_a, prof_b])
+            .await
+            .unwrap()
+            .accepted,
+        2
+    );
+
+    assert!(b.peers.add_discovered(&url_a));
+    b.peers
+        .record_peer_services(&url_a, vec!["Bilibili".to_string()]);
+
+    // Initial catch-up populates B so both nodes share identical roots.
+    assert_eq!(sync_one_peer_stats_rollups(&b, &url_a).await.unwrap(), 5);
+    assert_eq!(sync_one_peer_node_census(&b, &url_a).await.unwrap(), 5);
+    assert_eq!(sync_one_peer_profiles(&b, &url_a).await.unwrap(), 2);
+
+    let caught_rollup_seq = b.peers.rollup_cursor(&url_a);
+    let caught_census_seq = b.peers.census_cursor(&url_a);
+    let caught_profiles_seq = b.peers.profiles_cursor(&url_a);
+    assert!(caught_rollup_seq >= 5);
+    assert!(caught_census_seq >= 5);
+    assert!(caught_profiles_seq >= 2);
+
+    // Simulate process restart / 24h rewind / 3-node mesh where cursors start at 0 while roots already match.
+    b.peers.set_rollup_cursor(&url_a, 0);
+    b.peers.set_census_cursor(&url_a, 0);
+    b.peers.set_profiles_cursor(&url_a, 0);
+
+    // Verify server-side conditional short-circuit returns 0 records under atomic snapshot when view & root match,
+    // and refuses to short-circuit when `expect_view` differs.
+    let trust_b = b.db.current_trust();
+    let anchors_view = trust_b.members_digest();
+    let profiles_view = trust_b.profiles_trust_digest();
+    let policy_b = b.stats_policy();
+    let stats_root = b
+        .db
+        .reader
+        .with_db({
+            let p = policy_b.clone();
+            move |conn| {
+                db_stats::query_stats_root_hash_for_services(
+                    conn,
+                    &p,
+                    Some(&["Bilibili".to_string()]),
+                )
+            }
+        })
+        .await
+        .unwrap();
+    let census_root = b
+        .db
+        .reader
+        .with_db(move |conn| bsb_mesh::db::node_census::query_nodes_root_hash(conn, &policy_b))
+        .await
+        .unwrap();
+    let (_, profiles_root) = b
+        .db
+        .reader
+        .with_db(move |conn| bsb_mesh::db::profiles::query_profiles_summary(conn, &trust_b))
+        .await
+        .unwrap();
+
+    let sp: FedStatsRollupsPage = b
+        .http
+        .get(format!(
+            "{url_a}/fed/v1/stats/rollups?since_date=2020-01-01&since_seq=0&services=Bilibili&if_none_match_root={stats_root}&expect_view={anchors_view}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sp.snapshot_atomic);
+    assert!(sp.rollups.is_empty(), "matching root + view must short-circuit to 0 rows");
+    assert_eq!(sp.latest_seq, caught_rollup_seq);
+
+    let sp_mismatch_view: FedStatsRollupsPage = b
+        .http
+        .get(format!(
+            "{url_a}/fed/v1/stats/rollups?since_date=2020-01-01&since_seq=0&services=Bilibili&if_none_match_root={stats_root}&expect_view=mismatched"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sp_mismatch_view.rollups.len(), 5, "mismatched view must not short-circuit");
+
+    let cp: FedNodeCensusPage = b
+        .http
+        .get(format!(
+            "{url_a}/fed/v1/stats/nodes?since_date=2020-01-01&since_seq=0&if_none_match_root={census_root}&expect_view={anchors_view}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cp.snapshot_atomic);
+    assert!(cp.rollups.is_empty());
+    assert_eq!(cp.latest_seq, caught_census_seq);
+
+    let pp: FedProfilesPage = b
+        .http
+        .get(format!(
+            "{url_a}/fed/v1/profiles?since_seq=0&limit=200&if_none_match_root={profiles_root}&expect_view={profiles_view}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pp.snapshot_atomic);
+    assert!(pp.profiles.is_empty());
+    assert_eq!(pp.latest_seq, caught_profiles_seq);
+
+    // Client sync passes from cursor=0 must advance cursors to `latest_seq` immediately with 0 duplicate merges.
+    let dup_before = b.metrics.rollups_duplicates.load(Ordering::Relaxed);
+    assert_eq!(sync_one_peer_stats_rollups(&b, &url_a).await.unwrap(), 0);
+    assert_eq!(sync_one_peer_node_census(&b, &url_a).await.unwrap(), 0);
+    assert_eq!(sync_one_peer_profiles(&b, &url_a).await.unwrap(), 0);
+    let dup_after = b.metrics.rollups_duplicates.load(Ordering::Relaxed);
+
+    assert_eq!(dup_after - dup_before, 0, "must not re-merge historical rollups");
+    assert_eq!(b.peers.rollup_cursor(&url_a), caught_rollup_seq);
+    assert_eq!(b.peers.census_cursor(&url_a), caught_census_seq);
+    assert_eq!(b.peers.profiles_cursor(&url_a), caught_profiles_seq);
+
+    // Verify profile cursor rewinds immediately when trust digest changes (e.g. bound bridge added).
+    assert!(
+        !b.peers.rewind_profiles_cursor(&url_a, 0, &format!("{profiles_view}|{profiles_view}")),
+        "unchanged trust digest within 24h must not rewind"
+    );
+    assert!(
+        b.peers.rewind_profiles_cursor(&url_a, 0, "changed_trust_digest"),
+        "changed trust digest must immediately rewind profile cursor"
+    );
+    assert_eq!(b.peers.profiles_cursor(&url_a), 0);
+
+    h_a.abort();
+    h_b.abort();
+}

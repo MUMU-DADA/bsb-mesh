@@ -863,6 +863,15 @@ pub fn query_node_census_summary<C: DbConn + ?Sized>(
     })
 }
 
+pub fn query_node_census_latest_seq<C: DbConn + ?Sized>(conn: &C) -> Result<u64> {
+    let latest_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(recv_seq), 0) FROM node_census_rollups",
+        sql_params![],
+        |r| r.get(0),
+    )?;
+    Ok(latest_seq.max(0) as u64)
+}
+
 pub fn query_eligible_node_census_page<C: DbConn + ?Sized>(
     conn: &C,
     since_date: &str,
@@ -871,11 +880,7 @@ pub fn query_eligible_node_census_page<C: DbConn + ?Sized>(
     limit: usize,
 ) -> Result<NodeCensusRollupPage> {
     let nodes_root_hash = query_nodes_root_hash(conn, policy)?;
-    let latest_seq: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(recv_seq), 0) FROM node_census_rollups",
-        sql_params![],
-        |r| r.get(0),
-    )?;
+    let latest_seq = query_node_census_latest_seq(conn)?;
     let limit = limit.clamp(1, 500);
     let mut rollups = Vec::new();
     let mut seen_authors: HashSet<String> = HashSet::new();

@@ -558,6 +558,11 @@ pub trait DbConn {
     ) -> Result<()>;
     /// Execute `f` inside an atomic transaction (or nested SAVEPOINT if already in a transaction).
     fn with_tx_raw(&self, f: &mut dyn FnMut(&dyn DbConn) -> Result<()>) -> Result<()>;
+    /// Execute `f` inside a repeatable-read MVCC snapshot so multiple read queries observe an
+    /// identical point-in-time state (SQLite WAL read transaction; PostgreSQL `REPEATABLE READ READ ONLY`).
+    fn with_read_snapshot_raw(&self, f: &mut dyn FnMut(&dyn DbConn) -> Result<()>) -> Result<()> {
+        self.with_tx_raw(f)
+    }
 }
 
 /// Ergonomic typed query & transaction helpers on any `DbConn` (including `&dyn DbConn`).
@@ -620,6 +625,22 @@ pub trait DbConnExt: DbConn {
             Ok(())
         })?;
         out.context("transaction closure produced no result")
+    }
+
+    fn with_read_snapshot<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&dyn DbConn) -> Result<T>,
+    {
+        let mut f_opt = Some(f);
+        let mut out: Option<T> = None;
+        self.with_read_snapshot_raw(&mut |tx| {
+            let func = f_opt
+                .take()
+                .expect("with_read_snapshot closure called once");
+            out = Some(func(tx)?);
+            Ok(())
+        })?;
+        out.context("read-snapshot closure produced no result")
     }
 }
 
@@ -942,10 +963,15 @@ pub mod pg {
 
     fn run_pg_tx_once(
         sess: &mut PgSession,
+        read_snapshot: bool,
         f: &mut dyn FnMut(&dyn DbConn) -> Result<()>,
     ) -> std::result::Result<(), TxRunErr> {
         let PgSession { client, stmts } = sess;
-        let tx = client.transaction().map_err(TxRunErr::Begin)?;
+        let mut tx = client.transaction().map_err(TxRunErr::Begin)?;
+        if read_snapshot {
+            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .map_err(TxRunErr::Begin)?;
+        }
         let wrapper = PgTxConn {
             state: Mutex::new(PgTxState { tx, stmts }),
         };
@@ -1088,13 +1114,60 @@ pub mod pg {
             if sess.client.is_closed() {
                 sess.reconnect(&self.url)?;
             }
-            match run_pg_tx_once(&mut sess, f) {
+            match run_pg_tx_once(&mut sess, false, f) {
                 Ok(()) => Ok(()),
                 Err(TxRunErr::Begin(e))
                     if is_reconnectable_pg_err(&e) || sess.client.is_closed() =>
                 {
                     sess.reconnect(&self.url)?;
-                    match run_pg_tx_once(&mut sess, f) {
+                    match run_pg_tx_once(&mut sess, false, f) {
+                        Ok(()) => Ok(()),
+                        Err(TxRunErr::Begin(e2)) => Err(e2.into()),
+                        Err(TxRunErr::Body(e2)) => {
+                            if sess.client.is_closed() {
+                                sess.stmts.clear();
+                            }
+                            Err(e2)
+                        }
+                        Err(TxRunErr::Commit(e2)) => {
+                            if is_reconnectable_pg_err(&e2) || sess.client.is_closed() {
+                                sess.stmts.clear();
+                            }
+                            Err(e2.into())
+                        }
+                    }
+                }
+                Err(TxRunErr::Begin(e)) => Err(e.into()),
+                Err(TxRunErr::Body(e)) => {
+                    if sess.client.is_closed() {
+                        sess.stmts.clear();
+                    }
+                    Err(e)
+                }
+                Err(TxRunErr::Commit(e)) => {
+                    if is_reconnectable_pg_err(&e) || sess.client.is_closed() {
+                        sess.stmts.clear();
+                    }
+                    Err(e.into())
+                }
+            }
+        }
+
+        fn with_read_snapshot_raw(
+            &self,
+            f: &mut dyn FnMut(&dyn DbConn) -> Result<()>,
+        ) -> Result<()> {
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if sess.client.is_closed() {
+                sess.reconnect(&self.url)?;
+            }
+            match run_pg_tx_once(&mut sess, true, f) {
+                Ok(()) => Ok(()),
+                Err(TxRunErr::Begin(e))
+                    if is_reconnectable_pg_err(&e) || sess.client.is_closed() =>
+                {
+                    sess.reconnect(&self.url)?;
+                    match run_pg_tx_once(&mut sess, true, f) {
                         Ok(()) => Ok(()),
                         Err(TxRunErr::Begin(e2)) => Err(e2.into()),
                         Err(TxRunErr::Body(e2)) => {

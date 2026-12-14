@@ -1,4 +1,5 @@
 use crate::api::bsb::{check_write_origin, client_ip_key};
+use crate::db::backend::DbConnExt;
 use crate::db::{
     node_census as db_census, profiles as db_profiles, repo, stats as db_stats, IngestSource,
 };
@@ -807,6 +808,12 @@ pub struct FedRollupsQuery {
     pub services: Option<String>,
     #[serde(default = "default_rollup_limit")]
     pub limit: usize,
+    /// Optional client root hash for conditional 0-row short-circuit when views & roots match.
+    #[serde(default)]
+    pub if_none_match_root: Option<String>,
+    /// Expected `anchors_digest` accompanying `if_none_match_root`.
+    #[serde(default)]
+    pub expect_view: Option<String>,
 }
 
 fn default_rollup_limit() -> usize {
@@ -857,25 +864,56 @@ pub async fn get_fed_stats_rollups(
     };
     let since_seq = q.since_seq.unwrap_or(0);
     let limit = q.limit.clamp(1, 500);
+    let if_none_match_root = q.if_none_match_root;
+    let expect_view = q.expect_view;
     let policy = state.stats_policy();
     let anchors_digest = policy.trust.members_digest();
+    let anchors_for_snap = anchors_digest.clone();
     let enabled_services = state.effective_enabled_services();
 
     let res = state
         .db
         .reader
         .with_db(move |conn| {
-            let page = db_stats::query_eligible_rollups_page_for_services(
-                conn,
-                &since_date,
-                since_seq,
-                &policy,
-                services_opt.as_deref(),
-                limit,
-            )?;
-            let site_stats_roots =
-                db_stats::query_site_stats_roots(conn, &policy, &enabled_services)?;
-            Ok((page, site_stats_roots))
+            conn.with_read_snapshot(|tx| {
+                if let (Some(ref client_root), Some(ref client_view)) =
+                    (&if_none_match_root, &expect_view)
+                {
+                    if client_view == &anchors_for_snap {
+                        let stats_root_hash = db_stats::query_stats_root_hash_for_services(
+                            tx,
+                            &policy,
+                            services_opt.as_deref(),
+                        )?;
+                        if &stats_root_hash == client_root {
+                            let latest_seq = db_stats::query_stats_rollups_latest_seq(tx)?;
+                            let site_stats_roots =
+                                db_stats::query_site_stats_roots(tx, &policy, &enabled_services)?;
+                            return Ok((
+                                db_stats::RollupPage {
+                                    stats_root_hash,
+                                    rollups: Vec::new(),
+                                    last_seq: latest_seq,
+                                    latest_seq,
+                                    has_more: false,
+                                },
+                                site_stats_roots,
+                            ));
+                        }
+                    }
+                }
+                let page = db_stats::query_eligible_rollups_page_for_services(
+                    tx,
+                    &since_date,
+                    since_seq,
+                    &policy,
+                    services_opt.as_deref(),
+                    limit,
+                )?;
+                let site_stats_roots =
+                    db_stats::query_site_stats_roots(tx, &policy, &enabled_services)?;
+                Ok((page, site_stats_roots))
+            })
         })
         .await;
 
@@ -888,6 +926,7 @@ pub async fn get_fed_stats_rollups(
             latest_seq: page.latest_seq,
             has_more: page.has_more,
             anchors_digest,
+            snapshot_atomic: true,
         })
         .into_response(),
         Err(e) => {
@@ -1272,14 +1311,42 @@ pub async fn get_fed_node_census_rollups(
     };
     let since_seq = q.since_seq.unwrap_or(0);
     let limit = q.limit.clamp(1, 500);
+    let if_none_match_root = q.if_none_match_root;
+    let expect_view = q.expect_view;
     let policy = state.stats_policy();
     let anchors_digest = policy.trust.members_digest();
+    let anchors_for_snap = anchors_digest.clone();
 
     let res = state
         .db
         .reader
         .with_db(move |conn| {
-            db_census::query_eligible_node_census_page(conn, &since_date, since_seq, &policy, limit)
+            conn.with_read_snapshot(|tx| {
+                if let (Some(ref client_root), Some(ref client_view)) =
+                    (&if_none_match_root, &expect_view)
+                {
+                    if client_view == &anchors_for_snap {
+                        let nodes_root_hash = db_census::query_nodes_root_hash(tx, &policy)?;
+                        if &nodes_root_hash == client_root {
+                            let latest_seq = db_census::query_node_census_latest_seq(tx)?;
+                            return Ok(db_census::NodeCensusRollupPage {
+                                nodes_root_hash,
+                                rollups: Vec::new(),
+                                last_seq: latest_seq,
+                                latest_seq,
+                                has_more: false,
+                            });
+                        }
+                    }
+                }
+                db_census::query_eligible_node_census_page(
+                    tx,
+                    &since_date,
+                    since_seq,
+                    &policy,
+                    limit,
+                )
+            })
         })
         .await;
 
@@ -1291,6 +1358,7 @@ pub async fn get_fed_node_census_rollups(
             latest_seq: page.latest_seq,
             has_more: page.has_more,
             anchors_digest,
+            snapshot_atomic: true,
         })
         .into_response(),
         Err(e) => {
@@ -1380,6 +1448,10 @@ pub struct FedProfilesQuery {
     pub since_seq: Option<u64>,
     #[serde(default = "default_rollup_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub if_none_match_root: Option<String>,
+    #[serde(default)]
+    pub expect_view: Option<String>,
 }
 
 /// Export signed mutable display-name profiles along the local `recv_seq` cursor.
@@ -1407,14 +1479,36 @@ pub async fn get_fed_profiles(
 
     let since_seq = q.since_seq.unwrap_or(0);
     let limit = q.limit.clamp(1, 500);
+    let if_none_match_root = q.if_none_match_root;
+    let expect_view = q.expect_view;
     let trust = state.db.current_trust();
+    let trust_digest = trust.profiles_trust_digest();
+    let trust_for_snap = trust_digest.clone();
     let res = state
         .db
         .reader
         .with_db(move |conn| {
-            let (_, root_hash) = db_profiles::query_profiles_summary(conn, &trust)?;
-            let page = db_profiles::query_profiles_since_seq(conn, &trust, since_seq, limit)?;
-            Ok((root_hash, page))
+            conn.with_read_snapshot(|tx| {
+                let (_, root_hash) = db_profiles::query_profiles_summary(tx, &trust)?;
+                if let (Some(ref client_root), Some(ref client_view)) =
+                    (&if_none_match_root, &expect_view)
+                {
+                    if client_view == &trust_for_snap && &root_hash == client_root {
+                        let latest_seq = db_profiles::query_profiles_latest_seq(tx)?;
+                        return Ok((
+                            root_hash,
+                            db_profiles::DisplayProfilePage {
+                                profiles: Vec::new(),
+                                last_seq: latest_seq,
+                                latest_seq,
+                                has_more: false,
+                            },
+                        ));
+                    }
+                }
+                let page = db_profiles::query_profiles_since_seq(tx, &trust, since_seq, limit)?;
+                Ok((root_hash, page))
+            })
         })
         .await;
 
@@ -1425,6 +1519,8 @@ pub async fn get_fed_profiles(
             last_seq: page.last_seq,
             latest_seq: page.latest_seq,
             has_more: page.has_more,
+            trust_digest,
+            snapshot_atomic: true,
         })
         .into_response(),
         Err(e) => {

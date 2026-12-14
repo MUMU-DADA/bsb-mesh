@@ -406,6 +406,15 @@ pub fn query_one_dynamic_display_name_with_local<C: DbConn + ?Sized>(
 /// Exports only non-banned self-signed `Pubkey` profiles and non-banned trusted-signer
 /// (`trust.is_trusted`) `LegacyUser` profiles so peers converge on all eligible signer rows
 /// without relaying unvouched `LegacyUser` entries.
+pub fn query_profiles_latest_seq<C: DbConn + ?Sized>(conn: &C) -> Result<u64> {
+    let latest_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(recv_seq), 0) FROM display_profiles",
+        sql_params![],
+        |r| r.get(0),
+    )?;
+    Ok(latest_seq.max(0) as u64)
+}
+
 pub fn query_profiles_since_seq<C: DbConn + ?Sized>(
     conn: &C,
     trust: &TrustSnapshot,
@@ -413,13 +422,7 @@ pub fn query_profiles_since_seq<C: DbConn + ?Sized>(
     limit: usize,
 ) -> Result<DisplayProfilePage> {
     let lim = limit.clamp(1, 500) as i64;
-    let latest_seq: u64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(recv_seq), 0) FROM display_profiles",
-            sql_params![],
-            |r| r.get::<i64>(0),
-        )?
-        .max(0) as u64;
+    let latest_seq = query_profiles_latest_seq(conn)?;
 
     let mut rows: Vec<(u64, String, String, String, String)> = Vec::new();
     conn.query_each(

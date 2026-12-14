@@ -1741,6 +1741,15 @@ pub fn query_eligible_rollups_page<C: DbConn + ?Sized>(
 
 /// Service-filtered variant of [`query_eligible_rollups_page`]: returns only rollups whose
 /// `service` is in `services` (when `Some`) and computes `stats_root_hash` over that exact slice.
+pub fn query_stats_rollups_latest_seq<C: DbConn + ?Sized>(conn: &C) -> Result<u64> {
+    let latest_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(recv_seq), 0) FROM stats_rollups",
+        sql_params![],
+        |r| r.get(0),
+    )?;
+    Ok(latest_seq.max(0) as u64)
+}
+
 pub fn query_eligible_rollups_page_for_services<C: DbConn + ?Sized>(
     conn: &C,
     since_date: &str,
@@ -1750,18 +1759,14 @@ pub fn query_eligible_rollups_page_for_services<C: DbConn + ?Sized>(
     limit: usize,
 ) -> Result<RollupPage> {
     let stats_root_hash = query_stats_root_hash_for_services(conn, policy, services)?;
-    let latest_seq: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(recv_seq), 0) FROM stats_rollups",
-        sql_params![],
-        |r| r.get(0),
-    )?;
+    let latest_seq = query_stats_rollups_latest_seq(conn)?;
     if let Some(allowed) = services {
         if allowed.is_empty() {
             return Ok(RollupPage {
                 stats_root_hash,
                 rollups: Vec::new(),
-                last_seq: latest_seq.max(0) as u64,
-                latest_seq: latest_seq.max(0) as u64,
+                last_seq: latest_seq,
+                latest_seq,
                 has_more: false,
             });
         }
