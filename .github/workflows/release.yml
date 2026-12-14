@@ -63,7 +63,7 @@ jobs:
             use_zigbuild: true
           - target: aarch64-apple-darwin
             zig_target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             use_zigbuild: false
     runs-on: ${{ matrix.os }}
     steps:
