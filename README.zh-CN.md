@@ -36,12 +36,14 @@ SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记�
 
 ## 兼容客户端
 
-| 站点 | 客户端 | 上游仓库 |
+| 站点与终端 | 支持客户端 | 上游与社区生态 |
 | --- | --- | --- |
-| **Bilibili** | BilibiliSponsorBlock / BiliFlashDrop（Chrome、Edge、Firefox、Safari） | [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin) |
-| **YouTube** | SponsorBlock 及[第三方移植客户端](https://github.com/ajayyy/SponsorBlock/wiki/3rd-Party-Ports)（MPV、Kodi、Android、iOS） | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
+| **Bilibili · 浏览器** | BilibiliSponsorBlock / BiliFlashDrop（Chrome、Edge、Firefox、Safari）及油猴脚本 | [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin) |
+| **Bilibili · 移动 / 桌面 / TV** | PiliPlus（PilipalX / PiliPala）、哔哩漫游（BiliRoamingX）、BiliPai、BiliSB、bilibili-linux、BiliTV / BBLL、ATV-Bilibili | [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) · [BiliPai](https://github.com/jay3-yy/BiliPai) · [bilibili-linux](https://github.com/msojocs/bilibili-linux) |
+| **YouTube · 浏览器** | SponsorBlock（Chrome、Firefox、Edge、Safari、Opera） | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
+| **YouTube / 双站 · 客户端与 CLI** | ReVanced（RVX）、SmartTube（Android TV）、PipePipe / Tubular（NewPipe，支持双站）、LibreTube、FreeTube、iSponsorBlock（uYouPlus / YTLite）、MPV、Kodi、`yt-dlp --sponsorblock-api` | [第三方移植列表](https://wiki.sponsor.ajay.app/w/3rd_Party_Ports) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
 
-**接入方式**：扩展设置 → **服务器地址** → 填入任意 HTTPS `bsb-mesh` 节点根地址（如 `https://your-node.example.com`，不含 `/api`）；可通过 `GET /api/capabilities` 查看所托管站点。
+**接入方式**：客户端设置 → **服务器地址** → 填入任意 HTTPS `bsb-mesh` 节点根地址（如 `https://your-node.example.com`；服务端亦自动兼容末尾多余 `/`、附带 `/api` 后缀及缺省 `service` 参数的第三方客户端）；可通过 `GET /api/capabilities` 查看节点所托管站点。
 
 **开放快照**：新节点自动 P2P 拉取并校验创世数据，亦可通过 `import-genesis` / `export-snapshot` 导入导出上游 `database.zip`。使用上游公开数据集（如 `https://sponsor.ajay.app/database`）请遵守其许可协议（[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)）。
 
@@ -65,7 +67,7 @@ sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilib
 # Docker Compose（默认 SQLite；可选 `--profile postgres` / `--profile tunnel`）
 docker compose up -d
 
-# 运行测试套件（77 项单测 + 185 项集成测试；纯 SQLite 加 `--no-default-features`）
+# 运行测试套件（78 项单测 + 188 项集成测试；纯 SQLite 加 `--no-default-features`）
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -86,7 +88,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 16、快照导入导出 |
 | `networks/` | 内嵌 `mainnet.toml` 主网模板与 `testnet.toml` 测试网配置 |
 | `docs/` | 中英双语指南、规范、12 张 SVG 架构图与测试向量 |
-| `tests/` 与 `scripts/` | 185 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
+| `tests/` 与 `scripts/` | 188 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
 | `Dockerfile` / `docker-compose.yml` | 多阶段容器构建 + SQLite / PostgreSQL 16 / Cloudflare Tunnel 编排 |
 | `.github/workflows/` | CI + PostgreSQL 跨库检查（`ci.yml`）与多架构 `cargo-zigbuild` 发布（`release.yml`） |
 
@@ -100,7 +102,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | [docs/PROTOCOL.zh-CN.md](docs/PROTOCOL.zh-CN.md) | 联邦线协议（`bsb-mesh/v1`）、JCS 信封、同步、DFS 对账与 CRDT 统计 |
 | [docs/SIGNATURES.zh-CN.md](docs/SIGNATURES.zh-CN.md) | 抗量子混合签名（`Ed25519 + ML-DSA-44/87`）与 5 层防 DoS 验签漏斗 |
 | [config.example.zh-CN.toml](config.example.zh-CN.toml) | 带中文注释的完整配置模板 |
-| [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs) · [BSB 服务端文档](https://github.com/BilibiliSponsorBlock/server/tree/master/doc) | 上游 REST API 参考（中心化抓取接口 `/api/cidReplacement` → `501`；`/api/portVideo` 读 → `404` / 写 → `501`） |
+| [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs) · [BSB 服务端文档](https://github.com/BilibiliSponsorBlock/server/tree/master/doc) | 上游 REST API 参考（中心化抓取接口 `/api/cidReplacement` → `501`；`/api/portVideo` 与 `/api/branding` 读 → `404` / 写 → `501`） |
 
 ## 致谢
 

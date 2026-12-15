@@ -36,12 +36,14 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 
 ## Compatible Clients
 
-| Site | Clients | Repository |
+| Scope | Clients | Upstream / Ecosystem |
 | --- | --- | --- |
-| **Bilibili** | BilibiliSponsorBlock / BiliFlashDrop (Chrome, Edge, Firefox, Safari) | [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin) |
-| **YouTube** | SponsorBlock & [3rd-party ports](https://github.com/ajayyy/SponsorBlock/wiki/3rd-Party-Ports) (MPV, Kodi, Android, iOS) | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
+| **Bilibili · Browser** | BilibiliSponsorBlock / BiliFlashDrop (Chrome, Edge, Firefox, Safari) & userscripts | [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin) |
+| **Bilibili · Mobile / Desktop / TV** | PiliPlus (PilipalX / PiliPala), BiliRoamingX, BiliPai, BiliSB, bilibili-linux, BiliTV / BBLL, ATV-Bilibili | [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) · [BiliPai](https://github.com/jay3-yy/BiliPai) · [bilibili-linux](https://github.com/msojocs/bilibili-linux) |
+| **YouTube · Browser** | SponsorBlock (Chrome, Firefox, Edge, Safari, Opera) | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
+| **YouTube / Multi-Site · Apps & CLI** | ReVanced (RVX), SmartTube (Android TV), PipePipe / Tubular (NewPipe), LibreTube, FreeTube, iSponsorBlock (uYouPlus / YTLite), MPV, Kodi, `yt-dlp --sponsorblock-api` | [3rd-Party Ports](https://wiki.sponsor.ajay.app/w/3rd_Party_Ports) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
 
-**Connect**: Extension Settings → **Server Address** → set any HTTPS `bsb-mesh` root URL (e.g. `https://your-node.example.com`, no `/api`). Check `GET /api/capabilities` for hosted sites.
+**Connect**: Client Settings → **Server Address** → set any HTTPS `bsb-mesh` root URL (e.g. `https://your-node.example.com`; trailing `/` or `/api` suffixes and omitted `service` parameters are automatically normalized for 3rd-party clients). Check `GET /api/capabilities` for hosted sites.
 
 **Open snapshots**: nodes P2P-bootstrap pinned genesis data automatically, or import/export upstream `database.zip` via `import-genesis` / `export-snapshot`. Respect upstream dataset licenses (e.g. [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)).
 
@@ -65,7 +67,7 @@ sudo ./target/release/bsb-mesh join --name "Community Node" --services Bilibili
 # Docker Compose (SQLite default; optional `--profile postgres` / `--profile tunnel`)
 docker compose up -d
 
-# Run test suite (77 unit + 185 integration tests; pure SQLite: `--no-default-features`)
+# Run test suite (78 unit + 188 integration tests; pure SQLite: `--no-default-features`)
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -86,7 +88,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 16, snapshot import/export |
 | `networks/` | Built-in `mainnet.toml` template and `testnet.toml` fixture |
 | `docs/` | Bilingual guides, specifications, 12 SVG diagrams, and test vectors |
-| `tests/` & `scripts/` | 185-test suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
+| `tests/` & `scripts/` | 188-test suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
 | `Dockerfile` / `docker-compose.yml` | Multi-stage image + SQLite / PostgreSQL 16 / Cloudflare Tunnel profiles |
 | `.github/workflows/` | CI + PostgreSQL parity (`ci.yml`) and multi-arch `cargo-zigbuild` releases (`release.yml`) |
 
@@ -100,7 +102,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire protocol (`bsb-mesh/v1`), JCS envelopes, sync, DFS reconciliation, CRDT stats |
 | [docs/SIGNATURES.md](docs/SIGNATURES.md) | Post-quantum hybrid signatures (`Ed25519 + ML-DSA-44/87`) & 5-stage anti-DoS funnel |
 | [config.example.toml](config.example.toml) | Annotated configuration template |
-| [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs) · [BSB Server Docs](https://github.com/BilibiliSponsorBlock/server/tree/master/doc) | Upstream REST API references (centralized scraper endpoints `/api/cidReplacement` → `501`; `/api/portVideo` → `404` read / `501` write) |
+| [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs) · [BSB Server Docs](https://github.com/BilibiliSponsorBlock/server/tree/master/doc) | Upstream REST API references (centralized scraper endpoints `/api/cidReplacement` → `501`; `/api/portVideo` & `/api/branding` → `404` read / `501` write) |
 
 ## Acknowledgments
 
