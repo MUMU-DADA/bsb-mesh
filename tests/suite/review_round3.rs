@@ -1218,7 +1218,7 @@ async fn dashboard_v012_pagination_mega_contributor_monitor_and_cache_warmup() {
         .json()
         .await
         .unwrap();
-    assert_eq!(mon["version"], "0.1.2");
+    assert_eq!(mon["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(mon["node_name"], "bsb-mesh02");
     let rec_evs = mon["recent_events"].as_array().unwrap();
     let bot_dto = rec_evs
