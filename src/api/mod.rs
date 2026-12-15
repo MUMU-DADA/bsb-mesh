@@ -5,6 +5,8 @@ pub mod telemetry;
 
 use crate::state::AppState;
 use axum::{
+    http::{StatusCode, Uri},
+    response::IntoResponse,
     routing::{get, post},
     Router,
 };
@@ -13,6 +15,99 @@ use tower_http::{
     cors::{Any, CorsLayer},
     limit::RequestBodyLimitLayer,
 };
+
+/// Legacy SponsorBlock / BilibiliSponsorBlock `/api/*` endpoint roots eligible for URL path
+/// normalization (collapsing `//`, duplicate `/api/api`, trailing `/`, or missing `/api` prefix
+/// from 3rd-party clients whose server-address setting expects `/api` to be pre-appended).
+///
+/// Strictly excludes `/api/node/*` (authenticated local automation) and `/fed/v1/*` (native mesh
+/// wire protocol) so legacy client compatibility shims remain 100% isolated at the `/api/*` edge.
+const LEGACY_BSB_ENDPOINTS: &[&str] = &[
+    "skipSegments",
+    "viewedVideoSponsorTime",
+    "voteOnSponsorTime",
+    "userInfo",
+    "getUserInfo",
+    "userStats",
+    "isUserVIP",
+    "getViewsForUser",
+    "getSavedTimeForUser",
+    "userID",
+    "segmentID",
+    "chapterNames",
+    "segmentInfo",
+    "searchSegments",
+    "videoLabels",
+    "lockCategories",
+    "lockReason",
+    "getUsername",
+    "setUsername",
+    "getTotalStats",
+    "getDaysSavedFormatted",
+    "status",
+    "ready",
+    "capabilities",
+    "ota",
+    "cidReplacement",
+    "portVideo",
+    "votePort",
+    "updatePortedSegments",
+    "branding",
+];
+
+pub fn normalize_legacy_api_path(orig_path: &str) -> Option<String> {
+    if orig_path.is_empty() || orig_path.len() > 512 || !orig_path.starts_with('/') {
+        return None;
+    }
+    let mut collapsed = String::with_capacity(orig_path.len() + 4);
+    let mut prev_slash = false;
+    for ch in orig_path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    while collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    while collapsed == "/api/api" || collapsed.starts_with("/api/api/") {
+        collapsed.drain(..4);
+    }
+
+    if let Some(after_api) = collapsed.strip_prefix("/api/") {
+        let first_seg = after_api.split('/').next().unwrap_or("");
+        if !LEGACY_BSB_ENDPOINTS.contains(&first_seg) {
+            return None;
+        }
+    } else if let Some(after_root) = collapsed.strip_prefix('/') {
+        let first_seg = after_root.split('/').next().unwrap_or("");
+        if LEGACY_BSB_ENDPOINTS.contains(&first_seg) {
+            collapsed.insert_str(0, "/api");
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    if collapsed != orig_path {
+        Some(collapsed)
+    } else {
+        None
+    }
+}
+
+fn rebuild_uri_with_path(orig: &Uri, new_path: &str) -> Result<Uri, axum::http::uri::InvalidUri> {
+    match orig.query() {
+        Some(q) if !q.is_empty() => format!("{new_path}?{q}").parse(),
+        _ => new_path.parse(),
+    }
+}
 
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
@@ -110,6 +205,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/updatePortedSegments",
             post(bsb::port_video_write_unsupported),
         )
+        .route(
+            "/api/branding",
+            get(bsb::get_branding_empty).post(bsb::branding_write_unsupported),
+        )
+        .route("/api/branding/{id}", get(bsb::get_branding_empty))
         .route("/api/localMonitor", get(telemetry::get_local_monitor))
         .route("/api/getUsername", get(bsb::get_username))
         .route("/api/setUsername", post(bsb::post_set_username))
@@ -147,7 +247,24 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
         .layer(cors);
 
-    public_router
+    let fallback_target = public_router.clone();
+    let public_with_compat = public_router.fallback(move |mut req: axum::extract::Request| {
+        let mut target = fallback_target.clone();
+        async move {
+            if let Some(normalized) = normalize_legacy_api_path(req.uri().path()) {
+                if let Ok(new_uri) = rebuild_uri_with_path(req.uri(), &normalized) {
+                    *req.uri_mut() = new_uri;
+                    return match tower_service::Service::call(&mut target, req).await {
+                        Ok(resp) => resp,
+                        Err(infallible) => match infallible {},
+                    };
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    });
+
+    public_with_compat
         .merge(local_node_router)
         .layer(RequestBodyLimitLayer::new(512 * 1024)) // Hard 512 KB Ingress cap (docs/SIGNATURES.md §6)
         .layer(axum::middleware::from_fn_with_state(

@@ -1057,3 +1057,281 @@ async fn mainline_edge_compat_endpoints_behave_as_specified() {
         assert_eq!(resp.json::<Value>().await.unwrap()["error"], "port_video_unsupported");
     }
 }
+
+/// End-to-end compatibility regression for 3rd-party Bilibili & YouTube community clients
+/// (`PiliPlus`, `BiliPai`, `BiliSB`, `MPV`, `Electron/Tauri/Capacitor`, `ajayyy/SponsorBlock`,
+/// `ReVanced`, `FreeTube`, `PipePipe/NewPipe`, `LibreTube`, `iSponsorBlock`) while keeping
+/// `/fed/v1/*`, `/api/node/*`, and browser Drive-by CSRF protections strictly intact.
+#[tokio::test]
+async fn community_ecosystem_clients_compat_end_to_end() {
+    let root = temp_dir("ecosystem_clients");
+    let mut cfg = node_cfg(&root, "anchor");
+    let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    // Make this node an anchor so both `Bilibili` and `YouTube` are hosted simultaneously.
+    cfg.network.seed_keys = vec![own.pubkey_hex()];
+    let (state, url) = spawn(cfg).await;
+    let http = reqwest::Client::new();
+
+    // 1. PiliPlus server health check: `GET /api/status/uptime` must return text/plain numeric string,
+    //    and `/api/status` must expose `commit`, `startTime`, `processTime`.
+    let up_resp = http
+        .get(format!("{url}/api/status/uptime"))
+        .header("User-Agent", "Dart/3.6 (dart:io)")
+        .header("origin", "PiliPlus")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), 200);
+    let ct = up_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.starts_with("text/plain"),
+        "PiliPlus Dio requires non-JSON text Content-Type so res.data stays String, got {ct}"
+    );
+    let up_text = up_resp.text().await.unwrap();
+    assert!(
+        up_text.parse::<f64>().is_ok(),
+        "uptime text must be numeric: {up_text}"
+    );
+    let full_status = get_json(&http, format!("{url}/api/status")).await;
+    assert!(full_status["commit"].as_str().unwrap_or("").starts_with("bsb-mesh/"));
+    assert!(full_status["startTime"].as_u64().is_some());
+    assert!(full_status["processTime"].as_u64().is_some());
+
+    // 2. PiliPlus write flow (`origin: PiliPlus` + trailing-slash `//api/...` tolerance):
+    let pili_user = "piliplus-user-secret-0123456789abcdef";
+    let pili_sub = http
+        .post(format!("{url}//api/skipSegments"))
+        .header("User-Agent", "Dart/3.6 (dart:io)")
+        .header("origin", "PiliPlus")
+        .header("x-ext-version", "1.1.5")
+        .json(&json!({
+            "videoID": "BV1PiliPlus01",
+            "cid": "99887766",
+            "userID": pili_user,
+            "videoDuration": 320.0,
+            "segments": [{
+                "segment": [15.0, 45.0],
+                "category": "sponsor",
+                "actionType": "skip"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pili_sub.status(), 200);
+    let pili_dtos: Value = pili_sub.json().await.unwrap();
+    let pili_uuid = pili_dtos[0]["UUID"].as_str().unwrap().to_string();
+    assert_eq!(pili_dtos[0]["category"], "sponsor");
+
+    // PiliPlus double-slash read `//api/skipSegments?videoID=...`
+    let pili_read = get_json(
+        &http,
+        format!("{url}//api/skipSegments?videoID=BV1PiliPlus01&cid=99887766"),
+    )
+    .await;
+    assert_eq!(pili_read[0]["UUID"], pili_uuid);
+
+    // PiliPlus skip report & vote with `origin: PiliPlus`
+    let pili_view = http
+        .post(format!("{url}/api/viewedVideoSponsorTime"))
+        .header("User-Agent", "Dart/3.6 (dart:io)")
+        .header("origin", "PiliPlus")
+        .json(&json!({ "UUID": pili_uuid }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pili_view.status(), 200);
+
+    let pili_vote = http
+        .post(format!(
+            "{url}/api/voteOnSponsorTime?UUID={pili_uuid}&type=1&userID={pili_user}"
+        ))
+        .header("User-Agent", "Dart/3.6 (dart:io)")
+        .header("origin", "PiliPlus")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pili_vote.status(), 200);
+
+    // 3. Origin matrix: native/hybrid clients pass, browser cross-site CSRF stays 403.
+    for allowed_origin in [
+        "BiliSB",
+        "mpv-script/sponsorblock_minimal",
+        "https://github.com/jay3-yy/BiliPai",
+        "file://",
+        "app://.",
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "capacitor://localhost",
+        "null",
+    ] {
+        let st = http
+            .post(format!("{url}/api/viewedVideoSponsorTime?UUID={pili_uuid}"))
+            .header("Origin", allowed_origin)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st, 200, "expected 200 for native/hybrid Origin={allowed_origin}");
+    }
+
+    for (bad_origin, sec_fetch) in [
+        ("https://evil.example", None),
+        ("http://localhost.evil.example", None),
+        ("https://evilbilibili.com", None),
+        ("null", Some("cross-site")),
+        ("PiliPlus", Some("cross-site")),
+        ("https://github.com/jay3-yy/BiliPai", Some("cross-site")),
+    ] {
+        let mut req = http
+            .post(format!("{url}/api/viewedVideoSponsorTime?UUID={pili_uuid}"))
+            .header("Origin", bad_origin);
+        if let Some(sfs) = sec_fetch {
+            req = req.header("Sec-Fetch-Site", sfs);
+        }
+        let st = req.send().await.unwrap().status();
+        assert_eq!(
+            st, 403,
+            "expected 403 for browser CSRF Origin={bad_origin} sfs={sec_fetch:?}"
+        );
+    }
+
+    // Ensure `/api/node/*` and `/fed/v1/*` are NEVER aliased by legacy path normalization.
+    assert_eq!(
+        http.post(format!("{url}/node/profile"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{url}//fed/v1/info"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // 4. YouTube ecosystem clients omitting `service=YouTube` + LibreTube `duration` alias:
+    let yt_vid = "dQw4w9WgXcQ";
+    let yt_user = "youtube-client-user-0123456789abcdef";
+    let yt_sub = http
+        .post(format!(
+            "{url}/api/skipSegments?videoID={yt_vid}&userID={yt_user}&startTime=12.5&endTime=32.0&category=sponsor&duration=212.0"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(yt_sub.status(), 200);
+    let yt_dtos: Value = yt_sub.json().await.unwrap();
+    let yt_uuid = yt_dtos[0]["UUID"].as_str().unwrap().to_string();
+    assert_eq!(yt_dtos[0]["videoDuration"], json!(212.0));
+
+    // Must be stored strictly in `YouTube` scope (not `Bilibili`).
+    assert_eq!(
+        get_json(
+            &http,
+            format!("{url}/api/skipSegments?videoID={yt_vid}&service=Bilibili")
+        )
+        .await,
+        json!([])
+    );
+
+    // ReVanced / iSponsorBlock / SmartTube direct query without `service`
+    let rv_segs = get_json(
+        &http,
+        format!("{url}/api/skipSegments?videoID={yt_vid}&categories=%5B%22sponsor%22%5D"),
+    )
+    .await;
+    assert_eq!(rv_segs[0]["UUID"], yt_uuid);
+
+    // Official `ajayyy/SponsorBlock` 5-hex prefix query without `service`
+    let yt_hash = video_id_sha256_hex(yt_vid);
+    let yt_prefix5 = &yt_hash[..5];
+    let sb_resp = http
+        .get(format!(
+            "{url}/api/skipSegments/{yt_prefix5}?categories=%5B%22sponsor%22%2C%22hook%22%5D&actionTypes=%5B%22skip%22%2C%22poi%22%5D&trimUUIDs=5"
+        ))
+        .header("X-CLIENT-NAME", "SponsorBlock/5.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sb_resp.status(), 200);
+    let sb_groups: Value = sb_resp.json().await.unwrap();
+    assert_eq!(sb_groups[0]["videoID"], yt_vid);
+    assert_eq!(sb_groups[0]["segments"][0]["UUID"], yt_uuid);
+
+    // FreeTube / PipePipe / BilibiliSponsorBlock 4-hex prefix queries without `service` or headers
+    let yt_prefix4 = &yt_hash[..4];
+    let ft_groups = get_json(
+        &http,
+        format!("{url}/api/skipSegments/{yt_prefix4}?categories=%5B%22sponsor%22%5D"),
+    )
+    .await;
+    assert!(ft_groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["videoID"] == yt_vid));
+
+    let bili_hash = video_id_sha256_hex("BV1PiliPlus01");
+    let bili_prefix4 = &bili_hash[..4];
+    let bsb_groups = get_json(&http, format!("{url}/api/skipSegments/{bili_prefix4}")).await;
+    assert!(bsb_groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["videoID"] == "BV1PiliPlus01"));
+
+    // 5. URL base variants (`/skipSegments/...` without `/api`, `/api/api/...`, form-urlencoded lowercase `uuid`)
+    let bare_yt = get_json(&http, format!("{url}/skipSegments/{yt_prefix4}")).await;
+    assert!(bare_yt
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["videoID"] == yt_vid));
+
+    let dup_api = get_json(
+        &http,
+        format!("{url}/api/api/skipSegments/?videoID=BV1PiliPlus01"),
+    )
+    .await;
+    assert_eq!(dup_api[0]["UUID"], pili_uuid);
+
+    let form_view = http
+        .post(format!("{url}/viewedVideoSponsorTime"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(format!("uuid={yt_uuid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form_view.status(), 200);
+
+    // 6. DeArrow companion probes (`FreeTube` / `LibreTube`)
+    let dearrow_get = http
+        .get(format!("{url}/api/branding/{yt_prefix4}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dearrow_get.status(), 404);
+    assert_eq!(dearrow_get.json::<Value>().await.unwrap(), json!({}));
+    assert_eq!(
+        http.post(format!("{url}/api/branding"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        501
+    );
+
+    // Sanity check: node ingested exactly 1 self-bridge trust.attest + 2 segments (1 Bilibili + 1 YouTube) + 1 vote?
+    let fed_info = get_json(&http, format!("{url}/fed/v1/info")).await;
+    assert!(fed_info["event_count"].as_u64().unwrap_or(0) >= 3);
+    let _ = state;
+}

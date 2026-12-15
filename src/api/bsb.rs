@@ -134,6 +134,151 @@ pub(crate) fn resolve_requested_service(
     Ok(site)
 }
 
+fn looks_like_youtube_video_id(video_id: &str) -> bool {
+    if video_id.len() != 11
+        || !video_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let prefix2 = &video_id[..2];
+    if prefix2.eq_ignore_ascii_case("bv") {
+        return false;
+    }
+    if (prefix2.eq_ignore_ascii_case("av")
+        || prefix2.eq_ignore_ascii_case("ep")
+        || prefix2.eq_ignore_ascii_case("ss")
+        || prefix2.eq_ignore_ascii_case("md"))
+        && video_id[2..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    true
+}
+
+fn infer_site_from_headers_or_categories(
+    headers: Option<&HeaderMap>,
+    categories: &[String],
+) -> Option<&'static str> {
+    if let Some(hdrs) = headers {
+        for key in [header::ORIGIN, header::REFERER] {
+            if let Some(raw) = hdrs.get(key).and_then(|v| v.to_str().ok()) {
+                if let Ok(u) = url::Url::parse(raw.trim()) {
+                    if let Some(host) = u.host_str() {
+                        for site in crate::sites::BUILTIN_SITES {
+                            if crate::sites::host_matches_site_origin(host, site) {
+                                return Some(site.name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(xcn) = hdrs.get("x-client-name").and_then(|v| v.to_str().ok()) {
+            let low = xcn.to_ascii_lowercase();
+            if low.contains("bilibili") {
+                return Some("Bilibili");
+            }
+            if low.contains("sponsorblock") {
+                return Some("YouTube");
+            }
+        }
+        for key in [header::ORIGIN, header::USER_AGENT] {
+            if let Some(raw) = hdrs.get(key).and_then(|v| v.to_str().ok()) {
+                let low = raw.to_ascii_lowercase();
+                if low.contains("piliplus")
+                    || low.contains("pilipal")
+                    || low.contains("bilidroid")
+                    || low.contains("bilipai")
+                    || low.contains("bilisb")
+                {
+                    return Some("Bilibili");
+                }
+            }
+        }
+    }
+
+    if !categories.is_empty() {
+        let all_yt = categories
+            .iter()
+            .all(|c| crate::sites::YOUTUBE_CATEGORIES.contains(&c.as_str()));
+        let all_bili = categories
+            .iter()
+            .all(|c| crate::sites::BILIBILI_CATEGORIES.contains(&c.as_str()));
+        if all_yt && !all_bili {
+            return Some("YouTube");
+        }
+        if all_bili && !all_yt {
+            return Some("Bilibili");
+        }
+    }
+    None
+}
+
+/// Resolve an explicit `service` parameter, or infer the target site for legacy `/api/*` requests
+/// that carry a `videoID` without `service` (most 3rd-party YouTube SponsorBlock ports such as
+/// ReVanced, SmartTube, iSponsorBlock, LibreTube, MPV, and Kodi omit `service`).
+pub(crate) fn resolve_or_infer_video_service(
+    state: &AppState,
+    explicit_service: Option<&str>,
+    headers: Option<&HeaderMap>,
+    video_id: &str,
+    cid: Option<&str>,
+    categories: &[String],
+) -> Result<&'static crate::sites::SiteSpec, Response> {
+    if let Some(raw) = explicit_service.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_requested_service(state, Some(raw));
+    }
+    let inferred = if cid.is_some_and(|c| !c.trim().is_empty()) {
+        "Bilibili"
+    } else if let Some(hint) = infer_site_from_headers_or_categories(headers, categories) {
+        hint
+    } else if looks_like_youtube_video_id(video_id) {
+        "YouTube"
+    } else {
+        crate::sites::DEFAULT_SITE
+    };
+    resolve_requested_service(state, Some(inferred))
+}
+
+/// Resolve target service(s) for hash-prefix legacy endpoints (`/api/skipSegments/{prefix}`,
+/// `/api/videoLabels/{prefix}`, `/api/lockCategories/{prefix}`).
+/// - When `service` is explicitly supplied (`Bilibili`, `YouTube`, or `all`), validate strictly.
+/// - When `service` is omitted, narrow to a single enabled site if headers/categories identify it
+///   unambiguously; otherwise query across all enabled sites on this node so both `BilibiliSponsorBlock`
+///   and `ajayyy/SponsorBlock` / `FreeTube` / `PipePipe` / `LibreTube` work out-of-the-box.
+fn resolve_prefix_services(
+    state: &AppState,
+    explicit_service: Option<&str>,
+    headers: &HeaderMap,
+    categories: &[String],
+) -> Result<Vec<&'static str>, Response> {
+    if let Some(raw) = explicit_service.map(str::trim).filter(|s| !s.is_empty()) {
+        if !raw.eq_ignore_ascii_case("all") {
+            let site = resolve_requested_service(state, Some(raw))?;
+            return Ok(vec![site.name]);
+        }
+    } else if let Some(hint) = infer_site_from_headers_or_categories(Some(headers), categories) {
+        if state.is_service_enabled(hint) {
+            let site = resolve_requested_service(state, Some(hint))?;
+            return Ok(vec![site.name]);
+        }
+    }
+
+    let enabled_names = state.effective_enabled_services();
+    let mut sites: Vec<&'static str> = Vec::with_capacity(enabled_names.len());
+    for name in &enabled_names {
+        let site = resolve_requested_service(state, Some(name))?;
+        sites.push(site.name);
+    }
+    if sites.is_empty() {
+        let site = resolve_requested_service(state, None)?;
+        sites.push(site.name);
+    }
+    Ok(sites)
+}
+
 pub async fn get_ready(State(state): State<AppState>) -> impl IntoResponse {
     if !state.db.is_established() {
         return (
@@ -178,8 +323,12 @@ pub async fn refuse_until_established(
 }
 
 async fn build_status_value(state: &AppState) -> Value {
+    let started_t = std::time::Instant::now();
     let reqs = state.status_requests.fetch_add(1, Ordering::Relaxed) + 1;
     let uptime = state.started_at.elapsed().as_secs_f64();
+    let start_time = state
+        .now_ms()
+        .saturating_sub((uptime * 1000.0).round() as u64);
     let peers = state.peers.list_all();
     let now_ms = state.now_ms();
     let healthy_peers = peers
@@ -188,9 +337,13 @@ async fn build_status_value(state: &AppState) -> Value {
         .count();
 
     let summary = cached_total_stats_summary(state, None).await;
+    let process_time = started_t.elapsed().as_millis() as u64;
 
     json!({
         "uptime": uptime,
+        "commit": concat!("bsb-mesh/", env!("CARGO_PKG_VERSION")),
+        "startTime": start_time,
+        "processTime": process_time,
         "protocol": "bsb-mesh/v1",
         "role": "federated-peer",
         "nodePubkey": state.node_kp.pubkey_hex(),
@@ -215,13 +368,22 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// Mainline-compatible `GET /api/status/{value}` returning a single field from `/api/status`.
+/// Emits `text/plain; charset=utf-8` with the JSON-serialized literal (matching upstream Express
+/// `res.send(JSON.stringify(val))`) so strict HTTP clients like Flutter Dio (`PiliPlus`) keep
+/// `res.data` as `String` on `/api/status/uptime` while `JSON.parse` / `.json()` remains valid.
 pub async fn get_status_value(
     State(state): State<AppState>,
     Path(value): Path<String>,
 ) -> Response {
     let full = build_status_value(&state).await;
     if let Some(field) = full.get(&value) {
-        Json(field.clone()).into_response()
+        let serialized = serde_json::to_string(field).unwrap_or_else(|_| "null".to_string());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        (StatusCode::OK, headers, serialized).into_response()
     } else {
         (StatusCode::NOT_FOUND, "Status value not found").into_response()
     }
@@ -512,29 +674,26 @@ struct SegmentQueryFilters {
     cid: Option<String>,
     categories: Vec<String>,
     action_types: Vec<String>,
-    service: String,
+    service: Option<String>,
 }
 
 /// Parses both `?categories=["sponsor","intro"]` and repeated `?category=sponsor&category=intro`.
 fn parse_raw_segment_query(raw: Option<&str>) -> Result<SegmentQueryFilters, String> {
-    let mut out = SegmentQueryFilters {
-        service: "Bilibili".to_string(),
-        ..Default::default()
-    };
+    let mut out = SegmentQueryFilters::default();
     let Some(qs) = raw else {
         return Ok(out);
     };
     for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
         match k.as_ref() {
-            "videoID" => out.video_id = Some(v.into_owned()),
+            "videoID" | "videoid" => out.video_id = Some(v.into_owned()),
             "cid" => {
                 if !v.is_empty() {
                     out.cid = Some(v.into_owned());
                 }
             }
             "service" => {
-                if !v.is_empty() {
-                    out.service = v.into_owned();
+                if !v.trim().is_empty() {
+                    out.service = Some(v.into_owned());
                 }
             }
             "category" => {
@@ -690,10 +849,16 @@ pub async fn get_skip_segments_by_hash(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+    let services = match resolve_prefix_services(
+        &state,
+        filters.service.as_deref(),
+        &headers,
+        &filters.categories,
+    ) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    let scope_label = services.join("+");
 
     let use_cache = state.segment_cache.is_enabled();
     let prefix4_u16 = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
@@ -701,7 +866,7 @@ pub async fn get_skip_segments_by_hash(
         let ep = state.db.segment_epochs.version_for(prefix4_u16);
         let key = format!(
             "h:{}:{}:{}:{}",
-            site.name,
+            scope_label,
             prefix,
             canonical_filter_key(&filters.categories),
             canonical_filter_key(&filters.action_types)
@@ -717,11 +882,21 @@ pub async fn get_skip_segments_by_hash(
     let p_clone = prefix.clone();
     let cats = filters.categories;
     let acts = filters.action_types;
-    let svc = site.name.to_string();
     let res = state
         .db
         .reader
-        .with_db(move |conn| repo::query_by_hash_prefix(conn, &p_clone, &cats, &acts, &svc))
+        .with_db(move |conn| {
+            let mut merged = Vec::new();
+            for &svc in &services {
+                merged.extend(repo::query_by_hash_prefix(
+                    conn, &p_clone, &cats, &acts, svc,
+                )?);
+            }
+            if services.len() > 1 {
+                merged.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            Ok(merged)
+        })
         .await;
 
     match res {
@@ -775,12 +950,24 @@ pub async fn get_skip_segments(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let site = match resolve_requested_service(&state, Some(&filters.service)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
+    if let Some(ref raw_svc) = filters.service {
+        if let Err(resp) = resolve_requested_service(&state, Some(raw_svc)) {
+            return resp;
+        }
+    }
     let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "videoID not specified").into_response();
+    };
+    let site = match resolve_or_infer_video_service(
+        &state,
+        filters.service.as_deref(),
+        Some(&headers),
+        &video_id,
+        filters.cid.as_deref(),
+        &filters.categories,
+    ) {
+        Ok(s) => s,
+        Err(resp) => return resp,
     };
     let cid = if site.uses_cid { filters.cid } else { None };
 
@@ -905,6 +1092,8 @@ struct PostSkipBody {
     service: Option<String>,
     #[serde(rename = "videoDuration")]
     video_duration: Option<f64>,
+    /// Legacy alias sent by clients such as LibreTube (`?duration=...`).
+    duration: Option<f64>,
     #[serde(rename = "startTime")]
     start_time: Option<f64>,
     #[serde(rename = "endTime")]
@@ -969,13 +1158,29 @@ pub async fn post_skip_segments(
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
-    let body: PostSkipBody = if body_bytes.is_empty() {
+    let mut form_q: HashMap<String, String> = HashMap::new();
+    let trimmed_body = std::str::from_utf8(&body_bytes)
+        .ok()
+        .map(str::trim);
+    let body: PostSkipBody = if body_bytes.is_empty() || trimmed_body == Some("null") {
+        PostSkipBody::default()
+    } else if let Ok(b) = serde_json::from_slice::<PostSkipBody>(&body_bytes) {
+        b
+    } else if trimmed_body.is_some_and(|t| !t.starts_with('{') && !t.starts_with('[') && t.contains('=')) {
+        for (k, v) in url::form_urlencoded::parse(&body_bytes) {
+            form_q.insert(k.into_owned(), v.into_owned());
+        }
         PostSkipBody::default()
     } else {
-        match serde_json::from_slice(&body_bytes) {
-            Ok(b) => b,
-            Err(e) => return (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")).into_response(),
-        }
+        let err = serde_json::from_slice::<PostSkipBody>(&body_bytes).unwrap_err();
+        return (StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}")).into_response();
+    };
+    let get_param = |primary: &str, alt: &str| -> Option<String> {
+        q.get(primary)
+            .or_else(|| if !alt.is_empty() { q.get(alt) } else { None })
+            .or_else(|| form_q.get(primary))
+            .or_else(|| if !alt.is_empty() { form_q.get(alt) } else { None })
+            .cloned()
     };
 
     // Native signed event fast-path. It was signed elsewhere, so it is judged like any direct post.
@@ -1024,27 +1229,42 @@ pub async fn post_skip_segments(
             .into_response();
     }
 
-    let raw_service = body.service.or_else(|| q.get("service").cloned());
-    let site = match resolve_requested_service(&state, raw_service.as_deref()) {
+    let raw_service = body.service.or_else(|| get_param("service", ""));
+    if let Some(ref explicit) = raw_service {
+        if !explicit.trim().is_empty() {
+            if let Err(resp) = resolve_requested_service(&state, Some(explicit)) {
+                return resp;
+            }
+        }
+    }
+
+    let video_id = body
+        .video_id
+        .or_else(|| get_param("videoID", "videoid"))
+        .unwrap_or_default();
+    if video_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, "videoID is required").into_response();
+    }
+    let cid = body
+        .cid
+        .or_else(|| get_param("cid", ""))
+        .unwrap_or_default();
+    let site = match resolve_or_infer_video_service(
+        &state,
+        raw_service.as_deref(),
+        Some(&headers),
+        &video_id,
+        Some(&cid),
+        &[],
+    ) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
     let service = site.name;
 
-    let video_id = body
-        .video_id
-        .or_else(|| q.get("videoID").cloned())
-        .unwrap_or_default();
-    if video_id.is_empty() {
-        return (StatusCode::BAD_REQUEST, "videoID is required").into_response();
-    }
     if !site.is_valid_video_id(&video_id) {
         return (StatusCode::BAD_REQUEST, "invalid videoID").into_response();
     }
-    let cid = body
-        .cid
-        .or_else(|| q.get("cid").cloned())
-        .unwrap_or_default();
     if !site.uses_cid && !cid.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1057,14 +1277,15 @@ pub async fn post_skip_segments(
     }
     let user_id = body
         .user_id
-        .or_else(|| q.get("userID").cloned())
+        .or_else(|| get_param("userID", "userid"))
         .unwrap_or_default();
     if user_id.len() < 8 || user_id.len() > 256 {
         return (StatusCode::BAD_REQUEST, "userID must be 8..=256 characters").into_response();
     }
     let video_duration_s = body
         .video_duration
-        .or_else(|| q.get("videoDuration").and_then(|v| v.parse().ok()))
+        .or(body.duration)
+        .or_else(|| get_param("videoDuration", "duration").and_then(|v| v.parse().ok()))
         .unwrap_or(0.0);
     let video_duration_ms = if video_duration_s.is_finite() && video_duration_s >= 0.0 {
         (video_duration_s * 1000.0).round() as u64
@@ -1077,18 +1298,18 @@ pub async fn post_skip_segments(
     } else {
         let start_s = body
             .start_time
-            .or_else(|| q.get("startTime").and_then(|v| v.parse().ok()));
+            .or_else(|| get_param("startTime", "").and_then(|v| v.parse().ok()));
         let end_s = body
             .end_time
-            .or_else(|| q.get("endTime").and_then(|v| v.parse().ok()));
-        let category = body.category.or_else(|| q.get("category").cloned());
+            .or_else(|| get_param("endTime", "").and_then(|v| v.parse().ok()));
+        let category = body.category.or_else(|| get_param("category", ""));
         let action_type = body
             .action_type
-            .or_else(|| q.get("actionType").cloned())
+            .or_else(|| get_param("actionType", ""))
             .unwrap_or_else(|| "skip".to_string());
         let description = body
             .description
-            .or_else(|| q.get("description").cloned())
+            .or_else(|| get_param("description", ""))
             .unwrap_or_default();
         match (start_s, end_s, category) {
             (Some(s), Some(e), Some(c)) => vec![IncomingSegmentItem {
@@ -1316,8 +1537,12 @@ pub async fn post_skip_segments(
 struct VoteBody {
     #[serde(rename = "UUID")]
     uuid: Option<String>,
+    #[serde(rename = "uuid")]
+    uuid_lower: Option<String>,
     #[serde(rename = "userID")]
     user_id: Option<String>,
+    #[serde(rename = "userid")]
+    user_id_lower: Option<String>,
     #[serde(rename = "type")]
     vote_type: Option<i32>,
     category: Option<String>,
@@ -1364,26 +1589,38 @@ pub async fn post_vote_on_sponsor_time(
         return (StatusCode::TOO_MANY_REQUESTS, "Bridge vote rate limit exceeded").into_response();
     }
 
+    let mut form_q: HashMap<String, String> = HashMap::new();
     let body: VoteBody = if body_bytes.is_empty() {
         VoteBody::default()
+    } else if let Ok(b) = serde_json::from_slice::<VoteBody>(&body_bytes) {
+        b
     } else {
-        serde_json::from_slice(&body_bytes).unwrap_or_default()
+        for (k, v) in url::form_urlencoded::parse(&body_bytes) {
+            form_q.insert(k.into_owned(), v.into_owned());
+        }
+        VoteBody::default()
     };
 
     let target_uuid = body
         .uuid
-        .or_else(|| q.get("UUID").cloned())
+        .or(body.uuid_lower)
+        .or_else(|| q.get("UUID").or_else(|| q.get("uuid")).cloned())
+        .or_else(|| form_q.get("UUID").or_else(|| form_q.get("uuid")).cloned())
         .unwrap_or_default();
     let user_id = body
         .user_id
-        .or_else(|| q.get("userID").cloned())
+        .or(body.user_id_lower)
+        .or_else(|| q.get("userID").or_else(|| q.get("userid")).cloned())
+        .or_else(|| form_q.get("userID").or_else(|| form_q.get("userid")).cloned())
         .unwrap_or_default();
     let raw_type = body
         .vote_type
-        .or_else(|| q.get("type").and_then(|v| v.parse().ok()));
+        .or_else(|| q.get("type").and_then(|v| v.parse().ok()))
+        .or_else(|| form_q.get("type").and_then(|v| v.parse().ok()));
     let raw_cat = body
         .category
         .or_else(|| q.get("category").cloned())
+        .or_else(|| form_q.get("category").cloned())
         .filter(|s| !s.is_empty());
 
     if target_uuid.is_empty()
@@ -1547,6 +1784,8 @@ pub async fn post_vote_on_sponsor_time(
 struct ViewBody {
     #[serde(rename = "UUID")]
     uuid: Option<String>,
+    #[serde(rename = "uuid")]
+    uuid_lower: Option<String>,
 }
 
 pub async fn post_viewed_video_sponsor_time(
@@ -1559,10 +1798,25 @@ pub async fn post_viewed_video_sponsor_time(
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden");
     }
-    let body: ViewBody = serde_json::from_slice(&body_bytes).unwrap_or_default();
+    let mut form_uuid: Option<String> = None;
+    let body: ViewBody = if body_bytes.is_empty() {
+        ViewBody::default()
+    } else if let Ok(b) = serde_json::from_slice::<ViewBody>(&body_bytes) {
+        b
+    } else {
+        for (k, v) in url::form_urlencoded::parse(&body_bytes) {
+            if (k == "UUID" || k == "uuid") && !v.is_empty() {
+                form_uuid = Some(v.into_owned());
+                break;
+            }
+        }
+        ViewBody::default()
+    };
     let uuid = body
         .uuid
-        .or_else(|| q.get("UUID").cloned())
+        .or(body.uuid_lower)
+        .or_else(|| q.get("UUID").or_else(|| q.get("uuid")).cloned())
+        .or(form_uuid)
         .unwrap_or_default();
     if uuid.is_empty() {
         return (StatusCode::BAD_REQUEST, "UUID required");
@@ -1586,8 +1840,10 @@ pub async fn get_user_info(
     if let Some(qs) = raw_query.as_deref() {
         for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
             match k.as_ref() {
-                "userID" if !v.is_empty() => user_id = Some(v.into_owned()),
-                "publicUserID" if !v.is_empty() => public_user_id = Some(v.into_owned()),
+                "userID" | "userid" if !v.is_empty() => user_id = Some(v.into_owned()),
+                "publicUserID" | "publicuserid" if !v.is_empty() => {
+                    public_user_id = Some(v.into_owned())
+                }
                 "value" if !v.is_empty() => values.push(v.into_owned()),
                 "values" => match serde_json::from_str::<Vec<String>>(&v) {
                     Ok(arr) => values.extend(arr),
@@ -1719,12 +1975,20 @@ pub async fn get_username(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let ip_key = client_ip_key(&state, &headers, addr);
-    let resolved = if let Some(uid) = q.get("userID").filter(|s| !s.is_empty()) {
+    let resolved = if let Some(uid) = q
+        .get("userID")
+        .or_else(|| q.get("userid"))
+        .filter(|s| !s.is_empty())
+    {
         let Some(pub_id) = state.cached_public_user_id_for_ip(&ip_key, uid) else {
             return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
         };
         pub_id
-    } else if let Some(puid) = q.get("publicUserID").filter(|s| !s.is_empty()) {
+    } else if let Some(puid) = q
+        .get("publicUserID")
+        .or_else(|| q.get("publicuserid"))
+        .filter(|s| !s.is_empty())
+    {
         puid.clone()
     } else {
         return (StatusCode::BAD_REQUEST, "userID required").into_response();
@@ -2495,16 +2759,29 @@ pub async fn post_node_profile(
 /// Mainline BSB compatible `GET /api/lockCategories?videoID=...` (returns 404 when none locked).
 pub async fn get_lock_categories(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let filters = match parse_raw_segment_query(raw_query.as_deref()) {
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    if let Some(ref raw_svc) = filters.service {
+        if let Err(resp) = resolve_requested_service(&state, Some(raw_svc)) {
+            return resp;
+        }
+    }
     let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "videoID required").into_response();
     };
-    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+    let site = match resolve_or_infer_video_service(
+        &state,
+        filters.service.as_deref(),
+        Some(&headers),
+        &video_id,
+        filters.cid.as_deref(),
+        &filters.categories,
+    ) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -2547,6 +2824,7 @@ pub async fn get_lock_categories(
 /// Mainline BSB compatible `GET /api/lockCategories/{prefix}` (returns `[]` when none match).
 pub async fn get_lock_categories_by_hash(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(prefix): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
@@ -2565,7 +2843,12 @@ pub async fn get_lock_categories_by_hash(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+    let services = match resolve_prefix_services(
+        &state,
+        filters.service.as_deref(),
+        &headers,
+        &filters.categories,
+    ) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -2575,12 +2858,24 @@ pub async fn get_lock_categories_by_hash(
         filters.action_types
     };
     let trust = state.db.current_trust();
-    let svc = site.name;
     match state
         .db
         .reader
         .with_db(move |conn| {
-            db_stats::query_lock_categories_by_hash(conn, &trust, &prefix, &action_types, svc)
+            let mut merged = Vec::new();
+            for &svc in &services {
+                merged.extend(db_stats::query_lock_categories_by_hash(
+                    conn,
+                    &trust,
+                    &prefix,
+                    &action_types,
+                    svc,
+                )?);
+            }
+            if services.len() > 1 {
+                merged.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+            }
+            Ok(merged)
         })
         .await
     {
@@ -2601,8 +2896,8 @@ pub async fn get_segment_info(
     if let Some(qs) = raw_query.as_deref() {
         for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
             match k.as_ref() {
-                "UUID" if !v.is_empty() => raw_uuids.push(v.into_owned()),
-                "UUIDs" => match serde_json::from_str::<Vec<String>>(&v) {
+                "UUID" | "uuid" if !v.is_empty() => raw_uuids.push(v.into_owned()),
+                "UUIDs" | "uuids" => match serde_json::from_str::<Vec<String>>(&v) {
                     Ok(arr) => raw_uuids.extend(arr),
                     Err(_) => {
                         return (
@@ -2732,13 +3027,25 @@ pub async fn get_video_labels(
         .metrics
         .bsb_queries_served
         .fetch_add(1, Ordering::Relaxed);
-    let Some(video_id) = q.get("videoID").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+    let Some(video_id) = q
+        .get("videoID")
+        .or_else(|| q.get("videoid"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
         return (StatusCode::BAD_REQUEST, "videoID not specified").into_response();
     };
     if video_id.len() > 64 {
         return (StatusCode::BAD_REQUEST, "invalid videoID").into_response();
     }
-    let site = match resolve_requested_service(&state, q.get("service").map(String::as_str)) {
+    let site = match resolve_or_infer_video_service(
+        &state,
+        q.get("service").map(String::as_str),
+        Some(&headers),
+        video_id,
+        q.get("cid").map(String::as_str),
+        &[],
+    ) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -2808,17 +3115,22 @@ pub async fn get_video_labels_by_hash(
         )
             .into_response();
     }
-    let site = match resolve_requested_service(&state, q.get("service").map(String::as_str)) {
+    let services = match resolve_prefix_services(
+        &state,
+        q.get("service").map(String::as_str),
+        &headers,
+        &[],
+    ) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let service = site.name;
+    let scope_label = services.join("+");
 
     let use_cache = state.segment_cache.is_enabled();
     let prefix4_u16 = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
     let (cache_key, cur_epoch) = if use_cache {
         let ep = state.db.segment_epochs.version_for(prefix4_u16);
-        let key = format!("vlh:{service}:{prefix}");
+        let key = format!("vlh:{scope_label}:{prefix}");
         if let Some(hit) = state.segment_cache.get(&key, ep) {
             return serve_cached_segments_response(&state, &headers, hit);
         }
@@ -2831,7 +3143,16 @@ pub async fn get_video_labels_by_hash(
     match state
         .db
         .reader
-        .with_db(move |conn| repo::query_video_labels_by_hash(conn, &p_clone, service))
+        .with_db(move |conn| {
+            let mut merged = Vec::new();
+            for &svc in &services {
+                merged.extend(repo::query_video_labels_by_hash(conn, &p_clone, svc)?);
+            }
+            if services.len() > 1 {
+                merged.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+            }
+            Ok(merged)
+        })
         .await
     {
         Ok(groups) => {
@@ -3014,16 +3335,29 @@ pub async fn get_user_id(
 /// Mainline-compatible `GET /api/lockReason?videoID=<vid>&categories=[...]&actionTypes=[...]`.
 pub async fn get_lock_reason(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let filters = match parse_raw_segment_query(raw_query.as_deref()) {
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    if let Some(ref raw_svc) = filters.service {
+        if let Err(resp) = resolve_requested_service(&state, Some(raw_svc)) {
+            return resp;
+        }
+    }
     let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "No videoID provided").into_response();
     };
-    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+    let site = match resolve_or_infer_video_service(
+        &state,
+        filters.service.as_deref(),
+        Some(&headers),
+        &video_id,
+        filters.cid.as_deref(),
+        &filters.categories,
+    ) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -3066,6 +3400,7 @@ pub async fn get_lock_reason(
 /// Mainline-compatible `GET /api/searchSegments?videoID=<vid>&...`.
 pub async fn get_search_segments(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     const ALLOWED_FIELDS: &[&str] = &[
@@ -3108,10 +3443,22 @@ pub async fn get_search_segments(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    if let Some(ref raw_svc) = filters.service {
+        if let Err(resp) = resolve_requested_service(&state, Some(raw_svc)) {
+            return resp;
+        }
+    }
     let Some(video_id) = filters.video_id.filter(|v| !v.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "videoID not specified").into_response();
     };
-    let site = match resolve_requested_service(&state, Some(&filters.service)) {
+    let site = match resolve_or_infer_video_service(
+        &state,
+        filters.service.as_deref(),
+        Some(&headers),
+        &video_id,
+        filters.cid.as_deref(),
+        &filters.categories,
+    ) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -3236,6 +3583,26 @@ pub async fn port_video_write_unsupported() -> Response {
         Json(json!({
             "error": "port_video_unsupported",
             "message": "Cross-platform YouTube portVideo writes require centralized upstream scraping and are not supported on bsb-mesh."
+        })),
+    )
+        .into_response()
+}
+
+/// Companion DeArrow read probe (`GET /api/branding` & `/api/branding/{id}`) issued by clients
+/// such as FreeTube and LibreTube when configured with a custom SponsorBlock server URL.
+pub async fn get_branding_empty() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({}))).into_response()
+}
+
+pub async fn branding_write_unsupported() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        headers,
+        Json(json!({
+            "error": "branding_unsupported",
+            "message": "DeArrow branding crowdsourcing is not hosted on bsb-mesh."
         })),
     )
         .into_response()
@@ -3392,23 +3759,60 @@ pub fn client_ip_key(state: &AppState, headers: &HeaderMap, addr: SocketAddr) ->
     rate_limit_key_for_ip(resolve_client_ip(state, headers, addr))
 }
 
-/// Mitigate Drive-by Localhost CSRF: requests without an `Origin` header (curl, CLI, peers) are allowed;
-/// browser requests carrying an `Origin` header on write routes must originate from an enabled site's
-/// HTTPS origin (e.g. `bilibili.com` / `youtube.com`), browser extensions, localhost, or a configured
-/// `node.allowed_origins` entry. Hosts are compared exactly after parsing (a prefix test would also
-/// accept `http://localhost.evil.example`).
+/// Mitigate Drive-by Localhost CSRF on legacy `/api/*` write endpoints while remaining compatible
+/// with 3rd-party native/hybrid clients that follow upstream SponsorBlock & BilibiliSponsorBlock
+/// guidelines (`Origin: <AppName>` or `Origin: <AppRepoUrl>`, e.g. `PiliPlus`, `BiliSB`, `BiliPai`,
+/// `MPV`, Electron/Tauri/Capacitor shells):
+/// - Requests without `Origin` (curl, CLI, peers, native apps) are allowed.
+/// - Browser cross-site requests (`Sec-Fetch-Site: cross-site` or standard `http(s)://host[:port]`
+///   web origins) must originate from an enabled site's HTTPS domain, browser extensions,
+///   loopback (`localhost` / `127.0.0.1` / `[::1]`), or `node.allowed_origins`.
+/// - Non-browser native client identifiers (scheme-less `Origin: PiliPlus`, non-root app repo URLs
+///   like `Origin: https://github.com/jay3-yy/BiliPai` — RFC 6454 browser origins never carry a
+///   path — and desktop/mobile hybrid app schemes `file://`, `app://`, `tauri://`, `capacitor://`)
+///   are permitted when `Sec-Fetch-Site` is not `cross-site`.
 pub fn check_write_origin(state: &AppState, headers: &HeaderMap) -> bool {
+    let is_browser_cross_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"));
+
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return true;
+        return !is_browser_cross_site;
     };
     let o = origin.trim().to_ascii_lowercase();
     if o.is_empty() || o == "null" {
-        return false;
+        return !is_browser_cross_site;
     }
+
+    if state
+        .config
+        .node
+        .allowed_origins
+        .iter()
+        .any(|allowed| o == allowed.trim().trim_end_matches('/').to_ascii_lowercase())
+    {
+        return true;
+    }
+
+    // Scheme-less native client identifier (e.g. `Origin: PiliPlus`, `Origin: BiliSB`,
+    // `Origin: mpv-script/sponsorblock_minimal` per upstream SponsorBlock / BSB API docs).
+    if !o.contains("://") {
+        return !is_browser_cross_site
+            && o.len() <= 128
+            && o.bytes().all(|b| b.is_ascii_graphic());
+    }
+
     if let Ok(u) = url::Url::parse(&o) {
         let host = u.host_str().unwrap_or("");
         let allowed = match u.scheme() {
-            "moz-extension" | "chrome-extension" | "safari-web-extension" => true,
+            "moz-extension"
+            | "chrome-extension"
+            | "safari-web-extension"
+            | "safari-extension" => true,
+            "file" | "app" | "tauri" | "capacitor" | "ionic" | "electron" => {
+                !is_browser_cross_site
+            }
             "https"
                 if state.effective_enabled_services().iter().any(|svc| {
                     crate::sites::lookup_site_exact(svc)
@@ -3417,19 +3821,31 @@ pub fn check_write_origin(state: &AppState, headers: &HeaderMap) -> bool {
             {
                 true
             }
-            "http" | "https" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
+            "http" | "https" if matches!(host, "localhost" | "127.0.0.1" | "[::1]") => true,
+            "http" | "https"
+                if !is_browser_cross_site && host == "tauri.localhost" =>
+            {
+                true
+            }
+            // RFC 6454 / WHATWG Fetch browser `Origin` serialization is strictly
+            // `scheme://host[:port]` (empty path -> `u.path() == "/"` and no query/fragment).
+            // Native apps following SponsorBlock's 3rd-party docs often set `Origin` to their
+            // project repository URL (e.g. `https://github.com/jay3-yy/BiliPai`).
+            "http" | "https"
+                if !is_browser_cross_site
+                    && u.path() != "/"
+                    && !u.path().trim_matches('/').is_empty() =>
+            {
+                true
+            }
             _ => false,
         };
         if allowed {
             return true;
         }
     }
-    state
-        .config
-        .node
-        .allowed_origins
-        .iter()
-        .any(|allowed| o == allowed.trim().trim_end_matches('/').to_ascii_lowercase())
+
+    false
 }
 
 #[cfg(test)]

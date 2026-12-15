@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "bsb-mesh"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -271,6 +271,7 @@ dependencies = [
  "tokio",
  "toml",
  "tower-http",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "url",

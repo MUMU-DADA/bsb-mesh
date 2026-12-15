@@ -746,7 +746,9 @@ pub async fn track_local_http_traffic(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let category = classify_route(req.method(), req.uri().path());
+    let raw_path = req.uri().path();
+    let norm_path = crate::api::normalize_legacy_api_path(raw_path);
+    let category = classify_route(req.method(), norm_path.as_deref().unwrap_or(raw_path));
     let resp = next.run(req).await;
     let status = resp.status().as_u16();
     let bytes_out = resp
