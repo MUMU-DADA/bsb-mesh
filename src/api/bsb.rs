@@ -2725,6 +2725,7 @@ pub async fn get_user_stats(
 /// Mainline-compatible `GET /api/videoLabels?videoID=<vid>&service=<svc>`.
 pub async fn get_video_labels(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     state
@@ -2742,6 +2743,25 @@ pub async fn get_video_labels(
         Err(resp) => return resp,
     };
     let service = site.name;
+
+    let use_cache = state.segment_cache.is_enabled();
+    let prefix4_u16 = if use_cache {
+        let h = crate::crypto::video_id_sha256_hex(video_id);
+        u16::from_str_radix(&h[..4], 16).unwrap_or(0)
+    } else {
+        0
+    };
+    let (cache_key, cur_epoch) = if use_cache {
+        let ep = state.db.segment_epochs.version_for(prefix4_u16);
+        let key = format!("vlv:{service}:{video_id}");
+        if let Some(hit) = state.segment_cache.get(&key, ep) {
+            return serve_cached_segments_response(&state, &headers, hit);
+        }
+        (Some(key), ep)
+    } else {
+        (None, (0, 0))
+    };
+
     let vid = video_id.to_string();
     match state
         .db
@@ -2749,7 +2769,16 @@ pub async fn get_video_labels(
         .with_db(move |conn| repo::query_video_labels_by_video_id(conn, &vid, service))
         .await
     {
-        Ok(labels) => json_with_short_cache(&state, &labels),
+        Ok(labels) => {
+            let serialized = serde_json::to_vec(&labels).unwrap_or_else(|_| b"[]".to_vec());
+            let entry = CachedSegmentResponse::from_json_bytes(cur_epoch, serialized);
+            if let Some(key) = cache_key {
+                if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                    state.segment_cache.insert(key, entry.clone());
+                }
+            }
+            serve_cached_segments_response(&state, &headers, entry)
+        }
         Err(e) => {
             error!("get_video_labels db error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -2760,6 +2789,7 @@ pub async fn get_video_labels(
 /// Mainline-compatible `GET /api/videoLabels/{prefix}?service=<svc>` (privacy hash-prefix full-video labels).
 pub async fn get_video_labels_by_hash(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(prefix): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
@@ -2783,6 +2813,20 @@ pub async fn get_video_labels_by_hash(
         Err(resp) => return resp,
     };
     let service = site.name;
+
+    let use_cache = state.segment_cache.is_enabled();
+    let prefix4_u16 = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
+    let (cache_key, cur_epoch) = if use_cache {
+        let ep = state.db.segment_epochs.version_for(prefix4_u16);
+        let key = format!("vlh:{service}:{prefix}");
+        if let Some(hit) = state.segment_cache.get(&key, ep) {
+            return serve_cached_segments_response(&state, &headers, hit);
+        }
+        (Some(key), ep)
+    } else {
+        (None, (0, 0))
+    };
+
     let p_clone = prefix.clone();
     match state
         .db
@@ -2790,7 +2834,16 @@ pub async fn get_video_labels_by_hash(
         .with_db(move |conn| repo::query_video_labels_by_hash(conn, &p_clone, service))
         .await
     {
-        Ok(groups) => json_with_short_cache(&state, &groups),
+        Ok(groups) => {
+            let serialized = serde_json::to_vec(&groups).unwrap_or_else(|_| b"[]".to_vec());
+            let entry = CachedSegmentResponse::from_json_bytes(cur_epoch, serialized);
+            if let Some(key) = cache_key {
+                if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                    state.segment_cache.insert(key, entry.clone());
+                }
+            }
+            serve_cached_segments_response(&state, &headers, entry)
+        }
         Err(e) => {
             error!("get_video_labels_by_hash db error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()

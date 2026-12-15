@@ -484,29 +484,26 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
     )?;
 
     if hdd_covering_index {
-        conn.execute("DROP INDEX IF EXISTS idx_seg_hash4", [])?;
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_seg_hash4;
+             DROP INDEX IF EXISTS idx_seg_full_labels;",
+        )?;
+    } else {
+        let old_hash4_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_seg_hash4'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if matches!(old_hash4_sql, Some(ref s) if !s.contains("service")) {
+            conn.execute("DROP INDEX idx_seg_hash4", [])?;
+        }
     }
 
     // Major multi-million-row `segments_view` secondary indexes (built sequentially with optional
     // per-index timing logs during bulk genesis import / P2P bootstrap).
-    let (prefix_name, prefix_ddl) = if hdd_covering_index {
-        (
-            "idx_seg_prefix_cover",
-            "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
-                ON segments_view(
-                    hash_prefix4, action_type, service, video_id, segment_id,
-                    cid, hash_full, start_ms, end_ms, video_duration_ms,
-                    category, description, votes, vote_score, locked
-                ) WHERE hidden = 0 AND votes > -2",
-        )
-    } else {
-        (
-            "idx_seg_hash4",
-            "CREATE INDEX IF NOT EXISTS idx_seg_hash4
-                ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2",
-        )
-    };
-    let segment_indexes: [(&str, &str); 7] = [
+    let mut segment_indexes: Vec<(&str, &str)> = vec![
         (
             "idx_seg_vid_cid",
             "CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
@@ -535,8 +532,32 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
             "idx_seg_video_all",
             "CREATE INDEX IF NOT EXISTS idx_seg_video_all ON segments_view(video_id, cid)",
         ),
-        (prefix_name, prefix_ddl),
     ];
+    if hdd_covering_index {
+        segment_indexes.push((
+            "idx_seg_prefix_cover",
+            "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
+                ON segments_view(
+                    hash_prefix4, action_type, service, video_id, segment_id,
+                    cid, hash_full, start_ms, end_ms, video_duration_ms,
+                    category, description, votes, vote_score, locked
+                ) WHERE hidden = 0 AND votes > -2",
+        ));
+    } else {
+        segment_indexes.push((
+            "idx_seg_hash4",
+            "CREATE INDEX IF NOT EXISTS idx_seg_hash4
+                ON segments_view(hash_prefix4, service, action_type) WHERE hidden = 0 AND votes > -2",
+        ));
+        segment_indexes.push((
+            "idx_seg_full_labels",
+            "CREATE INDEX IF NOT EXISTS idx_seg_full_labels
+                ON segments_view(
+                    action_type, service, hash_prefix4, video_id, cid, hash_full,
+                    category, segment_id, locked, votes, video_duration_ms, hidden
+                ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2",
+        ));
+    }
     for (idx, (name, ddl)) in segment_indexes.iter().enumerate() {
         let t0 = std::time::Instant::now();
         conn.execute(ddl, [])?;
@@ -555,35 +576,46 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
 
 /// Synchronize the optional HDD covering index (`idx_seg_prefix_cover`) with `[storage] hdd_covering_index`.
 ///
-/// - When `enabled == true`: drops redundant `idx_seg_hash4` and creates `idx_seg_prefix_cover` covering
-///   all columns read by `/api/skipSegments/{prefix}` and `/api/videoLabels/{prefix}` so mechanical HDDs
-///   perform a single contiguous index scan instead of hundreds of random 4 KiB table seeks.
-/// - When `enabled == false` (default): drops `idx_seg_prefix_cover` if present and restores lightweight
-///   `idx_seg_hash4` so SSD nodes spend zero extra disk space.
+/// - When `enabled == true`: drops redundant `idx_seg_hash4` / `idx_seg_full_labels` and creates
+///   `idx_seg_prefix_cover` covering all columns read by `/api/skipSegments/{prefix}` and
+///   `/api/videoLabels/{prefix}` across every site so mechanical HDDs perform a single contiguous index scan.
+/// - When `enabled == false` (default): drops `idx_seg_prefix_cover` if present and ensures composite
+///   `idx_seg_hash4(hash_prefix4, service, action_type)` plus compact partial covering index
+///   `idx_seg_full_labels` (`action_type = 'full'`) exist so SSD / low-RAM nodes filter cross-site rows
+///   purely in the B-tree key and serve `/api/videoLabels/{prefix}` with zero table lookups.
 /// - No-op (`0 ms`) when the database is already in the requested state.
 pub(crate) fn sync_hdd_covering_index<C: DbConn + ?Sized>(conn: &C, enabled: bool) -> Result<()> {
-    let has_index = |name: &str| -> Result<bool> {
+    let index_def = |name: &str| -> Result<Option<String>> {
         let sql = match conn.dialect() {
             SqlDialect::Sqlite => {
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1 LIMIT 1"
+                "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = ?1 LIMIT 1"
             }
             SqlDialect::Postgres => {
-                "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?1 LIMIT 1"
+                "SELECT COALESCE(indexdef, '') FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?1 LIMIT 1"
             }
         };
-        Ok(conn.query_opt(sql, sql_params![name], |_| Ok(true))?.unwrap_or(false))
+        conn.query_opt(sql, sql_params![name], |r| r.get::<String>(0))
     };
 
-    let has_cover = has_index("idx_seg_prefix_cover")?;
-    let has_hash4 = has_index("idx_seg_hash4")?;
+    let has_cover = index_def("idx_seg_prefix_cover")?.is_some();
+    let hash4_def = index_def("idx_seg_hash4")?;
+    let has_hash4 = hash4_def.is_some();
+    let hash4_has_service = hash4_def
+        .as_deref()
+        .map(|s| s.contains("service"))
+        .unwrap_or(false);
+    let has_full_lbl = index_def("idx_seg_full_labels")?.is_some();
 
     if enabled {
-        if has_cover && !has_hash4 {
+        if has_cover && !has_hash4 && !has_full_lbl {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
         if has_hash4 {
             conn.execute("DROP INDEX IF EXISTS idx_seg_hash4", sql_params![])?;
+        }
+        if has_full_lbl {
+            conn.execute("DROP INDEX IF EXISTS idx_seg_full_labels", sql_params![])?;
         }
         if !has_cover {
             let ddl = match conn.dialect() {
@@ -597,9 +629,9 @@ pub(crate) fn sync_hdd_covering_index<C: DbConn + ?Sized>(conn: &C, enabled: boo
                 }
                 SqlDialect::Postgres => {
                     "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
-                        ON segments_view(hash_prefix4, action_type)
+                        ON segments_view(hash_prefix4, action_type, service)
                         INCLUDE (
-                            service, video_id, segment_id, cid, hash_full, start_ms, end_ms,
+                            video_id, segment_id, cid, hash_full, start_ms, end_ms,
                             video_duration_ms, category, description, votes, vote_score, locked
                         ) WHERE hidden = 0 AND votes > -2"
                 }
@@ -611,19 +643,52 @@ pub(crate) fn sync_hdd_covering_index<C: DbConn + ?Sized>(conn: &C, enabled: boo
             );
         }
     } else {
-        if !has_cover && has_hash4 {
+        if !has_cover && has_hash4 && hash4_has_service && has_full_lbl {
             return Ok(());
         }
         if has_cover {
             conn.execute("DROP INDEX IF EXISTS idx_seg_prefix_cover", sql_params![])?;
             info!("Dropped optional HDD covering index `idx_seg_prefix_cover`");
         }
-        if !has_hash4 {
+        if !has_hash4 || !hash4_has_service {
+            let t0 = std::time::Instant::now();
+            if has_hash4 {
+                conn.execute("DROP INDEX IF EXISTS idx_seg_hash4", sql_params![])?;
+            }
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_seg_hash4
-                    ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2",
+                    ON segments_view(hash_prefix4, service, action_type) WHERE hidden = 0 AND votes > -2",
                 sql_params![],
             )?;
+            info!(
+                "Built composite prefix index `idx_seg_hash4(hash_prefix4, service, action_type)` in {:.2}s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        if !has_full_lbl {
+            let t0 = std::time::Instant::now();
+            let ddl = match conn.dialect() {
+                SqlDialect::Sqlite => {
+                    "CREATE INDEX IF NOT EXISTS idx_seg_full_labels
+                        ON segments_view(
+                            action_type, service, hash_prefix4, video_id, cid, hash_full,
+                            category, segment_id, locked, votes, video_duration_ms, hidden
+                        ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2"
+                }
+                SqlDialect::Postgres => {
+                    "CREATE INDEX IF NOT EXISTS idx_seg_full_labels
+                        ON segments_view(action_type, service, hash_prefix4)
+                        INCLUDE (
+                            video_id, cid, hash_full, category, segment_id,
+                            locked, votes, video_duration_ms, hidden
+                        ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2"
+                }
+            };
+            conn.execute(ddl, sql_params![])?;
+            info!(
+                "Built partial covering index `idx_seg_full_labels` in {:.2}s",
+                t0.elapsed().as_secs_f64()
+            );
         }
     }
     Ok(())

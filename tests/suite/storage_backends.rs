@@ -1572,70 +1572,116 @@ async fn optional_hdd_covering_index_uses_index_only_scan_and_toggles_cleanly() 
     let node_kp = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
     let bridge_kp = NodeKeyPair::load_or_create(&cfg.node.bridge_key_path).unwrap();
 
-    let plan_for = |db_path: &Path| -> (bool, bool, Vec<String>) {
-        let conn = rusqlite::Connection::open(db_path).unwrap();
-        let has_hash4: bool = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_seg_hash4'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
-            > 0;
-        let has_cover: bool = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_seg_prefix_cover'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
-            > 0;
-        let mut stmt = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                        category, action_type, description, votes, vote_score, locked, service
-                 FROM segments_view
-                 WHERE hash_prefix4 = 'abcd' AND hidden = 0 AND votes > -2",
-            )
-            .unwrap();
-        let plans: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(3))
+    let explain = |conn: &rusqlite::Connection, sql: &str, params: &[&str]| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3))
             .unwrap()
             .map(|r| r.unwrap())
-            .collect();
-        (has_hash4, has_cover, plans)
+            .collect()
     };
 
-    // 1. Default (`hdd_covering_index = false`): lightweight `idx_seg_hash4` only.
+    let check_state =
+        |db_path: &Path| -> (bool, bool, bool, Vec<String>, Vec<String>, Vec<String>) {
+            let conn = rusqlite::Connection::open(db_path).unwrap();
+            let has_idx = |name: &str| -> bool {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [name],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                    > 0
+            };
+            let p_skip = explain(
+                &conn,
+                bsb_mesh::db::repo::SQL_SKIP_SEGMENTS_PREFIX,
+                &["abcd", "Bilibili"],
+            );
+            let p_bili_lbl = explain(
+                &conn,
+                bsb_mesh::db::repo::SQL_VIDEO_LABELS_PREFIX,
+                &["abcd", "Bilibili"],
+            );
+            let p_yt_lbl = explain(
+                &conn,
+                bsb_mesh::db::repo::SQL_VIDEO_LABELS_PREFIX,
+                &["abcd", "YouTube"],
+            );
+            (
+                has_idx("idx_seg_hash4"),
+                has_idx("idx_seg_full_labels"),
+                has_idx("idx_seg_prefix_cover"),
+                p_skip,
+                p_bili_lbl,
+                p_yt_lbl,
+            )
+        };
+
+    // 1. Default (`hdd_covering_index = false`): composite `idx_seg_hash4(hash_prefix4, service, action_type)`
+    //    (skipping 98% cross-site rows in the index key) + partial covering `idx_seg_full_labels`
+    //    (100% COVERING INDEX for all-site `videoLabels` with near-zero disk footprint).
     assert!(!cfg.storage.hdd_covering_index);
     {
         let _db = DbHandle::open(&cfg, &node_kp, &bridge_kp).unwrap();
     }
-    let (h4, cov, _) = plan_for(&cfg.node.db_path);
-    assert!(h4 && !cov, "default config must keep idx_seg_hash4 without idx_seg_prefix_cover");
+    let (h4, fl, cov, p_skip, p_bili_lbl, p_yt_lbl) = check_state(&cfg.node.db_path);
+    assert!(
+        h4 && fl && !cov,
+        "default SSD config must have composite idx_seg_hash4 + idx_seg_full_labels without idx_seg_prefix_cover"
+    );
+    assert!(
+        p_skip
+            .iter()
+            .any(|p| p.contains("idx_seg_hash4 (hash_prefix4=? AND service=?)")),
+        "SSD skipSegments must filter (hash_prefix4, service) in idx_seg_hash4, got {p_skip:?}"
+    );
+    assert!(
+        p_bili_lbl
+            .iter()
+            .any(|p| p.contains("COVERING INDEX idx_seg_full_labels")),
+        "SSD Bilibili videoLabels must use COVERING INDEX idx_seg_full_labels, got {p_bili_lbl:?}"
+    );
+    assert!(
+        p_yt_lbl
+            .iter()
+            .any(|p| p.contains("COVERING INDEX idx_seg_full_labels")),
+        "SSD YouTube videoLabels must use COVERING INDEX idx_seg_full_labels, got {p_yt_lbl:?}"
+    );
 
-    // 2. Opt-in (`hdd_covering_index = true`): replaces idx_seg_hash4 with covering index.
+    // 2. Opt-in (`hdd_covering_index = true`): drops SSD indexes and uses unified `idx_seg_prefix_cover`
+    //    as a 100% COVERING INDEX across BOTH skipSegments and videoLabels!
     cfg.storage.hdd_covering_index = true;
     {
         let _db = DbHandle::open(&cfg, &node_kp, &bridge_kp).unwrap();
     }
-    let (h4, cov, plans) = plan_for(&cfg.node.db_path);
-    assert!(!h4 && cov, "enabled hdd_covering_index must drop idx_seg_hash4 and create idx_seg_prefix_cover");
+    let (h4, fl, cov, p_skip, p_bili_lbl, p_yt_lbl) = check_state(&cfg.node.db_path);
     assert!(
-        plans
-            .iter()
-            .any(|p| p.contains("COVERING INDEX idx_seg_prefix_cover")),
-        "expected COVERING INDEX idx_seg_prefix_cover in query plan, got {plans:?}"
+        !h4 && !fl && cov,
+        "enabled hdd_covering_index must drop SSD indexes and create idx_seg_prefix_cover"
     );
+    for (label, plans) in [
+        ("HDD skipSegments", &p_skip),
+        ("HDD Bilibili videoLabels", &p_bili_lbl),
+        ("HDD YouTube videoLabels", &p_yt_lbl),
+    ] {
+        assert!(
+            plans
+                .iter()
+                .any(|p| p.contains("COVERING INDEX idx_seg_prefix_cover")),
+            "expected COVERING INDEX idx_seg_prefix_cover for {label}, got {plans:?}"
+        );
+    }
 
-    // 3. Toggling back to `false` drops covering index and restores `idx_seg_hash4`.
+    // 3. Toggling back to `false` drops `idx_seg_prefix_cover` and restores SSD indexes.
     cfg.storage.hdd_covering_index = false;
     {
         let _db = DbHandle::open(&cfg, &node_kp, &bridge_kp).unwrap();
     }
-    let (h4, cov, _) = plan_for(&cfg.node.db_path);
-    assert!(h4 && !cov, "disabling hdd_covering_index must drop idx_seg_prefix_cover and restore idx_seg_hash4");
+    let (h4, fl, cov, _, _, _) = check_state(&cfg.node.db_path);
+    assert!(
+        h4 && fl && !cov,
+        "disabling hdd_covering_index must drop idx_seg_prefix_cover and restore SSD indexes"
+    );
 }
 
 #[tokio::test]
@@ -1823,5 +1869,151 @@ async fn optional_segment_response_cache_serves_gzip_and_raw_and_invalidates_per
         v_after[0]["segments"].as_array().unwrap().len(),
         3,
         "prefix A cache entry must invalidate immediately after ingesting a segment for BV1ParityA001"
+    );
+
+    // 3. `/api/videoLabels/{prefix}` & `/api/videoLabels?videoID=...` share `SegmentResponseCache`
+    //    (caching empty `200 []`, serving `304 Not Modified`, and invalidating per-prefix on `full` submit).
+    let vl_empty1 = raw_client
+        .get(format!("{base}/api/videoLabels/{p_a}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vl_empty1.status(), 200);
+    let vl_etag_empty = vl_empty1
+        .headers()
+        .get(reqwest::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(vl_empty1.json::<Value>().await.unwrap(), json!([]));
+
+    let hits_before_vl = state.segment_cache.hits.load(Ordering::Relaxed);
+    let vl_304 = raw_client
+        .get(format!("{base}/api/videoLabels/{p_a}"))
+        .header("If-None-Match", &vl_etag_empty)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vl_304.status(), 304);
+    assert_eq!(
+        state.segment_cache.hits.load(Ordering::Relaxed),
+        hits_before_vl + 1,
+        "videoLabels/{{prefix}} must hit SegmentResponseCache and short-circuit 304"
+    );
+
+    // Submit a `full` label on BV1ParityA001 -> invalidates cached `[]` immediately!
+    let ev_full = SignedEvent::build_and_sign(
+        &kp,
+        EventOrigin::Native,
+        EventKind::SegmentSubmit,
+        json!({
+            "video_id": "BV1ParityA001",
+            "cid": "10001",
+            "start_ms": 0,
+            "end_ms": 0,
+            "video_duration_ms": 360_000,
+            "category": "sponsor",
+            "action_type": "full",
+            "description": "",
+            "service": "Bilibili"
+        }),
+        now_unix_ms() + 10,
+        0,
+    )
+    .unwrap();
+    let ing_full = state
+        .verify_and_ingest_batch(vec![ev_full], IngestSource::Local)
+        .await
+        .unwrap();
+    assert_eq!(ing_full.accepted, 1);
+
+    let vl_after = raw_client
+        .get(format!("{base}/api/videoLabels/{p_a}"))
+        .header("If-None-Match", &vl_etag_empty)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vl_after.status(), 200, "stale ETag must not 304 after full label submit");
+    let vl_json: Value = vl_after.json().await.unwrap();
+    assert_eq!(vl_json[0]["videoID"], "BV1ParityA001");
+    assert_eq!(vl_json[0]["segments"][0]["category"], "sponsor");
+
+    // 4. Two-phase lazy tie-break hydration check: overlapping segments tied on `(locked, vote_tier)`
+    //    must still prefer `has_genesis_base = 1` / earlier `time_submitted_ms` over a newer `0000...` ID.
+    let ev_overlap_late = SignedEvent::build_and_sign(
+        &kp,
+        EventOrigin::Native,
+        EventKind::SegmentSubmit,
+        json!({
+            "video_id": "BV1ParityA001",
+            "cid": "10001",
+            "start_ms": 10_000,
+            "end_ms": 40_000,
+            "video_duration_ms": 360_000,
+            "category": "sponsor",
+            "action_type": "skip",
+            "description": "late challenger",
+            "service": "Bilibili"
+        }),
+        now_unix_ms() + 50_000,
+        0,
+    )
+    .unwrap();
+    let challenger_id = ev_overlap_late.event_id.clone();
+    state
+        .verify_and_ingest_batch(vec![ev_overlap_late], IngestSource::Local)
+        .await
+        .unwrap();
+    // Bump challenger votes in view to match genesis segment's vote tier (`votes = 5, vote_score = 5.0`)
+    // and verify genesis row (`has_genesis_base = 1`) still wins via Phase-2 hydration!
+    let genesis_uuid: String = state
+        .db
+        .reader
+        .with_conn(|conn| {
+            let guuid: String = conn.query_row(
+                "SELECT segment_id FROM segments_view WHERE video_id = 'BV1ParityA001' AND has_genesis_base = 1 AND category = 'sponsor' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let gvotes: i64 = conn.query_row(
+                "SELECT votes FROM segments_view WHERE segment_id = ?1",
+                [&guuid],
+                |r| r.get(0),
+            )?;
+            Ok((guuid, gvotes))
+        })
+        .await
+        .map(|(guuid, gvotes)| {
+            let dbp = state.config.node.db_path.clone();
+            let cid_cl = challenger_id.clone();
+            let c = rusqlite::Connection::open(dbp).unwrap();
+            c.execute(
+                "UPDATE segments_view SET votes = ?1, vote_score = ?2 WHERE segment_id = ?3",
+                rusqlite::params![gvotes, gvotes as f64, cid_cl],
+            )
+            .unwrap();
+            guuid
+        })
+        .unwrap();
+    state.db.segment_epochs.bump_all();
+    let r_tie = raw_client
+        .get(format!("{base}/api/skipSegments/{p_a}"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let returned_uuids: Vec<&str> = r_tie[0]["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["UUID"].as_str())
+        .collect();
+    assert!(
+        returned_uuids.contains(&genesis_uuid.as_str())
+            && !returned_uuids.contains(&challenger_id.as_str()),
+        "Phase-2 lazy hydration must preserve has_genesis_base tie-break winner; got {returned_uuids:?}"
     );
 }

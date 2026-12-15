@@ -1077,6 +1077,7 @@ pub(crate) fn sqlite_bulk_worker_threads() -> usize {
 fn drop_bulk_secondary_indexes_sqlite(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DROP INDEX IF EXISTS idx_seg_hash4;
+         DROP INDEX IF EXISTS idx_seg_full_labels;
          DROP INDEX IF EXISTS idx_seg_prefix_cover;
          DROP INDEX IF EXISTS idx_seg_vid_cid;
          DROP INDEX IF EXISTS idx_seg_non_genesis;
@@ -2143,6 +2144,7 @@ fn pg_begin_segments_bulk_stage<C: DbConn + ?Sized>(tx: &C) -> Result<(bool, boo
             .is_some();
         tx.execute_batch(
             "DROP INDEX IF EXISTS idx_seg_hash4;
+             DROP INDEX IF EXISTS idx_seg_full_labels;
              DROP INDEX IF EXISTS idx_seg_prefix_cover;
              DROP INDEX IF EXISTS idx_seg_vid_cid;
              DROP INDEX IF EXISTS idx_seg_non_genesis;
@@ -2321,16 +2323,22 @@ fn pg_commit_segments_bulk_stage<C: DbConn + ?Sized>(
         if had_cover {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_seg_prefix_cover
-                     ON segments_view(hash_prefix4, action_type)
+                     ON segments_view(hash_prefix4, action_type, service)
                      INCLUDE (
-                         service, video_id, segment_id, cid, hash_full, start_ms, end_ms,
+                         video_id, segment_id, cid, hash_full, start_ms, end_ms,
                          video_duration_ms, category, description, votes, vote_score, locked
                      ) WHERE hidden = 0 AND votes > -2;",
             )?;
         } else {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_seg_hash4
-                     ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;",
+                     ON segments_view(hash_prefix4, service, action_type) WHERE hidden = 0 AND votes > -2;
+                 CREATE INDEX IF NOT EXISTS idx_seg_full_labels
+                     ON segments_view(action_type, service, hash_prefix4)
+                     INCLUDE (
+                         video_id, cid, hash_full, category, segment_id,
+                         locked, votes, video_duration_ms, hidden
+                     ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2;",
             )?;
         }
         tx.execute_batch(

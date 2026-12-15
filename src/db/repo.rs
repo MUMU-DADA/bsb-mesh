@@ -1826,6 +1826,88 @@ pub(crate) fn service_matches(seg_service: &str, req_service: &str) -> bool {
     seg_norm == req_norm
 }
 
+/// Production SQL for `GET /api/skipSegments/{prefix}` (Phase 1).
+/// Selects only the 14 columns covered by `idx_seg_prefix_cover` (HDD) and filters `(hash_prefix4, service)`
+/// directly inside `idx_seg_hash4(hash_prefix4, service, action_type)` (SSD), skipping 98% cross-site rows
+/// before any table page is read. `has_genesis_base` and `time_submitted_ms` are fetched lazily by primary
+/// key only on the `<1%` of videos with tied overlapping candidates.
+pub const SQL_SKIP_SEGMENTS_PREFIX: &str =
+    "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
+            category, action_type, description, votes, vote_score, locked, service
+     FROM segments_view
+     WHERE hash_prefix4 = ?1 AND service = ?2 AND hidden = 0 AND votes > -2";
+
+/// Production covering-index SQL for `GET /api/videoLabels/{prefix}` across all sites.
+/// Covered 100% by `idx_seg_full_labels` (SSD) and `idx_seg_prefix_cover` (HDD).
+pub const SQL_VIDEO_LABELS_PREFIX: &str =
+    "SELECT segment_id, video_id, cid, hash_full, video_duration_ms,
+            category, votes, locked
+     FROM segments_view
+     WHERE hash_prefix4 = ?1 AND service = ?2 AND action_type = 'full' AND hidden = 0 AND votes > -2";
+
+fn canonical_query_service(service: &str) -> &str {
+    crate::sites::lookup_site(service)
+        .map(|s| s.name)
+        .unwrap_or(if service.is_empty() {
+            crate::sites::DEFAULT_SITE
+        } else {
+            service
+        })
+}
+
+/// Check whether `segs` contains any competing non-chapter pair on the same `(cid, action_type)`
+/// that ties on `(locked > 0, vote_score.trunc() as i64)`, requiring `has_genesis_base` /
+/// `time_submitted_ms` hydration for deterministic Sybil-resistant tie-breaking.
+fn video_needs_tie_break_hydration(segs: &[ViewSegmentRow]) -> bool {
+    if segs.len() <= 1 {
+        return false;
+    }
+    for i in 0..segs.len() {
+        let a = &segs[i];
+        if a.action_type == "chapter" {
+            continue;
+        }
+        let a_locked = a.locked > 0;
+        let a_tier = a.vote_score.trunc() as i64;
+        for b in &segs[(i + 1)..] {
+            if b.action_type == "chapter" {
+                continue;
+            }
+            if a.cid == b.cid
+                && a.action_type == b.action_type
+                && a_locked == (b.locked > 0)
+                && a_tier == (b.vote_score.trunc() as i64)
+            {
+                let competes = a.action_type == "full"
+                    || a.action_type == "poi"
+                    || (a.category == b.category
+                        && overlap_ratio(a.start_ms, a.end_ms, b.start_ms, b.end_ms) >= 0.25);
+                if competes {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn hydrate_tie_break_fields<C: DbConn + ?Sized>(
+    conn: &C,
+    segs: &mut [ViewSegmentRow],
+) -> Result<()> {
+    for seg in segs.iter_mut() {
+        if let Some((hgb, ts)) = conn.query_opt(
+            "SELECT has_genesis_base, time_submitted_ms FROM segments_view WHERE segment_id = ?1",
+            sql_params![&seg.segment_id],
+            |r| Ok((r.get::<i64>(0)?, r.get::<i64>(1)?)),
+        )? {
+            seg.has_genesis_base = hgb;
+            seg.time_submitted_ms = ts;
+        }
+    }
+    Ok(())
+}
+
 /// Query segments by 4..=32 hex hash prefix (k-anonymity), grouped by videoID.
 pub fn query_by_hash_prefix<C: DbConn + ?Sized>(
     conn: &C,
@@ -1835,58 +1917,61 @@ pub fn query_by_hash_prefix<C: DbConn + ?Sized>(
     service: &str,
 ) -> Result<Vec<(String, String, Vec<BsbSegmentDto>)>> {
     let prefix4 = &prefix[..4];
+    let req_norm = canonical_query_service(service);
     let mut by_video: HashMap<String, (String, Vec<ViewSegmentRow>)> = HashMap::new();
+
+    let mut push_row = |r: &super::backend::DbRow<'_>| -> Result<()> {
+        let seg_service: String = r.get(13)?;
+        if !service_matches(&seg_service, req_norm) {
+            return Ok(());
+        }
+        let hash_full: String = r.get(3)?;
+        if !hash_full.starts_with(prefix) {
+            return Ok(());
+        }
+        let cat: String = r.get(7)?;
+        let act: String = r.get(8)?;
+        if !categories.is_empty() && !categories.iter().any(|c| c == &cat) {
+            return Ok(());
+        }
+        if !action_types.is_empty() && !action_types.iter().any(|a| a == &act) {
+            return Ok(());
+        }
+        let row = ViewSegmentRow {
+            segment_id: r.get(0)?,
+            video_id: r.get(1)?,
+            cid: r.get(2)?,
+            hash_full: hash_full.clone(),
+            start_ms: r.get(4)?,
+            end_ms: r.get(5)?,
+            video_duration_ms: r.get(6)?,
+            category: cat,
+            action_type: act,
+            description: r.get(9)?,
+            votes: r.get(10)?,
+            vote_score: r.get(11)?,
+            locked: r.get(12)?,
+            has_genesis_base: 0,
+            time_submitted_ms: 0,
+        };
+        let entry = by_video
+            .entry(row.video_id.clone())
+            .or_insert_with(|| (hash_full, Vec::new()));
+        entry.1.push(row);
+        Ok(())
+    };
+
     conn.query_each(
-        "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked, service,
-                has_genesis_base, time_submitted_ms
-         FROM segments_view
-         WHERE hash_prefix4 = ?1 AND hidden = 0 AND votes > -2",
-        sql_params![prefix4],
-        |r| {
-            let seg_service: String = r.get(13)?;
-            if !service_matches(&seg_service, service) {
-                return Ok(());
-            }
-            let hash_full: String = r.get(3)?;
-            if !hash_full.starts_with(prefix) {
-                return Ok(());
-            }
-            let cat: String = r.get(7)?;
-            let act: String = r.get(8)?;
-            if !categories.is_empty() && !categories.iter().any(|c| c == &cat) {
-                return Ok(());
-            }
-            if !action_types.is_empty() && !action_types.iter().any(|a| a == &act) {
-                return Ok(());
-            }
-            let row = ViewSegmentRow {
-                segment_id: r.get(0)?,
-                video_id: r.get(1)?,
-                cid: r.get(2)?,
-                hash_full: hash_full.clone(),
-                start_ms: r.get(4)?,
-                end_ms: r.get(5)?,
-                video_duration_ms: r.get(6)?,
-                category: cat,
-                action_type: act,
-                description: r.get(9)?,
-                votes: r.get(10)?,
-                vote_score: r.get(11)?,
-                locked: r.get(12)?,
-                has_genesis_base: r.get(14)?,
-                time_submitted_ms: r.get(15)?,
-            };
-            let entry = by_video
-                .entry(row.video_id.clone())
-                .or_insert_with(|| (hash_full, Vec::new()));
-            entry.1.push(row);
-            Ok(())
-        },
+        SQL_SKIP_SEGMENTS_PREFIX,
+        sql_params![prefix4, req_norm],
+        &mut push_row,
     )?;
 
     let mut out = Vec::with_capacity(by_video.len());
-    for (vid, (h, segs)) in by_video {
+    for (vid, (h, mut segs)) in by_video {
+        if video_needs_tie_break_hydration(&segs) {
+            hydrate_tie_break_fields(conn, &mut segs)?;
+        }
         let chosen = select_best_overlapping(segs, false);
         let dtos: Vec<BsbSegmentDto> = chosen.into_iter().map(|s| s.to_dto()).collect();
         if !dtos.is_empty() {
@@ -2120,35 +2205,31 @@ pub fn query_video_labels_by_video_id<C: DbConn + ?Sized>(
     video_id: &str,
     service: &str,
 ) -> Result<Vec<BsbVideoLabelItem>> {
+    let req_norm = canonical_query_service(service);
     let mut rows = Vec::new();
     conn.query_each(
-        "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked, service,
-                has_genesis_base, time_submitted_ms
+        "SELECT segment_id, video_id, cid, hash_full, video_duration_ms,
+                category, votes, locked
          FROM segments_view
-         WHERE video_id = ?1 AND action_type = 'full' AND hidden = 0 AND votes > -2",
-        sql_params![video_id],
+         WHERE video_id = ?1 AND service = ?2 AND action_type = 'full' AND hidden = 0 AND votes > -2",
+        sql_params![video_id, req_norm],
         |r| {
-            let seg_service: String = r.get(13)?;
-            if !service_matches(&seg_service, service) {
-                return Ok(());
-            }
             rows.push(ViewSegmentRow {
                 segment_id: r.get(0)?,
                 video_id: r.get(1)?,
                 cid: r.get(2)?,
                 hash_full: r.get(3)?,
-                start_ms: r.get(4)?,
-                end_ms: r.get(5)?,
-                video_duration_ms: r.get(6)?,
-                category: r.get(7)?,
-                action_type: r.get(8)?,
-                description: r.get(9)?,
-                votes: r.get(10)?,
-                vote_score: r.get(11)?,
-                locked: r.get(12)?,
-                has_genesis_base: r.get(14)?,
-                time_submitted_ms: r.get(15)?,
+                start_ms: 0,
+                end_ms: 0,
+                video_duration_ms: r.get(4)?,
+                category: r.get(5)?,
+                action_type: "full".to_string(),
+                description: String::new(),
+                votes: r.get(6)?,
+                vote_score: 0.0,
+                locked: r.get(7)?,
+                has_genesis_base: 0,
+                time_submitted_ms: 0,
             });
             Ok(())
         },
@@ -2163,19 +2244,12 @@ pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
     service: &str,
 ) -> Result<Vec<BsbVideoLabelHashGroup>> {
     let prefix4 = &prefix[..4];
+    let req_norm = canonical_query_service(service);
     let mut by_video: BTreeMap<String, Vec<ViewSegmentRow>> = BTreeMap::new();
     conn.query_each(
-        "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
-                category, action_type, description, votes, vote_score, locked, service,
-                has_genesis_base, time_submitted_ms
-         FROM segments_view
-         WHERE hash_prefix4 = ?1 AND action_type = 'full' AND hidden = 0 AND votes > -2",
-        sql_params![prefix4],
+        SQL_VIDEO_LABELS_PREFIX,
+        sql_params![prefix4, req_norm],
         |r| {
-            let seg_service: String = r.get(13)?;
-            if !service_matches(&seg_service, service) {
-                return Ok(());
-            }
             let hash_full: String = r.get(3)?;
             if !hash_full.starts_with(prefix) {
                 return Ok(());
@@ -2185,17 +2259,17 @@ pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
                 video_id: r.get(1)?,
                 cid: r.get(2)?,
                 hash_full,
-                start_ms: r.get(4)?,
-                end_ms: r.get(5)?,
-                video_duration_ms: r.get(6)?,
-                category: r.get(7)?,
-                action_type: r.get(8)?,
-                description: r.get(9)?,
-                votes: r.get(10)?,
-                vote_score: r.get(11)?,
-                locked: r.get(12)?,
-                has_genesis_base: r.get(14)?,
-                time_submitted_ms: r.get(15)?,
+                start_ms: 0,
+                end_ms: 0,
+                video_duration_ms: r.get(4)?,
+                category: r.get(5)?,
+                action_type: "full".to_string(),
+                description: String::new(),
+                votes: r.get(6)?,
+                vote_score: 0.0,
+                locked: r.get(7)?,
+                has_genesis_base: 0,
+                time_submitted_ms: 0,
             };
             by_video.entry(row.video_id.clone()).or_default().push(row);
             Ok(())

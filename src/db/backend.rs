@@ -1594,7 +1594,13 @@ pub mod pg {
                     WHERE schemaname = current_schema() AND indexname = 'idx_seg_prefix_cover'
                 ) THEN
                     CREATE INDEX IF NOT EXISTS idx_seg_hash4
-                        ON segments_view(hash_prefix4) WHERE hidden = 0 AND votes > -2;
+                        ON segments_view(hash_prefix4, service, action_type) WHERE hidden = 0 AND votes > -2;
+                    CREATE INDEX IF NOT EXISTS idx_seg_full_labels
+                        ON segments_view(action_type, service, hash_prefix4)
+                        INCLUDE (
+                            video_id, cid, hash_full, category, segment_id,
+                            locked, votes, video_duration_ms, hidden
+                        ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2;
                 END IF;
             END $$;
             CREATE INDEX IF NOT EXISTS idx_seg_vid_cid
