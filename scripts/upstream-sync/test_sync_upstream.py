@@ -335,5 +335,37 @@ class YoutubeCsvScanTests(unittest.TestCase):
             self.assertEqual((cands[1].start_ms, cands[1].end_ms, cands[1].video_duration_ms), (10000, 20000, 0))
 
 
+class MainExecutionOrderTests(unittest.TestCase):
+    def test_all_site_runs_bilibili_before_youtube(self) -> None:
+        from unittest import mock
+
+        call_order: List[str] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.toml")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write('[node]\nlisten = "127.0.0.1:8080"\nlocal_api_token = "tok"\n')
+
+            with mock.patch.object(
+                su, "sync_bilibili", side_effect=lambda **_: call_order.append("bilibili")
+            ), mock.patch.object(
+                su, "sync_youtube", side_effect=lambda **_: call_order.append("youtube")
+            ):
+                rc = su.main(
+                    [
+                        "--bsb-config",
+                        cfg_path,
+                        "--state-dir",
+                        tmpdir,
+                        "--site",
+                        "all",
+                        "--bilibili-upstreams",
+                        "https://bsb.prts.cc",
+                        "--dry-run",
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        self.assertEqual(call_order, ["bilibili", "youtube"])
+
+
 if __name__ == "__main__":
     unittest.main()

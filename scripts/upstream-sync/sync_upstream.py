@@ -3,8 +3,8 @@
 Daily upstream incremental segment sync for bsb-mesh.
 
 Pulls newly added active segments from:
+  - Bilibili community upstream(s) configured via `BILIBILI_UPSTREAMS` (polite Keep-Alive + ETag sweep, prioritized first)
   - YouTube official SponsorBlock upstream (`database.json` + `rsync` delta on port 31111)
-  - Bilibili community upstream(s) configured via `BILIBILI_UPSTREAMS` (polite Keep-Alive + ETag sweep)
 
 Pre-filters candidates against the local node's read-only SQLite database (`segments_view` and
 `genesis_lock_categories`) and submits only genuinely new segments to the local bsb-mesh node via
@@ -1331,7 +1331,7 @@ def sync_bilibili(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Daily upstream incremental segment sync for bsb-mesh (YouTube + Bilibili)."
+        description="Daily upstream incremental segment sync for bsb-mesh (Bilibili first, then YouTube)."
     )
     parser.add_argument(
         "--bsb-config",
@@ -1455,23 +1455,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     exit_code = 0
     try:
-        if args.site in ("all", "youtube") and not stop_check():
-            try:
-                sync_youtube(
-                    state=state,
-                    state_path=state_path,
-                    state_dir=args.state_dir,
-                    prefilter=prefilter,
-                    submitter=submitter,
-                    dry_run=args.dry_run,
-                    force_youtube=args.force_youtube,
-                    max_submits=args.max_submits,
-                    stop_check=stop_check,
-                )
-            except Exception as exc:
-                LOG.error("YouTube sync failed: %s", exc)
-                exit_code = 1
-
         if args.site in ("all", "bilibili") and not stop_check():
             bili_upstreams = [u.strip() for u in args.bilibili_upstreams.split(",") if u.strip()]
             if not bili_upstreams:
@@ -1502,6 +1485,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 except Exception as exc:
                     LOG.error("Bilibili sync failed: %s", exc)
                     exit_code = 1
+
+        if args.site in ("all", "youtube") and not stop_check():
+            try:
+                sync_youtube(
+                    state=state,
+                    state_path=state_path,
+                    state_dir=args.state_dir,
+                    prefilter=prefilter,
+                    submitter=submitter,
+                    dry_run=args.dry_run,
+                    force_youtube=args.force_youtube,
+                    max_submits=args.max_submits,
+                    stop_check=stop_check,
+                )
+            except Exception as exc:
+                LOG.error("YouTube sync failed: %s", exc)
+                exit_code = 1
     finally:
         if submitter is not None:
             submitter.close()
