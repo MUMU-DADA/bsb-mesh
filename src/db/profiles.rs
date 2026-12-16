@@ -328,7 +328,10 @@ pub fn query_subject_profile_state_with_local<C: DbConn + ?Sized>(
                 sql_params![subject_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            Ok(row.map(|(rev, name)| (rev.max(0) as u32, name)))
+            let Some((rev, name)) = row else { return Ok(None) };
+            // A key its owner switched off goes without its name.
+            let off = !crate::db::statements::deactivated_among(conn, &[subject_id])?.is_empty();
+            Ok(Some((rev.max(0) as u32, if off { String::new() } else { name })))
         }
         ProfileSubjectKind::LegacyUser => {
             if trust.is_legacy_user_banned(subject_id) {
@@ -576,6 +579,10 @@ pub fn load_display_profiles_for_subjects<C: DbConn + ?Sized>(
             Ok(())
         })?;
     }
+    // A key its owner switched off goes without its name.
+    for key in crate::db::statements::deactivated_among(conn, &unique_pks)? {
+        out.pubkey.insert(key, String::new());
+    }
 
     let unique_legacy: Vec<&str> = {
         let mut seen = HashSet::with_capacity(legacy_ids.len());
@@ -701,6 +708,9 @@ pub fn load_display_profiles_map<C: DbConn + ?Sized>(
     )?;
     for (sid, cand) in best_legacy {
         out.legacy.insert(sid, cand.display_name);
+    }
+    for key in crate::db::statements::load_deactivated(conn)? {
+        out.pubkey.insert(key, String::new());
     }
     Ok(out)
 }

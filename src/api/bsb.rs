@@ -2368,7 +2368,7 @@ pub(crate) fn has_local_api_token(state: &AppState, headers: &HeaderMap) -> bool
 ///    `Sec-Fetch-Site` header (`403 Forbidden`), blocking local-webpage CSRF.
 /// 2. Always require constant-time `Authorization: Bearer <effective_local_api_token>` (`401 Unauthorized`
 ///    otherwise, with no unauthenticated loopback bypass).
-fn check_local_node_api_auth(
+pub(crate) fn check_local_node_api_auth(
     state: &AppState,
     _addr: SocketAddr,
     headers: &HeaderMap,

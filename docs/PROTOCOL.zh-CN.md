@@ -209,3 +209,25 @@ council_notice_secs=<u64>
 - **鉴权边界**：
   - 挂载在宽松的公共 CORS 层之外；任何携带 `Origin` 请求头或非 `none` 的 `Sec-Fetch-Site` 请求头的请求都会立即返回 `403 Forbidden`。
   - **始终要求恒定时间比对的 `Authorization: Bearer <token>`**（缺失或不匹配时返回 `401 Unauthorized`；不存在面向本地回环的无鉴权豁免）。令牌取自 `[node] local_api_token`（执行 `init`/`join` 时自动生成）；若旧配置文件中留空，则取自自动生成的 `0600` 权限文件 `<node_key_dir>/local_api.token`，并由 `bsb-mesh node` 自动读取。
+
+### 签名声明与服务地址（只影响显示）
+
+声明是一把密钥对自己的说明，或者锚点节点对所有人说的话。声明不参与投票、片段、锚点名单、封禁和统计总数，所以不认识它的节点算出的结果完全相同，以后增加新种类也不需要升级规则。
+
+记录格式：`{v: 1, kind, network, signer, rev, updated_at, [expires_at], body, pow_nonce, hash, sig, pubkey}`。`hash` 是它前面所有字段的规范 JSON 的 SHA-256；`sig` 是对域前缀 `"bsb-mesh:statement:v1:"` 加 hash 的混合签名；工作量要求与投稿相同（见 `GET /mesh/v1/network` 的 `pow.statement_pow_bits`）。每个 `(kind, signer)` 只保留一条：`(rev, updated_at, hash)` 最大的那条。收不收与签名者当时的身份无关，显示时才判断身份。节点不认识的 `v` 或 `kind` 直接跳过，不算对方的过错。
+
+| `kind` | `body` | 作用 |
+|---|---|---|
+| `bio` | `{text}`，最多 160 个字符，一行 | 显示在名称旁的简介；空表示没有 |
+| `avatar` | `{palette, pixels}` | 32×32 像素、16 色的头像。`palette`：16 个颜色，每个 3 位十六进制（`rgb`）；`pixels`：512 字节的 base64url，每像素 4 位，逐行排列，左边的像素在高位。两者都为空表示没有。含二维码的图会存储但不显示 |
+| `account` | `{deactivated}` | `true`：不再显示名称、简介和头像，不进排行榜，各节点也不再从自己的入口接收它的新片段记录。已签名的记录保留并照常计算，不会删除任何内容 |
+| `service` | `{url}` | 节点在哪里接待客户端；空表示不接待。每 10 天重发一次，超过 45 天的不再采信 |
+| `announcement` | `{level, title, text, link}`，`expires_at` 最多 30 天后 | 签名者是现任锚点节点时显示。`level`：`info`、`maintenance`、`critical`。标题和正文都为空表示撤回 |
+| `hide` | `{keys}`，已排序，最多 100 个 | 签名者是现任锚点节点时，这些密钥的简介和头像不显示。对锚点节点自己的无效 |
+
+- `GET /fed/v1/statements?since_seq=&limit=&if_root=`、`POST /fed/v1/statements`：节点之间交换。旧版节点返回 404，不受影响。
+- `POST /mesh/v1/statements`：自己签名的客户端提交。`GET /mesh/v1/statements/{key_id}`：简介、头像、`deactivated`、`hidden_by`，以及每类声明当前的版本号。
+- `GET /mesh/v1/avatars?keys=<id>,<id>,...`：一次取最多 50 把密钥的头像。`GET /avatar`：头像制作页，图片只在浏览器里处理。
+- `GET /mesh/v1/announcements`：当前公告，最紧急的在前。
+- `GET /mesh/v1/nodes`：客户端可用的地址。每个节点每 5 分钟自己检查一遍：地址必须由锚点节点，或昨天以来被锚点节点见证在线的节点声明，并且那里确实有一个声明了该地址的本网节点应答。客户端从任何一个已知地址取得列表，某个地址失败就换下一个。`by_anchor: false` 表示只有社区节点为该地址担保；社区节点可以随意作答，不要在用户没有选择的情况下把人带过去。
+- `POST /api/node/statement`（需要 `local_api_token`），或 `bsb-mesh node set-bio | set-avatar | announce | hide-profile`：本节点自己的声明。

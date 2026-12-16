@@ -71,6 +71,8 @@ pub struct StatsPolicyFilter {
     /// First day covered by `stats_root_hash`. Reports of every day count and are synced, so this
     /// is the beginning of time: the root hash covers exactly what the totals are computed from.
     pub active_since_date: String,
+    /// Keys switched off by their owners: left out of the leaderboards (the totals keep them).
+    pub deactivated: std::sync::Arc<HashSet<String>>,
 }
 
 impl StatsPolicyFilter {
@@ -84,7 +86,13 @@ impl StatsPolicyFilter {
             max_seg_skips: ROLLUP_MAX_SKIPS_PER_SEGMENT,
             max_node_daily_skips: ROLLUP_MAX_SKIPS_PER_NODE_DAY,
             active_since_date,
+            deactivated: Default::default(),
         }
+    }
+
+    pub fn with_deactivated(mut self, keys: std::sync::Arc<HashSet<String>>) -> Self {
+        self.deactivated = keys;
+        self
     }
 
     pub fn with_self_bridge(mut self, bridge_pubkey: String) -> Self {
@@ -2722,6 +2730,9 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
             if filter == LeaderboardFilter::Nodes {
                 let mut list: Vec<(String, u64, u64, u64)> = Vec::new();
                 for uid in node_ids.keys() {
+                    if policy.deactivated.contains(uid) {
+                        continue;
+                    }
                     let (b_sub, b_sk, b_sv) = b_all
                         .lookup_genesis_contrib_totals(conn, scope_key, uid)?
                         .unwrap_or((0, 0, 0));
@@ -2765,7 +2776,11 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
 
                 let mut modified: Vec<(String, u64, u64, u64)> = Vec::new();
                 for (uid, &(d_sub, d_sk, d_sv)) in &contrib_deltas {
-                    if !filter.matches(node_ids.contains_key(uid)) {
+                    // (Such a key is never among the genesis contributors, so the total is right
+                    // without it.)
+                    if !filter.matches(node_ids.contains_key(uid))
+                        || policy.deactivated.contains(uid)
+                    {
                         continue;
                     }
                     let base_opt = b_all.lookup_genesis_contrib_totals(conn, scope_key, uid)?;
@@ -2979,7 +2994,10 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
 
     let mut list: Vec<(String, u64, u64, u64)> = agg
         .into_iter()
-        .filter(|(uid, _)| filter.matches(node_ids.contains_key(uid.as_str())))
+        .filter(|(uid, _)| {
+            filter.matches(node_ids.contains_key(uid.as_str()))
+                && !policy.deactivated.contains(uid.as_str())
+        })
         .map(|(uid, (subs, sk, sv))| (uid, subs, sk, sv))
         .collect();
 
@@ -3297,6 +3315,7 @@ pub fn query_sb_top_category_users_for_service<C: DbConn + ?Sized>(
 
     let mut list: Vec<(String, u64, u64, u64)> = agg
         .into_iter()
+        .filter(|(uid, _)| !policy.deactivated.contains(uid.as_str()))
         .map(|(uid, (subs, skips, saved))| (uid, subs, skips, saved))
         .collect();
     list.sort_unstable_by(|a, b| match sort {

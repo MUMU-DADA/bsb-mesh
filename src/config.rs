@@ -59,8 +59,14 @@ pub struct NodeConfig {
     pub name: String,
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Address of THIS node: peers connect to it and check that this node's key answers there.
+    /// It must not lead to any other node.
     #[serde(default)]
     pub public_url: String,
+    /// Address clients are sent to. Unset: the same as `public_url`. Several nodes may name one
+    /// shared address (load balancing). Empty string: this node does not serve clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_url: Option<String>,
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
     #[serde(default = "default_node_key_path")]
@@ -96,6 +102,13 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
+    /// Where clients reach this node: `service_url`, or `public_url` when that is not set. Empty
+    /// when this node does not serve clients (or has no usable address).
+    pub fn effective_service_url(&self) -> String {
+        let raw = self.service_url.as_deref().unwrap_or(&self.public_url);
+        crate::state::normalize_peer_url(raw).unwrap_or_default()
+    }
+
     /// Normalize and validate `[node] enabled_services`, enforcing `>= 1` supported built-in site.
     pub fn validated_enabled_services(&self) -> Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
@@ -128,6 +141,7 @@ impl Default for NodeConfig {
             name: String::new(),
             listen: default_listen(),
             public_url: String::new(),
+            service_url: None,
             db_path: default_db_path(),
             node_key_path: default_node_key_path(),
             bridge_key_path: default_bridge_key_path(),

@@ -207,3 +207,25 @@ Nodes can act as first-class native contributors for automated server-side segme
 - **Authentication Boundary**:
   - Mounted outside the permissive public CORS layer; any request carrying an `Origin` header or a non-`none` `Sec-Fetch-Site` header is rejected immediately with `403 Forbidden`.
   - **Always requires constant-time `Authorization: Bearer <token>`** (returning `401 Unauthorized` when missing or mismatched; there is no unauthenticated loopback bypass). The token comes from `[node] local_api_token` (auto-generated on `init`/`join`) or, if left empty in an older config, from an auto-generated `0600` file `<node_key_dir>/local_api.token` read automatically by `bsb-mesh node`.
+
+### Signed statements and service addresses (presentation only)
+
+A statement is what a key says about itself or, for anchor nodes, to everybody. Statements never enter votes, segments, the anchor list, bans or the totals of the statistics, so a node that does not know them computes the same results and new kinds need no rules upgrade.
+
+Record: `{v: 1, kind, network, signer, rev, updated_at, [expires_at], body, pow_nonce, hash, sig, pubkey}`. `hash` = SHA-256 of the canonical JSON of all fields before it; `sig` = hybrid signature over domain `"bsb-mesh:statement:v1:"` + hash; proof-of-work as for a submission (`pow.statement_pow_bits` in `GET /mesh/v1/network`). One record per `(kind, signer)` stays: the highest `(rev, updated_at, hash)`. Whether it is stored never depends on who the signer is; that is asked when it is shown. A `v` or `kind` a node does not know is passed over, not held against the sender.
+
+| `kind` | `body` | Effect |
+|---|---|---|
+| `bio` | `{text}`, at most 160 characters, one line | Introduction next to the name; empty: none |
+| `avatar` | `{palette, pixels}` | Picture of 32x32 pixels in 16 colours. `palette`: 16 x 3 hex digits (`rgb`); `pixels`: base64url of 512 bytes, 4 bits per pixel, row by row, the left pixel in the high bits. Both empty: none. Pictures that hold a QR code are stored but not shown |
+| `account` | `{deactivated}` | `true`: name, introduction and picture are not shown, the key is left out of the leaderboards, and nodes take no new segment records of it through their own door. Signed records stay and count as before; nothing is deleted |
+| `service` | `{url}` | Where the node serves clients; empty: it does not. Repeated every 10 days, ignored after 45 |
+| `announcement` | `{level, title, text, link}` with `expires_at` at most 30 days ahead | Shown while the signer is an anchor node in force. `level`: `info`, `maintenance`, `critical`. Title and text empty: withdrawn |
+| `hide` | `{keys}`, sorted, at most 100 | Introductions and pictures of these keys are not shown while the signer is an anchor node in force. Has no effect on anchor nodes' own |
+
+- `GET /fed/v1/statements?since_seq=&limit=&if_root=`, `POST /fed/v1/statements`: exchange between nodes. Older nodes answer 404 and are left alone.
+- `POST /mesh/v1/statements`: from a client that signs for itself. `GET /mesh/v1/statements/{key_id}`: introduction, picture, `deactivated`, `hidden_by`, and the revision in force per kind.
+- `GET /mesh/v1/avatars?keys=<id>,<id>,...`: the pictures of up to 50 keys at once. `GET /avatar`: a page that makes an avatar code from a picture, in the browser alone.
+- `GET /mesh/v1/announcements`: current announcements, the most urgent first.
+- `GET /mesh/v1/nodes`: addresses clients can use. Every node looks for itself every 5 minutes: the address must be named by an anchor node or by a node an anchor node saw at work since yesterday, and a node of this network that names it must answer there. A client takes the list from any address it knows and moves on when one fails. `by_anchor: false` means only community nodes vouch for the address; they may answer whatever they like, so do not send people there unasked.
+- `POST /api/node/statement` (with `local_api_token`), or `bsb-mesh node set-bio | set-avatar | announce | hide-profile`: this node's own statements.

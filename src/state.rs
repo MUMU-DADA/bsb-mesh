@@ -10,6 +10,7 @@ use crate::db::{
     node_census::LocalNodeCensusDraft,
     profiles as db_profiles,
     repo::{vote_parent_is_stored, VoteParent},
+    statements as db_statements,
     stats::StatsPolicyFilter,
     DbHandle, IngestSource, LocalRollupDraft,
 };
@@ -24,10 +25,12 @@ use crate::protocol::{
     SignedEvent, SignedNodeCensusRollup, SignedStatsRollup, DISPLAY_PROFILE_FORMAT_VERSION,
     DISPLAY_PROFILE_MAX_POW_BITS, NODE_CENSUS_FORMAT_VERSION,
 };
+use crate::statements::{SignedStatement, StatementBody, StatementKind};
 use anyhow::Result;
 use dashmap::DashMap;
 use rand::{rngs::OsRng, RngCore};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
@@ -603,6 +606,9 @@ pub struct PeerEntry {
     pub profiles_rescan_after_ms: u64,
     pub profiles_reread_trust: Option<String>,
     pub profiles_full_reread_after_ms: u64,
+    /// Cursor (`recv_seq` on the peer) up to which this peer's signed statements were pulled.
+    pub statements_cursor_seq: u64,
+    pub statements_reread_after_ms: u64,
 }
 
 const BAD_SCORE_QUARANTINE: u32 = 10;
@@ -641,6 +647,8 @@ impl PeerEntry {
             profiles_rescan_after_ms: 0,
             profiles_reread_trust: None,
             profiles_full_reread_after_ms: 0,
+            statements_cursor_seq: 0,
+            statements_reread_after_ms: 0,
         }
     }
 
@@ -1088,6 +1096,28 @@ impl PeerRegistry {
             .unwrap_or(0)
     }
 
+    pub fn statements_cursor(&self, url: &str) -> u64 {
+        self.peers.read().unwrap().get(url).map(|p| p.statements_cursor_seq).unwrap_or(0)
+    }
+
+    pub fn set_statements_cursor(&self, url: &str, seq: u64) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            p.statements_cursor_seq = seq;
+        }
+    }
+
+    /// Everything the peer had to offer was read, and its statements still differ from this
+    /// node's: start over from the beginning, but at most once per `gap_ms`.
+    pub fn reread_statements(&self, url: &str, gap_ms: u64) {
+        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+            let now = self.now_ms();
+            if now >= p.statements_reread_after_ms {
+                p.statements_cursor_seq = 0;
+                p.statements_reread_after_ms = now.saturating_add(gap_ms);
+            }
+        }
+    }
+
     pub fn set_profiles_cursor(&self, url: &str, seq: u64) {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             p.profiles_cursor_seq = seq;
@@ -1318,6 +1348,19 @@ pub struct BatchVerifyStats {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct StatementIngest {
+    pub accepted: usize,
+    pub duplicates: usize,
+    /// Kinds or versions this software does not know.
+    pub skipped: usize,
+    /// Well-formed, but not taken (clock, proof-of-work, limits, another network).
+    pub declined: usize,
+    /// Wrong hash or signature.
+    pub invalid: usize,
+    pub errors: Vec<String>,
+}
+
 impl BatchVerifyStats {
     /// Add up the results of two parts of one batch.
     pub fn absorb(&mut self, other: BatchVerifyStats) {
@@ -1516,6 +1559,8 @@ impl SegmentResponseCache {
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    /// Addresses clients can be sent to, as this node last saw them (`crate::discovery`).
+    pub services: Arc<crate::discovery::ServiceDirectory>,
     pub node_kp: Arc<NodeKeyPair>,
     pub bridge_kp: Arc<NodeKeyPair>,
     pub db: DbHandle,
@@ -1561,6 +1606,7 @@ pub struct AppState {
     pub fed_heartbeat_limiter: Arc<RateLimiter>,
     pub fed_genesis_limiter: Arc<RateLimiter>,
     pub fed_profiles_limiter: Arc<RateLimiter>,
+    pub statements_limiter: Arc<RateLimiter>,
     pub set_username_limiter: Arc<RateLimiter>,
     pub user_id_search_limiter: Arc<RateLimiter>,
     pub user_hash_miss_limiter: Arc<RateLimiter>,
@@ -1693,6 +1739,7 @@ impl AppState {
             view_buffer: Arc::new(DashMap::new()),
             view_subnet_daily: Arc::new(DashMap::new()),
             peers,
+            services: Arc::default(),
             status_requests: Arc::new(AtomicU64::new(0)),
             metrics,
             heavy_read_sem: Arc::new(Semaphore::new(2)),
@@ -1704,6 +1751,7 @@ impl AppState {
             fed_heartbeat_limiter: Arc::new(RateLimiter::new()),
             fed_genesis_limiter: Arc::new(RateLimiter::new()),
             fed_profiles_limiter: Arc::new(RateLimiter::new()),
+            statements_limiter: Arc::new(RateLimiter::new()),
             set_username_limiter: Arc::new(RateLimiter::new()),
             user_id_search_limiter: Arc::new(RateLimiter::new()),
             user_hash_miss_limiter: Arc::new(RateLimiter::new()),
@@ -1965,6 +2013,7 @@ impl AppState {
 
         let trust = self.db.current_trust();
         let rules_supported = self.db.is_rules_version_supported();
+        let deactivated = self.db.deactivated_keys();
         let now_ms = self.now_ms();
         let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
 
@@ -2121,6 +2170,20 @@ impl AppState {
             }
             if source == IngestSource::DirectPost && trust.is_banned(&ev.author) {
                 decline!(rejected_banned_author, format!("{}: author banned", ev.event_id));
+            }
+            // Like the ban list, a matter of this node's own door only: records pulled from peers
+            // are kept, so nodes do not end up with different ones.
+            if source == IngestSource::DirectPost
+                && matches!(
+                    ev.kind,
+                    EventKind::SegmentSubmit | EventKind::SegmentVote | EventKind::SegmentCidMigrate
+                )
+                && deactivated.contains(&ev.author)
+            {
+                decline!(
+                    rejected_bridge_policy,
+                    format!("{}: the author switched this key off", ev.event_id)
+                );
             }
             let parsed = match ev.parse_and_validate_payload() {
                 Ok(p) => p,
@@ -2572,6 +2635,7 @@ impl AppState {
         StatsPolicyFilter::new(self.node_kp.pubkey_hex(), self.db.current_trust())
             .with_self_bridge(self.bridge_kp.pubkey_hex())
             .with_network_id(self.db.network.network_id.clone())
+            .with_deactivated(self.db.deactivated_keys())
     }
 
     /// Record a local skip view with anti-spam protections:
@@ -4071,6 +4135,139 @@ impl AppState {
         stats.accepted = outcome.accepted;
         stats.duplicates += outcome.duplicates;
         Ok(stats)
+    }
+
+    /// Proof-of-work every signed statement must carry: as much as a submission. (Anybody can make
+    /// keys, and each may have one row per kind.)
+    pub fn statement_pow_bits(&self) -> u32 {
+        self.db.network.submit_pow_bits
+    }
+
+    /// Verify statements from a peer or a client (one JSON value each) and store them. A kind or
+    /// version this software does not know is passed over. Only what cannot be right whoever looks
+    /// at it (wrong hash or signature) counts as `invalid`, i.e. against the one who sent it.
+    pub async fn verify_and_merge_statements(
+        &self,
+        items: Vec<serde_json::Value>,
+    ) -> Result<StatementIngest> {
+        let mut out = StatementIngest::default();
+        let now_ms = self.now_ms();
+        let pow_bits = self.statement_pow_bits();
+        let network = self.db.network.network_id.clone();
+
+        let mut candidates: Vec<(SignedStatement, [u8; 32])> = Vec::new();
+        for item in items {
+            let st: SignedStatement = match serde_json::from_value(item) {
+                Ok(st) => st,
+                Err(e) => {
+                    out.skipped += 1;
+                    out.errors.push(format!("not a statement: {e}"));
+                    continue;
+                }
+            };
+            if !st.is_known() {
+                out.skipped += 1;
+                out.errors.push(format!("unknown kind or version: v{} {:.32}", st.v, st.kind));
+                continue;
+            }
+            match st.validate(&network, now_ms, pow_bits) {
+                Ok((_, hash32)) => candidates.push((st, hash32)),
+                Err(e @ (ProtocolError::EventIdMismatch { .. } | ProtocolError::Crypto(_))) => {
+                    out.invalid += 1;
+                    out.errors.push(e.to_string());
+                }
+                Err(e) => {
+                    out.declined += 1;
+                    out.errors.push(e.to_string());
+                }
+            }
+        }
+
+        // What would not change anything need not have its signature checked.
+        let keys: Vec<(String, String)> =
+            candidates.iter().map(|(s, _)| (s.kind.clone(), s.signer.clone())).collect();
+        let stored: Vec<Option<(u32, u64, String)>> = self
+            .db
+            .reader
+            .with_db(move |conn| {
+                keys.iter()
+                    .map(|(kind, signer)| {
+                        let Some(kind) = StatementKind::parse(kind) else { return Ok(None) };
+                        Ok(db_statements::load_statement(conn, kind, signer)?
+                            .map(|s| (s.rev, s.updated_at, s.hash)))
+                    })
+                    .collect()
+            })
+            .await?;
+        let mut fresh = Vec::new();
+        for ((st, hash32), cur) in candidates.into_iter().zip(stored) {
+            match cur {
+                Some((rev, at, hash)) if !st.wins_over(rev, at, &hash) => out.duplicates += 1,
+                _ => fresh.push((st, hash32)),
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(out);
+        }
+        let (good, broken) = tokio::task::spawn_blocking(move || {
+            let mut good = Vec::with_capacity(fresh.len());
+            let mut broken = Vec::new();
+            for (st, hash32) in fresh {
+                match st.verify_signature(&hash32) {
+                    Ok(()) => good.push(st),
+                    Err(e) => broken.push(format!("{}: {e}", st.hash)),
+                }
+            }
+            (good, broken)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("statement verification task failed: {e}"))?;
+        out.invalid += broken.len();
+        out.errors.extend(broken);
+        if !good.is_empty() {
+            let merged = self.db.merge_statements(good).await?;
+            out.accepted += merged.accepted;
+            out.duplicates += merged.duplicates;
+        }
+        Ok(out)
+    }
+
+    /// Sign a statement with this node's key, store it and pass it on. Returns it and whether it
+    /// is new (`false`: the same was said already; `renew` signs it again all the same).
+    pub async fn publish_own_statement(
+        &self,
+        body: StatementBody,
+        expires_at: Option<u64>,
+        renew: bool,
+    ) -> Result<(SignedStatement, bool)> {
+        let me = self.node_kp.pubkey_hex();
+        let kind = body.kind();
+        let current = self
+            .db
+            .reader
+            .with_db(move |conn| db_statements::load_statement(conn, kind, &me))
+            .await?;
+        if let Some(cur) = current.as_ref().filter(|_| !renew) {
+            if cur.body().as_ref() == Some(&body) && cur.expires_at == expires_at {
+                return Ok((cur.clone(), false));
+            }
+        }
+        let rev = current.as_ref().map(|c| c.rev).unwrap_or(0).saturating_add(1);
+        let updated_at =
+            self.now_ms().max(current.as_ref().map(|c| c.updated_at + 1).unwrap_or(0));
+        let kp = self.node_kp.clone();
+        let network = self.db.network.network_id.clone();
+        let pow_bits = self.statement_pow_bits();
+        let st = tokio::task::spawn_blocking(move || {
+            SignedStatement::build_and_sign(
+                &kp, &network, &body, rev, updated_at, expires_at, pow_bits,
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("statement signing task failed: {e}"))??;
+        self.db.merge_statements(vec![st.clone()]).await?;
+        crate::federation::broadcast_statements(self, vec![serde_json::to_value(&st)?]);
+        Ok((st, true))
     }
 
     /// Sign and store a new mutable display name for this node's own `node_kp` (`""` clears it).

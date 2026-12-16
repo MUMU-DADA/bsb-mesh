@@ -1723,7 +1723,7 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
                 let conn = PgConn::connect(&admin_url).expect("connect BSB_TEST_POSTGRES_URL");
                 conn.execute_batch(
                     "DROP TABLE IF EXISTS \
-                     display_profiles, daily_node_census, node_census_rollups, local_node_witnesses, \
+                     display_profiles, statements, daily_node_census, node_census_rollups, local_node_witnesses, \
                      daily_skip_counters, stats_rollups, local_skip_counters, \
                      user_names, segments_view, events_set_aside, events, keys, \
                      genesis_vip_users, lock_category_hashes, genesis_lock_categories, \
@@ -1863,7 +1863,7 @@ async fn plant_parentless_vote(state: &AppState, vote: &SignedEvent) {
 /// The PostgreSQL test database of `BSB_TEST_POSTGRES_URL`, emptied; `None` when not configured.
 /// (Tests that use it share one database: run them with `--test-threads=1`.)
 #[cfg(feature = "postgres")]
-fn emptied_postgres_url() -> Option<String> {
+pub fn emptied_postgres_url() -> Option<String> {
     use bsb_mesh::db::backend::{pg::PgConn, run_outside_tokio, DbConn};
     let url = std::env::var("BSB_TEST_POSTGRES_URL").ok()?.trim().to_string();
     if url.is_empty() {
@@ -1874,7 +1874,7 @@ fn emptied_postgres_url() -> Option<String> {
         let conn = PgConn::connect(&admin_url).expect("connect BSB_TEST_POSTGRES_URL");
         conn.execute_batch(
             "DROP TABLE IF EXISTS \
-             display_profiles, daily_node_census, node_census_rollups, local_node_witnesses, \
+             display_profiles, statements, daily_node_census, node_census_rollups, local_node_witnesses, \
              daily_skip_counters, stats_rollups, local_skip_counters, \
              user_names, segments_view, events_set_aside, events, keys, \
              genesis_vip_users, lock_category_hashes, genesis_lock_categories, \

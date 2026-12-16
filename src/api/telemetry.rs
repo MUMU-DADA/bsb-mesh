@@ -760,6 +760,26 @@ pub async fn get_dashboard() -> Response {
         .into_response()
 }
 
+/// `GET /avatar`: a page that turns a picture into an avatar code. It works in the browser alone;
+/// the picture is not sent anywhere.
+pub async fn get_avatar_maker() -> Response {
+    (
+        [
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+                     img-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                ),
+            ),
+        ],
+        Html(include_str!("avatar.html")),
+    )
+        .into_response()
+}
+
 fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
     if path.starts_with("/mesh/v1/") || path == "/mesh/v1" {
         return if *method == Method::GET || *method == Method::HEAD {

@@ -46,6 +46,7 @@ pub struct MeshPowSnapshotDto {
     pub effective_submit_pow_bits: u32,
     pub effective_vote_pow_bits: u32,
     pub profile_pow_bits: u32,
+    pub statement_pow_bits: u32,
     pub adaptive_pow_active: bool,
 }
 
@@ -76,6 +77,8 @@ pub struct MeshNetworkSnapshotResponse {
     pub node_name: String,
     pub bridge_pubkey: String,
     pub public_url: String,
+    /// Where clients are sent to reach this node (`GET /mesh/v1/nodes` lists the others).
+    pub service_url: String,
     pub established: bool,
     pub rules_version: u32,
     pub active_rules_version: u32,
@@ -136,6 +139,7 @@ pub async fn get_mesh_network(State(state): State<AppState>) -> Response {
         node_name: state.config.node.name.trim().to_string(),
         bridge_pubkey: state.bridge_kp.pubkey_hex(),
         public_url: state.config.node.public_url.clone(),
+        service_url: state.config.node.effective_service_url(),
         established: trust.council.established,
         rules_version: crate::network::RULES_VERSION,
         active_rules_version: trust.active_rules_version,
@@ -148,6 +152,7 @@ pub async fn get_mesh_network(State(state): State<AppState>) -> Response {
             effective_submit_pow_bits: uplift(base_submit),
             effective_vote_pow_bits: uplift(base_vote),
             profile_pow_bits: state.profile_pow_bits(),
+            statement_pow_bits: state.statement_pow_bits(),
             adaptive_pow_active: surge,
         },
         capabilities: MeshCapabilitiesDto {
@@ -457,6 +462,9 @@ pub struct MeshUserStatsResponse {
     pub is_anchor: bool,
     pub trusted: bool,
     pub banned: bool,
+    /// What the key says about itself, and whether its owner switched it off.
+    #[serde(flatten)]
+    pub introduction: crate::db::statements::Introduction,
     pub last_segment_id: Option<String>,
 }
 
@@ -482,10 +490,13 @@ pub async fn get_mesh_user(
     match state
         .db
         .reader
-        .with_db(move |conn| db_stats::query_bsb_user_info(conn, &policy, &kid_q, &kid_q))
+        .with_db(move |conn| {
+            let intro = crate::db::statements::introduction_of(conn, &policy.trust, &kid_q)?;
+            Ok((db_stats::query_bsb_user_info(conn, &policy, &kid_q, &kid_q)?, intro))
+        })
         .await
     {
-        Ok(info) => {
+        Ok((info, introduction)) => {
             let body = MeshUserStatsResponse {
                 key_id,
                 display_name: info.user_name,
@@ -498,6 +509,7 @@ pub async fn get_mesh_user(
                 is_anchor,
                 trusted,
                 banned: info.banned,
+                introduction,
                 last_segment_id: info.last_segment_id,
             };
             let mut headers = HeaderMap::new();

@@ -59,6 +59,8 @@ mod review_round4_orders;
 mod review_round5;
 #[path = "suite/review_round5_orders.rs"]
 mod review_round5_orders;
+#[path = "suite/statements_and_discovery.rs"]
+mod statements_and_discovery;
 #[path = "suite/storage_backends.rs"]
 mod storage_backends;
 #[path = "suite/upstream_compat_and_export.rs"]

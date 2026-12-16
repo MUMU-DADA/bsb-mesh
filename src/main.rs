@@ -543,6 +543,72 @@ enum NodeCliCommand {
         #[arg(long, default_value_t = false)]
         clear: bool,
     },
+    /// Set or clear (`--clear`) this node's introduction, shown next to its name
+    SetBio {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// At most 160 characters, one line
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        text: Option<String>,
+        #[arg(long, default_value_t = false)]
+        clear: bool,
+    },
+    /// Announce something to the whole network, or take the announcement back (anchor nodes only)
+    Announce {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        #[arg(long, required_unless_present = "withdraw", conflicts_with = "withdraw")]
+        title: Option<String>,
+        /// Longer text (at most 1000 characters)
+        #[arg(long, default_value = "")]
+        text: String,
+        /// info | maintenance | critical
+        #[arg(long, default_value = "info")]
+        level: String,
+        /// Optional https:// address with more details
+        #[arg(long, default_value = "")]
+        link: String,
+        /// Days until it disappears by itself (1 to 30)
+        #[arg(long, default_value_t = 7)]
+        days: u64,
+        /// Take this node's announcement back
+        #[arg(long, default_value_t = false)]
+        withdraw: bool,
+    },
+    /// Set or clear (`--clear`) this node's picture (32x32 pixels, 16 colours)
+    SetAvatar {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// The code made by the page `/avatar` of any node
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        code: Option<String>,
+        #[arg(long, default_value_t = false)]
+        clear: bool,
+    },
+    /// Hide introduction and picture of a key that breaks the rules, or show them again (anchor
+    /// nodes only)
+    HideProfile {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// Key id of the user or node
+        #[arg(long)]
+        key: String,
+        /// Show them again
+        #[arg(long, default_value_t = false)]
+        undo: bool,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct LocalNodeArgs {
+    #[arg(short, long, default_value = "config.toml")]
+    config: PathBuf,
+    /// Optional node base URL override (default: local loopback derived from `[node] listen`)
+    #[arg(long)]
+    url: Option<String>,
+    /// Optional Bearer token override (default: the node's own token)
+    #[arg(long)]
+    token: Option<String>,
 }
 
 #[tokio::main]
@@ -2363,7 +2429,64 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
             }
             println!("{text}");
         }
+        NodeCliCommand::SetBio { node, text, clear: _ } => {
+            let body = serde_json::json!({ "kind": "bio", "text": text.unwrap_or_default() });
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            post_node_statement(&client, &base, &tok, &body).await?;
+        }
+        NodeCliCommand::Announce { node, title, text, level, link, days, withdraw } => {
+            let body = if withdraw {
+                serde_json::json!({ "kind": "announcement", "withdraw": true })
+            } else {
+                serde_json::json!({
+                    "kind": "announcement",
+                    "level": level,
+                    "title": title.unwrap_or_default(),
+                    "text": text,
+                    "link": link,
+                    "days": days,
+                })
+            };
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            post_node_statement(&client, &base, &tok, &body).await?;
+        }
+        NodeCliCommand::SetAvatar { node, code, clear: _ } => {
+            let code = code.unwrap_or_default();
+            let (palette, pixels) = match code.trim().split_once('.') {
+                Some(parts) => parts,
+                None if code.is_empty() => ("", ""),
+                None => anyhow::bail!("this is not an avatar code: make one on the page /avatar"),
+            };
+            let body = serde_json::json!({ "kind": "avatar", "palette": palette, "pixels": pixels });
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            post_node_statement(&client, &base, &tok, &body).await?;
+        }
+        NodeCliCommand::HideProfile { node, key, undo } => {
+            let body = serde_json::json!({ "kind": "hide", "key": key, "hidden": !undo });
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            post_node_statement(&client, &base, &tok, &body).await?;
+        }
     }
+    Ok(())
+}
+
+async fn post_node_statement(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> Result<()> {
+    let mut req = client.post(format!("{base}/api/node/statement")).json(body);
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        anyhow::bail!("POST /api/node/statement failed ({status}): {text}");
+    }
+    println!("{text}");
     Ok(())
 }
 
@@ -3291,8 +3414,30 @@ fn localize_clap_command(cmd: clap::Command, locale: Locale) -> clap::Command {
         let s = localize_sub(s, "vote", |c| {
             c.about("以本节点身份直接对片段投票（POST /api/node/vote）")
         });
-        localize_sub(s, "set-name", |c| {
+        let s = localize_sub(s, "set-name", |c| {
             c.about("在运行时设置或清除（--clear）本节点的可变显示名称（POST /api/node/profile）")
+        });
+        let s = localize_sub(s, "set-bio", |c| {
+            let c = c.about("设置或清除（--clear）本节点的简介，显示在名称旁边");
+            set_arg_help(c, "text", "简介，最多 160 个字符，不能换行")
+        });
+        let s = localize_sub(s, "announce", |c| {
+            let c = c.about("向全网发布公告，或用 --withdraw 撤回（仅限锚点节点）");
+            let c = set_arg_help(c, "title", "标题，最多 80 个字符");
+            let c = set_arg_help(c, "text", "正文，最多 1000 个字符");
+            let c = set_arg_help(c, "level", "级别：info（通知）| maintenance（维护）| critical（紧急）");
+            let c = set_arg_help(c, "link", "可选：详情页地址，必须是 https://");
+            let c = set_arg_help(c, "days", "多少天后自动消失（1 到 30）");
+            set_arg_help(c, "withdraw", "撤回本节点的公告")
+        });
+        let s = localize_sub(s, "set-avatar", |c| {
+            let c = c.about("设置或清除（--clear）本节点的头像（32×32 像素，16 色）");
+            set_arg_help(c, "code", "头像代码，在任一节点的 /avatar 页面制作")
+        });
+        localize_sub(s, "hide-profile", |c| {
+            let c = c.about("屏蔽某把密钥的违规简介和头像，或用 --undo 恢复显示（仅限锚点节点）");
+            let c = set_arg_help(c, "key", "用户或节点的密钥编号");
+            set_arg_help(c, "undo", "恢复显示")
         })
     });
 

@@ -406,3 +406,10 @@ docker compose up -d
   - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`（基于 `glibc 2.31` 目标的高吞吐发行版，兼容 Debian 11+ / Ubuntu 20.04+ / RHEL 9+）
   - `aarch64-apple-darwin`（macOS Apple Silicon 原生构建）
   - 如需同时向 GHCR 推送 `linux/amd64` + `linux/arm64` 多架构容器镜像，可在仓库 Variables 中设置 `ENABLE_GHCR_PUBLISH = true`。
+
+### 多台节点共用一个地址（负载均衡）
+
+1. 每台节点保留**自己的** `public_url`。其他节点会核对该地址上应答的确实是本节点的密钥，所以它不能指向别的节点。
+2. 所有节点写同一个 `service_url`，也就是客户端使用的共享地址。
+3. **同一个用户每次都要分到同一台**（会话保持）。不同锚点节点分开计票：没有密钥的老用户换到另一台，就会被当成另一个投票人，也无法删除从前一台提交的片段。
+4. 约 5 分钟后用 `curl https://<任一节点>/mesh/v1/nodes` 检查。

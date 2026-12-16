@@ -26,6 +26,7 @@ pub const DOMAIN_NODE_HEARTBEAT_V1: &[u8] = b"bsb-mesh:node-heartbeat:v1:";
 pub const DOMAIN_NODE_CENSUS_V1: &[u8] = b"bsb-mesh:node-census:v1:";
 pub const DOMAIN_DISPLAY_PROFILE_V1: &[u8] = b"bsb-mesh:display-profile:v1:";
 pub const DOMAIN_FED_ANNOUNCE_V1: &[u8] = b"bsb-mesh:fed-announce:v1:";
+pub const DOMAIN_STATEMENT_V1: &[u8] = b"bsb-mesh:statement:v1:";
 
 /// Hybrid Suite 1: Ed25519 + ML-DSA-44 (default for all node, bridge, and native keys).
 pub const SUITE_HYBRID_44: u8 = 0x01;

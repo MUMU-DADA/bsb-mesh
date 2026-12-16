@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BSB-Mesh · Avatar</title>
+<style>
+  :root {
+    color-scheme: light;
+    --sans: system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --page: #f5f6f8; --card: #fff; --card2: #f6f7f9; --ink: #17181a; --ink2: #5c6068;
+    --line: rgba(15, 18, 25, .11); --line2: rgba(15, 18, 25, .24); --accent: #257de0; --bad: #b3261e;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0d0e10; --card: #17181b; --card2: #1e2024; --ink: #eceef1; --ink2: #a3a8b1;
+    --line: rgba(255, 255, 255, .1); --line2: rgba(255, 255, 255, .26); --accent: #338ced; --bad: #f0817f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.55 var(--sans); }
+  /* the same bar as on the console's pages */
+  .top { position: sticky; top: 0; z-index: 5; background: var(--page); border-bottom: 1px solid var(--line); }
+  .top-in { max-width: 1200px; margin: 0 auto; padding: 0 18px; display: flex; align-items: center; gap: 18px; min-height: 56px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; font-weight: 680; font-size: 16px; white-space: nowrap; }
+  .brand svg { flex: none; color: var(--accent); }
+  .nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
+  .nav::-webkit-scrollbar { display: none; }
+  .nav a { position: relative; padding: 17px 12px; color: var(--ink2); text-decoration: none; font-size: 14px; white-space: nowrap; }
+  .nav a:hover { color: var(--ink); }
+  .nav a[aria-current="page"] { color: var(--ink); font-weight: 650; }
+  .nav a[aria-current="page"]::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; }
+  .top-r { margin-left: auto; display: flex; gap: 8px; }
+  .top-r button { padding: 4px 11px; font-size: 13px; white-space: nowrap; }
+  @media (max-width: 900px) { .top-in { flex-wrap: wrap; gap: 0 12px; padding-top: 10px; } .nav { order: 3; width: 100%; } .nav a { padding: 12px 12px; } }
+  @media (max-width: 560px) { .nav { margin: 0 -7px; } .nav a { padding: 12px 7px; } }
+  main { max-width: 900px; margin: 0 auto; padding: 28px 18px 60px; }
+  h1 { font-size: 26px; line-height: 1.25; margin: 0 0 4px; }
+  p { margin: 0; color: var(--ink2); }
+  .cols { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 18px; margin-top: 20px; align-items: start; }
+  @media (max-width: 760px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 16px; min-width: 0; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; }
+  #board { width: 100%; aspect-ratio: 1; display: block; border-radius: 8px; cursor: crosshair; touch-action: none; border: 1px solid var(--line); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, .file { font: inherit; font-size: 14px; color: var(--ink); background: var(--card2); border: 1px solid var(--line); border-radius: 9px; padding: 6px 13px; cursor: pointer; }
+  button:hover, .file:hover { border-color: var(--line2); }
+  button:focus-visible, .file:focus-within, textarea:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button[aria-pressed="true"], .main { background: var(--accent); border-color: transparent; color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  .file input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  #pal { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
+  #pal button { aspect-ratio: 1; padding: 0; border-radius: 7px; border: 1px solid var(--line2); }
+  #pal button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 2px; }
+  label.sl { display: grid; grid-template-columns: 74px 1fr; align-items: center; gap: 10px; font-size: 13.5px; color: var(--ink2); margin-top: 6px; }
+  label.sl input { width: 100%; }
+  textarea { width: 100%; min-height: 96px; font: 12px/1.5 var(--mono); color: var(--ink); background: var(--card2); border: 1px solid var(--line); border-radius: 9px; padding: 9px; resize: vertical; overflow-wrap: anywhere; }
+  .pv { display: flex; align-items: flex-end; gap: 14px; }
+  .pv img { image-rendering: pixelated; display: block; }
+  .pv .r { border-radius: 50%; } .pv .s { border-radius: 26%; }
+  #msg { min-height: 1.6em; font-size: 13.5px; margin-top: 8px; } #msg.bad { color: var(--bad); }
+  code { font: 12.5px var(--mono); overflow-wrap: anywhere; }
+  .mt { margin-top: 12px; }
+</style>
+</head>
+<body>
+<header class="top" id="top" hidden>
+  <div class="top-in">
+    <a class="brand" href="/dashboard"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 4.5 5 18.5h16zM13 4.5v9.3M5 18.5l8-4.7 8 4.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" opacity=".55"/><circle cx="13" cy="4.5" r="2.6" fill="currentColor"/><circle cx="5" cy="18.5" r="2.6" fill="currentColor"/><circle cx="21" cy="18.5" r="2.6" fill="currentColor"/><circle cx="13" cy="13.8" r="2.2" fill="var(--page)" stroke="currentColor" stroke-width="1.6"/></svg><span>BSB-Mesh</span></a>
+    <nav class="nav" id="nav">
+      <a href="/dashboard" data-t="network"></a><a href="/stats/overview" data-t="overview"></a><a href="/stats" data-t="community"></a><a href="/stats/nodes" data-t="nodes"></a><a href="/council" data-t="council"></a><a href="/monitor" data-t="monitor"></a><a href="/avatar" aria-current="page" data-t="tab"></a>
+    </nav>
+    <div class="top-r"><button id="lang" lang=""></button><button id="theme" data-t="theme"></button></div>
+  </div>
+</header>
+<main>
+  <h1 data-t="title"></h1>
+  <p data-t="intro"></p>
+  <div class="cols">
+    <div>
+      <div class="card"><canvas id="board" width="640" height="640" role="img"></canvas>
+        <div class="row mt"><button id="grid" data-t="grid" aria-pressed="true"></button><span id="pos" style="font:12.5px var(--mono);color:var(--ink2)"></span></div></div>
+    </div>
+    <div>
+      <div class="card">
+        <div class="row"><label class="file main"><input id="file" type="file" accept="image/*"><span data-t="open"></span></label><button id="clear" data-t="clear"></button></div>
+        <div id="crop" class="mt" hidden>
+          <label class="sl"><span data-t="zoom"></span><input id="z" type="range" min="1" max="6" step="0.05" value="1"></label>
+          <label class="sl"><span data-t="lr"></span><input id="cx" type="range" min="0" max="1" step="0.01" value="0.5"></label>
+          <label class="sl"><span data-t="ud"></span><input id="cy" type="range" min="0" max="1" step="0.01" value="0.5"></label>
+        </div>
+      </div>
+      <div class="card">
+        <h2 data-t="colours"></h2>
+        <div id="pal"></div>
+        <label class="row mt" style="font-size:13.5px;color:var(--ink2)"><input id="col" type="color"><span data-t="change"></span></label>
+        <div class="row mt"><button data-tool="pen" data-t="pen"></button><button data-tool="fill" data-t="fill"></button><button data-tool="pick" data-t="pick"></button><button id="undo" data-t="undo"></button></div>
+      </div>
+      <div class="card"><h2 data-t="preview"></h2><div class="pv" id="pv"></div></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2 data-t="code"></h2>
+    <textarea id="code" spellcheck="false" autocomplete="off"></textarea>
+    <div class="row mt"><button class="main" id="copy" data-t="copy"></button><button id="copycmd" data-t="copycmd"></button></div>
+    <div id="msg" role="status"></div>
+    <p style="font-size:13.5px" data-t="howext"></p>
+    <p style="font-size:13.5px" data-t="hownode"></p>
+    <p style="font-size:13.5px" data-t="how"></p>
+  </div>
+</main>
+<script>
+'use strict';
+const N = 32, $ = id => document.getElementById(id);
+const get = k => { try { return localStorage.getItem(k); } catch (_) { return null; } };
+const set = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
+const theme = get('bsb-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+const zh = /^zh/i.test(get('bsb-lang') || navigator.language || '');
+document.documentElement.lang = zh ? 'zh-CN' : 'en';
+const T = zh ? {
+  title: '制作头像', tab: '头像', network: '本节点', overview: '全网总览', community: '社区', nodes: '节点', council: '治理', monitor: '本机流量', theme: '深色 / 浅色', intro: '32×32 像素，16 种颜色。图片只在这个浏览器里处理，不会上传。',
+  open: '选择图片', clear: '清空', zoom: '放大', lr: '左右', ud: '上下', colours: '颜色', change: '修改选中的颜色',
+  pen: '画笔', fill: '填充', pick: '取色', undo: '撤销', grid: '像素网格', preview: '预览', code: '头像代码', copy: '复制代码', copycmd: '复制节点命令',
+  how: '画的内容会自动保存在这个浏览器里。已有代码也可以粘贴到上面的框里继续修改。', howext: '插件用户：等插件支持头像后，在插件设置里粘贴代码。', hownode: '节点运营者：复制节点命令，在服务器上运行。',
+  copied: '已复制', badcode: '这不是有效的头像代码', badfile: '无法读取这张图片', nocopy: '浏览器不允许复制，请手动选中代码', board: '画布',
+} : {
+  title: 'Make an Avatar', tab: 'Avatar', network: 'This Node', overview: 'Overview', community: 'Community', nodes: 'Nodes', council: 'Governance', monitor: 'Local Traffic', theme: 'Dark / light', intro: '32×32 pixels, 16 colours. The picture is processed in this browser only and is not uploaded.',
+  open: 'Choose a picture', clear: 'Clear', zoom: 'Zoom', lr: 'Left/right', ud: 'Up/down', colours: 'Colours', change: 'Change the selected colour',
+  pen: 'Pen', fill: 'Fill', pick: 'Pick', undo: 'Undo', grid: 'Pixel grid', preview: 'Preview', code: 'Avatar Code', copy: 'Copy code', copycmd: 'Copy node command',
+  how: 'What you draw is kept in this browser. A code you already have can be pasted into the box above to go on editing.', howext: 'Extension users: paste the code into the settings of the extension, once it supports avatars.', hownode: 'Node operators: copy the node command and run it on the server.',
+  copied: 'Copied', badcode: 'This is not a valid avatar code', badfile: 'This picture cannot be read', nocopy: 'The browser does not allow copying: select the code by hand', board: 'Canvas',
+};
+document.querySelectorAll('[data-t]').forEach(e => { e.textContent = T[e.dataset.t]; });
+document.title = 'BSB-Mesh · ' + T.title;
+$('board').setAttribute('aria-label', T.board);
+
+const START = ['fff', '000', '888', 'ccc', 'e33', 'f93', 'fd4', '5b4', '196', '3bd', '26d', '63c', 'd5a', 'fcb', 'a63', '421'];
+let pal = START.slice(), px = new Uint8Array(N * N), sel = 1, tool = 'pen', past = [], img = null, grid = true, over = null;
+const rgb = c => [0, 1, 2].map(i => parseInt(c[i], 16) * 17);
+const snap = v => Math.max(0, Math.min(15, Math.round(v / 17)));
+const keep = () => { past.push([pal.slice(), px.slice()]); if (past.length > 60) past.shift(); };
+const say = (text, bad) => { $('msg').textContent = text || ''; $('msg').className = bad ? 'bad' : ''; };
+
+function encode() {
+  let s = '';
+  for (let i = 0; i < N * N; i += 2) s += String.fromCharCode(px[i] << 4 | px[i + 1]);
+  return pal.join('') + '.' + btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function decode(code) {
+  const m = /^([0-9a-f]{48})\.([A-Za-z0-9_-]{683})$/.exec(code.trim());
+  if (!m) return false;
+  let s; try { s = atob(m[2].replace(/-/g, '+').replace(/_/g, '/') + '='); } catch (_) { return false; }
+  if (s.length !== 512) return false;
+  keep();
+  pal = m[1].match(/.{3}/g);
+  for (let i = 0; i < 512; i++) { const b = s.charCodeAt(i); px[2 * i] = b >> 4; px[2 * i + 1] = b & 15; }
+  return true;
+}
+function small() {
+  const c = document.createElement('canvas'); c.width = c.height = N;
+  const g = c.getContext('2d'), d = g.createImageData(N, N), colours = pal.map(rgb);
+  for (let i = 0; i < N * N; i++) { const [r, gg, b] = colours[px[i]]; d.data.set([r, gg, b, 255], 4 * i); }
+  g.putImageData(d, 0, 0);
+  return c;
+}
+function draw(keepCode) {
+  const b = $('board'), g = b.getContext('2d'), c = small(), dpr = window.devicePixelRatio || 1;
+  // Whole screen pixels per square, or the lines come out uneven.
+  const s = Math.max(6, Math.round((b.clientWidth || 640) * dpr / N));
+  if (b.width !== s * N) b.width = b.height = s * N;
+  g.imageSmoothingEnabled = false;
+  g.drawImage(c, 0, 0, b.width, b.height);
+  if (grid) {
+    // Dark lines on light squares, light lines on dark ones; a heavier line every 8 squares.
+    const dark = pal.map(p => { const [r, v, l] = rgb(p); return 3 * r + 6 * v + l < 1150; }), thin = Math.max(1, Math.round(dpr)), bold = 2 * thin;
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const ink = dark[px[y * N + x]] ? '255,255,255,' : '0,0,0,';
+      if (x < N - 1) { const m = x % 8 === 7; g.fillStyle = `rgba(${ink}${m ? .5 : .28})`; g.fillRect((x + 1) * s - (m ? bold : thin), y * s, m ? bold : thin, s); }
+      if (y < N - 1) { const m = y % 8 === 7; g.fillStyle = `rgba(${ink}${m ? .5 : .28})`; g.fillRect(x * s, (y + 1) * s - (m ? bold : thin), s, m ? bold : thin); }
+    }
+  }
+  if (over) {
+    const [x, y] = over, w = Math.max(2, Math.round(2 * dpr));
+    g.lineWidth = w; g.strokeStyle = '#000'; g.strokeRect(x * s - w / 2, y * s - w / 2, s + w, s + w);
+    g.strokeStyle = '#fff'; g.strokeRect(x * s + w / 2, y * s + w / 2, s - w, s - w);
+  }
+  $('pos').textContent = over ? `${over[0] + 1}, ${over[1] + 1}` : '';
+  $('grid').setAttribute('aria-pressed', grid);
+  g.lineWidth = Math.max(1, dpr);
+  // What is outside this circle is not seen where avatars are round.
+  g.strokeStyle = 'rgba(128,128,128,.8)'; g.setLineDash([7, 7]); g.beginPath(); g.arc(b.width / 2, b.height / 2, b.width / 2 - 1, 0, 7); g.stroke(); g.setLineDash([]);
+  const url = c.toDataURL();
+  $('pv').replaceChildren(...[[64, 'r'], [40, 's'], [28, 'r'], [22, 's']].map(([w, k]) => { const i = new Image(w, w); i.src = url; i.alt = ''; i.className = k; return i; }));
+  $('pal').replaceChildren(...pal.map((p, i) => { const e = document.createElement('button'); e.style.background = '#' + p; e.setAttribute('aria-pressed', i === sel); e.setAttribute('aria-label', '#' + p); e.onclick = () => { sel = i; draw(true); }; return e; }));
+  $('col').value = '#' + pal[sel].split('').map(h => h + h).join('');
+  document.querySelectorAll('[data-tool]').forEach(e => e.setAttribute('aria-pressed', e.dataset.tool === tool));
+  $('undo').disabled = !past.length;
+  if (!keepCode) $('code').value = encode();
+  set('bsb-avatar', encode());
+}
+
+// ---- picture -> 16 colours
+function fromPicture() {
+  const side = Math.min(img.width, img.height) / +$('z').value, K = 8, big = document.createElement('canvas');
+  big.width = big.height = N * K;
+  const g = big.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#fff'; g.fillRect(0, 0, N * K, N * K); g.imageSmoothingQuality = 'high';
+  g.drawImage(img, (img.width - side) * +$('cx').value, (img.height - side) * +$('cy').value, side, side, 0, 0, N * K, N * K);
+  const d = g.getImageData(0, 0, N * K, N * K).data, pts = [];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const a = [0, 0, 0];
+    for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) { const o = 4 * ((y * K + j) * N * K + x * K + i); a[0] += d[o]; a[1] += d[o + 1]; a[2] += d[o + 2]; }
+    pts.push(a.map(v => v / (K * K)));
+  }
+  // Split the colours in half along their longest side until there are 16 groups, then let the
+  // group centres settle.
+  let groups = [pts];
+  while (groups.length < 16) {
+    let best = -1, axis = 0, wide = 0;
+    groups.forEach((q, i) => { for (let a = 0; a < 3; a++) { let lo = 255, hi = 0; for (const p of q) { lo = Math.min(lo, p[a]); hi = Math.max(hi, p[a]); } if ((hi - lo) * Math.sqrt(q.length) > wide) { wide = (hi - lo) * Math.sqrt(q.length); best = i; axis = a; } } });
+    if (best < 0) break;
+    const q = groups[best].slice().sort((p, r) => p[axis] - r[axis]), h = q.length >> 1;
+    groups.splice(best, 1, q.slice(0, h), q.slice(h));
+  }
+  const mean = q => [0, 1, 2].map(a => q.reduce((s, p) => s + p[a], 0) / q.length);
+  const dist = (p, c) => 3 * (p[0] - c[0]) ** 2 + 6 * (p[1] - c[1]) ** 2 + 2 * (p[2] - c[2]) ** 2;
+  const nearest = (p, cs) => { let b = 0, bd = Infinity; cs.forEach((c, i) => { const v = dist(p, c); if (v < bd) { bd = v; b = i; } }); return b; };
+  let cs = groups.map(mean);
+  for (let n = 0; n < 10; n++) { const q = cs.map(() => []); for (const p of pts) q[nearest(p, cs)].push(p); cs = cs.map((c, i) => q[i].length ? mean(q[i]) : c); }
+  const found = [...new Set(cs.map(c => c.map(v => snap(v).toString(16)).join('')))];
+  while (found.length < 16) found.push('000');
+  pal = found; cs = pal.map(rgb);
+  pts.forEach((p, i) => { px[i] = nearest(p, cs); });
+  sel = Math.min(sel, 15);
+}
+function load(file) {
+  if (!file) return;
+  const url = URL.createObjectURL(file), i = new Image();
+  i.onload = () => { img = i; $('z').value = 1; $('cx').value = $('cy').value = .5; $('crop').hidden = false; keep(); fromPicture(); say(''); draw(); };
+  i.onerror = () => { URL.revokeObjectURL(url); say(T.badfile, true); };
+  i.src = url;
+}
+$('file').onchange = e => { load(e.target.files[0]); e.target.value = ''; };
+['z', 'cx', 'cy'].forEach(id => { $(id).oninput = () => { if (img) { fromPicture(); draw(); } }; });
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); load(e.dataTransfer.files[0]); });
+
+// ---- drawing by hand
+const where = e => { const r = $('board').getBoundingClientRect(), f = v => Math.max(0, Math.min(N - 1, Math.floor(v * N))); return [f((e.clientX - r.left) / r.width), f((e.clientY - r.top) / r.height)]; };
+let lastPt = null;
+function line(a, b) { const n = Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), 1); for (let i = 0; i <= n; i++) px[Math.round(a[1] + (b[1] - a[1]) * i / n) * N + Math.round(a[0] + (b[0] - a[0]) * i / n)] = sel; }
+function fill(x, y) { const from = px[y * N + x]; if (from === sel) return; const todo = [[x, y]]; while (todo.length) { const [u, v] = todo.pop(); if (u < 0 || v < 0 || u >= N || v >= N || px[v * N + u] !== from) continue; px[v * N + u] = sel; todo.push([u + 1, v], [u - 1, v], [u, v + 1], [u, v - 1]); } }
+$('board').onpointerdown = e => {
+  const p = where(e);
+  if (tool === 'pick') { sel = px[p[1] * N + p[0]]; tool = 'pen'; draw(true); return; }
+  keep();
+  if (tool === 'fill') fill(...p); else { try { e.target.setPointerCapture(e.pointerId); } catch (_) {} lastPt = p; line(p, p); }
+  draw();
+};
+$('board').onpointermove = e => {
+  const p = where(e), same = over && over[0] === p[0] && over[1] === p[1];
+  over = e.pointerType === 'touch' ? null : p;
+  if (lastPt) { line(lastPt, p); lastPt = p; draw(); } else if (!same) draw(true);
+};
+$('board').onpointerup = $('board').onpointercancel = () => { lastPt = null; };
+$('board').onpointerleave = () => { over = null; draw(true); };
+$('grid').onclick = () => { grid = !grid; draw(true); };
+addEventListener('resize', () => draw(true));
+document.querySelectorAll('[data-tool]').forEach(e => { e.onclick = () => { tool = e.dataset.tool; draw(true); }; });
+$('undo').onclick = () => { const p = past.pop(); if (p) { [pal, px] = p; draw(); } };
+$('clear').onclick = () => { keep(); pal = START.slice(); px = new Uint8Array(N * N); img = null; $('crop').hidden = true; draw(); };
+$('col').onchange = e => { keep(); pal[sel] = rgbHex(e.target.value); draw(); };
+const rgbHex = v => [1, 3, 5].map(i => snap(parseInt(v.slice(i, i + 2), 16)).toString(16)).join('');
+$('code').oninput = e => { if (decode(e.target.value)) { say(''); draw(true); } else say(T.badcode, true); };
+const copy = async text => { try { await navigator.clipboard.writeText(text); say(T.copied); } catch (_) { $('code').select(); say(T.nocopy, true); } };
+$('copy').onclick = () => copy(encode());
+$('copycmd').onclick = () => copy('bsb-mesh node set-avatar --code ' + encode());
+
+// (Opened from a file there is no console to go back to.)
+$('top').hidden = !/^https?:$/.test(location.protocol);
+const here = document.querySelector('.nav [aria-current]'); $('nav').scrollLeft = here.offsetLeft;
+$('lang').textContent = zh ? 'English' : '中文'; $('lang').lang = zh ? 'en' : 'zh-CN';
+$('lang').onclick = () => { set('bsb-lang', zh ? 'en' : 'zh-CN'); location.reload(); };
+$('theme').onclick = () => { const r = document.documentElement, next = r.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'; set('bsb-theme', next); r.setAttribute('data-theme', next); draw(true); };
+if (decode(get('bsb-avatar') || '')) past = [];
+draw();
+</script>
+</body>
+</html>

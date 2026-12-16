@@ -10,6 +10,7 @@ use crate::protocol::{
     NODE_CENSUS_FORMAT_VERSION,
 };
 use crate::sql_params;
+use crate::trust::TrustSnapshot;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -867,6 +868,27 @@ pub fn query_node_census_summary<C: DbConn + ?Sized>(
         today_active_nodes: today_nodes.len(),
         lifetime_verified_nodes: lifetime_nodes.len(),
     })
+}
+
+/// Nodes that anchor nodes in force have seen at work since `since_date`.
+pub fn recently_witnessed_nodes<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    since_date: &str,
+) -> Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    conn.query_each(
+        "SELECT DISTINCT anchor_pubkey, node_pubkey FROM daily_node_census WHERE stat_date >= ?1",
+        sql_params![since_date],
+        |r| {
+            let (anchor, node): (String, String) = (r.get(0)?, r.get(1)?);
+            if trust.is_anchor(&anchor) && !trust.is_banned(&node) {
+                out.insert(node);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
 pub fn query_node_census_latest_seq<C: DbConn + ?Sized>(conn: &C) -> Result<u64> {

@@ -1763,6 +1763,20 @@ pub mod pg {
             CREATE INDEX IF NOT EXISTS idx_display_profiles_subject ON display_profiles(subject_kind, subject_id);
             CREATE INDEX IF NOT EXISTS idx_display_profiles_signer ON display_profiles(signer_pubkey);
 
+            CREATE TABLE IF NOT EXISTS statements (
+                kind TEXT COLLATE "C" NOT NULL,
+                signer TEXT COLLATE "C" NOT NULL,
+                rev BIGINT NOT NULL,
+                updated_at BIGINT NOT NULL,
+                expires_at BIGINT NOT NULL DEFAULT 0,
+                live BIGINT NOT NULL DEFAULT 1,
+                hash TEXT COLLATE "C" NOT NULL,
+                raw_json TEXT COLLATE "C" NOT NULL,
+                recv_seq BIGINT NOT NULL,
+                PRIMARY KEY (kind, signer)
+            );
+            CREATE INDEX IF NOT EXISTS idx_statements_seq ON statements(recv_seq);
+
             CREATE TABLE IF NOT EXISTS peer_cursors (
                 peer_url TEXT COLLATE "C" PRIMARY KEY,
                 peer_pubkey TEXT COLLATE "C" NOT NULL DEFAULT '',

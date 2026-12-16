@@ -567,7 +567,7 @@ async fn postgres_reconnect_statement_cache_and_5000_row_batch_rollup() {
                 let conn = PgConn::connect(&clean_url).expect("connect BSB_TEST_POSTGRES_URL");
                 conn.execute_batch(
                     "DROP TABLE IF EXISTS \
-                     display_profiles, daily_node_census, node_census_rollups, local_node_witnesses, \
+                     display_profiles, statements, daily_node_census, node_census_rollups, local_node_witnesses, \
                      daily_skip_counters, stats_rollups, local_skip_counters, \
                      user_names, segments_view, events_set_aside, events, keys, \
                      genesis_vip_users, lock_category_hashes, genesis_lock_categories, \

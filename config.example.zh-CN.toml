@@ -64,6 +64,10 @@ name = ""
 listen = "127.0.0.1:9876"
 # 向联邦对等节点通告的公网访问基地址（可选；生产环境必须为公网 https:// 地址）
 public_url = ""
+# 客户端使用的地址（会出现在各节点的 `GET /mesh/v1/nodes` 列表里）。不写则与 `public_url` 相同。
+# 多台节点可以写同一个地址（负载均衡）；`public_url` 仍必须只指向本节点自己。
+# 写成空字符串表示：本节点不接待客户端。
+# service_url = "https://api.example.com"
 # SQLite 数据库文件路径（WAL 模式）
 db_path = "./data/bsb-mesh.db"
 # 节点身份混合密钥对（Ed25519 + ML-DSA-44），由 `bsb-mesh init` 自动生成

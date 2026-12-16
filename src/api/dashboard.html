@@ -89,9 +89,11 @@
   .brand { display: flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; font-weight: 680; font-size: 16px; white-space: nowrap; }
   .brand svg { flex: none; color: var(--accent); }
   .brand small { font-weight: 400; color: var(--ink3); font-size: 12.5px; }
+  @media (max-width: 1380px) { .brand small { display: none; } }
   .nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
   .nav::-webkit-scrollbar { display: none; }
   .nav a { position: relative; padding: 17px 12px; color: var(--ink2); text-decoration: none; font-size: 14px; white-space: nowrap; }
+  @media (max-width: 1120px) { .nav a { padding-left: 8px; padding-right: 8px; } }
   .nav a:hover { color: var(--ink); }
   .nav a[aria-current="page"] { color: var(--ink); font-weight: 650; }
   .nav a[aria-current="page"]::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; }
@@ -133,6 +135,9 @@
   .card-h .hint { color: var(--ink3); font-size: 12.5px; font-weight: 400; margin-left: 8px; }
   .card-h .ctl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .note { color: var(--ink3); font-size: 12.5px; margin-top: 12px; }
+  .news-t { white-space: pre-line; overflow-wrap: anywhere; }
+  .news-m { color: var(--ink2); font-size: 12.5px; margin-top: 4px; }
+  .bio { margin-top: 12px; color: var(--ink2); overflow-wrap: anywhere; }
   .lead { color: var(--ink2); font-size: 14px; margin: -4px 0 16px; max-width: 76ch; }
 
   /* ---- figures ---- */
@@ -194,6 +199,7 @@
   .bbtn { border: 0; background: none; padding: 0; cursor: pointer; }
   .av { flex: none; border-radius: 26%; display: block; }
   .av.u { border-radius: 50%; }
+  .av.own { image-rendering: pixelated; object-fit: cover; }
   .av .bg { fill: hsl(var(--h) var(--av-bg-s) var(--av-bg-l)); }
   .av .fg { fill: hsl(var(--h) var(--av-fg-s) var(--av-fg-l)); }
 
@@ -365,6 +371,7 @@
     .wrap { padding: 0 16px; }
     .card { padding: 16px; } .tw { margin: 0 -16px; padding: 0 16px; }
     .brand small, .hs { display: none; }
+    .nav a { padding: 12px 7px; }
     br.m { display: inline; }
     .hero-t { grid-template-columns: minmax(0, 1fr); gap: 12px; } .hero-t .tile { border-left: 0; padding-left: 0; }
     .tile .v { font-size: 24px; } .big { font-size: 42px; }
@@ -390,6 +397,7 @@
       <a href="/stats/nodes" data-nav="nodes" data-i18n="nav.nodes">Nodes</a>
       <a href="/council" data-nav="council" data-i18n="nav.council">Governance</a>
       <a href="/monitor" data-nav="monitor" data-i18n="nav.monitor">Local Traffic</a>
+      <a href="/avatar" data-i18n="nav.avatar">Avatar</a>
     </nav>
     <div class="top-r">
       <span class="live" id="live"><span class="dot"></span><b data-i18n="live.connecting">Connecting</b></span>
@@ -401,6 +409,7 @@
 
 <main id="main" class="wrap">
   <div id="notices"></div>
+  <div id="news"></div>
   <div id="tab-err"></div>
 
   <!-- 1. this node (/dashboard) -->
@@ -586,9 +595,18 @@ const I18N = {
     'nav.nodes': 'Nodes',
     'nav.council': 'Governance',
     'nav.monitor': 'Local Traffic',
+    'nav.avatar': 'Avatar',
+    'av.mine': 'Make one for yourself',
     'live.connecting': 'Connecting',
     'live.disconnected': 'Disconnected',
     'live.retrying': 'Retrying',
+    'news.info': 'Notice',
+    'news.maintenance': 'Maintenance',
+    'news.critical': 'Important',
+    'news.by': 'Announced by {who} · {when}',
+    'news.more': 'Details',
+    'dr.bioHidden': 'Introduction and picture were hidden by an anchor node.',
+    'dr.off': 'Switched off by its owner',
     'live.tip': '{title}: {text}\nUpdated at {clock}',
     'theme.toggle': 'Toggle theme',
     'footer.api': 'Open API',
@@ -1125,9 +1143,18 @@ const I18N = {
     'nav.nodes': '节点',
     'nav.council': '治理',
     'nav.monitor': '本机流量',
+    'nav.avatar': '头像',
+    'av.mine': '我也做一个头像',
     'live.connecting': '连接中',
     'live.disconnected': '连接中断',
     'live.retrying': '正在重试',
+    'news.info': '通知',
+    'news.maintenance': '维护',
+    'news.critical': '重要',
+    'news.by': '{who} 发布 · {when}',
+    'news.more': '查看详情',
+    'dr.bioHidden': '简介和头像已被锚点节点屏蔽。',
+    'dr.off': '已由本人停用',
     'live.tip': '{title}：{text}\n更新于 {clock}',
     'theme.toggle': '切换配色',
     'footer.api': '开放接口',
@@ -1866,7 +1893,36 @@ function hashHex(s) {
 // A small symmetric pattern drawn from a key, so that the same key looks the same everywhere and two
 // different keys are easy to tell apart at a glance. Round = a person, rounded square = a node or a hash.
 const avCache = new Map();
+// Pictures people made themselves (32x32 pixels, 16 colours), fetched for what is on the page;
+// everybody else keeps the pattern drawn from the key.
+const ownPic = new Map(), askedPic = new Set();
+let picTimer = 0;
+function picUrl(a) {
+  const c = document.createElement('canvas'); c.width = c.height = 32;
+  const g = c.getContext('2d'), d = g.createImageData(32, 32), raw = atob(a.pixels.replace(/-/g, '+').replace(/_/g, '/'));
+  const pal = a.palette.match(/.{3}/g).map(x => [0, 1, 2].map(i => parseInt(x[i], 16) * 17));
+  for (let i = 0; i < 1024; i++) { const b = raw.charCodeAt(i >> 1); d.data.set([...pal[i & 1 ? b & 15 : b >> 4], 255], 4 * i); }
+  g.putImageData(d, 0, 0);
+  return c.toDataURL();
+}
+const picImg = (key, size, round) => `<img class="av own${round ? ' u' : ''}" src="${ownPic.get(key)}" width="${size}" height="${size}" alt="">`;
 function avatar(key, size, round) {
+  if (ownPic.has(key)) return picImg(key, size, round);
+  if (!/^[0-9a-f]{64}$/.test(key) || askedPic.has(key)) return pattern(key, size, round);
+  clearTimeout(picTimer); picTimer = setTimeout(fetchPics, 150);
+  return pattern(key, size, round).replace('<svg ', `<svg data-av="${key}" `);
+}
+function fetchPics() {
+  const keys = [...new Set([...document.querySelectorAll('svg[data-av]')].map(e => e.dataset.av))].filter(k => !askedPic.has(k)).slice(0, 50);
+  if (!keys.length) return;
+  keys.forEach(k => askedPic.add(k));
+  fetch('/mesh/v1/avatars?keys=' + keys.join(',')).then(r => r.ok ? r.json() : { avatars: {} }).then(d => {
+    for (const [k, a] of Object.entries(d.avatars || {})) { try { ownPic.set(k, picUrl(a)); } catch (_) {} }
+    document.querySelectorAll('svg[data-av]').forEach(e => { if (ownPic.has(e.dataset.av)) e.outerHTML = picImg(e.dataset.av, e.getAttribute('width'), e.classList.contains('u')); });
+    fetchPics();
+  }, () => {});
+}
+function pattern(key, size, round) {
   const ck = key + '|' + size + '|' + (round ? 1 : 0);
   const hit = avCache.get(ck); if (hit) return hit;
   const h = hashHex(key);
@@ -2124,6 +2180,22 @@ const LOAD = {
   },
 };
 
+// Announcements of the anchor nodes: above every page, fetched every few minutes.
+let newsAt = 0;
+function renderNews() {
+  put('news', (S.news || []).map(n => {
+    const cls = n.level === 'info' ? 'info' : n.level === 'critical' ? 'bad' : 'warn';
+    const who = (n.anchor_name || '').trim() || shortId(n.anchor);
+    const link = /^https:\/\//.test(n.link || '') ? ` · <a class="link" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer nofollow">${esc(t('news.more'))}</a>` : '';
+    return `<div class="nt ${cls}"><span class="ic ${cls}">${I.warn}</span><div><b>${esc(t('news.' + (n.level === 'info' || n.level === 'critical' ? n.level : 'maintenance')))}${isZh() ? '：' : ': '}${esc(n.title)}</b>${n.text ? `<div class="news-t">${esc(n.text)}</div>` : ''}<div class="news-m">${esc(t('news.by', { who, when: ago(n.updated_at) }))}${link}</div></div></div>`;
+  }).join(''));
+}
+function loadNews() {
+  if (Date.now() - newsAt < 300000) { renderNews(); return; }
+  newsAt = Date.now();
+  // (An older node has no announcements: nothing to show, nothing to report.)
+  api('/mesh/v1/announcements').then(d => { S.news = d.announcements || []; renderNews(); }, () => {});
+}
 function renderTabErr() {
   const err = S.tabErr;
   if (!err) { put('tab-err', ''); return; }
@@ -2161,6 +2233,7 @@ async function refresh(background) {
       if (mySeq !== refreshSeq) return net;
       S.net = net;
       renderShell();
+      loadNews();
       if (S.tab === 'network') renderNetwork();
       if (S.tab === 'council' && S.cn) renderCouncil();
       return net;
@@ -2406,7 +2479,7 @@ function renderNetwork() {
 
   const fp = (label, hint, hash, none) => {
     const hx = /^[0-9a-f]{16,}$/i.test(String(hash || '')) ? String(hash) : '';
-    return `<div class="fp">${avatar(hx || label, 34, false)}<div><div class="t"><span data-tip="${esc(hint)}">${esc(label)}</span>${hx && isEmptyRoot(hx) ? badge('', t('nw.fp.empty')) : ''}</div><code>${hx ? groupHash(hx) : `<span class="muted">${esc(none || t('nw.fp.none'))}</span>`}</code></div>${hx ? copyBtn(hx) : '<span></span>'}</div>`;
+    return `<div class="fp">${pattern(hx || label, 34, false)}<div><div class="t"><span data-tip="${esc(hint)}">${esc(label)}</span>${hx && isEmptyRoot(hx) ? badge('', t('nw.fp.empty')) : ''}</div><code>${hx ? groupHash(hx) : `<span class="muted">${esc(none || t('nw.fp.none'))}</span>`}</code></div>${hx ? copyBtn(hx) : '<span></span>'}</div>`;
   };
   const row = (k, v) => `<span class="k">${esc(k)}</span><span class="mono" style="overflow-wrap:anywhere">${esc(v || '—')}</span>${v ? copyBtn(v) : '<span></span>'}`;
   const siteRoots = Object.entries(rec.site_roots_xor || {}).map(([k, v]) => row(t('nw.fp.siteEvents', { site: siteName(k) }), v)).join('')
@@ -2822,6 +2895,18 @@ function openDrawer(kind, id) {
   $('drawer').focus({ preventScroll: true });
   const db = $('drawer-b'); if (db) db.scrollTop = 0;
   fetchDrawer(false);
+  if (/^[0-9a-f]{64}$/.test(id)) {
+    const dr = S.drawer;
+    api('/mesh/v1/statements/' + id).then(d => { dr.intro = d; if (S.drawer === dr) renderDrawer(); }, () => {});
+  }
+}
+// What the key says about itself.
+function introBlock(dr) {
+  const x = dr && dr.intro; if (!x) return '';
+  if (x.deactivated) return `<p style="margin-top:14px">${badge('warn', t('dr.off'))}</p>`;
+  if ((x.hidden_by || []).length) return `<p class="bio muted">${esc(t('dr.bioHidden'))}</p>`;
+  return (x.bio ? `<p class="bio">${esc(x.bio)}</p>` : '')
+    + (x.avatar ? `<p style="margin-top:8px"><a class="link" href="/avatar">${esc(t('av.mine'))} →</a></p>` : '');
 }
 function closeDrawer() {
   if (drawerCtrl) { try { drawerCtrl.abort(); } catch (_) {} drawerCtrl = null; }
@@ -2840,6 +2925,7 @@ function userDrawer(uid, d, dr) {
   const totalListed = d.totalListedSubmissions != null ? num(d.totalListedSubmissions) : Math.max(num(lt.submissions), rec.length);
   const pager = drawerPager(dr, totalListed);
   return `<div class="dh">${avatar(uid, 52, true)}<div style="min-width:0"><div class="nm">${esc(named ? d.userName : shortId(uid))}</div><div class="id"><span>${esc(shortId(uid))}</span>${copyBtn(uid)}</div></div></div>
+    ${introBlock(dr)}
     ${d.isNode ? `<p style="margin-top:14px">${roleBadge(d.nodeRole || 'community', d.isSeed)} <button class="btn" data-node="${esc(uid)}" style="margin-left:6px">${esc(t('dr.viewNode'))}</button></p>` : ''}
     <div class="dt">
       <div class="tile"><div class="l">${esc(t('dr.u.subs'))}</div><div class="v" title="${int(lt.submissions)}">${big(lt.submissions)}</div><div class="s">${esc(t('dr.u.subsSub', { used: compact(lt.usedSegments), today: int(d.todaySubmissions) }))}</div></div>
@@ -2861,6 +2947,7 @@ function nodeDrawer(d, dr) {
   const totalSegs = d.totalSegments != null ? num(d.totalSegments) : Math.max(num(n.validSubmissions), segs.length);
   const pager = drawerPager(dr, totalSegs);
   return `<div class="dh">${avatar(n.nodePubkey, 52, false)}<div style="min-width:0"><div class="nm">${esc((n.nodeName || '').trim() || shortId(n.nodePubkey))}</div><div class="id"><span>${esc(shortId(n.nodePubkey))}</span>${copyBtn(n.nodePubkey)}</div></div></div>
+    ${introBlock(dr)}
     <p style="margin-top:14px">${roleBadge(n.role, n.isSeed)} ${reachBadge(n.reachability)} ${badge('', `v${n.version}`)} ${badge('', t('dr.n.suite', { suite: n.suite }))}</p>
     <p class="meta mono" style="overflow-wrap:anywhere">${esc(n.publicUrl || t('nd.noPublicUrl'))}</p>
     <div class="dt">

@@ -26,9 +26,11 @@ const MAX_FAST_SYNC_PAGES: usize = 8;
 const MAX_ROLLUP_SYNC_PAGES: usize = 8;
 const ROLLUP_RESCAN_MIN_GAP_MS: u64 = 30 * 60 * 1000;
 const ROLLUP_FULL_REREAD_MS: u64 = 24 * 3600 * 1000;
+/// Shortest time between two complete readings of one peer's statements.
+const STATEMENT_REREAD_MS: u64 = 3600 * 1000;
 const MAX_OUTBOUND_JSON_BYTES: usize = 2 * 1024 * 1024; // 2 MB Gzip-bomb cap
 
-async fn read_json_bounded<T: DeserializeOwned>(
+pub(crate) async fn read_json_bounded<T: DeserializeOwned>(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<T> {
@@ -877,6 +879,37 @@ pub fn spawn_background_loops(state: AppState) {
             loop {
                 reconcile_all_peers(&st).await;
                 tokio::time::sleep(interval).await;
+            }
+        });
+    }
+
+    // 4b. Signed statements (introductions, announcements, service addresses). Not part of the
+    //     network's results, so this also runs on a node too old for the network's rules.
+    {
+        let st = state.clone();
+        let interval = Duration::from_secs(st.config.stats.rollup_sync_interval_secs.max(5));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            loop {
+                sync_all_peers_statements(&st).await;
+                tokio::time::sleep(interval).await;
+            }
+        });
+    }
+
+    // 4c. Where clients can be sent: say where this node serves them, and look at the others.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            loop {
+                if let Err(e) = crate::discovery::publish_own_service(&st).await {
+                    warn!("could not publish this node's service address: {e}");
+                }
+                if let Err(e) = crate::discovery::refresh(&st).await {
+                    warn!("could not refresh the list of service addresses: {e}");
+                }
+                tokio::time::sleep(Duration::from_secs(crate::discovery::ROUND_SECS)).await;
             }
         });
     }
@@ -2398,6 +2431,98 @@ pub async fn broadcast_display_profile(state: &AppState, profile: SignedDisplayP
                 .await;
         });
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FedStatementsPage {
+    /// Fingerprint of everything the serving node holds.
+    pub root: String,
+    /// (Left as JSON: a kind this node does not know must not spoil the page.)
+    pub statements: Vec<serde_json::Value>,
+    pub last_seq: u64,
+    pub latest_seq: u64,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Pass statements on to peers right away. (Whoever misses it gets them with the next round.)
+pub fn broadcast_statements(state: &AppState, statements: Vec<serde_json::Value>) {
+    if !state.config.federation.enabled || statements.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({ "statements": statements });
+    for peer in data_peer_urls(state).into_iter().take(12) {
+        let http = state.http.clone();
+        let body = payload.clone();
+        tokio::spawn(async move {
+            let _ = http
+                .post(format!("{peer}/fed/v1/statements"))
+                .timeout(Duration::from_secs(4))
+                .json(&body)
+                .send()
+                .await;
+        });
+    }
+}
+
+pub async fn sync_all_peers_statements(state: &AppState) {
+    let peers = data_peer_urls(state);
+    run_for_peers(state, peers, "statement sync", false, |st, url| async move {
+        sync_one_peer_statements(&st, &url).await
+    })
+    .await;
+}
+
+/// Pull a peer's statements from where the last round stopped. A peer that does not know them yet
+/// (404) is simply an older version.
+pub async fn sync_one_peer_statements(state: &AppState, peer_url: &str) -> Result<usize> {
+    let own_root = || async {
+        let cache = state.db.statements_root.clone();
+        state.db.reader.with_db(move |conn| cache.get(conn)).await
+    };
+    let root_before = own_root().await?;
+    let mut cursor = state.peers.statements_cursor(peer_url);
+    let mut accepted = 0usize;
+    for page_no in 0..MAX_ROLLUP_SYNC_PAGES {
+        let mut url = format!("{peer_url}/fed/v1/statements?since_seq={cursor}&limit=200");
+        if page_no == 0 {
+            url.push_str(&format!("&if_root={root_before}"));
+        }
+        let resp = state.http.get(&url).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(accepted);
+        }
+        let page: FedStatementsPage =
+            read_json_bounded(resp.error_for_status()?, MAX_OUTBOUND_JSON_BYTES).await?;
+        if page_no == 0 && page.root == root_before {
+            state.peers.set_statements_cursor(peer_url, page.latest_seq);
+            return Ok(0);
+        }
+        if page.latest_seq < cursor {
+            // The peer started over with an empty database.
+            cursor = 0;
+            state.peers.set_statements_cursor(peer_url, 0);
+            continue;
+        }
+        if !page.statements.is_empty() {
+            let res = state.verify_and_merge_statements(page.statements).await?;
+            accepted += res.accepted;
+            penalize_if_invalid(state, peer_url, res.invalid);
+        }
+        if page.last_seq > cursor {
+            cursor = page.last_seq;
+            state.peers.set_statements_cursor(peer_url, cursor);
+        }
+        if !page.has_more {
+            if own_root().await? != page.root {
+                // Something was passed over earlier (a slow clock, an unknown kind), or this node
+                // has more than the peer. Only reading everything again can tell.
+                state.peers.reread_statements(peer_url, STATEMENT_REREAD_MS);
+            }
+            break;
+        }
+    }
+    Ok(accepted)
 }
 
 pub async fn sync_all_peers_profiles(state: &AppState) {

@@ -11,6 +11,8 @@ pub mod crypto;
 #[forbid(unsafe_code)]
 pub mod db;
 #[forbid(unsafe_code)]
+pub mod discovery;
+#[forbid(unsafe_code)]
 pub mod federation;
 #[forbid(unsafe_code)]
 pub mod i18n;
@@ -27,6 +29,8 @@ pub mod protocol;
 pub mod sites;
 #[forbid(unsafe_code)]
 pub mod state;
+#[forbid(unsafe_code)]
+pub mod statements;
 #[forbid(unsafe_code)]
 pub mod trust;
 pub mod tui;

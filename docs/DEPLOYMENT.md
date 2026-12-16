@@ -407,3 +407,10 @@ Optional Compose profiles:
   - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` (high-throughput `glibc 2.31` baseline, compatible with Debian 11+ / Ubuntu 20.04+ / RHEL 9+)
   - `aarch64-apple-darwin` (native macOS Apple Silicon build)
   - To also publish multi-arch `linux/amd64` + `linux/arm64` container images to GHCR, set repository variable `ENABLE_GHCR_PUBLISH = true`.
+
+### Several nodes behind one address (load balancing)
+
+1. Every node keeps its OWN `public_url`; peers check that this node's key answers there, so it must not lead to another node.
+2. Give all of them the same `service_url`, the shared address clients use.
+3. **Send each user to the same node every time** (session affinity / sticky sessions). Two anchor nodes count votes separately: a user without a key who lands on another node is a second voter there, and cannot remove a segment sent in through the first one.
+4. Check with `curl https://<any node>/mesh/v1/nodes` after about 5 minutes.

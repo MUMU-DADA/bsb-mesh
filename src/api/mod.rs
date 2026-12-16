@@ -1,6 +1,7 @@
 pub mod bsb;
 pub mod fed;
 pub mod mesh;
+pub mod statements;
 pub mod stats;
 pub mod telemetry;
 
@@ -179,6 +180,7 @@ pub fn build_router(state: AppState) -> Router {
     let local_node_router = Router::new()
         .merge(local_node_needs_list)
         .route("/api/node/profile", post(bsb::post_node_profile))
+        .route("/api/node/statement", post(statements::post_node_statement))
         .with_state(state.clone());
 
     let traffic_state = state.clone();
@@ -187,6 +189,7 @@ pub fn build_router(state: AppState) -> Router {
         // Built-in live decentralized network & BSB statistics console + Prometheus metrics
         .route("/", get(telemetry::get_dashboard))
         .route("/dashboard", get(telemetry::get_dashboard))
+        .route("/avatar", get(telemetry::get_avatar_maker))
         .route("/stats", get(telemetry::get_dashboard))
         .route("/stats/", get(telemetry::get_dashboard))
         .route("/stats/overview", get(telemetry::get_dashboard))
@@ -240,6 +243,11 @@ pub fn build_router(state: AppState) -> Router {
             get(fed::get_fed_profiles).post(fed::post_fed_profiles),
         )
         .route("/mesh/v1/views", post(mesh::post_mesh_views))
+        .route("/mesh/v1/statements", post(statements::post_mesh_statements))
+        .route("/mesh/v1/statements/{key_id}", get(statements::get_mesh_key_statements))
+        .route("/mesh/v1/avatars", get(statements::get_mesh_avatars))
+        .route("/mesh/v1/announcements", get(statements::get_mesh_announcements))
+        .route("/mesh/v1/nodes", get(statements::get_mesh_nodes))
         // Decentralized Federation Sync & Telemetry API (/fed/v1/*)
         .route("/fed/v1/info", get(fed::get_fed_info))
         .route("/fed/v1/network", get(telemetry::get_fed_network))
@@ -259,6 +267,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/fed/v1/profiles",
             get(fed::get_fed_profiles).post(fed::post_fed_profiles),
+        )
+        .route(
+            "/fed/v1/statements",
+            get(statements::get_fed_statements).post(statements::post_fed_statements),
         )
         .route("/fed/v1/node-challenge", get(fed::get_fed_node_challenge))
         .route("/fed/v1/node-heartbeat", post(fed::post_fed_node_heartbeat))

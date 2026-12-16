@@ -4,6 +4,7 @@ pub mod genesis;
 pub mod node_census;
 pub mod profiles;
 pub mod repo;
+pub mod statements;
 pub mod stats;
 pub mod traits;
 
@@ -354,6 +355,20 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             PRIMARY KEY (subject_kind, subject_id, signer_pubkey)
         );
 
+        -- Signed statements (presentation only): the latest one per kind and signer
+        CREATE TABLE IF NOT EXISTS statements (
+            kind TEXT NOT NULL,
+            signer TEXT NOT NULL,
+            rev INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL DEFAULT 0,
+            live INTEGER NOT NULL DEFAULT 1,
+            hash TEXT NOT NULL,
+            raw_json TEXT NOT NULL,
+            recv_seq INTEGER NOT NULL,
+            PRIMARY KEY (kind, signer)
+        );
+
         -- Federation peer sync cursor & health state
         CREATE TABLE IF NOT EXISTS peer_cursors (
             peer_url TEXT PRIMARY KEY,
@@ -460,6 +475,7 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
         CREATE INDEX IF NOT EXISTS idx_display_profiles_seq ON display_profiles(recv_seq);
         CREATE INDEX IF NOT EXISTS idx_display_profiles_subject ON display_profiles(subject_kind, subject_id);
         CREATE INDEX IF NOT EXISTS idx_display_profiles_signer ON display_profiles(signer_pubkey);
+        CREATE INDEX IF NOT EXISTS idx_statements_seq ON statements(recv_seq);
         "#,
     )?;
 
@@ -1761,6 +1777,10 @@ pub enum WriteCommand {
         profiles: Vec<(SignedDisplayProfile, u8, Vec<u8>)>,
         reply: oneshot::Sender<Result<RollupMergeOutcome>>,
     },
+    MergeStatements {
+        statements: Vec<crate::statements::SignedStatement>,
+        reply: oneshot::Sender<Result<RollupMergeOutcome>>,
+    },
     SyncConfiguredNodeName {
         kp: Arc<NodeKeyPair>,
         raw_name: String,
@@ -2521,6 +2541,9 @@ pub struct DbHandle {
     pub ready_genesis_services: Arc<RwLock<BTreeSet<String>>>,
     /// Monotonically incremented whenever effective hosted sites expand (triggers rollup cursor rewind).
     pub service_scope_epoch: Arc<AtomicU64>,
+    deactivated_keys: Arc<RwLock<Arc<HashSet<String>>>>,
+    /// The fingerprint of the statements, computed once per change.
+    pub statements_root: Arc<statements::RootCache>,
 }
 
 impl DbHandle {
@@ -3201,6 +3224,10 @@ impl DbHandle {
                 }
             })?;
 
+        let deactivated_keys = Arc::new(RwLock::new(Arc::new(
+            reader.with_db_sync(|conn| statements::load_deactivated(conn))?,
+        )));
+
         Ok(Self {
             reader,
             writer: Arc::new(WriterInner {
@@ -3231,6 +3258,8 @@ impl DbHandle {
             active_synced_services,
             ready_genesis_services,
             service_scope_epoch,
+            deactivated_keys,
+            statements_root: Arc::default(),
         })
     }
 
@@ -3584,6 +3613,30 @@ impl DbHandle {
             .await
             .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
         rx.await?
+    }
+
+    /// Store verified statements, then refresh what is derived from them.
+    pub async fn merge_statements(
+        &self,
+        statements: Vec<crate::statements::SignedStatement>,
+    ) -> Result<RollupMergeOutcome> {
+        let reload = statements.iter().any(statements::concerns_statistics);
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::MergeStatements { statements, reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        let out = rx.await??;
+        if out.accepted > 0 && reload {
+            let set = self.reader.with_db(|conn| statements::load_deactivated(conn)).await?;
+            *self.deactivated_keys.write().unwrap() = Arc::new(set);
+        }
+        Ok(out)
+    }
+
+    /// Keys whose owners switched them off (`statements`, kind `account`).
+    pub fn deactivated_keys(&self) -> Arc<HashSet<String>> {
+        self.deactivated_keys.read().unwrap().clone()
     }
 
     /// Synchronously sign & store `[node] name` during `AppState::build` if non-empty and changed.
@@ -4611,6 +4664,16 @@ fn writer_loop(
                     if out.accepted > 0 {
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }
+                }
+                let _ = reply.send(res);
+            }
+            WriteCommand::MergeStatements { statements, reply } => {
+                let res = statements::merge_statements_tx(conn.as_ref(), &statements);
+                // Only switching a key off or on changes anything the cached statistics show.
+                if matches!(res, Ok(ref out) if out.accepted > 0)
+                    && statements.iter().any(statements::concerns_statistics)
+                {
+                    stats_epoch.fetch_add(1, Ordering::Relaxed);
                 }
                 let _ = reply.send(res);
             }
