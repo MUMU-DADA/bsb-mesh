@@ -1884,9 +1884,17 @@ pub async fn post_viewed_video_sponsor_time(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body_bytes: axum::body::Bytes,
-) -> impl IntoResponse {
+) -> Response {
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        )
+            .into_response();
+    }
     if !check_write_origin(&state, &headers) {
-        return (StatusCode::FORBIDDEN, "cross-origin write forbidden");
+        return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
     let mut form_uuid: Option<String> = None;
     let body: ViewBody = if body_bytes.is_empty() {
@@ -1909,11 +1917,11 @@ pub async fn post_viewed_video_sponsor_time(
         .or(form_uuid)
         .unwrap_or_default();
     if uuid.is_empty() {
-        return (StatusCode::BAD_REQUEST, "UUID required");
+        return (StatusCode::BAD_REQUEST, "UUID required").into_response();
     }
     let ip_key = client_ip_key(&state, &headers, addr);
     state.record_view(&ip_key, &uuid);
-    (StatusCode::OK, "OK")
+    (StatusCode::OK, "OK").into_response()
 }
 
 /// Mainline BSB compatible `GET /api/userInfo?userID=...` or `?publicUserID=...`.
@@ -2064,6 +2072,14 @@ pub async fn get_username(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        )
+            .into_response();
+    }
     let ip_key = client_ip_key(&state, &headers, addr);
     let resolved = if let Some(uid) = q
         .get("userID")
@@ -2123,6 +2139,14 @@ pub async fn post_set_username(
     headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        )
+            .into_response();
+    }
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
@@ -2830,6 +2854,14 @@ pub async fn post_node_profile(
 ) -> Response {
     if let Err(err) = check_local_node_api_auth(&state, addr, &headers) {
         return err.into_response();
+    }
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        )
+            .into_response();
     }
     match state.publish_own_node_name(&body.name).await {
         Ok((node_pubkey, node_name, rev, unchanged)) => (

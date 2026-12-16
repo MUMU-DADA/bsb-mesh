@@ -12,7 +12,7 @@ use crate::state::{is_allowed_peer_url, normalize_peer_url, AppState};
 use anyhow::Result;
 use rand::{rngs::OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -570,6 +570,107 @@ fn decode_wire_node_census_page(raw: WireNodeCensusPage) -> Result<DecodedNodeCe
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct WireProfilesPage {
+    profiles_root_hash: String,
+    profiles: Vec<serde_json::Value>,
+    #[serde(default)]
+    last_seq: u64,
+    #[serde(default)]
+    latest_seq: u64,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    trust_digest: String,
+    #[serde(default)]
+    snapshot_atomic: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct DecodedProfileItems {
+    pub profiles: Vec<SignedDisplayProfile>,
+    pub skipped_future: usize,
+    pub malformed: usize,
+    pub errors: Vec<String>,
+}
+
+/// Per-entry decoder for `SignedDisplayProfile` batches (`GET /fed/v1/profiles` & `POST /fed/v1/profiles`).
+/// Salvages attached `pubkey`s across all entries by `signer_pubkey`, skips unsupported future
+/// versions (`v > DISPLAY_PROFILE_FORMAT_VERSION`) or unknown subject kinds, and isolates malformed
+/// entries without dropping valid profiles in the same batch.
+pub fn decode_wire_profile_items(raw_items: Vec<serde_json::Value>) -> DecodedProfileItems {
+    let mut out = DecodedProfileItems::default();
+    let mut carried_pubkeys: HashMap<String, String> = HashMap::new();
+    for val in &raw_items {
+        if let Some(obj) = val.as_object() {
+            if let (Some(signer_pk), Some(pk)) = (
+                obj.get("signer_pubkey").and_then(|v| v.as_str()),
+                obj.get("pubkey").and_then(|v| v.as_str()),
+            ) {
+                if is_lower_hex_64(signer_pk) && !pk.is_empty() {
+                    carried_pubkeys
+                        .entry(signer_pk.to_string())
+                        .or_insert_with(|| pk.to_string());
+                }
+            }
+        }
+    }
+
+    out.profiles.reserve(raw_items.len());
+    for (idx, val) in raw_items.into_iter().enumerate() {
+        let Some(obj) = val.as_object() else {
+            out.malformed += 1;
+            out.errors
+                .push(format!("profile[{idx}]: entry is not a JSON object"));
+            continue;
+        };
+        let v_num = obj.get("v").and_then(|x| x.as_u64());
+        let kind_s = obj.get("subject_kind").and_then(|x| x.as_str());
+        let is_future_version =
+            v_num.is_some_and(|v| v > crate::protocol::DISPLAY_PROFILE_FORMAT_VERSION as u64);
+        let is_unknown_kind = v_num
+            == Some(crate::protocol::DISPLAY_PROFILE_FORMAT_VERSION as u64)
+            && kind_s.is_some_and(|k| {
+                serde_json::from_value::<crate::protocol::ProfileSubjectKind>(
+                    serde_json::Value::String(k.to_string()),
+                )
+                .is_err()
+            });
+        if is_future_version || is_unknown_kind {
+            out.skipped_future += 1;
+            out.errors.push(format!(
+                "profile[{idx}]: unsupported display profile version={v_num:?} subject_kind={kind_s:?}"
+            ));
+            continue;
+        }
+        match serde_json::from_value::<SignedDisplayProfile>(val) {
+            Ok(p) => out.profiles.push(p),
+            Err(e) => {
+                out.malformed += 1;
+                out.errors
+                    .push(format!("profile[{idx}]: malformed display profile ({e})"));
+            }
+        }
+    }
+
+    let mut signers_with_pk: HashSet<String> = out
+        .profiles
+        .iter()
+        .filter(|p| p.pubkey.is_some())
+        .map(|p| p.signer_pubkey.clone())
+        .collect();
+    for p in &mut out.profiles {
+        if p.pubkey.is_none() && !signers_with_pk.contains(&p.signer_pubkey) {
+            if let Some(pk) = carried_pubkeys.get(&p.signer_pubkey) {
+                p.pubkey = Some(pk.clone());
+                signers_with_pk.insert(p.signer_pubkey.clone());
+            }
+        }
+    }
+
+    out
+}
+
 pub fn spawn_background_loops(state: AppState) {
     // 0. Non-blocking startup warmups: build/persist deferred HDD prefix4 bitmaps and pre-warm
     //    `cached_total_stats_summary` so the first `/api/status*` probe after restart never stalls.
@@ -959,6 +1060,277 @@ fn penalize_if_unknown_key(state: &AppState, peer_url: &str, unknown_key: usize)
     }
 }
 
+/// Every valid vote (`segment.vote` or `council.vote`) entered the network at a node that already
+/// held its parent (`segment.submit` / genesis segment, or `council.propose`). Serving a vote over
+/// federation while unable to serve its parent on `/fed/v1/events?ids=...` violates causal order:
+/// drop the parentless vote (0 bytes stored) and penalize/backoff/quarantine the peer.
+fn penalize_if_orphan_votes(state: &AppState, peer_url: &str, orphan_violations: usize) {
+    if orphan_violations > 0 {
+        let penalty = if orphan_violations >= 10 {
+            5
+        } else if orphan_violations >= 3 {
+            4
+        } else {
+            3
+        };
+        let bs = state.peers.penalize(peer_url, penalty);
+        let fails = state.peers.mark_fail(peer_url);
+        warn!(
+            "Peer {} served {} parentless orphan vote(s) without causal parent on back-fetch (bad_score={}, fail_count={}, quarantined={})",
+            peer_url,
+            orphan_violations,
+            bs,
+            fails,
+            state.peers.is_quarantined(peer_url)
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+struct PeerPullIngestOutcome {
+    accepted: usize,
+    duplicates: usize,
+    invalid: usize,
+    unknown_key: usize,
+    orphan_violations: usize,
+}
+
+fn preserve_and_reattach_event_pubkeys(
+    events: &mut [SignedEvent],
+    carried_pubkeys: &HashMap<String, String>,
+) {
+    let mut authors_with_pk: HashSet<String> = events
+        .iter()
+        .filter(|e| e.pubkey.is_some())
+        .map(|e| e.author.clone())
+        .collect();
+    for ev in events.iter_mut() {
+        if ev.pubkey.is_none() && !authors_with_pk.contains(&ev.author) {
+            if let Some(pk) = carried_pubkeys.get(&ev.author) {
+                ev.pubkey = Some(pk.clone());
+                authors_with_pk.insert(ev.author.clone());
+            }
+        }
+    }
+}
+
+/// Ingest a peer-pulled batch of events with causal parent verification:
+/// 1. Reorders parents (`segment.submit`, `council.propose`, etc.) ahead of child votes within the batch.
+/// 2. For any `segment.vote` / `council.vote` whose parent is absent locally and absent from this
+///    batch, performs targeted back-fetch `GET {peer_url}/fed/v1/events?ids={parent_ids}` before
+///    writing to `events`.
+/// 3. Valid returned parents are verified & ingested first; votes whose parent the peer still
+///    cannot produce are dropped (0 bytes stored) and scored as causal violations against `peer_url`.
+async fn ingest_peer_pulled_events(
+    state: &AppState,
+    peer_url: &str,
+    mut events: Vec<SignedEvent>,
+) -> Result<PeerPullIngestOutcome> {
+    let mut outcome = PeerPullIngestOutcome::default();
+    if events.is_empty() {
+        return Ok(outcome);
+    }
+
+    let mut carried_pubkeys: HashMap<String, String> = HashMap::new();
+    for ev in &events {
+        if is_lower_hex_64(&ev.author) {
+            if let Some(ref pk) = ev.pubkey {
+                if !pk.is_empty() {
+                    carried_pubkeys
+                        .entry(ev.author.clone())
+                        .or_insert_with(|| pk.clone());
+                }
+            }
+        }
+    }
+
+    events.sort_by_key(|e| matches!(e.kind, EventKind::SegmentVote | EventKind::CouncilVote));
+    preserve_and_reattach_event_pubkeys(&mut events, &carried_pubkeys);
+
+    let mut batch_submits: HashMap<String, &'static str> = HashMap::new();
+    let mut batch_proposals: HashSet<String> = HashSet::new();
+    for ev in &events {
+        if ev.v != crate::protocol::PROTOCOL_VERSION {
+            continue;
+        }
+        let Ok(hash32) = ev.verify_event_id() else {
+            continue;
+        };
+        if ev.check_pow(&hash32, state.base_pow_bits(ev.kind)).is_err() {
+            continue;
+        }
+        let Ok(parsed) = ev.parse_and_validate_payload() else {
+            continue;
+        };
+        let scope = SignedEvent::logical_scope_from_parsed(&parsed);
+        match parsed {
+            crate::protocol::ParsedPayload::SegmentSubmit(_) => {
+                if state.is_service_enabled(scope) {
+                    batch_submits.insert(ev.event_id.clone(), scope);
+                }
+            }
+            crate::protocol::ParsedPayload::CouncilPropose(_) => {
+                batch_proposals.insert(ev.event_id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let mut missing_seg_parents: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut missing_council_parents: BTreeSet<String> = BTreeSet::new();
+    for ev in &events {
+        if !matches!(ev.kind, EventKind::SegmentVote | EventKind::CouncilVote) {
+            continue;
+        }
+        if state.db.has_event(&ev.event_id) || ev.v != crate::protocol::PROTOCOL_VERSION {
+            continue;
+        }
+        let Ok(hash32) = ev.verify_event_id() else {
+            continue;
+        };
+        if ev.check_pow(&hash32, state.base_pow_bits(ev.kind)).is_err() {
+            continue;
+        }
+        let Ok(parsed) = ev.parse_and_validate_payload() else {
+            continue;
+        };
+        let scope = SignedEvent::logical_scope_from_parsed(&parsed);
+        if scope != crate::sites::GLOBAL_SCOPE && !state.is_service_enabled(scope) {
+            continue;
+        }
+        match parsed {
+            crate::protocol::ParsedPayload::SegmentVote(v) => {
+                if !state.db.has_segment(&v.target_uuid)
+                    && batch_submits.get(&v.target_uuid) != Some(&scope)
+                    && is_lower_hex_64(&v.target_uuid)
+                {
+                    missing_seg_parents.insert(v.target_uuid, scope);
+                }
+            }
+            crate::protocol::ParsedPayload::CouncilVote(cv) => {
+                if !state.db.has_event(&cv.resolution_id)
+                    && !batch_proposals.contains(&cv.resolution_id)
+                    && is_lower_hex_64(&cv.resolution_id)
+                {
+                    missing_council_parents.insert(cv.resolution_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !missing_seg_parents.is_empty() || !missing_council_parents.is_empty() {
+        let mut all_missing: Vec<String> = missing_seg_parents
+            .keys()
+            .chain(missing_council_parents.iter())
+            .cloned()
+            .collect();
+        all_missing.sort();
+        all_missing.dedup();
+
+        for chunk in all_missing.chunks(64) {
+            let csv_ids = chunk.join(",");
+            let url = format!("{peer_url}/fed/v1/events?ids={csv_ids}");
+            let resp = state.http.get(&url).send().await?.error_for_status()?;
+            let wire: WireEventsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+            let page = decode_wire_events_page(wire)?;
+
+            let mut valid_parents: Vec<SignedEvent> = Vec::new();
+            for pev in page.events {
+                let Ok(parsed) = pev.parse_and_validate_payload() else {
+                    continue;
+                };
+                let p_scope = SignedEvent::logical_scope_from_parsed(&parsed);
+                let matches_expected = match parsed {
+                    crate::protocol::ParsedPayload::SegmentSubmit(_) => {
+                        missing_seg_parents.get(&pev.event_id) == Some(&p_scope)
+                    }
+                    crate::protocol::ParsedPayload::CouncilPropose(_) => {
+                        missing_council_parents.contains(&pev.event_id)
+                    }
+                    _ => false,
+                };
+                if matches_expected {
+                    valid_parents.push(pev);
+                }
+            }
+
+            let matched_in_chunk = valid_parents.len();
+            if !valid_parents.is_empty() {
+                let pres = state
+                    .verify_and_ingest_batch(valid_parents, IngestSource::PeerPull)
+                    .await?;
+                outcome.accepted += pres.accepted;
+                outcome.duplicates += pres.duplicates;
+                outcome.invalid += pres.invalid;
+                outcome.unknown_key += pres.unknown_key;
+            }
+            // Stop issuing further back-fetch chunks immediately if this peer is clearly feeding
+            // parentless spam (missing >= 4 requested parents in a single chunk).
+            if chunk.len().saturating_sub(matched_in_chunk) >= 4 {
+                break;
+            }
+        }
+    }
+
+    let mut filtered: Vec<SignedEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        if matches!(ev.kind, EventKind::SegmentVote | EventKind::CouncilVote)
+            && !state.db.has_event(&ev.event_id)
+            && ev.v == crate::protocol::PROTOCOL_VERSION
+        {
+            if let Ok(hash32) = ev.verify_event_id() {
+                if ev.check_pow(&hash32, state.base_pow_bits(ev.kind)).is_ok() {
+                    if let Ok(parsed) = ev.parse_and_validate_payload() {
+                        let scope = SignedEvent::logical_scope_from_parsed(&parsed);
+                        if scope == crate::sites::GLOBAL_SCOPE || state.is_service_enabled(scope) {
+                            match parsed {
+                                crate::protocol::ParsedPayload::SegmentVote(v) => {
+                                    let has_parent = state.db.has_segment(&v.target_uuid)
+                                        || batch_submits.get(&v.target_uuid) == Some(&scope);
+                                    if !has_parent {
+                                        if state.db.is_service_genesis_ready(scope) {
+                                            outcome.orphan_violations += 1;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                crate::protocol::ParsedPayload::CouncilVote(cv) => {
+                                    let has_parent = state.db.has_event(&cv.resolution_id)
+                                        || batch_proposals.contains(&cv.resolution_id);
+                                    if !has_parent {
+                                        outcome.orphan_violations += 1;
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        filtered.push(ev);
+    }
+
+    preserve_and_reattach_event_pubkeys(&mut filtered, &carried_pubkeys);
+
+    if !filtered.is_empty() {
+        let res = state
+            .verify_and_ingest_batch(filtered, IngestSource::PeerPull)
+            .await?;
+        outcome.accepted += res.accepted;
+        outcome.duplicates += res.duplicates;
+        outcome.invalid += res.invalid;
+        outcome.unknown_key += res.unknown_key;
+    }
+
+    penalize_if_invalid(state, peer_url, outcome.invalid);
+    penalize_if_unknown_key(state, peer_url, outcome.unknown_key);
+    penalize_if_orphan_votes(state, peer_url, outcome.orphan_violations);
+    Ok(outcome)
+}
+
 /// What the anchor list's rules need from a sync round with a peer (council.rs): that this node
 /// has everything the peer had to offer, and, from a pinned peer, what that peer has decided
 /// about the list. Failing to get the answer is not held against the peer; the node then simply
@@ -1133,14 +1505,12 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
 
         let fetched_len = page.raw_count;
         round_fetched += fetched_len;
+        let mut had_orphan_violation = false;
         if !page.events.is_empty() {
-            let res = state
-                .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
-                .await?;
+            let res = ingest_peer_pulled_events(state, peer_url, page.events).await?;
             total_accepted += res.accepted;
             round_useful += res.accepted + res.duplicates;
-            penalize_if_invalid(state, peer_url, res.invalid);
-            penalize_if_unknown_key(state, peer_url, res.unknown_key);
+            had_orphan_violation = res.orphan_violations > 0;
         }
 
         // Critical cursor-rewind guard: if ingesting this page expanded our hosted site scope
@@ -1197,7 +1567,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         } else {
             break;
         }
-        if reached_end {
+        if reached_end || had_orphan_violation {
             break;
         }
     }
@@ -1452,16 +1822,9 @@ async fn reconcile_one_scope(
                     let last_id = page.last_id.clone();
 
                     if !page.events.is_empty() {
-                        let res = state
-                            .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
-                            .await?;
+                        let res = ingest_peer_pulled_events(state, peer_url, page.events).await?;
                         total_accepted += res.accepted;
-                        if res.invalid > 0 {
-                            penalize_if_invalid(state, peer_url, res.invalid);
-                            return Ok((total_accepted, true));
-                        }
-                        if res.unknown_key > 0 {
-                            penalize_if_unknown_key(state, peer_url, res.unknown_key);
+                        if res.invalid > 0 || res.unknown_key > 0 || res.orphan_violations > 0 {
                             return Ok((total_accepted, true));
                         }
                     }
@@ -1608,12 +1971,9 @@ pub async fn pull_specific_events(state: AppState, peer_url: String, missing_ids
         if let Ok(wire) = read_json_bounded::<WireEventsPage>(resp, MAX_OUTBOUND_JSON_BYTES).await {
             if let Ok(page) = decode_wire_events_page(wire) {
                 if !page.events.is_empty() {
-                    if let Ok(res) = state
-                        .verify_and_ingest_batch(page.events, IngestSource::PeerPull)
-                        .await
+                    if let Ok(res) =
+                        ingest_peer_pulled_events(&state, &peer_url, page.events).await
                     {
-                        penalize_if_invalid(&state, &peer_url, res.invalid);
-                        penalize_if_unknown_key(&state, &peer_url, res.unknown_key);
                         if res.accepted > 0 {
                             debug!("Pulled {} announced events from {}", res.accepted, peer_url);
                         }
@@ -2217,7 +2577,24 @@ async fn sync_profiles_pass(state: &AppState, peer_url: &str) -> Result<(usize, 
             return Ok((0, false));
         }
         let resp = resp.error_for_status()?;
-        let page: FedProfilesPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+        let wire: WireProfilesPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
+        let decoded_items = decode_wire_profile_items(wire.profiles);
+        if decoded_items.malformed > 0 {
+            let bs = state.peers.penalize(peer_url, 2);
+            warn!(
+                "Peer {} served {} malformed display profile entry/entries in page (bad_score={})",
+                peer_url, decoded_items.malformed, bs
+            );
+        }
+        let page = FedProfilesPage {
+            profiles_root_hash: wire.profiles_root_hash,
+            profiles: decoded_items.profiles,
+            last_seq: wire.last_seq,
+            latest_seq: wire.latest_seq,
+            has_more: wire.has_more,
+            trust_digest: wire.trust_digest,
+            snapshot_atomic: wire.snapshot_atomic,
+        };
 
         trust_pair = format!("{own_trust}|{}", page.trust_digest);
         if page.latest_seq < cursor {

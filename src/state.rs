@@ -832,6 +832,15 @@ impl PeerRegistry {
             .unwrap_or(0)
     }
 
+    pub fn is_quarantined(&self, url: &str) -> bool {
+        let now = self.now_ms();
+        self.peers
+            .read()
+            .unwrap()
+            .get(url)
+            .is_some_and(|p| p.is_quarantined(now))
+    }
+
     pub fn set_network_mismatch(&self, url: &str, mismatch: bool) {
         if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             p.network_mismatch = mismatch;
@@ -1686,6 +1695,7 @@ impl AppState {
         }
 
         let trust = self.db.current_trust();
+        let rules_supported = self.db.is_rules_version_supported();
         let now_ms = self.now_ms();
         let max_skew_ms = crate::protocol::MAX_FUTURE_SKEW_MS;
 
@@ -1707,6 +1717,12 @@ impl AppState {
             }
         }
 
+        // Process parent events (`submit` / `propose` / etc.) stably ahead of child votes within
+        // the same batch so `[vote, submit]` or `[council.vote, council.propose]` in one batch
+        // always resolves in causal order.
+        let mut events = events;
+        events.sort_by_key(|e| matches!(e.kind, EventKind::SegmentVote | EventKind::CouncilVote));
+
         struct Candidate {
             ev: SignedEvent,
             author_id: [u8; 32],
@@ -1718,7 +1734,8 @@ impl AppState {
 
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut seen_in_batch: HashSet<String> = HashSet::new();
-        let mut submitted_in_batch: HashSet<String> = HashSet::new();
+        let mut submitted_in_batch: HashSet<(String, &'static str)> = HashSet::new();
+        let mut proposed_in_batch: HashSet<String> = HashSet::new();
 
         macro_rules! decline {
             ($metric:ident, $msg:expr) => {{
@@ -1807,7 +1824,21 @@ impl AppState {
                 }
             };
 
-            // Step 4: Clock window, payload rules, and (for DirectPost) ban list: declined.
+            // Step 4: Clock window, active_rules_version gate, payload rules, and (for DirectPost) ban list: declined.
+            if !rules_supported
+                && !matches!(
+                    ev.kind,
+                    EventKind::CouncilAppoint | EventKind::CouncilPropose | EventKind::CouncilVote
+                )
+            {
+                decline!(
+                    rejected_bridge_policy,
+                    format!(
+                        "{}: node software outdated for active network rules_version; upgrade bsb-mesh",
+                        ev.event_id
+                    )
+                );
+            }
             if ev.kind != EventKind::CouncilAppoint {
                 if let Err(e) = ev.check_future_skew(now_ms, max_skew_ms) {
                     if source == IngestSource::PeerPull
@@ -1845,19 +1876,34 @@ impl AppState {
             }
             match &parsed {
                 crate::protocol::ParsedPayload::SegmentSubmit(_) => {
-                    submitted_in_batch.insert(ev.event_id.clone());
+                    submitted_in_batch.insert((ev.event_id.clone(), scope));
+                }
+                crate::protocol::ParsedPayload::CouncilPropose(_) => {
+                    proposed_in_batch.insert(ev.event_id.clone());
                 }
                 crate::protocol::ParsedPayload::SegmentVote(v)
                     if source == IngestSource::DirectPost
-                        && !trust.is_trusted(&ev.author)
                         && !self.db.has_segment(&v.target_uuid)
-                        && !submitted_in_batch.contains(&v.target_uuid) =>
+                        && !submitted_in_batch.contains(&(v.target_uuid.clone(), scope)) =>
                 {
                     decline!(
                         rejected_bad_payload_or_hash,
                         format!(
                             "{}: vote target segment '{}' does not exist",
                             ev.event_id, v.target_uuid
+                        )
+                    );
+                }
+                crate::protocol::ParsedPayload::CouncilVote(cv)
+                    if source != IngestSource::PeerPull
+                        && !self.db.has_event(&cv.resolution_id)
+                        && !proposed_in_batch.contains(&cv.resolution_id) =>
+                {
+                    decline!(
+                        rejected_bad_payload_or_hash,
+                        format!(
+                            "{}: council vote target resolution '{}' does not exist",
+                            ev.event_id, cv.resolution_id
                         )
                     );
                 }
@@ -2417,6 +2463,14 @@ impl AppState {
     ) -> Result<RollupVerifyStats> {
         let mut stats = RollupVerifyStats::default();
         if rollups.is_empty() {
+            return Ok(stats);
+        }
+        if !self.db.is_rules_version_supported() {
+            stats.rejected = rollups.len();
+            stats.errors.push(
+                "node software outdated for active network rules_version; upgrade bsb-mesh"
+                    .to_string(),
+            );
             return Ok(stats);
         }
 
@@ -2986,6 +3040,7 @@ impl AppState {
     /// Anchor self-witnessing: records this anchor in its own daily census rollup.
     pub async fn witness_self_if_anchor(&self, sign_now: bool) {
         if !self.config.stats.enabled
+            || !self.db.is_rules_version_supported()
             || !self.db.current_trust().is_anchor(&self.node_kp.pubkey_hex())
         {
             return;
@@ -2998,6 +3053,7 @@ impl AppState {
     /// Sign any dirty local node witness dates that were throttled or left unsigned before a restart.
     pub async fn recover_unsigned_local_node_census(&self) {
         if !self.config.stats.enabled
+            || !self.db.is_rules_version_supported()
             || !self.db.current_trust().is_anchor(&self.node_kp.pubkey_hex())
         {
             return;
@@ -3023,6 +3079,14 @@ impl AppState {
     ) -> Result<RollupVerifyStats> {
         let mut stats = RollupVerifyStats::default();
         if rollups.is_empty() {
+            return Ok(stats);
+        }
+        if !self.db.is_rules_version_supported() {
+            stats.rejected = rollups.len();
+            stats.errors.push(
+                "node software outdated for active network rules_version; upgrade bsb-mesh"
+                    .to_string(),
+            );
             return Ok(stats);
         }
 
@@ -3387,6 +3451,14 @@ impl AppState {
     ) -> Result<RollupVerifyStats> {
         let mut stats = RollupVerifyStats::default();
         if profiles.is_empty() {
+            return Ok(stats);
+        }
+        if !self.db.is_rules_version_supported() {
+            stats.rejected = profiles.len();
+            stats.errors.push(
+                "node software outdated for active network rules_version; upgrade bsb-mesh"
+                    .to_string(),
+            );
             return Ok(stats);
         }
 

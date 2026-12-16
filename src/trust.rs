@@ -410,6 +410,9 @@ impl TrustSnapshot {
                 .map(|((svc, v, c), _)| format!("{}\u{0}{}\u{0}{}", svc, v, c))
                 .collect(),
         );
+        if self.active_rules_version > crate::network::RULES_VERSION {
+            feed("rules_version", vec![self.active_rules_version.to_string()]);
+        }
         hex::encode(h.finalize())
     }
 
@@ -540,7 +543,8 @@ impl TrustSnapshot {
         // move, every voted-on segment can change. (A key changing unit only touches what that
         // key signed, which is covered above.)
         let weights_changed = self.unit_cap_milli() != other.unit_cap_milli()
-            || self.anchors.is_empty() != other.anchors.is_empty();
+            || self.anchors.is_empty() != other.anchors.is_empty()
+            || self.active_rules_version != other.active_rules_version;
         // A single anchor node has powers that one of several has not (its own submissions pass
         // a locked category). When "there is exactly one" starts or stops being true, everything
         // the anchor nodes of either side signed is looked at again, although their standing

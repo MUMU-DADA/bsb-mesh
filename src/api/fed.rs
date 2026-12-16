@@ -11,8 +11,8 @@ use crate::federation::{
 };
 use crate::protocol::{
     day_index_to_cst_date, parse_cst_date, unix_ms_to_cst_date, unix_ms_to_cst_day_index,
-    NodeCensusEntry, NodeHeartbeatProof, NodeReachability, ProtocolError, SignedDisplayProfile,
-    SignedEvent, SignedNodeCensusRollup, SignedStatsRollup,
+    EventKind, NodeCensusEntry, NodeHeartbeatProof, NodeReachability, ProtocolError, SignedEvent,
+    SignedNodeCensusRollup, SignedStatsRollup,
 };
 use crate::state::{
     is_allowed_peer_url, normalize_peer_url, AppState, MAX_BAD_SIGS_PER_IP_PER_MIN,
@@ -374,6 +374,21 @@ pub async fn post_fed_events(
         return (
             StatusCode::BAD_REQUEST,
             "Batch must contain between 1 and 25 signed events",
+        )
+            .into_response();
+    }
+    if !state.db.is_rules_version_supported()
+        && events.iter().any(|e| {
+            !matches!(
+                e.kind,
+                EventKind::CouncilAppoint | EventKind::CouncilPropose | EventKind::CouncilVote
+            )
+        })
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
         )
             .into_response();
     }
@@ -951,6 +966,14 @@ pub async fn post_fed_stats_rollups(
     headers: HeaderMap,
     Json(payload): Json<IngestRollupsPayload>,
 ) -> Response {
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        )
+            .into_response();
+    }
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
@@ -1383,6 +1406,14 @@ pub async fn post_fed_node_census_rollups(
     headers: HeaderMap,
     Json(payload): Json<IngestNodeCensusPayload>,
 ) -> Response {
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        )
+            .into_response();
+    }
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
@@ -1533,18 +1564,30 @@ pub async fn get_fed_profiles(
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum IngestProfilesPayload {
-    Single(SignedDisplayProfile),
-    Batch { profiles: Vec<SignedDisplayProfile> },
-    Array(Vec<SignedDisplayProfile>),
+    Batch {
+        profiles: Vec<serde_json::Value>,
+    },
+    Array(Vec<serde_json::Value>),
+    Single(serde_json::Map<String, serde_json::Value>),
 }
 
 /// Zero-trust batch ingestion for `SignedDisplayProfile` records (max 50 per request).
+/// Decodes each item individually so an unsupported future profile version/field or a single
+/// malformed item does not reject valid profiles in the same batch.
 pub async fn post_fed_profiles(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<IngestProfilesPayload>,
 ) -> Response {
+    if !state.db.is_rules_version_supported() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "60")],
+            "node software outdated for active network rules_version; upgrade bsb-mesh",
+        )
+            .into_response();
+    }
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
@@ -1566,12 +1609,12 @@ pub async fn post_fed_profiles(
         )
             .into_response();
     }
-    let profiles = match payload {
-        IngestProfilesPayload::Single(p) => vec![p],
+    let raw_items = match payload {
         IngestProfilesPayload::Batch { profiles } => profiles,
         IngestProfilesPayload::Array(profiles) => profiles,
+        IngestProfilesPayload::Single(obj) => vec![serde_json::Value::Object(obj)],
     };
-    if profiles.is_empty() || profiles.len() > 50 {
+    if raw_items.is_empty() || raw_items.len() > 50 {
         return (
             StatusCode::BAD_REQUEST,
             "Batch must contain between 1 and 50 signed display profiles",
@@ -1579,7 +1622,14 @@ pub async fn post_fed_profiles(
             .into_response();
     }
 
-    match state.verify_and_merge_remote_display_profiles(profiles).await {
+    let decoded = crate::federation::decode_wire_profile_items(raw_items);
+    let pre_rejected = decoded.skipped_future + decoded.malformed;
+    let mut pre_errors = decoded.errors;
+
+    match state
+        .verify_and_merge_remote_display_profiles(decoded.profiles)
+        .await
+    {
         Ok(stats) => {
             if stats.bad_sigs > 0 {
                 state.bad_sig_ip_limiter.charge_n(
@@ -1588,6 +1638,8 @@ pub async fn post_fed_profiles(
                     MAX_BAD_SIGS_PER_IP_PER_MIN,
                 );
             }
+            pre_errors.extend(stats.errors);
+            let total_rejected = pre_rejected + stats.rejected;
             let status = if stats.accepted > 0 || stats.duplicates > 0 {
                 StatusCode::OK
             } else {
@@ -1598,8 +1650,8 @@ pub async fn post_fed_profiles(
                 Json(FedIngestResponse {
                     accepted: stats.accepted,
                     duplicates: stats.duplicates,
-                    rejected: stats.rejected,
-                    errors: stats.errors,
+                    rejected: total_rejected,
+                    errors: pre_errors,
                 }),
             )
                 .into_response()
