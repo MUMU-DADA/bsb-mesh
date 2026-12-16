@@ -1,6 +1,9 @@
 use crate::crypto::{ip_matches_trusted_proxies, sha256_hex};
 use crate::db::backend::DbConnExt;
 use crate::db::{profiles as db_profiles, repo, stats as db_stats, IngestSource};
+use crate::logging::{
+    AuditInput, AuditKind, AuditReason, AuditRouteTemplate, ExpectedOtaDisabled503,
+};
 use crate::protocol::{
     normalize_display_name, EventKind, EventOrigin, ProfileSubjectKind, SegmentSubmitPayload,
     SegmentVotePayload, SignedDisplayProfile, SignedEvent, VoteType, MAX_LEGACY_NAME_REV,
@@ -128,7 +131,7 @@ pub(crate) fn resolve_requested_service(
         let mut headers = HeaderMap::new();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-        return Err((
+        let mut resp = (
             StatusCode::SERVICE_UNAVAILABLE,
             headers,
             Json(json!({
@@ -140,7 +143,9 @@ pub(crate) fn resolve_requested_service(
                 )
             })),
         )
-            .into_response());
+            .into_response();
+        resp.extensions_mut().insert(AuditReason("service_backfilling"));
+        return Err(resp);
     }
 
     Ok(site)
@@ -329,20 +334,25 @@ pub async fn refuse_until_established(
     next: axum::middleware::Next,
 ) -> Response {
     if !state.db.is_established() {
-        return (
+        let mut resp = (
             StatusCode::SERVICE_UNAVAILABLE,
             [(axum::http::header::RETRY_AFTER, "60")],
             "this node is not established yet (it is taking the anchor list's history from its pinned peers)",
         )
             .into_response();
+        resp.extensions_mut().insert(AuditReason("not_established"));
+        return resp;
     }
     if !state.db.is_rules_version_supported() {
-        return (
+        let mut resp = (
             StatusCode::SERVICE_UNAVAILABLE,
             [(axum::http::header::RETRY_AFTER, "60")],
             "node software outdated for active network rules_version; upgrade bsb-mesh",
         )
             .into_response();
+        resp.extensions_mut()
+            .insert(AuditReason("rules_version_outdated"));
+        return resp;
     }
     next.run(req).await
 }
@@ -466,12 +476,14 @@ pub async fn get_ota(State(state): State<AppState>) -> Response {
     if path.is_empty() {
         let mut headers = HeaderMap::new();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return (
+        let mut resp = (
             StatusCode::SERVICE_UNAVAILABLE,
             headers,
             Json(json!({ "error": "ota_disabled" })),
         )
             .into_response();
+        resp.extensions_mut().insert(ExpectedOtaDisabled503);
+        return resp;
     }
     let path_owned = path.to_string();
     let read_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
@@ -694,16 +706,16 @@ pub async fn get_chapter_names(
 }
 
 #[derive(Debug, Default)]
-struct SegmentQueryFilters {
-    video_id: Option<String>,
-    cid: Option<String>,
-    categories: Vec<String>,
-    action_types: Vec<String>,
-    service: Option<String>,
+pub(crate) struct SegmentQueryFilters {
+    pub(crate) video_id: Option<String>,
+    pub(crate) cid: Option<String>,
+    pub(crate) categories: Vec<String>,
+    pub(crate) action_types: Vec<String>,
+    pub(crate) service: Option<String>,
 }
 
 /// Parses both `?categories=["sponsor","intro"]` and repeated `?category=sponsor&category=intro`.
-fn parse_raw_segment_query(raw: Option<&str>) -> Result<SegmentQueryFilters, String> {
+pub(crate) fn parse_raw_segment_query(raw: Option<&str>) -> Result<SegmentQueryFilters, String> {
     let mut out = SegmentQueryFilters::default();
     let Some(qs) = raw else {
         return Ok(out);
@@ -748,14 +760,14 @@ fn parse_raw_segment_query(raw: Option<&str>) -> Result<SegmentQueryFilters, Str
 }
 
 #[derive(Serialize)]
-struct HashVideoGroup {
+pub(crate) struct HashVideoGroup {
     #[serde(rename = "videoID")]
-    video_id: String,
-    hash: String,
-    segments: Vec<repo::BsbSegmentDto>,
+    pub(crate) video_id: String,
+    pub(crate) hash: String,
+    pub(crate) segments: Vec<repo::BsbSegmentDto>,
 }
 
-fn canonical_filter_key(items: &[String]) -> String {
+pub(crate) fn canonical_filter_key(items: &[String]) -> String {
     if items.is_empty() {
         return String::new();
     }
@@ -765,7 +777,7 @@ fn canonical_filter_key(items: &[String]) -> String {
     sorted.join(",")
 }
 
-fn client_accepts_gzip(headers: &HeaderMap) -> bool {
+pub(crate) fn client_accepts_gzip(headers: &HeaderMap) -> bool {
     let Some(raw) = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -797,7 +809,7 @@ fn client_accepts_gzip(headers: &HeaderMap) -> bool {
     false
 }
 
-fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+pub(crate) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let Some(raw) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -1118,7 +1130,7 @@ fn empty_segments_response_with_privacy(state: &AppState, varied_by_header: bool
     }
 }
 
-fn json_with_short_cache<T: Serialize>(state: &AppState, body: &T) -> Response {
+pub(crate) fn json_with_short_cache<T: Serialize>(state: &AppState, body: &T) -> Response {
     json_with_short_cache_policy(state, body, false)
 }
 
@@ -1214,7 +1226,7 @@ fn normalize_bridge_service(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn is_plain_id(s: &str, max: usize) -> bool {
+pub(crate) fn is_plain_id(s: &str, max: usize) -> bool {
     s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
@@ -1280,6 +1292,10 @@ pub async fn post_skip_segments(
             .bad_sig_ip_limiter
             .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
         {
+            state
+                .metrics
+                .fed_ingress_rate_limited
+                .fetch_add(1, Ordering::Relaxed);
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many invalid signatures from this address",
@@ -2348,6 +2364,15 @@ fn check_local_node_api_auth(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| !s.trim().eq_ignore_ascii_case("none"))
     {
+        state.audit.record(AuditInput::http(
+            AuditKind::NodeAdminAuthRejected,
+            AuditRouteTemplate::ApiNodeAdmin,
+            "POST",
+            StatusCode::FORBIDDEN.as_u16(),
+            0,
+            0,
+            "browser_origin_blocked",
+        ));
         return Err((
             StatusCode::FORBIDDEN,
             "browser or cross-origin requests are forbidden on /api/node/*",
@@ -2367,6 +2392,15 @@ fn check_local_node_api_auth(
     if !expected.is_empty() && ct_eq_str(provided, expected) {
         Ok(())
     } else {
+        state.audit.record(AuditInput::http(
+            AuditKind::NodeAdminAuthRejected,
+            AuditRouteTemplate::ApiNodeAdmin,
+            "POST",
+            StatusCode::UNAUTHORIZED.as_u16(),
+            0,
+            0,
+            "invalid_bearer_token",
+        ));
         Err((
             StatusCode::UNAUTHORIZED,
             "valid Authorization: Bearer <local_api_token> required",
@@ -3462,6 +3496,10 @@ pub async fn get_user_id(
 ) -> Response {
     let ip_key = client_ip_key(&state, &headers, addr);
     if !state.user_id_search_limiter.allow(&ip_key, 60) {
+        state
+            .metrics
+            .bridge_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
     }
     let Some(username) = q.get("username").cloned() else {

@@ -188,3 +188,13 @@ rollup_sign_interval_secs = 300
 # Per-IP rate limit and dedup window for POST /api/viewedVideoSponsorTime
 max_views_per_ip_per_min = 120
 view_dedup_window_secs = 300
+
+[logging]
+# Structured zero-PII audit & slow-request log line format on stdout: "text" (default) or "json"
+format = "text"
+# Enable bounded audit & slow-request capture (200-slot memory ring in /api/localMonitor + stdout)
+audit_enabled = true
+# Log requests slower than this threshold in milliseconds (0 disables slow-request logging)
+slow_request_ms = 1000
+# Hard global cap on emitted audit/HTTP log lines per minute (protects 1C1G / slow-HDD nodes from log DoS)
+max_lines_per_min = 20

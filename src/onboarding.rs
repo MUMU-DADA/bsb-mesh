@@ -421,6 +421,89 @@ pub fn prepare_join_config(
     }
 }
 
+/// Apply container / built-in Cloudflare Tunnel environment defaults onto `cfg` for `bsb-mesh serve`:
+/// - `public_url_env` (`BSB_PUBLIC_URL`): when non-empty and `--public-url` was not passed on CLI,
+///   validates and sets `cfg.node.public_url`.
+/// - `node_name_env` (`BSB_NODE_NAME`): when non-empty and `--name` was not passed on CLI,
+///   normalizes and sets `cfg.node.name` when currently empty.
+/// - `tunnel_active` (`BSB_TUNNEL_ACTIVE=1` or non-empty `CLOUDFLARE_TUNNEL_TOKEN`): adds loopback
+///   CIDRs `"127.0.0.1/32"` and `"::1/128"` to `cfg.node.trusted_proxies` (if not already present)
+///   and sets `cfg.node.client_ip_header = "cf-connecting-ip"` when `client_ip_header` is empty
+///   and was not overridden on CLI.
+pub fn apply_container_tunnel_env_from_values(
+    cfg: &mut Config,
+    cli_overrides: &NodeOverrides,
+    public_url_env: Option<&str>,
+    node_name_env: Option<&str>,
+    tunnel_active: bool,
+) -> Result<bool> {
+    let mut changed = false;
+
+    if cli_overrides.public_url.is_none() {
+        if let Some(raw_url) = public_url_env.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = validate_http_url("BSB_PUBLIC_URL", raw_url)?;
+            if cfg.node.public_url != norm {
+                cfg.node.public_url = norm;
+                changed = true;
+            }
+        }
+    }
+
+    if cli_overrides.name.is_none() && cfg.node.name.trim().is_empty() {
+        if let Some(raw_name) = node_name_env.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = normalize_display_name(raw_name)
+                .map_err(|e| anyhow::anyhow!("invalid BSB_NODE_NAME: {e}"))?;
+            if cfg.node.name != norm {
+                cfg.node.name = norm;
+                changed = true;
+            }
+        }
+    }
+
+    if tunnel_active {
+        if cli_overrides.trusted_proxies.is_none() {
+            let has_v4_loopback = cfg.node.trusted_proxies.iter().any(|p| {
+                let t = p.trim();
+                t == "127.0.0.1" || t == "127.0.0.1/32" || t == "127.0.0.0/8"
+            });
+            if !has_v4_loopback {
+                cfg.node.trusted_proxies.push("127.0.0.1/32".to_string());
+                changed = true;
+            }
+            let has_v6_loopback = cfg.node.trusted_proxies.iter().any(|p| {
+                let t = p.trim();
+                t.eq_ignore_ascii_case("::1") || t.eq_ignore_ascii_case("::1/128")
+            });
+            if !has_v6_loopback {
+                cfg.node.trusted_proxies.push("::1/128".to_string());
+                changed = true;
+            }
+        }
+        if cli_overrides.client_ip_header.is_none() && cfg.node.client_ip_header.trim().is_empty() {
+            cfg.node.client_ip_header = "cf-connecting-ip".to_string();
+            changed = true;
+        }
+    }
+
+    Ok(changed)
+}
+
+fn read_container_tunnel_env() -> (Option<String>, Option<String>, bool) {
+    let pub_url = std::env::var("BSB_PUBLIC_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let node_name = std::env::var("BSB_NODE_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let tunnel_active = std::env::var("BSB_TUNNEL_ACTIVE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        || std::env::var("CLOUDFLARE_TUNNEL_TOKEN")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    (pub_url, node_name, tunnel_active)
+}
+
 /// Resolve an existing config for `bsb-mesh serve`, or auto-initialize it to join the target
 /// network when missing (unless `no_auto_init` is true).
 /// Returns `(cfg, auto_initialized)`.
@@ -434,6 +517,8 @@ pub fn resolve_or_init_serve_config(
     no_auto_init: bool,
     save_overrides: bool,
 ) -> Result<(Config, bool)> {
+    let (env_pub_url, env_node_name, tunnel_active) = read_container_tunnel_env();
+
     if config_path.exists() {
         let mut cfg = Config::load(config_path)?;
         if let Some(target) = explicit_target {
@@ -445,8 +530,15 @@ pub fn resolve_or_init_serve_config(
                 );
             }
         }
-        let changed = apply_node_overrides(&mut cfg, overrides)?;
-        if changed && save_overrides {
+        let cli_changed = apply_node_overrides(&mut cfg, overrides)?;
+        let env_changed = apply_container_tunnel_env_from_values(
+            &mut cfg,
+            overrides,
+            env_pub_url.as_deref(),
+            env_node_name.as_deref(),
+            tunnel_active,
+        )?;
+        if (cli_changed && save_overrides) || env_changed {
             cfg.save(config_path)?;
         }
         return Ok((cfg, false));
@@ -482,7 +574,7 @@ pub fn resolve_or_init_serve_config(
         .cloned()
         .unwrap_or(JoinTarget::BuiltinMainnet);
 
-    let outcome = prepare_join_config(
+    let mut outcome = prepare_join_config(
         config_path,
         &data_dir,
         &target,
@@ -492,6 +584,15 @@ pub fn resolve_or_init_serve_config(
         false,
         false,
     )?;
+    if apply_container_tunnel_env_from_values(
+        &mut outcome.cfg,
+        overrides,
+        env_pub_url.as_deref(),
+        env_node_name.as_deref(),
+        tunnel_active,
+    )? {
+        outcome.cfg.save(config_path)?;
+    }
     Ok((outcome.cfg, true))
 }
 

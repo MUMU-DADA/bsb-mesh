@@ -1,5 +1,6 @@
 pub mod bsb;
 pub mod fed;
+pub mod mesh;
 pub mod stats;
 pub mod telemetry;
 
@@ -152,6 +153,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/lockCategories", get(bsb::get_lock_categories))
         .route("/api/lockCategories/{prefix}", get(bsb::get_lock_categories_by_hash))
         .route("/api/lockReason", get(bsb::get_lock_reason))
+        // Native decentralized client data reads (/mesh/v1/*) — strict path-scoped site isolation
+        .route(
+            "/mesh/v1/segments/{service}/{prefix}",
+            get(mesh::get_mesh_segments),
+        )
+        .route(
+            "/mesh/v1/locks/{service}/{prefix}",
+            get(mesh::get_mesh_locks),
+        )
+        .route(
+            "/mesh/v1/lock-reasons/{service}/{video_id}",
+            get(mesh::get_mesh_lock_reasons),
+        )
+        .route("/mesh/v1/users/{key_id}", get(mesh::get_mesh_user))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), bsb::refuse_until_established));
 
     // Local/automated node write endpoints: mounted OUTSIDE CorsLayer so browsers cannot trigger
@@ -217,6 +232,14 @@ pub fn build_router(state: AppState) -> Router {
             "/api/viewedVideoSponsorTime",
             get(bsb::post_viewed_video_sponsor_time).post(bsb::post_viewed_video_sponsor_time),
         )
+        // Native Decentralized Client API (/mesh/v1/*) — physically isolated from /api/* & /fed/v1/*
+        .route("/mesh/v1/network", get(mesh::get_mesh_network))
+        .route("/mesh/v1/events", post(fed::post_fed_events))
+        .route(
+            "/mesh/v1/profiles",
+            get(fed::get_fed_profiles).post(fed::post_fed_profiles),
+        )
+        .route("/mesh/v1/views", post(mesh::post_mesh_views))
         // Decentralized Federation Sync & Telemetry API (/fed/v1/*)
         .route("/fed/v1/info", get(fed::get_fed_info))
         .route("/fed/v1/network", get(telemetry::get_fed_network))

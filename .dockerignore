@@ -27,9 +27,10 @@ TODO.md
 loadtest-*.json
 testnet-*.toml
 
-# Non-build files (keep Cargo.toml, Cargo.lock, src/, networks/mainnet.toml, config.example.toml, LICENSE)
+# Non-build files (keep Cargo.toml, Cargo.lock, src/, networks/mainnet.toml, config.example.toml, scripts/docker-entrypoint.sh, LICENSE)
 /docs
-/scripts
+/scripts/*
+!/scripts/docker-entrypoint.sh
 /tests
 /.github
 Dockerfile*

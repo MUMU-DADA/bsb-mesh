@@ -23,6 +23,8 @@ mod i18n_support;
 mod identities_and_node_submit;
 #[path = "suite/ipv6_and_db_hardening.rs"]
 mod ipv6_and_db_hardening;
+#[path = "suite/mesh_routes_logging_and_tunnel.rs"]
+mod mesh_routes_logging_and_tunnel;
 #[path = "suite/multisite_scoping.rs"]
 mod multisite_scoping;
 #[path = "suite/network_rules.rs"]

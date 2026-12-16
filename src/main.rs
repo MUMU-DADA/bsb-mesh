@@ -2779,6 +2779,7 @@ async fn run_join_preflight_gate(
 async fn run_server(cfg: Config) -> Result<()> {
     let addr: SocketAddr = cfg.node.listen.parse()?;
     let state = AppState::build(cfg)?;
+    state.audit.set_stdout_enabled(true);
     info!(
         "Starting bsb-mesh node pubkey={} bridge={} on http://{}",
         state.node_kp.pubkey_hex(),

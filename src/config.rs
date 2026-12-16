@@ -23,6 +23,8 @@ pub struct Config {
     pub federation: FederationConfig,
     #[serde(default)]
     pub stats: StatsConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
     /// Simulated wall-clock offset in milliseconds (0 in production; shared across nodes/restarts in tests).
     #[serde(skip, default)]
     pub clock_offset_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -42,6 +44,7 @@ impl Default for Config {
             pow: PowConfig::default(),
             federation: FederationConfig::default(),
             stats: StatsConfig::default(),
+            logging: LoggingConfig::default(),
             clock_offset_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             skip_preflight: false,
         }
@@ -357,6 +360,33 @@ impl Default for StatsConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoggingConfig {
+    /// Structured audit & slow-request log line format on stdout: "text" (default) or "json".
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    /// Enable zero-PII audit & slow-request capture (200-slot memory ring + bounded stdout drain).
+    #[serde(default = "default_true")]
+    pub audit_enabled: bool,
+    /// Threshold in milliseconds above which an HTTP request is logged as slow (`0` disables).
+    #[serde(default = "default_slow_request_ms")]
+    pub slow_request_ms: u64,
+    /// Hard global cap on emitted audit/HTTP log lines per 60-second window (`<= 20` by default).
+    #[serde(default = "default_max_log_lines_per_min")]
+    pub max_lines_per_min: u32,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            format: default_log_format(),
+            audit_enabled: true,
+            slow_request_ms: default_slow_request_ms(),
+            max_lines_per_min: default_max_log_lines_per_min(),
+        }
+    }
+}
+
 /// Settings of earlier versions that no longer do anything, found in a config file. Each of them
 /// used to let one node compute results differently from the others; the network definition in
 /// `[network]` replaced them.
@@ -623,4 +653,13 @@ fn default_max_views_per_ip_per_min() -> u32 {
 }
 fn default_view_dedup_window() -> u64 {
     300
+}
+fn default_log_format() -> String {
+    "text".to_string()
+}
+fn default_slow_request_ms() -> u64 {
+    1000
+}
+fn default_max_log_lines_per_min() -> u32 {
+    20
 }

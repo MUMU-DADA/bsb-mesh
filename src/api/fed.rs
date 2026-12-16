@@ -9,6 +9,7 @@ use crate::federation::{
     FedIngestResponse, FedNodeCensusPage, FedNodeChallengeResponse, FedProfilesPage,
     FedRollupIngestResponse, FedStatsRollupsPage, ProbeWitnessOutcome,
 };
+use crate::logging::{AuditInput, AuditKind, AuditReason, AuditRouteTemplate};
 use crate::protocol::{
     day_index_to_cst_date, parse_cst_date, unix_ms_to_cst_date, unix_ms_to_cst_day_index,
     EventKind, NodeCensusEntry, NodeHeartbeatProof, NodeReachability, ProtocolError, SignedEvent,
@@ -79,6 +80,10 @@ pub async fn get_fed_info(
     };
     let ip_key = client_ip_key(&state, &headers, addr);
     if !state.fed_challenge_limiter.allow(&ip_key, 60) {
+        state
+            .metrics
+            .fed_ingress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "challenge signing rate limit exceeded",
@@ -359,6 +364,10 @@ pub async fn post_fed_events(
         .bad_sig_ip_limiter
         .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
     {
+        state
+            .metrics
+            .fed_ingress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "too many invalid signatures from this address",
@@ -441,6 +450,10 @@ pub async fn post_fed_announce(
     }
     let ip_key = client_ip_key(&state, &headers, addr);
     if !state.fed_announce_limiter.allow(&ip_key, 30) {
+        state
+            .metrics
+            .fed_ingress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return StatusCode::TOO_MANY_REQUESTS;
     }
     if !state
@@ -982,6 +995,10 @@ pub async fn post_fed_stats_rollups(
         .bad_sig_ip_limiter
         .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
     {
+        state
+            .metrics
+            .fed_ingress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "too many invalid signatures from this address",
@@ -1042,6 +1059,10 @@ pub async fn get_fed_node_challenge(
 ) -> Response {
     let ip_key = client_ip_key(&state, &headers, addr);
     if !state.fed_challenge_limiter.allow(&ip_key, 30) {
+        state
+            .metrics
+            .fed_ingress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "node challenge rate limit exceeded",
@@ -1080,6 +1101,10 @@ pub async fn post_fed_node_heartbeat(
         state
             .metrics
             .node_heartbeats_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .fed_ingress_rate_limited
             .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1207,6 +1232,10 @@ pub async fn post_fed_node_heartbeat(
                             .metrics
                             .node_heartbeats_rejected
                             .fetch_add(1, Ordering::Relaxed);
+                        state
+                            .metrics
+                            .fed_ingress_rate_limited
+                            .fetch_add(1, Ordering::Relaxed);
                         return (
                             StatusCode::TOO_MANY_REQUESTS,
                             Json(serde_json::json!({
@@ -1255,6 +1284,10 @@ pub async fn post_fed_node_heartbeat(
         state
             .metrics
             .node_heartbeats_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .fed_ingress_rate_limited
             .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1422,6 +1455,10 @@ pub async fn post_fed_node_census_rollups(
         .bad_sig_ip_limiter
         .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
     {
+        state
+            .metrics
+            .fed_ingress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "too many invalid signatures from this address",
@@ -1593,6 +1630,10 @@ pub async fn post_fed_profiles(
     }
     let ip_key = client_ip_key(&state, &headers, addr);
     if !state.fed_profiles_limiter.allow(&ip_key, 60) {
+        state
+            .metrics
+            .fed_ingress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "display profile ingest rate limit exceeded",
@@ -1603,6 +1644,10 @@ pub async fn post_fed_profiles(
         .bad_sig_ip_limiter
         .has_budget(&ip_key, MAX_BAD_SIGS_PER_IP_PER_MIN)
     {
+        state
+            .metrics
+            .fed_ingress_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "too many invalid signatures from this address",
@@ -1665,7 +1710,14 @@ pub async fn post_fed_profiles(
 
 /// Advertise which canonical sites have verified genesis snapshots available on this node
 /// for zero-touch P2P genesis bootstrap (`GET /fed/v1/genesis/manifest`).
-pub async fn get_fed_genesis_manifest(State(state): State<AppState>) -> Response {
+pub async fn get_fed_genesis_manifest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let started = std::time::Instant::now();
+    let raw_ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
     let network_id = state.db.network.network_id.clone();
     let genesis_hash = state.db.genesis_hash.as_ref().clone();
     let primary = state.db.genesis_primary_service.as_ref().clone();
@@ -1707,10 +1759,47 @@ pub async fn get_fed_genesis_manifest(State(state): State<AppState>) -> Response
                     }
                 }
             }
-            Json(manifest).into_response()
+            let body = serde_json::to_vec(&manifest).unwrap_or_default();
+            let dur_ms = started.elapsed().as_millis() as u64;
+            state.audit.record(AuditInput {
+                kind: AuditKind::GenesisManifest,
+                route: AuditRouteTemplate::FedGenesisManifest,
+                method: "GET",
+                status: StatusCode::OK.as_u16(),
+                duration_ms: dur_ms,
+                bytes_out: body.len() as u64,
+                reason: "manifest_exported",
+                service: None,
+                table: None,
+                limit: None,
+                raw_user_agent: raw_ua,
+            });
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                body,
+            )
+                .into_response()
         }
         Err(e) => {
             error!("get_fed_genesis_manifest error: {e}");
+            let dur_ms = started.elapsed().as_millis() as u64;
+            state.audit.record(AuditInput {
+                kind: AuditKind::GenesisManifest,
+                route: AuditRouteTemplate::FedGenesisManifest,
+                method: "GET",
+                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                duration_ms: dur_ms,
+                bytes_out: 0,
+                reason: "manifest_db_error",
+                service: None,
+                table: None,
+                limit: None,
+                raw_user_agent: raw_ua,
+            });
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }
@@ -1730,6 +1819,16 @@ fn default_genesis_chunk_limit() -> usize {
     100_000
 }
 
+fn static_genesis_table_name(raw: &str) -> Option<&'static str> {
+    match raw {
+        "vips" => Some("vips"),
+        "locks" => Some("locks"),
+        "usernames" => Some("usernames"),
+        "segments" => Some("segments"),
+        _ => None,
+    }
+}
+
 /// Stream a compressed binary cursor chunk of immutable genesis rows (`GET /fed/v1/genesis/chunk`).
 /// Bounded by a dedicated concurrency semaphore and per-IP rate limit so bootstrap traffic
 /// never starves live `/api/skipSegments` reads.
@@ -1739,39 +1838,110 @@ pub async fn get_fed_genesis_chunk(
     headers: HeaderMap,
     Query(q): Query<FedGenesisChunkQuery>,
 ) -> Response {
+    let started = std::time::Instant::now();
+    let raw_ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let static_svc = crate::sites::lookup_site(&q.service)
+        .map(|s| s.name)
+        .unwrap_or("invalid");
+    let static_tbl_opt = static_genesis_table_name(&q.table);
+    let static_tbl = static_tbl_opt.unwrap_or("invalid");
+    let clamped_limit = q.limit.clamp(1, 100_000);
+
     let ip_key = client_ip_key(&state, &headers, addr);
     if !state.fed_genesis_limiter.allow(&ip_key, 1_200) {
-        return (
+        state
+            .metrics
+            .genesis_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+        state.audit.record(AuditInput {
+            kind: AuditKind::GenesisChunkErrorOrLimit,
+            route: AuditRouteTemplate::FedGenesisChunk,
+            method: "GET",
+            status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            bytes_out: 0,
+            reason: "genesis_rate_limit",
+            service: Some(static_svc),
+            table: Some(static_tbl),
+            limit: Some(clamped_limit),
+            raw_user_agent: raw_ua,
+        });
+        let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             "genesis bootstrap rate limit exceeded",
         )
             .into_response();
+        resp.extensions_mut()
+            .insert(AuditReason("genesis_rate_limit"));
+        return resp;
     }
     let Some(site) = crate::sites::lookup_site(&q.service) else {
+        state.audit.record(AuditInput {
+            kind: AuditKind::GenesisChunkErrorOrLimit,
+            route: AuditRouteTemplate::FedGenesisChunk,
+            method: "GET",
+            status: StatusCode::BAD_REQUEST.as_u16(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            bytes_out: 0,
+            reason: "unsupported_service",
+            service: Some("invalid"),
+            table: Some(static_tbl),
+            limit: Some(clamped_limit),
+            raw_user_agent: raw_ua,
+        });
         return (StatusCode::BAD_REQUEST, "unsupported service").into_response();
     };
     if !state.is_service_enabled(site.name) {
+        state.audit.record(AuditInput {
+            kind: AuditKind::GenesisChunkErrorOrLimit,
+            route: AuditRouteTemplate::FedGenesisChunk,
+            method: "GET",
+            status: StatusCode::NOT_FOUND.as_u16(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            bytes_out: 0,
+            reason: "service_not_hosted",
+            service: Some(site.name),
+            table: Some(static_tbl),
+            limit: Some(clamped_limit),
+            raw_user_agent: raw_ua,
+        });
         return (
             StatusCode::NOT_FOUND,
             "requested service genesis is not hosted on this node",
         )
             .into_response();
     }
-    if !matches!(q.table.as_str(), "vips" | "locks" | "usernames" | "segments") {
+    let Some(valid_tbl) = static_tbl_opt else {
+        state.audit.record(AuditInput {
+            kind: AuditKind::GenesisChunkErrorOrLimit,
+            route: AuditRouteTemplate::FedGenesisChunk,
+            method: "GET",
+            status: StatusCode::BAD_REQUEST.as_u16(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            bytes_out: 0,
+            reason: "invalid_table",
+            service: Some(site.name),
+            table: Some("invalid"),
+            limit: Some(clamped_limit),
+            raw_user_agent: raw_ua,
+        });
         return (
             StatusCode::BAD_REQUEST,
             "table must be one of: vips, locks, usernames, segments",
         )
             .into_response();
-    }
+    };
     let Ok(_permit) = state.genesis_egress_sem.acquire().await else {
         return (StatusCode::SERVICE_UNAVAILABLE, "genesis export unavailable").into_response();
     };
 
+    let is_first_chunk = q.cursor.trim().is_empty();
     let svc = site.name.to_string();
     let table = q.table;
     let cursor = q.cursor;
-    let limit = q.limit.clamp(1, 100_000);
+    let limit = clamped_limit;
 
     match state
         .db
@@ -1782,6 +1952,31 @@ pub async fn get_fed_genesis_chunk(
         .await
     {
         Ok(bytes) => {
+            let bytes_len = bytes.len() as u64;
+            let dur_ms = started.elapsed().as_millis() as u64;
+            state
+                .metrics
+                .genesis_chunks_served
+                .fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .genesis_bytes_out
+                .fetch_add(bytes_len, Ordering::Relaxed);
+            if is_first_chunk {
+                state.audit.record(AuditInput {
+                    kind: AuditKind::GenesisChunkStart,
+                    route: AuditRouteTemplate::FedGenesisChunk,
+                    method: "GET",
+                    status: StatusCode::OK.as_u16(),
+                    duration_ms: dur_ms,
+                    bytes_out: bytes_len,
+                    reason: "first_chunk",
+                    service: Some(site.name),
+                    table: Some(valid_tbl),
+                    limit: Some(limit),
+                    raw_user_agent: raw_ua,
+                });
+            }
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(
                 header::CONTENT_TYPE,
@@ -1795,6 +1990,19 @@ pub async fn get_fed_genesis_chunk(
         }
         Err(e) => {
             error!("get_fed_genesis_chunk error: {e}");
+            state.audit.record(AuditInput {
+                kind: AuditKind::GenesisChunkErrorOrLimit,
+                route: AuditRouteTemplate::FedGenesisChunk,
+                method: "GET",
+                status: StatusCode::BAD_REQUEST.as_u16(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                bytes_out: 0,
+                reason: "chunk_export_error",
+                service: Some(site.name),
+                table: Some(valid_tbl),
+                limit: Some(limit),
+                raw_user_agent: raw_ua,
+            });
             (StatusCode::BAD_REQUEST, format!("genesis chunk error: {e}")).into_response()
         }
     }

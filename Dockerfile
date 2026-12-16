@@ -2,6 +2,13 @@
 
 ARG RUST_IMAGE=rust:1-slim-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
+# Pinned official static cloudflared image (override with `--build-arg CLOUDFLARED_IMAGE=...`).
+ARG CLOUDFLARED_IMAGE=cloudflare/cloudflared:2025.2.1
+
+# ------------------------------------------------------------------------------
+# Stage 0: Official Cloudflare Tunnel static binary (active only when CLOUDFLARE_TUNNEL_TOKEN is set)
+# ------------------------------------------------------------------------------
+FROM ${CLOUDFLARED_IMAGE} AS cloudflared-bin
 
 # ------------------------------------------------------------------------------
 # Stage 1: Release builder (pure Rust + bundled SQLite + pure-Rust Postgres)
@@ -60,27 +67,18 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/bsb-mesh /usr/local/bin/bsb-mesh
 COPY --from=builder /src/config.example.toml /usr/share/bsb-mesh/config.example.toml
+COPY --from=cloudflared-bin /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# Drop privileges automatically via util-linux `setpriv` (no extra packages):
-# - When started as root (default for bind-mounts / fresh named volumes), fix `/data` ownership
-#   and immediately exec `bsb-mesh` as UID/GID 10001 with cleared supplementary groups.
-# - When started with `--user 10001:10001` (e.g. Kubernetes `runAsNonRoot`), skip chown and exec directly.
-RUN printf '%s\n' \
-      '#!/bin/sh' \
-      'set -eu' \
-      'export HOME=/data' \
-      'export SQLITE_TMPDIR="${SQLITE_TMPDIR:-/data}"' \
-      'export BSB_INIT_LISTEN="${BSB_INIT_LISTEN:-0.0.0.0:9876}"' \
-      'export BSB_INIT_DATA_DIR="${BSB_INIT_DATA_DIR:-/data}"' \
-      'if [ "$(id -u)" = "0" ]; then' \
-      '    mkdir -p /data' \
-      '    chown bsb-mesh:bsb-mesh /data 2>/dev/null || true' \
-      '    find /data -maxdepth 2 ! -user 10001 -exec chown bsb-mesh:bsb-mesh {} + 2>/dev/null || true' \
-      '    exec setpriv --reuid=10001 --regid=10001 --clear-groups /usr/local/bin/bsb-mesh "$@"' \
-      'fi' \
-      'exec /usr/local/bin/bsb-mesh "$@"' \
-      > /usr/local/bin/docker-entrypoint.sh \
-    && chmod 0755 /usr/local/bin/docker-entrypoint.sh
+# Build-time binary + target-architecture + POSIX shell syntax verification:
+# - When CLOUDFLARE_TUNNEL_TOKEN is unset: zero-overhead direct `exec /usr/local/bin/bsb-mesh "$@"`.
+# - When CLOUDFLARE_TUNNEL_TOKEN (and optional BSB_PUBLIC_URL) is set on `serve`: drops privileges to
+#   UID/GID 10001, auto-configures loopback trusted_proxies + client_ip_header="cf-connecting-ip",
+#   and supervises `cloudflared tunnel --no-autoupdate --edge-ip-version 4 --protocol http2 run`
+#   in the background with auto-reconnect (never terminating `bsb-mesh` on tunnel drops).
+RUN chmod 0755 /usr/local/bin/cloudflared /usr/local/bin/docker-entrypoint.sh \
+    && /usr/local/bin/cloudflared --version \
+    && sh -n /usr/local/bin/docker-entrypoint.sh
 
 WORKDIR /data
 VOLUME ["/data"]

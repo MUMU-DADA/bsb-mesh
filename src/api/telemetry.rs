@@ -3,6 +3,10 @@ use crate::db::profiles as db_profiles;
 use crate::db::repo::{self, DbNetworkBreakdown};
 use crate::db::stats as db_stats;
 use crate::db::PromotionNoticeStatus;
+use crate::logging::{
+    static_http_method, AuditInput, AuditKind, AuditLogEntryDto, AuditReason, AuditRouteTemplate,
+    ExpectedOtaDisabled503,
+};
 use crate::protocol::unix_ms_to_rfc3339_utc;
 use crate::state::{AppState, TrafficMinutePoint, TrafficRouteCategory};
 use axum::{
@@ -522,6 +526,23 @@ pub async fn get_fed_network(State(state): State<AppState>) -> impl IntoResponse
 /// Zero-dependency Prometheus / OpenMetrics text exposition at `/metrics`.
 pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
     let s = build_network_stats(&state).await;
+    let m = &state.metrics;
+    let t = &state.traffic;
+    let (lat_buckets, lat_sum_ms, lat_count) = t.snapshot_latency_histogram();
+    let legacy_api_reads = t
+        .bsb_prefix_reads
+        .load(Ordering::Relaxed)
+        .saturating_add(t.bsb_direct_reads.load(Ordering::Relaxed));
+    let legacy_api_writes = t
+        .bridge_submits
+        .load(Ordering::Relaxed)
+        .saturating_add(t.bridge_votes.load(Ordering::Relaxed))
+        .saturating_add(t.view_pings.load(Ordering::Relaxed));
+    let native_mesh_reads = t.native_mesh_reads.load(Ordering::Relaxed);
+    let native_mesh_writes = t.native_mesh_writes.load(Ordering::Relaxed);
+    let fed_rpc = t.federation_rpc.load(Ordering::Relaxed);
+    let ui_and_metrics = t.stats_and_ui_reads.load(Ordering::Relaxed);
+
     let body = format!(
         "# HELP bsb_mesh_uptime_seconds Node uptime in seconds\n\
          # TYPE bsb_mesh_uptime_seconds gauge\n\
@@ -565,6 +586,14 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
          # TYPE bsb_mesh_rate_limited_total counter\n\
          bsb_mesh_rate_limited_total{{scope=\"bridge\"}} {}\n\
          bsb_mesh_rate_limited_total{{scope=\"fed_egress\"}} {}\n\
+         bsb_mesh_rate_limited_total{{scope=\"genesis_export\"}} {}\n\
+         bsb_mesh_rate_limited_total{{scope=\"fed_ingress\"}} {}\n\
+         # HELP bsb_mesh_genesis_chunks_total Total compressed genesis chunks exported via /fed/v1/genesis/chunk\n\
+         # TYPE bsb_mesh_genesis_chunks_total counter\n\
+         bsb_mesh_genesis_chunks_total {}\n\
+         # HELP bsb_mesh_genesis_bytes_out_total Total compressed genesis bytes exported via /fed/v1/genesis/chunk\n\
+         # TYPE bsb_mesh_genesis_bytes_out_total counter\n\
+         bsb_mesh_genesis_bytes_out_total {}\n\
          # HELP bsb_mesh_adaptive_pow_active Whether surge PoW uplift (+4 bits) is active\n\
          # TYPE bsb_mesh_adaptive_pow_active gauge\n\
          bsb_mesh_adaptive_pow_active {}\n\
@@ -611,7 +640,33 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
          bsb_mesh_http_responses_total {}\n\
          # HELP bsb_mesh_http_response_bytes_total Local HTTP outbound bytes served by this node\n\
          # TYPE bsb_mesh_http_response_bytes_total counter\n\
-         bsb_mesh_http_response_bytes_total {}\n",
+         bsb_mesh_http_response_bytes_total {}\n\
+         # HELP bsb_mesh_http_requests_by_tier_total Local HTTP requests separated across /api/*, /mesh/v1/*, and /fed/v1/*\n\
+         # TYPE bsb_mesh_http_requests_by_tier_total counter\n\
+         bsb_mesh_http_requests_by_tier_total{{tier=\"legacy_api_read\"}} {}\n\
+         bsb_mesh_http_requests_by_tier_total{{tier=\"legacy_api_write\"}} {}\n\
+         bsb_mesh_http_requests_by_tier_total{{tier=\"native_mesh_read\"}} {}\n\
+         bsb_mesh_http_requests_by_tier_total{{tier=\"native_mesh_write\"}} {}\n\
+         bsb_mesh_http_requests_by_tier_total{{tier=\"federation_rpc\"}} {}\n\
+         bsb_mesh_http_requests_by_tier_total{{tier=\"ui_and_metrics\"}} {}\n\
+         # HELP bsb_mesh_http_5xx_faults_total Real HTTP 5xx responses excluding expected ota_disabled 503\n\
+         # TYPE bsb_mesh_http_5xx_faults_total counter\n\
+         bsb_mesh_http_5xx_faults_total {}\n\
+         # HELP bsb_mesh_logs_dropped_total Audit log lines dropped by bounded channel or per-minute hard cap\n\
+         # TYPE bsb_mesh_logs_dropped_total counter\n\
+         bsb_mesh_logs_dropped_total {}\n\
+         # HELP bsb_mesh_http_request_duration_ms Lock-free 8-bucket HTTP request latency histogram in milliseconds\n\
+         # TYPE bsb_mesh_http_request_duration_ms histogram\n\
+         bsb_mesh_http_request_duration_ms_bucket{{le=\"1\"}} {}\n\
+         bsb_mesh_http_request_duration_ms_bucket{{le=\"5\"}} {}\n\
+         bsb_mesh_http_request_duration_ms_bucket{{le=\"20\"}} {}\n\
+         bsb_mesh_http_request_duration_ms_bucket{{le=\"100\"}} {}\n\
+         bsb_mesh_http_request_duration_ms_bucket{{le=\"250\"}} {}\n\
+         bsb_mesh_http_request_duration_ms_bucket{{le=\"1000\"}} {}\n\
+         bsb_mesh_http_request_duration_ms_bucket{{le=\"5000\"}} {}\n\
+         bsb_mesh_http_request_duration_ms_bucket{{le=\"+Inf\"}} {}\n\
+         bsb_mesh_http_request_duration_ms_sum {}\n\
+         bsb_mesh_http_request_duration_ms_count {}\n",
         s.self_node.uptime_secs,
         s.self_node.total_events,
         s.data.visible_segments,
@@ -634,6 +689,10 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         s.security.rejected_bridge_policy,
         s.security.bridge_rate_limited,
         s.security.egress_rate_limited,
+        m.genesis_rate_limited.load(Ordering::Relaxed),
+        m.fed_ingress_rate_limited.load(Ordering::Relaxed),
+        m.genesis_chunks_served.load(Ordering::Relaxed),
+        m.genesis_bytes_out.load(Ordering::Relaxed),
         if s.security.adaptive_pow_active { 1 } else { 0 },
         s.trust.trusted_pubkeys,
         s.trust.banned_pubkeys,
@@ -651,8 +710,26 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         s.stats_federation.total_profiles,
         if s.trust.established { 1 } else { 0 },
         s.trust.council_alarms,
-        state.traffic.responses_total.load(Ordering::Relaxed),
-        state.traffic.response_bytes_total.load(Ordering::Relaxed),
+        t.responses_total.load(Ordering::Relaxed),
+        t.response_bytes_total.load(Ordering::Relaxed),
+        legacy_api_reads,
+        legacy_api_writes,
+        native_mesh_reads,
+        native_mesh_writes,
+        fed_rpc,
+        ui_and_metrics,
+        m.http_5xx_faults_total.load(Ordering::Relaxed),
+        m.logs_dropped_total.load(Ordering::Relaxed),
+        lat_buckets[0],
+        lat_buckets[1],
+        lat_buckets[2],
+        lat_buckets[3],
+        lat_buckets[4],
+        lat_buckets[5],
+        lat_buckets[6],
+        lat_buckets[7],
+        lat_sum_ms,
+        lat_count,
     );
     (
         StatusCode::OK,
@@ -684,6 +761,13 @@ pub async fn get_dashboard() -> Response {
 }
 
 fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
+    if path.starts_with("/mesh/v1/") || path == "/mesh/v1" {
+        return if *method == Method::GET || *method == Method::HEAD {
+            TrafficRouteCategory::NativeMeshRead
+        } else {
+            TrafficRouteCategory::NativeMeshWrite
+        };
+    }
     if path.starts_with("/fed/") {
         return TrafficRouteCategory::FederationRpc;
     }
@@ -740,16 +824,23 @@ fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
     TrafficRouteCategory::StatsAndUiRead
 }
 
-/// Lock-free outer HTTP middleware recording local-only traffic counters and 60-minute ring buffer.
+/// Lock-free outer HTTP middleware recording local-only traffic counters, 8-bucket latency
+/// histogram, 60-minute ring buffer, and zero-PII slow/429/5xx audit entries.
 pub async fn track_local_http_traffic(
     State(state): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let started = std::time::Instant::now();
     let raw_path = req.uri().path();
     let norm_path = crate::api::normalize_legacy_api_path(raw_path);
-    let category = classify_route(req.method(), norm_path.as_deref().unwrap_or(raw_path));
+    let eff_path = norm_path.as_deref().unwrap_or(raw_path);
+    let method_static = static_http_method(req.method());
+    let category = classify_route(req.method(), eff_path);
+    let route_tpl = AuditRouteTemplate::from_path(eff_path);
+
     let resp = next.run(req).await;
+    let duration_ms = started.elapsed().as_millis() as u64;
     let status = resp.status().as_u16();
     let bytes_out = resp
         .headers()
@@ -760,7 +851,75 @@ pub async fn track_local_http_traffic(
         .unwrap_or(0);
     state
         .traffic
-        .record_http(category, status, bytes_out, state.now_ms());
+        .record_http(category, status, bytes_out, duration_ms, state.now_ms());
+
+    let expected_ota_503 =
+        status == 503 && resp.extensions().get::<ExpectedOtaDisabled503>().is_some();
+    if status >= 500 && !expected_ota_503 {
+        state
+            .metrics
+            .http_5xx_faults_total
+            .fetch_add(1, Ordering::Relaxed);
+        if !matches!(
+            route_tpl,
+            AuditRouteTemplate::FedGenesisManifest | AuditRouteTemplate::FedGenesisChunk
+        ) {
+            let reason = resp
+                .extensions()
+                .get::<AuditReason>()
+                .map(|r| r.0)
+                .unwrap_or(if status == 503 {
+                    "service_unavailable"
+                } else {
+                    "internal_error"
+                });
+            let kind = if status == 503 {
+                AuditKind::Http503Gate
+            } else {
+                AuditKind::Http5xxFault
+            };
+            state.audit.record(AuditInput::http(
+                kind,
+                route_tpl,
+                method_static,
+                status,
+                duration_ms,
+                bytes_out,
+                reason,
+            ));
+        }
+    } else if status == 429 {
+        if !matches!(route_tpl, AuditRouteTemplate::FedGenesisChunk) {
+            let reason = resp
+                .extensions()
+                .get::<AuditReason>()
+                .map(|r| r.0)
+                .unwrap_or("rate_limited");
+            state.audit.record(AuditInput::http(
+                AuditKind::Http429RateLimited,
+                route_tpl,
+                method_static,
+                status,
+                duration_ms,
+                bytes_out,
+                reason,
+            ));
+        }
+    } else if !expected_ota_503
+        && state.audit.slow_request_ms > 0
+        && duration_ms > state.audit.slow_request_ms
+    {
+        state.audit.record(AuditInput::http(
+            AuditKind::SlowRequest,
+            route_tpl,
+            method_static,
+            status,
+            duration_ms,
+            bytes_out,
+            "slow_request",
+        ));
+    }
+
     resp
 }
 
@@ -810,6 +969,8 @@ pub struct LocalMonitorTrafficCategories {
     pub bridge_submits: u64,
     pub bridge_votes: u64,
     pub view_pings: u64,
+    pub native_mesh_reads: u64,
+    pub native_mesh_writes: u64,
     pub federation_rpc: u64,
 }
 
@@ -858,6 +1019,8 @@ pub struct LocalMonitorResponse {
     pub traffic: LocalMonitorTraffic,
     pub cache: LocalMonitorCache,
     pub resources: LocalMonitorResources,
+    pub logs_dropped_total: u64,
+    pub recent_audit_logs: Vec<AuditLogEntryDto>,
     pub recent_events: Vec<LocalMonitorEventDto>,
 }
 
@@ -1086,6 +1249,8 @@ pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
                 bridge_submits: t.bridge_submits.load(Ordering::Relaxed),
                 bridge_votes: t.bridge_votes.load(Ordering::Relaxed),
                 view_pings: t.view_pings.load(Ordering::Relaxed),
+                native_mesh_reads: t.native_mesh_reads.load(Ordering::Relaxed),
+                native_mesh_writes: t.native_mesh_writes.load(Ordering::Relaxed),
                 federation_rpc: t.federation_rpc.load(Ordering::Relaxed),
             },
             statuses: LocalMonitorTrafficStatuses {
@@ -1108,6 +1273,8 @@ pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
             db_file_bytes,
             wal_file_bytes,
         },
+        logs_dropped_total: state.metrics.logs_dropped_total.load(Ordering::Relaxed),
+        recent_audit_logs: state.audit.snapshot_recent(),
         recent_events,
     };
 

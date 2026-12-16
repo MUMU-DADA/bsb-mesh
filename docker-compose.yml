@@ -16,7 +16,14 @@
 #   - High-traffic PostgreSQL 16 backend:
 #       BSB_PG_PASSWORD='strong-random-password' docker compose --profile postgres up -d
 #       (set [storage] backend = "postgres" and url = "postgres://bsb_mesh:<pw>@postgres:5432/bsb_mesh" in data/config.toml)
-#   - Zero-open-port Cloudflare Tunnel ingress:
+#   - Single-container zero-open-port Cloudflare Tunnel (built into bsb-mesh image, no Compose needed):
+#       docker run -d --name bsb-mesh --init --restart unless-stopped \
+#         -v ./data:/data \
+#         -e CLOUDFLARE_TUNNEL_TOKEN='<token>' \
+#         -e BSB_PUBLIC_URL='https://node.example.com' \
+#         ghcr.io/mumudada/bsb-mesh:latest
+#       (point Tunnel Public Hostname to http://127.0.0.1:9876; trusted_proxies & cf-connecting-ip are set automatically)
+#   - Sidecar Cloudflare Tunnel ingress via Compose profile:
 #       CLOUDFLARE_TUNNEL_TOKEN='<token>' docker compose --profile tunnel up -d
 #       (point Tunnel Public Hostname to http://bsb-mesh:9876 and add Docker bridge CIDR to [node] trusted_proxies)
 
@@ -76,7 +83,7 @@ services:
     container_name: bsb-mesh-tunnel
     profiles: ["tunnel"]
     restart: unless-stopped
-    command: ["tunnel", "--no-autoupdate", "run"]
+    command: ["tunnel", "--no-autoupdate", "--edge-ip-version", "4", "--protocol", "http2", "run"]
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in environment or .env}
     depends_on:

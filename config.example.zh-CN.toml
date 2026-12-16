@@ -174,3 +174,13 @@ rollup_sign_interval_secs = 300
 # POST /api/viewedVideoSponsorTime 的单 IP 速率限制与冷却去重窗口（秒）
 max_views_per_ip_per_min = 120
 view_dedup_window_secs = 300
+
+[logging]
+# 零敏感审计与慢请求 stdout 输出格式："text"（默认）或 "json"
+format = "text"
+# 启用有界审计与慢请求捕获（200 槽内存环形缓冲供 /api/localMonitor 实时读取 + 非阻塞 stdout 输出）
+audit_enabled = true
+# 慢请求告警阈值（毫秒；0 表示关闭慢请求记录）
+slow_request_ms = 1000
+# 全局每分钟最多输出的审计/HTTP 日志行数硬封顶（保护低配小鸡与机械盘节点免受刷日志 DoS）
+max_lines_per_min = 20

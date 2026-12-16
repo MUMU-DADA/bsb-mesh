@@ -47,7 +47,7 @@
     --line: rgba(15, 18, 25, .09); --line2: rgba(15, 18, 25, .18);
     --grid: #eaecef; --axis: #c6c9cf; --mute: #d9dce1;
     --accent: #257de0; --accent-ink: #1b64be; --accent-wash: rgba(37, 125, 224, .10);
-    --s1: #257de0; --s2: #f47230; --s3: #00b894;
+    --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #8b5cf6;
     --good: #0aac23; --good-ink: #006c10; --good-wash: rgba(10, 172, 35, .11);
     --warn: #fbb315; --warn-ink: #855600; --warn-wash: rgba(251, 179, 21, .18);
     --bad: #dc3c3d; --bad-ink: #b3261e; --bad-wash: rgba(220, 60, 61, .10);
@@ -62,7 +62,7 @@
     --line: rgba(255, 255, 255, .08); --line2: rgba(255, 255, 255, .18);
     --grid: #2a2c31; --axis: #474a51; --mute: #3a3d44;
     --accent: #338ced; --accent-ink: #84b9f3; --accent-wash: rgba(51, 140, 237, .17);
-    --s1: #338ced; --s2: #e76624; --s3: #00a888;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #a78bfa;
     --good: #0aac23; --good-ink: #53c556; --good-wash: rgba(10, 172, 35, .17);
     --warn: #fbb315; --warn-ink: #fbc94e; --warn-wash: rgba(251, 179, 21, .14);
     --bad: #dc3c3d; --bad-ink: #f0817f; --bad-wash: rgba(220, 60, 61, .19);
@@ -246,7 +246,7 @@
   .bars .val { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink2); }
   .sbar { display: flex; gap: 2px; height: 8px; border-radius: 999px; overflow: hidden; background: var(--card2); position: relative; }
   .sbar i { display: block; min-width: 3px; }
-  .c1 { fill: var(--s1); background: var(--s1); } .c2 { fill: var(--s2); background: var(--s2); } .c3 { fill: var(--s3); background: var(--s3); }
+  .c1 { fill: var(--s1); background: var(--s1); } .c2 { fill: var(--s2); background: var(--s2); } .c3 { fill: var(--s3); background: var(--s3); } .c4 { fill: var(--s4); background: var(--s4); }
   .v-yes { background: var(--good); } .v-no { background: var(--bad); } .v-abs { background: var(--ink3); } .v-wait { background: var(--mute); }
   .meter { height: 8px; border-radius: 999px; background: var(--accent-wash); overflow: hidden; margin-top: 10px; }
   .meter i { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
@@ -529,7 +529,7 @@
         <div class="card-h">
           <h2><span data-i18n="mon.60m.h">Last 60 Minutes</span><span class="hint" data-i18n="mon.60m.hint">per minute</span></h2>
           <div class="ctl">
-            <div class="lg"><span><i class="c1"></i><span data-i18n="mon.lg.read">Read</span></span><span><i class="c2"></i><span data-i18n="mon.lg.write">Write</span></span><span><i class="c3"></i><span data-i18n="mon.lg.fed">Peer Sync</span></span></div>
+            <div class="lg"><span><i class="c1"></i><span data-i18n="mon.lg.read">Read</span></span><span><i class="c2"></i><span data-i18n="mon.lg.write">Write</span></span><span><i class="c4"></i><span data-i18n="mon.lg.mesh">Native Client</span></span><span><i class="c3"></i><span data-i18n="mon.lg.fed">Peer Sync</span></span></div>
             <button class="tgl" data-act="table" data-val="mon-chart" data-i18n="btn.table">Table</button>
           </div>
         </div>
@@ -553,6 +553,7 @@
     <a href="/api/leaderboard" target="_blank" rel="noopener">/api/leaderboard</a>
     <a href="/api/nodeStats" target="_blank" rel="noopener">/api/nodeStats</a>
     <a href="/api/localMonitor" target="_blank" rel="noopener">/api/localMonitor</a>
+    <a href="/mesh/v1/network" target="_blank" rel="noopener">/mesh/v1/network</a>
     <a href="/fed/v1/network" target="_blank" rel="noopener">/fed/v1/network</a>
     <a href="/fed/v1/council?detail=1" target="_blank" rel="noopener">/fed/v1/council</a>
     <a href="/metrics" target="_blank" rel="noopener">/metrics</a>
@@ -1022,6 +1023,7 @@ const I18N = {
     'mon.60m.hint': 'per minute',
     'mon.lg.read': 'Read',
     'mon.lg.write': 'Write',
+    'mon.lg.mesh': 'Native Client',
     'mon.lg.fed': 'Peer Sync',
     'mon.cats.h': 'Request Types',
     'mon.cats.hint': 'since startup',
@@ -1054,6 +1056,8 @@ const I18N = {
     'mon.cat.submit': 'Segment submissions',
     'mon.cat.vote': 'Segment votes',
     'mon.cat.view': 'Skip reports',
+    'mon.cat.meshRead': 'Native client reads (/mesh/v1)',
+    'mon.cat.meshWrite': 'Native client writes (/mesh/v1)',
     'mon.cat.fed': 'Peer sync RPC',
     'mon.cat.tip': '{name}: {n}',
     'mon.ev.col.seq': 'Seq',
@@ -1558,6 +1562,7 @@ const I18N = {
     'mon.60m.hint': '每分钟',
     'mon.lg.read': '读取',
     'mon.lg.write': '写入',
+    'mon.lg.mesh': '原生客户端',
     'mon.lg.fed': '节点间同步',
     'mon.cats.h': '请求类型',
     'mon.cats.hint': '启动以来累计',
@@ -1590,6 +1595,8 @@ const I18N = {
     'mon.cat.submit': '提交片段',
     'mon.cat.vote': '片段投票',
     'mon.cat.view': '跳过上报',
+    'mon.cat.meshRead': '原生客户端读取 (/mesh/v1)',
+    'mon.cat.meshWrite': '原生客户端写入 (/mesh/v1)',
     'mon.cat.fed': '节点间同步',
     'mon.cat.tip': '{name}：{n} 次',
     'mon.ev.col.seq': '序号',
@@ -2724,8 +2731,8 @@ function renderMonitor() {
     label: t('mon.chart.label'), xHeader: t('chart.time'), none: t('mon.chart.none'), integer: true, fmt: axisNum, fmtLabel: int,
     cols: series.map(x => ({
       x: hm(x.minute_epoch), full: hm(x.minute_epoch),
-      v: [num(x.read_reqs), num(x.write_reqs), num(x.fed_reqs)],
-      tip: [[t('mon.lg.read'), int(x.read_reqs), 1], [t('mon.lg.write'), int(x.write_reqs), 2], [t('mon.lg.fed'), int(x.fed_reqs), 3], [t('mon.chart.total'), int(x.total_reqs)], [t('mon.chart.rl'), int(x.rate_limited_429)], [t('mon.chart.out'), bytes(x.bytes_out)]],
+      v: [num(x.read_reqs), num(x.write_reqs), num(x.fed_reqs), num(x.mesh_reqs)],
+      tip: [[t('mon.lg.read'), int(x.read_reqs), 1], [t('mon.lg.write'), int(x.write_reqs), 2], [t('mon.lg.mesh'), int(x.mesh_reqs), 4], [t('mon.lg.fed'), int(x.fed_reqs), 3], [t('mon.chart.total'), int(x.total_reqs)], [t('mon.chart.rl'), int(x.rate_limited_429)], [t('mon.chart.out'), bytes(x.bytes_out)]],
     })),
   });
   const sum = series.reduce((a, x) => a + num(x.total_reqs), 0), out = series.reduce((a, x) => a + num(x.bytes_out), 0), lim = series.reduce((a, x) => a + num(x.rate_limited_429), 0);
@@ -2733,7 +2740,8 @@ function renderMonitor() {
 
   put('mon-cats', rankedBars([
     [t('mon.cat.prefix'), cats.bsb_prefix_reads], [t('mon.cat.direct'), cats.bsb_direct_reads], [t('mon.cat.ui'), cats.stats_and_ui_reads],
-    [t('mon.cat.submit'), cats.bridge_submits], [t('mon.cat.vote'), cats.bridge_votes], [t('mon.cat.view'), cats.view_pings], [t('mon.cat.fed'), cats.federation_rpc],
+    [t('mon.cat.submit'), cats.bridge_submits], [t('mon.cat.vote'), cats.bridge_votes], [t('mon.cat.view'), cats.view_pings],
+    [t('mon.cat.meshRead'), cats.native_mesh_reads], [t('mon.cat.meshWrite'), cats.native_mesh_writes], [t('mon.cat.fed'), cats.federation_rpc],
   ].map(x => [x[0], num(x[1]), t('mon.cat.tip', { name: x[0], n: int(x[1]) })])));
 
   const evs = d.recent_events || [];

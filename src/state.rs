@@ -10,6 +10,7 @@ use crate::db::{
     node_census::LocalNodeCensusDraft, profiles as db_profiles, stats::StatsPolicyFilter, DbHandle,
     IngestSource, LocalRollupDraft,
 };
+use crate::logging::{AuditInput, AuditKind, AuditLogger, AuditRouteTemplate};
 use crate::network::{
     CENSUS_MAX_ENTRIES, MAX_NAT_NODES_PER_IP_DAY, MAX_PUBLIC_NODES_PER_IP_DAY,
     ROLLUP_MAX_ENTRIES, ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT,
@@ -257,6 +258,8 @@ pub enum TrafficRouteCategory {
     BridgeSubmit,
     BridgeVote,
     ViewPing,
+    NativeMeshRead,
+    NativeMeshWrite,
     FederationRpc,
 }
 
@@ -266,6 +269,7 @@ pub struct TrafficMinuteSlot {
     pub total_reqs: AtomicU64,
     pub read_reqs: AtomicU64,
     pub write_reqs: AtomicU64,
+    pub mesh_reqs: AtomicU64,
     pub fed_reqs: AtomicU64,
     pub rate_limited_429: AtomicU64,
     pub bytes_out: AtomicU64,
@@ -277,12 +281,16 @@ pub struct TrafficMinutePoint {
     pub total_reqs: u64,
     pub read_reqs: u64,
     pub write_reqs: u64,
+    pub mesh_reqs: u64,
     pub fed_reqs: u64,
     pub rate_limited_429: u64,
     pub bytes_out: u64,
 }
 
-/// Lock-free local-only HTTP traffic counters & 60-minute ring buffer for `/api/localMonitor`.
+/// Fixed upper bounds (ms) for the first 7 HTTP duration buckets; the 8th bucket is `+Inf`.
+pub const HTTP_LATENCY_BUCKET_BOUNDS_MS: [u64; 7] = [1, 5, 20, 100, 250, 1000, 5000];
+
+/// Lock-free local-only HTTP traffic counters, 8-bucket latency histogram & 60-minute ring buffer.
 pub struct LocalTrafficMetrics {
     pub bsb_prefix_reads: AtomicU64,
     pub bsb_direct_reads: AtomicU64,
@@ -290,6 +298,8 @@ pub struct LocalTrafficMetrics {
     pub bridge_submits: AtomicU64,
     pub bridge_votes: AtomicU64,
     pub view_pings: AtomicU64,
+    pub native_mesh_reads: AtomicU64,
+    pub native_mesh_writes: AtomicU64,
     pub federation_rpc: AtomicU64,
     pub status_2xx: AtomicU64,
     pub status_4xx: AtomicU64,
@@ -299,6 +309,9 @@ pub struct LocalTrafficMetrics {
     pub response_bytes_total: AtomicU64,
     pub stats_cache_hits: AtomicU64,
     pub stats_cache_misses: AtomicU64,
+    latency_buckets: [AtomicU64; 8],
+    pub latency_sum_ms: AtomicU64,
+    pub latency_count: AtomicU64,
     slots: [TrafficMinuteSlot; 60],
 }
 
@@ -311,6 +324,8 @@ impl Default for LocalTrafficMetrics {
             bridge_submits: AtomicU64::new(0),
             bridge_votes: AtomicU64::new(0),
             view_pings: AtomicU64::new(0),
+            native_mesh_reads: AtomicU64::new(0),
+            native_mesh_writes: AtomicU64::new(0),
             federation_rpc: AtomicU64::new(0),
             status_2xx: AtomicU64::new(0),
             status_4xx: AtomicU64::new(0),
@@ -320,6 +335,9 @@ impl Default for LocalTrafficMetrics {
             response_bytes_total: AtomicU64::new(0),
             stats_cache_hits: AtomicU64::new(0),
             stats_cache_misses: AtomicU64::new(0),
+            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            latency_sum_ms: AtomicU64::new(0),
+            latency_count: AtomicU64::new(0),
             slots: std::array::from_fn(|_| TrafficMinuteSlot::default()),
         }
     }
@@ -331,10 +349,12 @@ impl LocalTrafficMetrics {
         category: TrafficRouteCategory,
         status_code: u16,
         bytes_out: u64,
+        duration_ms: u64,
         now_ms: u64,
     ) {
         let mut is_read = false;
         let mut is_write = false;
+        let mut is_mesh = false;
         let mut is_fed = false;
         match category {
             TrafficRouteCategory::BsbPrefixRead => {
@@ -361,6 +381,14 @@ impl LocalTrafficMetrics {
                 self.view_pings.fetch_add(1, Ordering::Relaxed);
                 is_write = true;
             }
+            TrafficRouteCategory::NativeMeshRead => {
+                self.native_mesh_reads.fetch_add(1, Ordering::Relaxed);
+                is_mesh = true;
+            }
+            TrafficRouteCategory::NativeMeshWrite => {
+                self.native_mesh_writes.fetch_add(1, Ordering::Relaxed);
+                is_mesh = true;
+            }
             TrafficRouteCategory::FederationRpc => {
                 self.federation_rpc.fetch_add(1, Ordering::Relaxed);
                 is_fed = true;
@@ -371,7 +399,23 @@ impl LocalTrafficMetrics {
         self.response_bytes_total
             .fetch_add(bytes_out, Ordering::Relaxed);
 
-        if (200..300).contains(&status_code) {
+        // Single atomic bucket increment on the hot path; prefix sums computed only when /metrics reads.
+        let bucket_idx = match duration_ms {
+            0..=1 => 0,
+            2..=5 => 1,
+            6..=20 => 2,
+            21..=100 => 3,
+            101..=250 => 4,
+            251..=1000 => 5,
+            1001..=5000 => 6,
+            _ => 7,
+        };
+        self.latency_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
+        self.latency_sum_ms
+            .fetch_add(duration_ms, Ordering::Relaxed);
+        self.latency_count.fetch_add(1, Ordering::Relaxed);
+
+        if (200..300).contains(&status_code) || status_code == 304 {
             self.status_2xx.fetch_add(1, Ordering::Relaxed);
         } else if status_code == 429 {
             self.status_429.fetch_add(1, Ordering::Relaxed);
@@ -394,6 +438,7 @@ impl LocalTrafficMetrics {
             slot.total_reqs.store(0, Ordering::Relaxed);
             slot.read_reqs.store(0, Ordering::Relaxed);
             slot.write_reqs.store(0, Ordering::Relaxed);
+            slot.mesh_reqs.store(0, Ordering::Relaxed);
             slot.fed_reqs.store(0, Ordering::Relaxed);
             slot.rate_limited_429.store(0, Ordering::Relaxed);
             slot.bytes_out.store(0, Ordering::Relaxed);
@@ -406,6 +451,9 @@ impl LocalTrafficMetrics {
         if is_write {
             slot.write_reqs.fetch_add(1, Ordering::Relaxed);
         }
+        if is_mesh {
+            slot.mesh_reqs.fetch_add(1, Ordering::Relaxed);
+        }
         if is_fed {
             slot.fed_reqs.fetch_add(1, Ordering::Relaxed);
         }
@@ -413,6 +461,20 @@ impl LocalTrafficMetrics {
             slot.rate_limited_429.fetch_add(1, Ordering::Relaxed);
         }
         slot.bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
+    }
+
+    /// Snapshot cumulative Prometheus histogram `(cumulative_buckets[8], sum_ms, count)`.
+    pub fn snapshot_latency_histogram(&self) -> ([u64; 8], u64, u64) {
+        let mut cum = [0u64; 8];
+        let mut running = 0u64;
+        for (i, slot) in self.latency_buckets.iter().enumerate() {
+            running = running.saturating_add(slot.load(Ordering::Relaxed));
+            cum[i] = running;
+        }
+        let sum = self.latency_sum_ms.load(Ordering::Relaxed);
+        let count = running.max(self.latency_count.load(Ordering::Relaxed));
+        cum[7] = count;
+        (cum, sum, count)
     }
 
     pub fn snapshot_minute_series(&self, now_ms: u64) -> Vec<TrafficMinutePoint> {
@@ -427,6 +489,7 @@ impl LocalTrafficMetrics {
                     total_reqs: slot.total_reqs.load(Ordering::Relaxed),
                     read_reqs: slot.read_reqs.load(Ordering::Relaxed),
                     write_reqs: slot.write_reqs.load(Ordering::Relaxed),
+                    mesh_reqs: slot.mesh_reqs.load(Ordering::Relaxed),
                     fed_reqs: slot.fed_reqs.load(Ordering::Relaxed),
                     rate_limited_429: slot.rate_limited_429.load(Ordering::Relaxed),
                     bytes_out: slot.bytes_out.load(Ordering::Relaxed),
@@ -437,6 +500,7 @@ impl LocalTrafficMetrics {
                     total_reqs: 0,
                     read_reqs: 0,
                     write_reqs: 0,
+                    mesh_reqs: 0,
                     fed_reqs: 0,
                     rate_limited_429: 0,
                     bytes_out: 0,
@@ -463,6 +527,12 @@ pub struct NodeMetrics {
     pub bridge_rate_limited: AtomicU64,
     pub egress_pulls_served: AtomicU64,
     pub egress_rate_limited: AtomicU64,
+    pub genesis_chunks_served: AtomicU64,
+    pub genesis_bytes_out: AtomicU64,
+    pub genesis_rate_limited: AtomicU64,
+    pub fed_ingress_rate_limited: AtomicU64,
+    pub http_5xx_faults_total: AtomicU64,
+    pub logs_dropped_total: Arc<AtomicU64>,
     pub reconcile_queries_served: AtomicU64,
     pub announces_received: AtomicU64,
     pub bsb_queries_served: AtomicU64,
@@ -606,6 +676,7 @@ pub struct PeerRegistry {
     reject_private: bool,
     self_public_url: String,
     clock_offset_ms: Arc<AtomicU64>,
+    audit: Option<Arc<AuditLogger>>,
     /// Persistent DFS lexicographic resume cursor keyed by `(peer_url, scope_key)`.
     reconcile_resume_prefix: RwLock<HashMap<(String, String), String>>,
     /// Per-target-peer debounce timestamp (ms) for announce-triggered pulls.
@@ -614,6 +685,10 @@ pub struct PeerRegistry {
 
 impl PeerRegistry {
     pub fn new(cfg: &Config) -> Self {
+        Self::with_audit(cfg, None)
+    }
+
+    pub fn with_audit(cfg: &Config, audit: Option<Arc<AuditLogger>>) -> Self {
         let mut map = HashMap::new();
         let self_url = normalize_peer_url(&cfg.node.public_url).unwrap_or_default();
         for raw in &cfg.federation.pinned_peers {
@@ -629,6 +704,7 @@ impl PeerRegistry {
             reject_private: cfg.federation.reject_private_peers,
             self_public_url: self_url,
             clock_offset_ms: cfg.clock_offset_ms.clone(),
+            audit,
             reconcile_resume_prefix: RwLock::new(HashMap::new()),
             last_announce_pull_ms: RwLock::new(HashMap::new()),
         }
@@ -810,16 +886,32 @@ impl PeerRegistry {
     /// responsible for (it relayed data whose hash or signature does not verify, or broke the wire
     /// format), never for data this node merely chose not to accept.
     pub fn penalize(&self, url: &str, penalty: u32) -> u32 {
-        if let Some(p) = self.peers.write().unwrap().get_mut(url) {
+        let mut entered_quarantine = false;
+        let new_score = if let Some(p) = self.peers.write().unwrap().get_mut(url) {
             let now = self.now_ms();
+            let was_quarantined = p.is_quarantined(now);
             p.bad_score = p.effective_bad_score(now).saturating_add(penalty);
             p.last_penalty_ms = now;
             if p.bad_score >= BAD_SCORE_QUARANTINE {
                 p.quarantine_until_ms = now.saturating_add(QUARANTINE_MS);
+                if !was_quarantined {
+                    entered_quarantine = true;
+                }
             }
-            return p.bad_score;
+            p.bad_score
+        } else {
+            0
+        };
+        if entered_quarantine {
+            if let Some(ref audit) = self.audit {
+                audit.record(AuditInput::system(
+                    AuditKind::PeerQuarantined,
+                    AuditRouteTemplate::InternalSystem,
+                    "bad_score_quarantine",
+                ));
+            }
         }
-        0
+        new_score
     }
 
     pub fn current_bad_score(&self, url: &str) -> u32 {
@@ -1448,6 +1540,8 @@ pub struct AppState {
     pub deferred_future_events: Arc<StdMutex<BTreeMap<(u64, String), SignedEvent>>>,
     /// Local-only HTTP traffic counters & 60-minute ring buffer (never synced across nodes).
     pub traffic: Arc<LocalTrafficMetrics>,
+    /// Bounded zero-PII audit & slow-request logger (200-slot ring buffer + 256-slot stdout drain).
+    pub audit: Arc<AuditLogger>,
 }
 
 /// Resolve the mandatory Bearer token guarding `/api/node/*`:
@@ -1515,7 +1609,13 @@ impl AppState {
             }))
             .user_agent(format!("bsb-mesh/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
-        let peers = Arc::new(PeerRegistry::new(&cfg));
+        let metrics = Arc::new(NodeMetrics::default());
+        let audit = AuditLogger::new(
+            &cfg.logging,
+            cfg.clock_offset_ms.clone(),
+            metrics.logs_dropped_total.clone(),
+        );
+        let peers = Arc::new(PeerRegistry::with_audit(&cfg, Some(audit.clone())));
         let bridge_pow_concurrency = cfg.legacy_bridge.max_pow_concurrency.max(1);
         let mut challenge_secret = [0u8; 32];
         OsRng.fill_bytes(&mut challenge_secret);
@@ -1556,7 +1656,7 @@ impl AppState {
             view_subnet_daily: Arc::new(DashMap::new()),
             peers,
             status_requests: Arc::new(AtomicU64::new(0)),
-            metrics: Arc::new(NodeMetrics::default()),
+            metrics,
             heavy_read_sem: Arc::new(Semaphore::new(2)),
             last_rollup_signed: Arc::new(DashMap::new()),
             vote_ip_guard: Arc::new(DashMap::new()),
@@ -1576,6 +1676,7 @@ impl AppState {
             census_ip_budget: Arc::new(DashMap::new()),
             deferred_future_events: Arc::new(StdMutex::new(BTreeMap::new())),
             traffic: Arc::new(LocalTrafficMetrics::default()),
+            audit,
         })
     }
 
@@ -1913,6 +2014,11 @@ impl AppState {
             // Step 5: Proof-of-work: declined.
             let base = self.base_pow_bits(ev.kind);
             if let Err(e) = ev.check_pow(&hash32, base) {
+                self.audit.record(AuditInput::system(
+                    AuditKind::SignatureOrPowRejected,
+                    AuditRouteTemplate::InternalSystem,
+                    "low_pow",
+                ));
                 decline!(rejected_low_pow, format!("{}: {e}", ev.event_id));
             }
             if base > 0
@@ -1923,6 +2029,11 @@ impl AppState {
                     .record_and_check_surge(self.config.pow.adaptive_surge_per_sec)
             {
                 if let Err(e) = ev.check_pow(&hash32, base.saturating_add(4)) {
+                    self.audit.record(AuditInput::system(
+                        AuditKind::SignatureOrPowRejected,
+                        AuditRouteTemplate::InternalSystem,
+                        "low_pow_surge",
+                    ));
                     decline!(rejected_low_pow, format!("{}: {e} (surge)", ev.event_id));
                 }
             }
@@ -1965,6 +2076,13 @@ impl AppState {
             });
         }
         stats.rejected = stats.invalid + stats.declined;
+        if stats.bad_sigs > 0 {
+            self.audit.record(AuditInput::system(
+                AuditKind::SignatureOrPowRejected,
+                AuditRouteTemplate::InternalSystem,
+                "bad_signature",
+            ));
+        }
 
         if candidates.is_empty() {
             return Ok(stats);
@@ -2039,6 +2157,11 @@ impl AppState {
             self.metrics
                 .rejected_bad_sig
                 .fetch_add(n as u64, Ordering::Relaxed);
+            self.audit.record(AuditInput::system(
+                AuditKind::SignatureOrPowRejected,
+                AuditRouteTemplate::InternalSystem,
+                "bad_signature",
+            ));
             stats.errors.extend(invalid_msgs);
         }
         if !fault_msgs.is_empty() {
@@ -2055,8 +2178,39 @@ impl AppState {
             return Ok(stats);
         }
 
+        let prev_services = self.effective_enabled_services();
+
         // Step 9: Quota + atomic storage of records and any new author public keys.
         let outcome = self.db.ingest_events(valid_events, source).await?;
+        if outcome.inserted > 0 {
+            let after_trust = self.db.current_trust();
+            let after_services = self.effective_enabled_services();
+            if after_trust.active_rules_version != trust.active_rules_version {
+                self.audit.record(AuditInput::system(
+                    AuditKind::GovernanceTransition,
+                    AuditRouteTemplate::InternalSystem,
+                    "rules_version_changed",
+                ));
+            } else if after_trust.anchors != trust.anchors {
+                self.audit.record(AuditInput::system(
+                    AuditKind::GovernanceTransition,
+                    AuditRouteTemplate::InternalSystem,
+                    "anchor_roster_changed",
+                ));
+            } else if after_trust.council.established != trust.council.established {
+                self.audit.record(AuditInput::system(
+                    AuditKind::GovernanceTransition,
+                    AuditRouteTemplate::InternalSystem,
+                    "council_established_changed",
+                ));
+            } else if after_services != prev_services {
+                self.audit.record(AuditInput::system(
+                    AuditKind::GovernanceTransition,
+                    AuditRouteTemplate::InternalSystem,
+                    "hosted_services_changed",
+                ));
+            }
+        }
         stats.accepted = outcome.inserted;
         stats.duplicates += outcome.duplicates;
         stats.declined += outcome.quota_rejected;
@@ -2131,6 +2285,9 @@ impl AppState {
             return Some(cached.value().clone());
         }
         if !self.user_hash_miss_limiter.allow(ip_key, 120) {
+            self.metrics
+                .bridge_rate_limited
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         }
         Some(self.cached_public_user_id(private_user_id))

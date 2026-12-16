@@ -15,6 +15,8 @@ pub mod federation;
 #[forbid(unsafe_code)]
 pub mod i18n;
 #[forbid(unsafe_code)]
+pub mod logging;
+#[forbid(unsafe_code)]
 pub mod network;
 #[forbid(unsafe_code)]
 pub mod onboarding;
