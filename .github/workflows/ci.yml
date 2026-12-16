@@ -83,7 +83,7 @@ jobs:
           cargo test --locked --test suite --
           --test-threads=1 --nocapture
           storage_backends ipv6_and_db_hardening identities_and_node_submit
-          causal_and_disorder_matrix
+          causal_and_disorder_matrix statements_and_discovery
 
   docker-build:
     name: Docker Image Build Check
