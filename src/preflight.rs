@@ -206,19 +206,24 @@ fn detect_ram_bytes() -> (Option<u64>, Option<u64>) {
     }
     #[cfg(target_os = "macos")]
     {
-        let total = unsafe {
+        #[allow(unsafe_code)]
+        let total = {
             let mut size: u64 = 0;
             let mut len = std::mem::size_of::<u64>();
             let name = c"hw.memsize";
-            if libc::sysctlbyname(
-                name.as_ptr(),
-                (&mut size as *mut u64).cast::<libc::c_void>(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            ) == 0
-                && size > 0
-            {
+            // SAFETY: `name` is a static NUL-terminated C string; `size` and `len` are valid
+            // stack variables with `len` initialized to `size_of::<u64>()`; `newp` is null with
+            // `newlen == 0` (read-only query), and we verify both return code 0 and exact length.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    (&mut size as *mut u64).cast::<libc::c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && len == std::mem::size_of::<u64>() && size > 0 {
                 Some(size)
             } else {
                 None
@@ -283,6 +288,10 @@ fn detect_disk_bytes(path: &Path) -> (Option<u64>, Option<u64>) {
         let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
             return (None, None);
         };
+        #[allow(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated `CString` borrowed for the duration of the
+        // call, and `libc::statvfs` is a plain C data struct valid when zero-initialized and read
+        // only after `libc::statvfs` succeeds (`== 0`).
         unsafe {
             let mut st: libc::statvfs = std::mem::zeroed();
             if libc::statvfs(c_path.as_ptr(), &mut st) != 0 {

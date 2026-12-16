@@ -1,15 +1,30 @@
+#![deny(unsafe_code)]
+
+#[forbid(unsafe_code)]
 pub mod api;
+#[forbid(unsafe_code)]
 pub mod config;
+#[forbid(unsafe_code)]
 pub mod council;
+#[forbid(unsafe_code)]
 pub mod crypto;
+#[forbid(unsafe_code)]
 pub mod db;
+#[forbid(unsafe_code)]
 pub mod federation;
+#[forbid(unsafe_code)]
 pub mod i18n;
+#[forbid(unsafe_code)]
 pub mod network;
+#[forbid(unsafe_code)]
 pub mod onboarding;
 pub mod preflight;
+#[forbid(unsafe_code)]
 pub mod protocol;
+#[forbid(unsafe_code)]
 pub mod sites;
+#[forbid(unsafe_code)]
 pub mod state;
+#[forbid(unsafe_code)]
 pub mod trust;
 pub mod tui;

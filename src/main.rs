@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod council_cli;
 
 use anyhow::Result;

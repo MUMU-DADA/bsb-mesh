@@ -551,6 +551,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
     max_daily_submits: u32,
     max_daily_votes: u32,
     now_ms: u64,
+    prefix_bitmaps: Option<&crate::db::ServicePrefixBitmaps>,
 ) -> Result<IngestOutcome> {
     let since_24h = now_ms.saturating_sub(86_400_000) as i64;
     let initial_trust = trust_snapshot.read().unwrap().clone();
@@ -781,7 +782,9 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
 
         let mut touched_prefixes: Vec<u16> = Vec::with_capacity(dirty_segments.len());
         for seg_id in &dirty_segments {
-            if let Some(p4) = materialize_one_segment(tx, seg_id, &trust_snap, mat)? {
+            if let Some(p4) =
+                materialize_one_segment_with_bitmaps(tx, seg_id, &trust_snap, mat, prefix_bitmaps)?
+            {
                 touched_prefixes.push(p4);
             }
         }
@@ -836,7 +839,13 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
     if trust_changed {
         *trust_snapshot.write().unwrap() = trust_snap.clone();
         if !trust_diff.is_empty() {
-            let _ = rematerialize_dirty_from_trust_diff(conn, &trust_diff, &trust_snap, mat)?;
+            let _ = rematerialize_dirty_from_trust_diff_with_bitmaps(
+                conn,
+                &trust_diff,
+                &trust_snap,
+                mat,
+                prefix_bitmaps,
+            )?;
             if view_was_in_line {
                 set_view_trust_digest(conn, &trust_snap.digest())?;
             }
@@ -860,12 +869,14 @@ fn materialize_in_batches<C: DbConn + ?Sized>(
     ids: Vec<String>,
     trust: &TrustSnapshot,
     mat: &MaterializeParams,
+    prefix_bitmaps: Option<&crate::db::ServicePrefixBitmaps>,
 ) -> Result<usize> {
     let total = ids.len();
     for chunk in ids.chunks(200) {
         conn.with_tx(|tx| {
             for seg_id in chunk {
-                let _ = materialize_one_segment(tx, seg_id, trust, mat)?;
+                let _ =
+                    materialize_one_segment_with_bitmaps(tx, seg_id, trust, mat, prefix_bitmaps)?;
             }
             Ok(())
         })?;
@@ -879,12 +890,21 @@ pub fn rematerialize_all_event_targets<C: DbConn + ?Sized>(
     trust: &TrustSnapshot,
     mat: &MaterializeParams,
 ) -> Result<usize> {
+    rematerialize_all_event_targets_with_bitmaps(conn, trust, mat, None)
+}
+
+pub fn rematerialize_all_event_targets_with_bitmaps<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    mat: &MaterializeParams,
+    prefix_bitmaps: Option<&crate::db::ServicePrefixBitmaps>,
+) -> Result<usize> {
     let ids: Vec<String> = conn.query_collect(
         "SELECT DISTINCT target_uuid FROM events WHERE target_uuid IS NOT NULL",
         sql_params![],
         |r| r.get(0),
     )?;
-    materialize_in_batches(conn, ids, trust, mat)
+    materialize_in_batches(conn, ids, trust, mat, prefix_bitmaps)
 }
 
 /// `meta.view_trust_digest` while a trust change is committed but its segments are not yet recomputed.
@@ -913,6 +933,15 @@ pub fn repair_view_fully<C: DbConn + ?Sized>(
     trust: &TrustSnapshot,
     mat: &MaterializeParams,
 ) -> Result<usize> {
+    repair_view_fully_with_bitmaps(conn, trust, mat, None)
+}
+
+pub fn repair_view_fully_with_bitmaps<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    mat: &MaterializeParams,
+    prefix_bitmaps: Option<&crate::db::ServicePrefixBitmaps>,
+) -> Result<usize> {
     let orphans = conn.execute(
         "DELETE FROM segments_view
          WHERE has_genesis_base = 0
@@ -921,10 +950,16 @@ pub fn repair_view_fully<C: DbConn + ?Sized>(
         sql_params![],
     )? as usize;
     let mut n = orphans;
-    n += rematerialize_all_event_targets(conn, trust, mat)?;
+    n += rematerialize_all_event_targets_with_bitmaps(conn, trust, mat, prefix_bitmaps)?;
     let all_rule_subjects = TrustSnapshot::default().diff_affected(trust);
-    n += rematerialize_dirty_from_trust_diff(conn, &all_rule_subjects, trust, mat)?;
-    n += rematerialize_deviating_genesis_rows(conn, trust, mat)?;
+    n += rematerialize_dirty_from_trust_diff_with_bitmaps(
+        conn,
+        &all_rule_subjects,
+        trust,
+        mat,
+        prefix_bitmaps,
+    )?;
+    n += rematerialize_deviating_genesis_rows_with_bitmaps(conn, trust, mat, prefix_bitmaps)?;
     Ok(n)
 }
 
@@ -994,6 +1029,15 @@ pub fn rematerialize_deviating_genesis_rows<C: DbConn + ?Sized>(
     trust: &TrustSnapshot,
     mat: &MaterializeParams,
 ) -> Result<usize> {
+    rematerialize_deviating_genesis_rows_with_bitmaps(conn, trust, mat, None)
+}
+
+pub fn rematerialize_deviating_genesis_rows_with_bitmaps<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    mat: &MaterializeParams,
+    prefix_bitmaps: Option<&crate::db::ServicePrefixBitmaps>,
+) -> Result<usize> {
     // Note: live `service` is intentionally decoupled from raw `base_service` so Bilibili genesis
     // rows whose legacy CSV carried `service="YouTube"` stay normalized to `"Bilibili"` without
     // mutating `base_service` (which feeds `genesis_hash` v2).
@@ -1010,7 +1054,7 @@ pub fn rematerialize_deviating_genesis_rows<C: DbConn + ?Sized>(
         sql_params![],
         |r| r.get(0),
     )?;
-    materialize_in_batches(conn, ids, trust, mat)
+    materialize_in_batches(conn, ids, trust, mat, prefix_bitmaps)
 }
 
 pub fn rematerialize_dirty_from_trust_diff<C: DbConn + ?Sized>(
@@ -1018,6 +1062,16 @@ pub fn rematerialize_dirty_from_trust_diff<C: DbConn + ?Sized>(
     diff: &TrustDiff,
     trust: &TrustSnapshot,
     mat: &MaterializeParams,
+) -> Result<usize> {
+    rematerialize_dirty_from_trust_diff_with_bitmaps(conn, diff, trust, mat, None)
+}
+
+pub fn rematerialize_dirty_from_trust_diff_with_bitmaps<C: DbConn + ?Sized>(
+    conn: &C,
+    diff: &TrustDiff,
+    trust: &TrustSnapshot,
+    mat: &MaterializeParams,
+    prefix_bitmaps: Option<&crate::db::ServicePrefixBitmaps>,
 ) -> Result<usize> {
     let mut dirty: HashSet<String> = diff.changed_segments.clone();
     let mut dirty_videos: HashSet<(String, String)> = diff.changed_videos.clone();
@@ -1113,7 +1167,7 @@ pub fn rematerialize_dirty_from_trust_diff<C: DbConn + ?Sized>(
         )?;
     }
 
-    materialize_in_batches(conn, dirty.into_iter().collect(), trust, mat)
+    materialize_in_batches(conn, dirty.into_iter().collect(), trust, mat, prefix_bitmaps)
 }
 
 /// Who cast a vote, for the purpose of "is this the segment's own submitter?".
@@ -1197,6 +1251,16 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
     segment_id: &str,
     trust: &TrustSnapshot,
     mat: &MaterializeParams,
+) -> Result<Option<u16>> {
+    materialize_one_segment_with_bitmaps(tx, segment_id, trust, mat, None)
+}
+
+pub fn materialize_one_segment_with_bitmaps<C: DbConn + ?Sized>(
+    tx: &C,
+    segment_id: &str,
+    trust: &TrustSnapshot,
+    mat: &MaterializeParams,
+    prefix_bitmaps: Option<&crate::db::ServicePrefixBitmaps>,
 ) -> Result<Option<u16>> {
     struct BaseSeg {
         video_id: String,
@@ -1805,7 +1869,14 @@ pub fn materialize_one_segment<C: DbConn + ?Sized>(
         )?;
     }
 
-    Ok(u16::from_str_radix(&seg.hash_prefix4, 16).ok())
+    let p4_opt = u16::from_str_radix(&seg.hash_prefix4, 16).ok();
+    if seg.action_type == "full" {
+        if let (Some(bm), Some(p4)) = (prefix_bitmaps, p4_opt) {
+            bm.record_full_label(&seg.service, p4);
+        }
+    }
+
+    Ok(p4_opt)
 }
 
 pub(crate) fn service_matches(seg_service: &str, req_service: &str) -> bool {

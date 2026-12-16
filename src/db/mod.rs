@@ -41,7 +41,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tracing::{error, info, warn};
@@ -1780,6 +1780,11 @@ pub enum WriteCommand {
         missing_sites: Vec<(String, String)>,
         reply: oneshot::Sender<Result<Vec<(String, String)>>>,
     },
+    PersistMeta {
+        key: String,
+        value: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 
 struct WriterInner {
@@ -2081,6 +2086,398 @@ impl SegmentIdSet {
     }
 }
 
+const META_GENESIS_PREFIX_BITMAPS_V1: &str = "genesis_prefix_bitmaps_v1";
+
+/// Lock-free 65,536-bit (`8 KB`) prefix4 existence bitmap (`0x0000..=0xffff`).
+/// While `ready` is `false`, [`Self::may_contain`] conservatively returns `true` so callers fall
+/// back to database queries without false negatives during async first-boot HDD warmup.
+pub struct PrefixBitmap64k {
+    words: Box<[AtomicU64; 1024]>,
+    ready: AtomicBool,
+}
+
+impl Default for PrefixBitmap64k {
+    fn default() -> Self {
+        Self::new_unready()
+    }
+}
+
+impl PrefixBitmap64k {
+    pub fn new_unready() -> Self {
+        let words: Vec<AtomicU64> = (0..1024).map(|_| AtomicU64::new(0)).collect();
+        let boxed: Box<[AtomicU64; 1024]> = words
+            .into_boxed_slice()
+            .try_into()
+            .expect("1024 AtomicU64 words");
+        Self {
+            words: boxed,
+            ready: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub fn set(&self, prefix4: u16) {
+        let idx = (prefix4 >> 6) as usize;
+        let bit = 1u64 << (prefix4 & 63);
+        self.words[idx].fetch_or(bit, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn may_contain(&self, prefix4: u16) -> bool {
+        if !self.ready.load(Ordering::Acquire) {
+            return true;
+        }
+        let idx = (prefix4 >> 6) as usize;
+        let bit = 1u64 << (prefix4 & 63);
+        (self.words[idx].load(Ordering::Relaxed) & bit) != 0
+    }
+
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub fn or_words(&self, src: &[u64; 1024]) {
+        for (i, &w) in src.iter().enumerate() {
+            if w != 0 {
+                self.words[i].fetch_or(w, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn encode_words_hex(words: &[u64; 1024]) -> String {
+        let mut bytes = [0u8; 8192];
+        for (i, &w) in words.iter().enumerate() {
+            bytes[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        hex::encode(bytes)
+    }
+
+    fn decode_words_hex(s: &str) -> Option<[u64; 1024]> {
+        if s.len() != 16_384 {
+            return None;
+        }
+        let raw = hex::decode(s).ok()?;
+        if raw.len() != 8192 {
+            return None;
+        }
+        let mut out = [0u64; 1024];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&raw[i * 8..(i + 1) * 8]);
+            *slot = u64::from_le_bytes(arr);
+        }
+        Some(out)
+    }
+}
+
+struct SitePrefixBitmaps {
+    full_labels: PrefixBitmap64k,
+    genesis_locks: PrefixBitmap64k,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedGenesisPrefixBitmaps {
+    genesis_hash: String,
+    ready_sites: Vec<String>,
+    full_hex: BTreeMap<String, String>,
+    lock_hex: BTreeMap<String, String>,
+}
+
+/// Per-site 8 KB `hash_prefix4` existence bitmaps for `/api/videoLabels` (`action_type = 'full'`)
+/// and `/api/lockCategories` (`genesis_lock_categories`), eliminating cold empty-bucket disk seeks.
+pub struct ServicePrefixBitmaps {
+    sites: Vec<(&'static str, SitePrefixBitmaps)>,
+}
+
+impl Default for ServicePrefixBitmaps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServicePrefixBitmaps {
+    pub fn new() -> Self {
+        let sites = crate::sites::BUILTIN_SITES
+            .iter()
+            .map(|s| {
+                (
+                    s.name,
+                    SitePrefixBitmaps {
+                        full_labels: PrefixBitmap64k::new_unready(),
+                        genesis_locks: PrefixBitmap64k::new_unready(),
+                    },
+                )
+            })
+            .collect();
+        Self { sites }
+    }
+
+    #[inline]
+    fn entry(&self, service: &str) -> Option<&SitePrefixBitmaps> {
+        let canon = crate::sites::lookup_site(service)?.name;
+        self.sites
+            .iter()
+            .find_map(|(name, b)| (*name == canon).then_some(b))
+    }
+
+    #[inline]
+    pub fn record_full_label(&self, service: &str, prefix4: u16) {
+        if let Some(e) = self.entry(service) {
+            e.full_labels.set(prefix4);
+        }
+    }
+
+    #[inline]
+    pub fn full_label_may_contain(&self, service: &str, prefix4: u16) -> bool {
+        self.entry(service)
+            .map_or(true, |e| e.full_labels.may_contain(prefix4))
+    }
+
+    #[inline]
+    pub fn genesis_lock_may_contain(&self, service: &str, prefix4: u16) -> bool {
+        self.entry(service)
+            .map_or(true, |e| e.genesis_locks.may_contain(prefix4))
+    }
+
+    pub fn is_all_ready(&self) -> bool {
+        self.sites
+            .iter()
+            .all(|(_, b)| b.full_labels.is_ready() && b.genesis_locks.is_ready())
+    }
+
+    pub(crate) fn overlay_event_touched_full_labels(&self, conn: &dyn DbConn) -> Result<()> {
+        conn.query_each(
+            "SELECT s.service, s.hash_prefix4
+             FROM segments_view s
+             WHERE s.segment_id IN (SELECT DISTINCT target_uuid FROM events WHERE target_uuid IS NOT NULL)
+               AND s.action_type = 'full'",
+            sql_params![],
+            |r| {
+                let svc: String = r.get(0)?;
+                let p4_s: String = r.get(1)?;
+                if let Ok(p4) = u16::from_str_radix(&p4_s, 16) {
+                    self.record_full_label(&svc, p4);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn compute_genesis_bitmaps_from_conn(
+        conn: &dyn DbConn,
+        hdd_covering_index: bool,
+    ) -> Result<(
+        BTreeMap<&'static str, [u64; 1024]>,
+        BTreeMap<&'static str, [u64; 1024]>,
+    )> {
+        let mut full_map: BTreeMap<&'static str, [u64; 1024]> = BTreeMap::new();
+        let mut lock_map: BTreeMap<&'static str, [u64; 1024]> = BTreeMap::new();
+        for s in crate::sites::BUILTIN_SITES {
+            full_map.insert(s.name, [0u64; 1024]);
+            lock_map.insert(s.name, [0u64; 1024]);
+        }
+
+        let set_word = |map: &mut BTreeMap<&'static str, [u64; 1024]>, svc: &str, p4: u16| {
+            if let Some(site) = crate::sites::lookup_site(svc) {
+                if let Some(words) = map.get_mut(site.name) {
+                    words[(p4 >> 6) as usize] |= 1u64 << (p4 & 63);
+                }
+            }
+        };
+
+        conn.query_each(
+            "SELECT l.scope, h.hash_prefix4
+             FROM genesis_lock_categories l
+             JOIN lock_category_hashes h ON h.video_id = l.video_id",
+            sql_params![],
+            |r| {
+                let scope: String = r.get(0)?;
+                let p4_s: String = r.get(1)?;
+                if let Ok(p4) = u16::from_str_radix(&p4_s, 16) {
+                    set_word(&mut lock_map, &scope, p4);
+                }
+                Ok(())
+            },
+        )?;
+
+        if hdd_covering_index {
+            // Seek monotonically forward (`0000..=ffff`) on `idx_seg_prefix_cover(hash_prefix4, action_type, service)
+            // WHERE hidden = 0 AND votes > -2`, skipping 99%+ non-'full' rows inside each prefix bucket.
+            for p4 in 0u16..=u16::MAX {
+                let p4_hex = format!("{p4:04x}");
+                conn.query_each(
+                    "SELECT DISTINCT service
+                     FROM segments_view
+                     WHERE hash_prefix4 = ?1 AND action_type = 'full' AND hidden = 0 AND votes > -2",
+                    sql_params![&p4_hex],
+                    |r| {
+                        let svc: String = r.get(0)?;
+                        set_word(&mut full_map, &svc, p4);
+                        Ok(())
+                    },
+                )?;
+            }
+        } else {
+            // 100% index-only scan on compact partial index `idx_seg_full_labels`.
+            conn.query_each(
+                "SELECT DISTINCT service, hash_prefix4
+                 FROM segments_view
+                 WHERE action_type = 'full' AND hidden = 0 AND votes > -2",
+                sql_params![],
+                |r| {
+                    let svc: String = r.get(0)?;
+                    let p4_s: String = r.get(1)?;
+                    if let Ok(p4) = u16::from_str_radix(&p4_s, 16) {
+                        set_word(&mut full_map, &svc, p4);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+
+        Ok((full_map, lock_map))
+    }
+
+    pub(crate) fn apply_computed_and_mark_ready(
+        &self,
+        full_map: &BTreeMap<&'static str, [u64; 1024]>,
+        lock_map: &BTreeMap<&'static str, [u64; 1024]>,
+    ) {
+        for (name, b) in &self.sites {
+            if let Some(words) = full_map.get(name) {
+                b.full_labels.or_words(words);
+            }
+            if let Some(words) = lock_map.get(name) {
+                b.genesis_locks.or_words(words);
+            }
+            b.full_labels.mark_ready();
+            b.genesis_locks.mark_ready();
+        }
+    }
+
+    fn encode_persisted_json(
+        genesis_hash: &str,
+        ready_sites: &BTreeSet<String>,
+        full_map: &BTreeMap<&'static str, [u64; 1024]>,
+        lock_map: &BTreeMap<&'static str, [u64; 1024]>,
+    ) -> Result<String> {
+        let persisted = PersistedGenesisPrefixBitmaps {
+            genesis_hash: genesis_hash.to_string(),
+            ready_sites: ready_sites.iter().cloned().collect(),
+            full_hex: full_map
+                .iter()
+                .map(|(k, w)| ((*k).to_string(), PrefixBitmap64k::encode_words_hex(w)))
+                .collect(),
+            lock_hex: lock_map
+                .iter()
+                .map(|(k, w)| ((*k).to_string(), PrefixBitmap64k::encode_words_hex(w)))
+                .collect(),
+        };
+        Ok(serde_json::to_string(&persisted)?)
+    }
+
+    fn try_load_persisted(
+        &self,
+        conn: &dyn DbConn,
+        genesis_hash: &str,
+        ready_sites: &BTreeSet<String>,
+    ) -> Result<bool> {
+        if genesis_hash.is_empty() || genesis_hash == "none" {
+            return Ok(false);
+        }
+        let Some(raw): Option<String> = conn.query_opt(
+            "SELECT value FROM meta WHERE key = ?1",
+            sql_params![META_GENESIS_PREFIX_BITMAPS_V1],
+            |r| r.get(0),
+        )?
+        else {
+            return Ok(false);
+        };
+        let Ok(p) = serde_json::from_str::<PersistedGenesisPrefixBitmaps>(&raw) else {
+            return Ok(false);
+        };
+        let expected_ready: Vec<String> = ready_sites.iter().cloned().collect();
+        if p.genesis_hash != genesis_hash || p.ready_sites != expected_ready {
+            return Ok(false);
+        }
+        let mut full_map = BTreeMap::new();
+        let mut lock_map = BTreeMap::new();
+        for s in crate::sites::BUILTIN_SITES {
+            let Some(fh) = p.full_hex.get(s.name) else {
+                return Ok(false);
+            };
+            let Some(lh) = p.lock_hex.get(s.name) else {
+                return Ok(false);
+            };
+            let Some(fw) = PrefixBitmap64k::decode_words_hex(fh) else {
+                return Ok(false);
+            };
+            let Some(lw) = PrefixBitmap64k::decode_words_hex(lh) else {
+                return Ok(false);
+            };
+            full_map.insert(s.name, fw);
+            lock_map.insert(s.name, lw);
+        }
+        self.apply_computed_and_mark_ready(&full_map, &lock_map);
+        Ok(true)
+    }
+
+    pub(crate) fn rebuild_and_persist_sync(
+        &self,
+        conn: &dyn DbConn,
+        genesis_hash: &str,
+        ready_sites: &BTreeSet<String>,
+        hdd_covering_index: bool,
+    ) -> Result<()> {
+        self.overlay_event_touched_full_labels(conn)?;
+        let (full_map, lock_map) =
+            Self::compute_genesis_bitmaps_from_conn(conn, hdd_covering_index)?;
+        self.apply_computed_and_mark_ready(&full_map, &lock_map);
+        if !genesis_hash.is_empty() && genesis_hash != "none" {
+            let json = Self::encode_persisted_json(genesis_hash, ready_sites, &full_map, &lock_map)?;
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                sql_params![META_GENESIS_PREFIX_BITMAPS_V1, &json],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_or_init_on_open(
+        &self,
+        conn: &dyn DbConn,
+        genesis_hash: &str,
+        ready_sites: &BTreeSet<String>,
+        hdd_covering_index: bool,
+    ) -> Result<()> {
+        self.overlay_event_touched_full_labels(conn)?;
+        if self.try_load_persisted(conn, genesis_hash, ready_sites)? {
+            return Ok(());
+        }
+        if !hdd_covering_index || genesis_hash.is_empty() || genesis_hash == "none" {
+            let (full_map, lock_map) = Self::compute_genesis_bitmaps_from_conn(conn, false)?;
+            self.apply_computed_and_mark_ready(&full_map, &lock_map);
+            if !genesis_hash.is_empty() && genesis_hash != "none" {
+                let json =
+                    Self::encode_persisted_json(genesis_hash, ready_sites, &full_map, &lock_map)?;
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    sql_params![META_GENESIS_PREFIX_BITMAPS_V1, &json],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Dedicated single-writer database Actor: serializes writes deterministically while keeping
 /// in-memory per-scope 65,536-bucket XOR reconcile indexes and TrustSnapshot strictly consistent
 /// across both SQLite and PostgreSQL backends.
@@ -2096,6 +2493,8 @@ pub struct DbHandle {
     pub latest_seq: Arc<AtomicU64>,
     pub stats_epoch: Arc<AtomicU64>,
     pub segment_epochs: Arc<SegmentEpochTracker>,
+    pub prefix_bitmaps: Arc<ServicePrefixBitmaps>,
+    hdd_covering_index: bool,
     pub stats_collection_started_date: Arc<RwLock<String>>,
     pub genesis_hash: Arc<String>,
     pub genesis_primary_service: Arc<String>,
@@ -2675,6 +3074,13 @@ impl DbHandle {
         // rows for `known_segment_ids` by switching automatically to bounded hot-cache mode.
         let genesis_baseline_opt =
             stats::GenesisStatsBaseline::load_or_build_persisted(conn.as_ref(), &genesis_hash)?;
+        let prefix_bitmaps = Arc::new(ServicePrefixBitmaps::new());
+        prefix_bitmaps.load_or_init_on_open(
+            conn.as_ref(),
+            &genesis_hash,
+            &ready_genesis_services.read().unwrap(),
+            cfg.storage.hdd_covering_index,
+        )?;
 
         let non_gen_segs: i64 = conn.query_row(
             "SELECT COUNT(*) FROM segments_view WHERE origin != 'genesis'",
@@ -2733,6 +3139,9 @@ impl DbHandle {
         let w_seq = latest_seq.clone();
         let w_epoch = stats_epoch.clone();
         let w_seg_epochs = segment_epochs.clone();
+        let w_prefix_bitmaps = prefix_bitmaps.clone();
+        let w_genesis_hash = genesis_hash.clone();
+        let w_hdd_index = cfg.storage.hdd_covering_index;
         let w_started = stats_collection_started_date.clone();
         let w_node_pk = node_pubkey.clone();
         let w_configured_services = configured_services.clone();
@@ -2762,6 +3171,9 @@ impl DbHandle {
                         w_seq,
                         w_epoch,
                         w_seg_epochs,
+                        w_prefix_bitmaps,
+                        w_genesis_hash,
+                        w_hdd_index,
                         w_started,
                         w_node_pk,
                         w_configured_services,
@@ -2801,6 +3213,8 @@ impl DbHandle {
             latest_seq,
             stats_epoch,
             segment_epochs,
+            prefix_bitmaps,
+            hdd_covering_index: cfg.storage.hdd_covering_index,
             stats_collection_started_date,
             genesis_hash: Arc::new(genesis_hash),
             genesis_primary_service: Arc::new(genesis_primary_service),
@@ -2819,6 +3233,55 @@ impl DbHandle {
 
     pub fn current_genesis_baseline(&self) -> Option<Arc<stats::GenesisStatsBaseline>> {
         self.genesis_baseline.read().unwrap().clone()
+    }
+
+    /// Asynchronously build and persist `genesis_prefix_bitmaps_v1` if deferred at startup (e.g.
+    /// first boot after upgrade on an `hdd_covering_index = true` mechanical HDD node).
+    pub async fn warm_and_persist_prefix_bitmaps(&self) {
+        if self.prefix_bitmaps.is_all_ready() {
+            return;
+        }
+        let hdd = self.hdd_covering_index;
+        let bitmaps = self.prefix_bitmaps.clone();
+        let g_hash = (*self.genesis_hash).clone();
+        let ready_sites = self.ready_genesis_services.read().unwrap().clone();
+        let res = self
+            .reader
+            .with_db(move |conn| {
+                ServicePrefixBitmaps::compute_genesis_bitmaps_from_conn(conn, hdd)
+            })
+            .await;
+        match res {
+            Ok((full_map, lock_map)) => {
+                bitmaps.apply_computed_and_mark_ready(&full_map, &lock_map);
+                if !g_hash.is_empty() && g_hash != "none" {
+                    if let Ok(json) = ServicePrefixBitmaps::encode_persisted_json(
+                        &g_hash,
+                        &ready_sites,
+                        &full_map,
+                        &lock_map,
+                    ) {
+                        let (tx, rx) = oneshot::channel();
+                        if self
+                            .writer_tx()
+                            .send(WriteCommand::PersistMeta {
+                                key: META_GENESIS_PREFIX_BITMAPS_V1.to_string(),
+                                value: json,
+                                reply: tx,
+                            })
+                            .await
+                            .is_ok()
+                        {
+                            let _ = rx.await;
+                        }
+                    }
+                }
+                info!("Warmed and persisted prefix4 existence bitmaps in background");
+            }
+            Err(e) => {
+                warn!("Background prefix4 existence bitmap warmup failed (continuing with DB fallback): {e:#}");
+            }
+        }
     }
 
     fn writer_tx(&self) -> &mpsc::Sender<WriteCommand> {
@@ -3419,6 +3882,9 @@ fn writer_loop(
     latest_seq: Arc<AtomicU64>,
     stats_epoch: Arc<AtomicU64>,
     segment_epochs: Arc<SegmentEpochTracker>,
+    prefix_bitmaps: Arc<ServicePrefixBitmaps>,
+    genesis_hash: String,
+    hdd_covering_index: bool,
     stats_collection_started_date: Arc<RwLock<String>>,
     node_pubkey: String,
     configured_services: Arc<BTreeSet<String>>,
@@ -3461,6 +3927,7 @@ fn writer_loop(
                     max_daily_submits,
                     max_daily_votes,
                     clock_now(),
+                    Some(prefix_bitmaps.as_ref()),
                 );
                 if res.is_err() {
                     rules.chain.rollback();
@@ -3556,13 +4023,19 @@ fn writer_loop(
                     stats_epoch.fetch_add(1, Ordering::Relaxed);
                     segment_epochs.bump_all();
                     let count = if pending {
-                        repo::repair_view_fully(conn.as_ref(), &new_snap, &mat)?
+                        repo::repair_view_fully_with_bitmaps(
+                            conn.as_ref(),
+                            &new_snap,
+                            &mat,
+                            Some(prefix_bitmaps.as_ref()),
+                        )?
                     } else {
-                        repo::rematerialize_dirty_from_trust_diff(
+                        repo::rematerialize_dirty_from_trust_diff_with_bitmaps(
                             conn.as_ref(),
                             &diff,
                             &new_snap,
                             &mat,
+                            Some(prefix_bitmaps.as_ref()),
                         )?
                     };
                     if reimported {
@@ -4193,25 +4666,47 @@ fn writer_loop(
                     )?;
                     if !imported.is_empty() {
                         let trust = trust_snapshot.read().unwrap().clone();
-                        let _ = repo::repair_view_fully(conn.as_ref(), &trust, &mat)?;
+                        let _ = repo::repair_view_fully_with_bitmaps(
+                            conn.as_ref(),
+                            &trust,
+                            &mat,
+                            Some(prefix_bitmaps.as_ref()),
+                        )?;
                         if let Ok(reloaded) = stats::GenesisStatsBaseline::load_persisted(conn.as_ref()) {
                             if let Some(ref base) = reloaded {
                                 base.attach_stats_epoch(stats_epoch.clone());
                             }
                             *genesis_baseline.write().unwrap() = reloaded;
                         }
-                        {
+                        let ready_snapshot = {
                             let mut rg = ready_genesis_services.write().unwrap();
                             for (svc, _) in &imported {
                                 rg.insert(svc.clone());
                             }
-                        }
+                            rg.clone()
+                        };
+                        let _ = prefix_bitmaps.rebuild_and_persist_sync(
+                            conn.as_ref(),
+                            &genesis_hash,
+                            &ready_snapshot,
+                            hdd_covering_index,
+                        );
                         segment_epochs.bump_all();
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                         service_scope_epoch.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(imported)
                 })();
+                let _ = reply.send(res);
+            }
+            WriteCommand::PersistMeta { key, value, reply } => {
+                let res = conn
+                    .execute(
+                        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        sql_params![&key, &value],
+                    )
+                    .map(|_| ());
                 let _ = reply.send(res);
             }
         }

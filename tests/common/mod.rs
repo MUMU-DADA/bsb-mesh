@@ -26,28 +26,21 @@ pub fn monotonic_now_ms() -> u64 {
 /// do not hit macOS non-interactive shells' default 256-FD soft limit.
 pub fn init_test_env() {
     INIT_ENV.call_once(|| {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        unsafe {
-            #[repr(C)]
-            struct Rlimit {
-                rlim_cur: u64,
-                rlim_max: u64,
-            }
-            extern "C" {
-                fn getrlimit(resource: i32, rlp: *mut Rlimit) -> i32;
-                fn setrlimit(resource: i32, rlp: *const Rlimit) -> i32;
-            }
-            #[cfg(target_os = "macos")]
-            const RLIMIT_NOFILE: i32 = 8;
-            #[cfg(target_os = "linux")]
-            const RLIMIT_NOFILE: i32 = 7;
-
-            let mut lim = Rlimit { rlim_cur: 0, rlim_max: 0 };
-            if getrlimit(RLIMIT_NOFILE, &mut lim) == 0 {
-                let target = 8192u64.min(lim.rlim_max);
-                if lim.rlim_cur < target {
-                    lim.rlim_cur = target;
-                    let _ = setrlimit(RLIMIT_NOFILE, &lim);
+        #[cfg(unix)]
+        {
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `lim` is a valid stack-allocated `libc::rlimit` matching the target platform
+            // ABI, and `RLIMIT_NOFILE` is the target OS constant provided by `libc`.
+            unsafe {
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+                    let target = (8192 as libc::rlim_t).min(lim.rlim_max);
+                    if lim.rlim_cur < target {
+                        lim.rlim_cur = target;
+                        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                    }
                 }
             }
         }

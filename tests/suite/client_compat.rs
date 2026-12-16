@@ -1335,3 +1335,211 @@ async fn community_ecosystem_clients_compat_end_to_end() {
     assert!(fed_info["event_count"].as_u64().unwrap_or(0) >= 3);
     let _ = state;
 }
+
+#[tokio::test]
+async fn prefix_bitmaps_cache_privacy_and_startup_warmup_regression() {
+    let root = temp_dir("bitmaps_privacy_warmup");
+    let mut cfg = node_cfg(&root, "anchor");
+    let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    cfg.network.seed_keys = vec![own.pubkey_hex()];
+    let (state, url) = spawn(cfg).await;
+    let http = reqwest::Client::new();
+
+    // 1. Startup async stats warmup populates global + per-site summary caches cleanly.
+    bsb_mesh::api::bsb::warm_total_stats_summary_caches(&state).await;
+    let st_json = get_json(&http, format!("{url}/api/status")).await;
+    assert!(st_json["commit"].as_str().unwrap_or("").starts_with("bsb-mesh/"));
+
+    // 2. Prefix bitmaps start ready on non-HDD node and short-circuit empty buckets, then update
+    //    atomically when a `full` segment or runtime `trust.attest` lock is ingested.
+    assert!(state.db.prefix_bitmaps.is_all_ready());
+    let full_vid = "BV1FullLabel99";
+    let full_hash = video_id_sha256_hex(full_vid);
+    let p4_str = &full_hash[..4];
+    let p4_u16 = u16::from_str_radix(p4_str, 16).unwrap();
+
+    assert!(!state.db.prefix_bitmaps.full_label_may_contain("Bilibili", p4_u16));
+    assert!(!state.db.prefix_bitmaps.genesis_lock_may_contain("Bilibili", p4_u16));
+
+    assert_eq!(
+        get_json(&http, format!("{url}/api/videoLabels/{p4_str}?service=Bilibili")).await,
+        json!([])
+    );
+    assert_eq!(
+        get_json(&http, format!("{url}/api/videoLabels?videoID={full_vid}&service=Bilibili")).await,
+        json!([])
+    );
+    assert_eq!(
+        get_json(&http, format!("{url}/api/lockCategories/{p4_str}?service=Bilibili")).await,
+        json!([])
+    );
+
+    // Submit a `full` label segment -> bitmap bit flips immediately and endpoints serve it.
+    let sub_resp = http
+        .post(format!("{url}/api/skipSegments"))
+        .json(&json!({
+            "videoID": full_vid,
+            "cid": "12345",
+            "userID": "full-label-tester-0123456789abcdef",
+            "videoDuration": 180.0,
+            "service": "Bilibili",
+            "segments": [{
+                "segment": [0.0, 0.0],
+                "category": "exclusive_access",
+                "actionType": "full"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), 200);
+    assert!(state.db.prefix_bitmaps.full_label_may_contain("Bilibili", p4_u16));
+
+    let lbl_by_hash =
+        get_json(&http, format!("{url}/api/videoLabels/{p4_str}?service=Bilibili")).await;
+    assert_eq!(lbl_by_hash[0]["videoID"], full_vid);
+    assert_eq!(lbl_by_hash[0]["segments"][0]["category"], "exclusive_access");
+
+    let lbl_by_vid =
+        get_json(&http, format!("{url}/api/videoLabels?videoID={full_vid}&service=Bilibili")).await;
+    assert_eq!(lbl_by_vid[0]["category"], "exclusive_access");
+
+    // Runtime `trust.attest` video-category lock still surfaces even when `genesis_lock_may_contain` is false.
+    let lock_ev = bsb_mesh::protocol::SignedEvent::build_and_sign(
+        &own,
+        bsb_mesh::protocol::EventOrigin::Native,
+        bsb_mesh::protocol::EventKind::TrustAttest,
+        serde_json::to_value(bsb_mesh::protocol::TrustAttestPayload {
+            subject_type: bsb_mesh::protocol::TrustSubjectType::VideoCategory,
+            subject_id: full_vid.to_string(),
+            service: Some("Bilibili".to_string()),
+            category: Some("sponsor".to_string()),
+            action: bsb_mesh::protocol::TrustAction::Lock,
+            reason: "locked in test".to_string(),
+            expires_at: None,
+        })
+        .unwrap(),
+        crate::common::monotonic_now_ms(),
+        SUBMIT_BITS,
+    )
+    .unwrap();
+    let lock_ing = state
+        .verify_and_ingest_batch(vec![lock_ev], bsb_mesh::db::IngestSource::Local)
+        .await
+        .unwrap();
+    assert_eq!(lock_ing.accepted, 1);
+    assert!(!state.db.prefix_bitmaps.genesis_lock_may_contain("Bilibili", p4_u16));
+    let locks_by_hash =
+        get_json(&http, format!("{url}/api/lockCategories/{p4_str}?service=Bilibili")).await;
+    assert_eq!(locks_by_hash[0]["videoID"], full_vid);
+    assert_eq!(locks_by_hash[0]["categories"], json!(["sponsor"]));
+
+    // 3. Cache-Control privacy anti-cross-site CDN poisoning on multi-site node:
+    // 3a. Header-narrowed without `?service=` -> `Cache-Control: private` (both 200 and 404).
+    let empty_p4 = if p4_str == "ffff" { "fffe" } else { "ffff" };
+    for path in [
+        format!("{url}/api/videoLabels/{p4_str}"),
+        format!("{url}/api/lockCategories/{p4_str}"),
+        format!("{url}/api/skipSegments/{p4_str}"),
+        format!("{url}/api/skipSegments/{empty_p4}"),
+    ] {
+        let resp = http
+            .get(&path)
+            .header("Origin", "https://www.bilibili.com")
+            .send()
+            .await
+            .unwrap();
+        let cc = resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            cc.starts_with("private"),
+            "header-narrowed multi-site response for {path} must be private, got '{cc}'"
+        );
+        let vary = resp
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            vary.contains("Origin"),
+            "header-narrowed response for {path} must Vary on Origin, got '{vary}'"
+        );
+    }
+
+    // 3b. Explicit `?service=Bilibili` (even with Origin header) -> `Cache-Control: public`.
+    let explicit_resp = http
+        .get(format!("{url}/api/videoLabels/{p4_str}?service=Bilibili"))
+        .header("Origin", "https://www.bilibili.com")
+        .send()
+        .await
+        .unwrap();
+    let explicit_cc = explicit_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        explicit_cc.starts_with("public"),
+        "explicit ?service= response must remain public, got '{explicit_cc}'"
+    );
+
+    // 3c. No `?service=` and no site headers (deterministic multi-site union) -> `public`.
+    let union_resp = http
+        .get(format!("{url}/api/videoLabels/{p4_str}"))
+        .send()
+        .await
+        .unwrap();
+    let union_cc = union_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        union_cc.starts_with("public"),
+        "un-narrowed union response must remain public, got '{union_cc}'"
+    );
+
+    // 3d. Narrowed solely by URL query `?categories=["aigc_overall"]` (Bilibili-only category) -> `public`.
+    let cat_url_resp = http
+        .get(format!(
+            "{url}/api/skipSegments/{p4_str}?categories=%5B%22aigc_overall%22%5D&actionTypes=%5B%22full%22%5D"
+        ))
+        .header("Origin", "https://www.bilibili.com")
+        .send()
+        .await
+        .unwrap();
+    if cat_url_resp.status() == 200 {
+        let cat_cc = cat_url_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            cat_cc.starts_with("public"),
+            "URL-category-determined response must remain public, got '{cat_cc}'"
+        );
+    }
+
+    // 3e. Single-site community node (`enabled_services = ["Bilibili"]`): even with Origin header
+    //     and no `?service=`, node only hosts 1 site so response stays `public`.
+    let single_cfg = node_cfg(&root, "single_bili");
+    let (_single_state, single_url) = spawn(single_cfg).await;
+    let single_resp = http
+        .get(format!("{single_url}/api/videoLabels/{p4_str}"))
+        .header("Origin", "https://www.bilibili.com")
+        .send()
+        .await
+        .unwrap();
+    let single_cc = single_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        single_cc.starts_with("public"),
+        "single-site node response must remain public, got '{single_cc}'"
+    );
+}

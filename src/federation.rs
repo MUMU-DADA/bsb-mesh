@@ -571,6 +571,16 @@ fn decode_wire_node_census_page(raw: WireNodeCensusPage) -> Result<DecodedNodeCe
 }
 
 pub fn spawn_background_loops(state: AppState) {
+    // 0. Non-blocking startup warmups: build/persist deferred HDD prefix4 bitmaps and pre-warm
+    //    `cached_total_stats_summary` so the first `/api/status*` probe after restart never stalls.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            st.db.warm_and_persist_prefix_bitmaps().await;
+            crate::api::bsb::warm_total_stats_summary_caches(&st).await;
+        });
+    }
+
     // 1. Periodic async view counter flush + startup crash recovery for unsigned local rollups
     {
         let st = state.clone();

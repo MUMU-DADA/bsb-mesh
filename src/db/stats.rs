@@ -4710,6 +4710,40 @@ pub fn query_lock_categories_by_hash<C: DbConn + ?Sized>(
         .collect())
 }
 
+/// Pure in-memory counterpart of [`query_lock_categories_by_hash`] used when
+/// [`crate::db::ServicePrefixBitmaps::genesis_lock_may_contain`] proves no genesis lock row exists
+/// in `prefix[..4]` for `service`, avoiding any database acquisition or disk seek.
+pub fn query_runtime_only_lock_categories_by_hash(
+    trust: &TrustSnapshot,
+    prefix: &str,
+    service: &str,
+) -> Vec<BsbLockCategoriesByHashItem> {
+    let mut by_video: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for ((svc, vid, cat), &locked) in &trust.locked_video_categories {
+        if !locked || svc != service {
+            continue;
+        }
+        let h = crate::crypto::video_id_sha256_hex(vid);
+        if !h.starts_with(prefix) {
+            continue;
+        }
+        let entry = by_video
+            .entry(vid.clone())
+            .or_insert_with(|| (h, BTreeSet::new()));
+        entry.1.insert(cat.clone());
+    }
+    by_video
+        .into_iter()
+        .filter(|(_, (_, cats))| !cats.is_empty())
+        .map(|(video_id, (hash, cats))| BsbLockCategoriesByHashItem {
+            video_id,
+            hash,
+            reason: String::new(),
+            categories: cats.into_iter().collect(),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BsbSegmentInfoItem {
     #[serde(rename = "videoID")]

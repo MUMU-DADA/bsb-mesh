@@ -54,6 +54,18 @@ async fn cached_total_stats_summary(
     }
 }
 
+/// Pre-warm `cached_total_stats_summary` (and the underlying `GenesisStatsBaseline` incremental
+/// delta caches) asynchronously after `serve` starts so slow-disk nodes do not stall the first
+/// `/api/status*` probe after an upgrade/restart.
+pub async fn warm_total_stats_summary_caches(state: &AppState) {
+    let _ = cached_total_stats_summary(state, None).await;
+    for site in crate::sites::BUILTIN_SITES {
+        if state.is_service_enabled(site.name) {
+            let _ = cached_total_stats_summary(state, Some(site.name)).await;
+        }
+    }
+}
+
 /// Resolve and authorize a requested `service` parameter against the built-in site registry and
 /// this node's effectively hosted sites (`enabled_services` for community nodes; all built-in
 /// sites for anchors and promoting nodes).
@@ -157,48 +169,46 @@ fn looks_like_youtube_video_id(video_id: &str) -> bool {
     true
 }
 
-fn infer_site_from_headers_or_categories(
-    headers: Option<&HeaderMap>,
-    categories: &[String],
-) -> Option<&'static str> {
-    if let Some(hdrs) = headers {
-        for key in [header::ORIGIN, header::REFERER] {
-            if let Some(raw) = hdrs.get(key).and_then(|v| v.to_str().ok()) {
-                if let Ok(u) = url::Url::parse(raw.trim()) {
-                    if let Some(host) = u.host_str() {
-                        for site in crate::sites::BUILTIN_SITES {
-                            if crate::sites::host_matches_site_origin(host, site) {
-                                return Some(site.name);
-                            }
+fn infer_site_from_headers(hdrs: &HeaderMap) -> Option<&'static str> {
+    for key in [header::ORIGIN, header::REFERER] {
+        if let Some(raw) = hdrs.get(key).and_then(|v| v.to_str().ok()) {
+            if let Ok(u) = url::Url::parse(raw.trim()) {
+                if let Some(host) = u.host_str() {
+                    for site in crate::sites::BUILTIN_SITES {
+                        if crate::sites::host_matches_site_origin(host, site) {
+                            return Some(site.name);
                         }
                     }
                 }
             }
         }
-        if let Some(xcn) = hdrs.get("x-client-name").and_then(|v| v.to_str().ok()) {
-            let low = xcn.to_ascii_lowercase();
-            if low.contains("bilibili") {
-                return Some("Bilibili");
-            }
-            if low.contains("sponsorblock") {
-                return Some("YouTube");
-            }
+    }
+    if let Some(xcn) = hdrs.get("x-client-name").and_then(|v| v.to_str().ok()) {
+        let low = xcn.to_ascii_lowercase();
+        if low.contains("bilibili") {
+            return Some("Bilibili");
         }
-        for key in [header::ORIGIN, header::USER_AGENT] {
-            if let Some(raw) = hdrs.get(key).and_then(|v| v.to_str().ok()) {
-                let low = raw.to_ascii_lowercase();
-                if low.contains("piliplus")
-                    || low.contains("pilipal")
-                    || low.contains("bilidroid")
-                    || low.contains("bilipai")
-                    || low.contains("bilisb")
-                {
-                    return Some("Bilibili");
-                }
+        if low.contains("sponsorblock") {
+            return Some("YouTube");
+        }
+    }
+    for key in [header::ORIGIN, header::USER_AGENT] {
+        if let Some(raw) = hdrs.get(key).and_then(|v| v.to_str().ok()) {
+            let low = raw.to_ascii_lowercase();
+            if low.contains("piliplus")
+                || low.contains("pilipal")
+                || low.contains("bilidroid")
+                || low.contains("bilipai")
+                || low.contains("bilisb")
+            {
+                return Some("Bilibili");
             }
         }
     }
+    None
+}
 
+fn infer_site_from_categories(categories: &[String]) -> Option<&'static str> {
     if !categories.is_empty() {
         let all_yt = categories
             .iter()
@@ -214,6 +224,18 @@ fn infer_site_from_headers_or_categories(
         }
     }
     None
+}
+
+fn infer_site_from_headers_or_categories(
+    headers: Option<&HeaderMap>,
+    categories: &[String],
+) -> Option<&'static str> {
+    if let Some(hdrs) = headers {
+        if let Some(site) = infer_site_from_headers(hdrs) {
+            return Some(site);
+        }
+    }
+    infer_site_from_categories(categories)
 }
 
 /// Resolve an explicit `service` parameter, or infer the target site for legacy `/api/*` requests
@@ -243,26 +265,29 @@ pub(crate) fn resolve_or_infer_video_service(
 }
 
 /// Resolve target service(s) for hash-prefix legacy endpoints (`/api/skipSegments/{prefix}`,
-/// `/api/videoLabels/{prefix}`, `/api/lockCategories/{prefix}`).
-/// - When `service` is explicitly supplied (`Bilibili`, `YouTube`, or `all`), validate strictly.
-/// - When `service` is omitted, narrow to a single enabled site if headers/categories identify it
-///   unambiguously; otherwise query across all enabled sites on this node so both `BilibiliSponsorBlock`
-///   and `ajayyy/SponsorBlock` / `FreeTube` / `PipePipe` / `LibreTube` work out-of-the-box.
+/// `/api/videoLabels/{prefix}`, `/api/lockCategories/{prefix}`), along with `varied_by_header`:
+/// `true` iff HTTP request headers (`Origin` / `Referer` / `X-Client-Name` / `User-Agent`)
+/// narrowed a multi-site node's response when the URL itself carried neither `?service=` nor
+/// site-unique `?categories=`.
 fn resolve_prefix_services(
     state: &AppState,
     explicit_service: Option<&str>,
     headers: &HeaderMap,
     categories: &[String],
-) -> Result<Vec<&'static str>, Response> {
+) -> Result<(Vec<&'static str>, bool), Response> {
     if let Some(raw) = explicit_service.map(str::trim).filter(|s| !s.is_empty()) {
         if !raw.eq_ignore_ascii_case("all") {
             let site = resolve_requested_service(state, Some(raw))?;
-            return Ok(vec![site.name]);
+            return Ok((vec![site.name], false));
         }
-    } else if let Some(hint) = infer_site_from_headers_or_categories(Some(headers), categories) {
-        if state.is_service_enabled(hint) {
+    } else {
+        let cat_hint = infer_site_from_categories(categories).filter(|h| state.is_service_enabled(h));
+        let hdr_hint = infer_site_from_headers(headers).filter(|h| state.is_service_enabled(h));
+        if let Some(hint) = hdr_hint.or(cat_hint) {
             let site = resolve_requested_service(state, Some(hint))?;
-            return Ok(vec![site.name]);
+            let multi_site = state.effective_enabled_services().len() > 1;
+            let varied_by_header = multi_site && cat_hint != Some(site.name);
+            return Ok((vec![site.name], varied_by_header));
         }
     }
 
@@ -276,7 +301,7 @@ fn resolve_prefix_services(
         let site = resolve_requested_service(state, None)?;
         sites.push(site.name);
     }
-    Ok(sites)
+    Ok((sites, false))
 }
 
 pub async fn get_ready(State(state): State<AppState>) -> impl IntoResponse {
@@ -791,16 +816,36 @@ fn serve_cached_segments_response(
     req_headers: &HeaderMap,
     entry: CachedSegmentResponse,
 ) -> Response {
+    serve_cached_segments_response_with_privacy(state, req_headers, entry, false)
+}
+
+fn serve_cached_segments_response_with_privacy(
+    state: &AppState,
+    req_headers: &HeaderMap,
+    entry: CachedSegmentResponse,
+    varied_by_header: bool,
+) -> Response {
     if entry.is_empty {
-        return empty_segments_response(state);
+        return empty_segments_response_with_privacy(state, varied_by_header);
     }
-    let cc = format!(
-        "public, max-age={}, stale-while-revalidate={}",
-        state.config.bsb_api.cache_max_age_secs,
-        state.config.bsb_api.stale_while_revalidate_secs
-    );
+    let cc = if varied_by_header {
+        format!("private, max-age={}", state.config.bsb_api.cache_max_age_secs)
+    } else {
+        format!(
+            "public, max-age={}, stale-while-revalidate={}",
+            state.config.bsb_api.cache_max_age_secs,
+            state.config.bsb_api.stale_while_revalidate_secs
+        )
+    };
     let mut headers = HeaderMap::new();
-    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    headers.insert(
+        header::VARY,
+        if varied_by_header {
+            HeaderValue::from_static("Accept-Encoding, Origin, Referer, X-Client-Name, User-Agent")
+        } else {
+            HeaderValue::from_static("Accept-Encoding")
+        },
+    );
     if let Ok(v) = HeaderValue::from_str(&cc) {
         headers.insert(header::CACHE_CONTROL, v);
     }
@@ -849,7 +894,7 @@ pub async fn get_skip_segments_by_hash(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let services = match resolve_prefix_services(
+    let (services, varied_by_header) = match resolve_prefix_services(
         &state,
         filters.service.as_deref(),
         &headers,
@@ -872,7 +917,12 @@ pub async fn get_skip_segments_by_hash(
             canonical_filter_key(&filters.action_types)
         );
         if let Some(hit) = state.segment_cache.get(&key, ep) {
-            return serve_cached_segments_response(&state, &headers, hit);
+            return serve_cached_segments_response_with_privacy(
+                &state,
+                &headers,
+                hit,
+                varied_by_header,
+            );
         }
         (Some(key), ep)
     } else {
@@ -909,7 +959,7 @@ pub async fn get_skip_segments_by_hash(
                             .insert(key, CachedSegmentResponse::empty(cur_epoch));
                     }
                 }
-                return empty_segments_response(&state);
+                return empty_segments_response_with_privacy(&state, varied_by_header);
             }
             let payload: Vec<HashVideoGroup> = groups
                 .into_iter()
@@ -925,9 +975,14 @@ pub async fn get_skip_segments_by_hash(
                 if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
                     state.segment_cache.insert(key, entry.clone());
                 }
-                serve_cached_segments_response(&state, &headers, entry)
+                serve_cached_segments_response_with_privacy(
+                    &state,
+                    &headers,
+                    entry,
+                    varied_by_header,
+                )
             } else {
-                json_with_short_cache(&state, &payload)
+                json_with_short_cache_policy(&state, &payload, varied_by_header)
             }
         }
         Err(e) => {
@@ -1039,26 +1094,61 @@ pub async fn get_skip_segments(
 }
 
 fn empty_segments_response(state: &AppState) -> Response {
+    empty_segments_response_with_privacy(state, false)
+}
+
+fn empty_segments_response_with_privacy(state: &AppState, varied_by_header: bool) -> Response {
     if state.config.bsb_api.empty_status == 404 {
-        (StatusCode::NOT_FOUND, "Not Found").into_response()
+        if varied_by_header {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=0"),
+            );
+            headers.insert(
+                header::VARY,
+                HeaderValue::from_static("Origin, Referer, X-Client-Name, User-Agent"),
+            );
+            (StatusCode::NOT_FOUND, headers, "Not Found").into_response()
+        } else {
+            (StatusCode::NOT_FOUND, "Not Found").into_response()
+        }
     } else {
-        json_with_short_cache(state, &Vec::<Value>::new())
+        json_with_short_cache_policy(state, &Vec::<Value>::new(), varied_by_header)
     }
 }
 
 fn json_with_short_cache<T: Serialize>(state: &AppState, body: &T) -> Response {
+    json_with_short_cache_policy(state, body, false)
+}
+
+fn json_with_short_cache_policy<T: Serialize>(
+    state: &AppState,
+    body: &T,
+    varied_by_header: bool,
+) -> Response {
     let serialized = serde_json::to_vec(body).unwrap_or_else(|_| b"[]".to_vec());
     let etag = format!("\"{}\"", &sha256_hex(&serialized)[..16]);
-    let cc = format!(
-        "public, max-age={}, stale-while-revalidate={}",
-        state.config.bsb_api.cache_max_age_secs,
-        state.config.bsb_api.stale_while_revalidate_secs
-    );
+    let cc = if varied_by_header {
+        format!("private, max-age={}", state.config.bsb_api.cache_max_age_secs)
+    } else {
+        format!(
+            "public, max-age={}, stale-while-revalidate={}",
+            state.config.bsb_api.cache_max_age_secs,
+            state.config.bsb_api.stale_while_revalidate_secs
+        )
+    };
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    if varied_by_header {
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static("Accept-Encoding, Origin, Referer, X-Client-Name, User-Agent"),
+        );
+    }
     if let Ok(v) = HeaderValue::from_str(&cc) {
         headers.insert(header::CACHE_CONTROL, v);
     }
@@ -2843,7 +2933,7 @@ pub async fn get_lock_categories_by_hash(
         Ok(f) => f,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let services = match resolve_prefix_services(
+    let (services, varied_by_header) = match resolve_prefix_services(
         &state,
         filters.service.as_deref(),
         &headers,
@@ -2852,12 +2942,28 @@ pub async fn get_lock_categories_by_hash(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    let prefix4_u16 = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
+    let trust = state.db.current_trust();
+    if services
+        .iter()
+        .all(|svc| !state.db.prefix_bitmaps.genesis_lock_may_contain(svc, prefix4_u16))
+    {
+        let mut merged = Vec::new();
+        for &svc in &services {
+            merged.extend(db_stats::query_runtime_only_lock_categories_by_hash(
+                &trust, &prefix, svc,
+            ));
+        }
+        if services.len() > 1 {
+            merged.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+        }
+        return json_with_short_cache_policy(&state, &merged, varied_by_header);
+    }
     let action_types = if filters.action_types.is_empty() {
         vec!["skip".to_string(), "mute".to_string()]
     } else {
         filters.action_types
     };
-    let trust = state.db.current_trust();
     match state
         .db
         .reader
@@ -2879,7 +2985,7 @@ pub async fn get_lock_categories_by_hash(
         })
         .await
     {
-        Ok(items) => json_with_short_cache(&state, &items),
+        Ok(items) => json_with_short_cache_policy(&state, &items, varied_by_header),
         Err(e) => {
             error!("get_lock_categories_by_hash db error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -3052,12 +3158,8 @@ pub async fn get_video_labels(
     let service = site.name;
 
     let use_cache = state.segment_cache.is_enabled();
-    let prefix4_u16 = if use_cache {
-        let h = crate::crypto::video_id_sha256_hex(video_id);
-        u16::from_str_radix(&h[..4], 16).unwrap_or(0)
-    } else {
-        0
-    };
+    let h = crate::crypto::video_id_sha256_hex(video_id);
+    let prefix4_u16 = u16::from_str_radix(&h[..4], 16).unwrap_or(0);
     let (cache_key, cur_epoch) = if use_cache {
         let ep = state.db.segment_epochs.version_for(prefix4_u16);
         let key = format!("vlv:{service}:{video_id}");
@@ -3068,6 +3170,20 @@ pub async fn get_video_labels(
     } else {
         (None, (0, 0))
     };
+
+    if !state
+        .db
+        .prefix_bitmaps
+        .full_label_may_contain(service, prefix4_u16)
+    {
+        let entry = CachedSegmentResponse::from_json_bytes(cur_epoch, b"[]".to_vec());
+        if let Some(key) = cache_key {
+            if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                state.segment_cache.insert(key, entry.clone());
+            }
+        }
+        return serve_cached_segments_response(&state, &headers, entry);
+    }
 
     let vid = video_id.to_string();
     match state
@@ -3115,7 +3231,7 @@ pub async fn get_video_labels_by_hash(
         )
             .into_response();
     }
-    let services = match resolve_prefix_services(
+    let (services, varied_by_header) = match resolve_prefix_services(
         &state,
         q.get("service").map(String::as_str),
         &headers,
@@ -3132,12 +3248,35 @@ pub async fn get_video_labels_by_hash(
         let ep = state.db.segment_epochs.version_for(prefix4_u16);
         let key = format!("vlh:{scope_label}:{prefix}");
         if let Some(hit) = state.segment_cache.get(&key, ep) {
-            return serve_cached_segments_response(&state, &headers, hit);
+            return serve_cached_segments_response_with_privacy(
+                &state,
+                &headers,
+                hit,
+                varied_by_header,
+            );
         }
         (Some(key), ep)
     } else {
         (None, (0, 0))
     };
+
+    if services
+        .iter()
+        .all(|svc| !state.db.prefix_bitmaps.full_label_may_contain(svc, prefix4_u16))
+    {
+        let entry = CachedSegmentResponse::from_json_bytes(cur_epoch, b"[]".to_vec());
+        if let Some(key) = cache_key {
+            if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                state.segment_cache.insert(key, entry.clone());
+            }
+        }
+        return serve_cached_segments_response_with_privacy(
+            &state,
+            &headers,
+            entry,
+            varied_by_header,
+        );
+    }
 
     let p_clone = prefix.clone();
     match state
@@ -3163,7 +3302,7 @@ pub async fn get_video_labels_by_hash(
                     state.segment_cache.insert(key, entry.clone());
                 }
             }
-            serve_cached_segments_response(&state, &headers, entry)
+            serve_cached_segments_response_with_privacy(&state, &headers, entry, varied_by_header)
         }
         Err(e) => {
             error!("get_video_labels_by_hash db error: {e}");

@@ -383,7 +383,11 @@ fn is_systemd_host() -> bool {
 fn is_root_user() -> bool {
     #[cfg(unix)]
     {
-        unsafe { libc::geteuid() == 0 }
+        #[allow(unsafe_code)]
+        // SAFETY: `geteuid()` is a pure, thread-safe POSIX syscall with no pointer arguments.
+        unsafe {
+            libc::geteuid() == 0
+        }
     }
     #[cfg(not(unix))]
     {
