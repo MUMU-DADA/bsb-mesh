@@ -12,7 +12,7 @@ use crate::state::{AppState, TrafficMinutePoint, TrafficRouteCategory};
 use axum::{
     body::HttpBody,
     extract::State,
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     Json,
 };
@@ -1020,12 +1020,18 @@ pub struct LocalMonitorResponse {
     pub cache: LocalMonitorCache,
     pub resources: LocalMonitorResources,
     pub logs_dropped_total: u64,
+    /// Whether `recent_audit_logs` is filled in: only for requests carrying `local_api_token`.
+    pub audit_logs_visible: bool,
     pub recent_audit_logs: Vec<AuditLogEntryDto>,
     pub recent_events: Vec<LocalMonitorEventDto>,
 }
 
 /// Local-only real-time monitoring, HTTP traffic breakdown, resource usage & recent signed event stream.
-pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
+///
+/// The numbers are open to everyone; the audit log (visitors' `User-Agent`s, refused signatures,
+/// quarantined peers) is for the operator and needs `Authorization: Bearer <local_api_token>`.
+pub async fn get_local_monitor(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let audit_logs_visible = crate::api::bsb::has_local_api_token(&state, &headers);
     let now_ms = state.now_ms();
     let t = &state.traffic;
     let hits = t.stats_cache_hits.load(Ordering::Relaxed);
@@ -1274,7 +1280,12 @@ pub async fn get_local_monitor(State(state): State<AppState>) -> Response {
             wal_file_bytes,
         },
         logs_dropped_total: state.metrics.logs_dropped_total.load(Ordering::Relaxed),
-        recent_audit_logs: state.audit.snapshot_recent(),
+        audit_logs_visible,
+        recent_audit_logs: if audit_logs_visible {
+            state.audit.snapshot_recent()
+        } else {
+            Vec::new()
+        },
         recent_events,
     };
 

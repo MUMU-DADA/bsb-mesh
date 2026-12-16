@@ -526,6 +526,73 @@ fn legacy_hash_of(parsed: &ParsedPayload, origin: EventOrigin) -> Option<&str> {
     }
 }
 
+/// What a vote has to hang on to be kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoteParent {
+    /// The segment voted on, on the site the vote names.
+    Segment { segment_id: String, scope: &'static str },
+    /// The council resolution voted on.
+    Resolution { resolution_id: String },
+}
+
+impl VoteParent {
+    /// `None` for anything that is not a vote.
+    pub fn of(parsed: &ParsedPayload, scope: &'static str) -> Option<Self> {
+        match parsed {
+            ParsedPayload::SegmentVote(v) => {
+                Some(VoteParent::Segment { segment_id: v.target_uuid.clone(), scope })
+            }
+            ParsedPayload::CouncilVote(v) => {
+                Some(VoteParent::Resolution { resolution_id: v.resolution_id.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            VoteParent::Segment { segment_id, .. } => segment_id,
+            VoteParent::Resolution { resolution_id } => resolution_id,
+        }
+    }
+}
+
+/// Is the record a vote hangs on actually STORED (and, for a segment, on the same site)?
+///
+/// Only the tables are asked, never what else came in the same batch: a parent that travelled
+/// along may itself be refused (proof-of-work, signature, quota, clock), and a vote kept without
+/// it would be a record no other node can make sense of. Inside a write transaction this sees the
+/// rows that transaction has already inserted.
+pub fn vote_parent_is_stored<C: DbConn + ?Sized>(conn: &C, parent: &VoteParent) -> Result<bool> {
+    match parent {
+        VoteParent::Segment { segment_id, scope } => {
+            let submitted: Option<(String, String)> = conn.query_opt(
+                "SELECT kind, scope FROM events WHERE event_id = ?1",
+                sql_params![segment_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if let Some((kind, ev_scope)) = submitted {
+                return Ok(kind == EventKind::SegmentSubmit.as_str() && ev_scope == *scope);
+            }
+            // Genesis segments exist only in the view.
+            let service: Option<String> = conn.query_opt(
+                "SELECT service FROM segments_view WHERE segment_id = ?1",
+                sql_params![segment_id],
+                |r| r.get(0),
+            )?;
+            Ok(service.is_some_and(|s| service_matches(&s, scope)))
+        }
+        VoteParent::Resolution { resolution_id } => {
+            let kind: Option<String> = conn.query_opt(
+                "SELECT kind FROM events WHERE event_id = ?1",
+                sql_params![resolution_id],
+                |r| r.get(0),
+            )?;
+            Ok(kind.as_deref() == Some(EventKind::CouncilPropose.as_str()))
+        }
+    }
+}
+
 /// Insert a batch of pre-verified events inside a single transaction, update the 65,536-bucket XOR
 /// index, and incrementally rematerialize all touched segments.
 ///
@@ -562,6 +629,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         duplicates,
         quota_rejected,
         quota_errors,
+        parentless_errors,
         new_event_ids,
         new_event_scopes,
         new_segment_ids,
@@ -577,6 +645,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         let mut duplicates = 0usize;
         let mut quota_rejected = 0usize;
         let mut quota_errors = Vec::new();
+        let mut parentless_errors: Vec<String> = Vec::new();
         let mut new_event_ids = Vec::new();
         let mut new_event_scopes: Vec<(String, &'static str)> = Vec::new();
         let mut new_segment_ids = Vec::new();
@@ -591,6 +660,23 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         for (ev, suite, pk_bytes) in events {
             let parsed = ev.parse_and_validate_payload()?;
             let scope = SignedEvent::logical_scope_from_parsed(&parsed);
+
+            // What comes in through this node's own door is judged here, against what has really
+            // been written: earlier checks only know what the batch claims to contain. (Records
+            // pulled from peers have been through `AppState::ingest_pulled`, which asks the same
+            // question after the parents were stored.)
+            if source != IngestSource::PeerPull {
+                if let Some(parent) = VoteParent::of(&parsed, scope) {
+                    if !vote_parent_is_stored(tx, &parent)? {
+                        parentless_errors.push(format!(
+                            "{}: vote target '{}' does not exist here (or not on this site)",
+                            ev.event_id,
+                            parent.id()
+                        ));
+                        continue;
+                    }
+                }
+            }
 
             let quota_key = if source == IngestSource::DirectPost
                 && !trust_snap.is_trusted(&ev.author)
@@ -797,6 +883,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             duplicates,
             quota_rejected,
             quota_errors,
+            parentless_errors,
             new_event_ids,
             new_event_scopes,
             new_segment_ids,
@@ -857,6 +944,8 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
         duplicates,
         quota_rejected,
         quota_errors,
+        parentless_rejected: parentless_errors.len(),
+        parentless_errors,
         new_event_ids,
         latest_seq: max_seq,
         touched_prefixes,

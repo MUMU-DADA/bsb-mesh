@@ -2348,6 +2348,21 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     diff == 0 && a.len() == b.len()
 }
 
+/// Does the request carry this node's own `local_api_token` as a Bearer token?
+pub(crate) fn has_local_api_token(state: &AppState, headers: &HeaderMap) -> bool {
+    let expected = state.effective_local_api_token();
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .unwrap_or("");
+    !expected.is_empty() && ct_eq_str(provided, expected)
+}
+
 /// Guard local/automated node write endpoints (`/api/node/*`):
 /// 1. Unconditionally reject browser / cross-origin requests carrying `Origin` or a non-`none`
 ///    `Sec-Fetch-Site` header (`403 Forbidden`), blocking local-webpage CSRF.
@@ -2379,17 +2394,7 @@ fn check_local_node_api_auth(
         ));
     }
 
-    let expected = state.effective_local_api_token();
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .unwrap_or("");
-    if !expected.is_empty() && ct_eq_str(provided, expected) {
+    if has_local_api_token(state, headers) {
         Ok(())
     } else {
         state.audit.record(AuditInput::http(

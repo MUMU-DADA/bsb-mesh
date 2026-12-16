@@ -3,7 +3,7 @@
 ARG RUST_IMAGE=rust:1-slim-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 # Pinned official static cloudflared image (override with `--build-arg CLOUDFLARED_IMAGE=...`).
-ARG CLOUDFLARED_IMAGE=cloudflare/cloudflared:2025.2.1
+ARG CLOUDFLARED_IMAGE=cloudflare/cloudflared:2026.12.0
 
 # ------------------------------------------------------------------------------
 # Stage 0: Official Cloudflare Tunnel static binary (active only when CLOUDFLARE_TUNNEL_TOKEN is set)

@@ -7,8 +7,11 @@ use crate::crypto::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN,
 };
 use crate::db::{
-    node_census::LocalNodeCensusDraft, profiles as db_profiles, stats::StatsPolicyFilter, DbHandle,
-    IngestSource, LocalRollupDraft,
+    node_census::LocalNodeCensusDraft,
+    profiles as db_profiles,
+    repo::{vote_parent_is_stored, VoteParent},
+    stats::StatsPolicyFilter,
+    DbHandle, IngestSource, LocalRollupDraft,
 };
 use crate::logging::{AuditInput, AuditKind, AuditLogger, AuditRouteTemplate};
 use crate::network::{
@@ -681,6 +684,8 @@ pub struct PeerRegistry {
     reconcile_resume_prefix: RwLock<HashMap<(String, String), String>>,
     /// Per-target-peer debounce timestamp (ms) for announce-triggered pulls.
     last_announce_pull_ms: RwLock<HashMap<String, u64>>,
+    /// How far each peer was read while this node's software is too old for the network's rules.
+    paused_cursor: RwLock<HashMap<String, u64>>,
 }
 
 impl PeerRegistry {
@@ -707,6 +712,24 @@ impl PeerRegistry {
             audit,
             reconcile_resume_prefix: RwLock::new(HashMap::new()),
             last_announce_pull_ms: RwLock::new(HashMap::new()),
+            paused_cursor: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn paused_cursor(&self, peer_url: &str) -> u64 {
+        self.paused_cursor.read().unwrap().get(peer_url).copied().unwrap_or(0)
+    }
+
+    pub fn set_paused_cursor(&self, peer_url: &str, cursor: Option<u64>) {
+        match cursor {
+            Some(c) => {
+                self.paused_cursor.write().unwrap().insert(peer_url.to_string(), c);
+            }
+            None => {
+                if self.paused_cursor.read().unwrap().contains_key(peer_url) {
+                    self.paused_cursor.write().unwrap().remove(peer_url);
+                }
+            }
         }
     }
 
@@ -1295,6 +1318,21 @@ pub struct BatchVerifyStats {
     pub errors: Vec<String>,
 }
 
+impl BatchVerifyStats {
+    /// Add up the results of two parts of one batch.
+    pub fn absorb(&mut self, other: BatchVerifyStats) {
+        self.accepted += other.accepted;
+        self.duplicates += other.duplicates;
+        self.rejected += other.rejected;
+        self.invalid += other.invalid;
+        self.declined += other.declined;
+        self.unknown_key += other.unknown_key;
+        self.bad_sigs += other.bad_sigs;
+        self.new_event_ids.extend(other.new_event_ids);
+        self.errors.extend(other.errors);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RollupVerifyStats {
     pub accepted: usize,
@@ -1693,8 +1731,12 @@ impl AppState {
     }
 
     fn stash_deferred_future_event(&self, ev: &SignedEvent) {
+        self.stash_deferred_until(ev, ev.created_at);
+    }
+
+    fn stash_deferred_until(&self, ev: &SignedEvent, due_ts: u64) {
         const MAX_DEFERRED_FUTURE_EVENTS: usize = 2_048;
-        let key = (ev.created_at, ev.event_id.clone());
+        let key = (due_ts, ev.event_id.clone());
         let mut g = self
             .deferred_future_events
             .lock()
@@ -1743,13 +1785,139 @@ impl AppState {
         if due.is_empty() {
             return 0;
         }
-        match self
-            .verify_and_ingest_batch(due, IngestSource::PeerPull)
-            .await
-        {
-            Ok(res) => res.accepted,
+        match self.ingest_pulled(due).await {
+            Ok((res, parentless)) => {
+                let _ = self.set_aside_with_parent(parentless);
+                res.accepted
+            }
             Err(_) => 0,
         }
+    }
+
+    /// Votes whose parent record is waiting for this node's clock wait together with it. Returns
+    /// the votes no waiting parent was found for.
+    pub fn set_aside_with_parent(&self, votes: Vec<SignedEvent>) -> Vec<SignedEvent> {
+        if votes.is_empty() {
+            return votes;
+        }
+        let waiting: HashMap<String, u64> = self
+            .deferred_future_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .map(|(due_ts, id)| (id.clone(), *due_ts))
+            .collect();
+        let mut left = Vec::new();
+        for ev in votes {
+            let parent_due = ev
+                .parse_and_validate_payload()
+                .ok()
+                .and_then(|p| VoteParent::of(&p, SignedEvent::logical_scope_from_parsed(&p)))
+                .and_then(|p| waiting.get(p.id()).copied());
+            match parent_due {
+                Some(ts) => self.stash_deferred_until(&ev, ts.max(ev.created_at)),
+                None => left.push(ev),
+            }
+        }
+        left
+    }
+
+    /// The parent that has to be stored before this pulled vote may be. `None` when there is
+    /// nothing to look up: not a vote, already stored, or a record `verify_and_ingest_batch` turns
+    /// away anyway (and judges better: a wrong hash is the relaying peer's fault).
+    fn parent_to_check(&self, ev: &SignedEvent, rules_supported: bool) -> Option<VoteParent> {
+        if !matches!(ev.kind, EventKind::SegmentVote | EventKind::CouncilVote)
+            || (!rules_supported && ev.kind == EventKind::SegmentVote)
+            || ev.v != crate::protocol::PROTOCOL_VERSION
+            || self.db.has_event(&ev.event_id)
+        {
+            return None;
+        }
+        let hash32 = ev.verify_event_id().ok()?;
+        ev.check_pow(&hash32, self.base_pow_bits(ev.kind)).ok()?;
+        let parsed = ev.parse_and_validate_payload().ok()?;
+        let scope = SignedEvent::logical_scope_from_parsed(&parsed);
+        if scope != crate::sites::GLOBAL_SCOPE && !self.is_service_enabled(scope) {
+            return None;
+        }
+        VoteParent::of(&parsed, scope)
+    }
+
+    /// Store records pulled from a peer, parents before votes: everything that is not a vote is
+    /// verified and WRITTEN first, then each vote is kept only if what it votes on is in the
+    /// database by now, on the same site. Returns the votes that failed this test, untouched, for
+    /// the caller to look for their parents.
+    ///
+    /// A vote without a parent says nothing about the peer that served it: this node may have
+    /// turned the parent away itself (clock, rules version), may not host the parent's site, or
+    /// the peer may have been handed the vote by somebody else. So it is never held against it.
+    pub async fn ingest_pulled(
+        &self,
+        events: Vec<SignedEvent>,
+    ) -> Result<(BatchVerifyStats, Vec<SignedEvent>)> {
+        let mut stats = BatchVerifyStats::default();
+
+        // A key may be attached to only one record of its author: do not lose it in the split.
+        let mut carried: HashMap<String, String> = HashMap::new();
+        for ev in &events {
+            if let Some(pk_b64) = ev.pubkey.as_ref().filter(|_| !carried.contains_key(&ev.author)) {
+                if let Ok((_, pk_bytes)) = decode_pubkey_b64(pk_b64) {
+                    if compute_key_id_hex(&pk_bytes) == ev.author {
+                        carried.insert(ev.author.clone(), pk_b64.clone());
+                    }
+                }
+            }
+        }
+        let with_key = |mut ev: SignedEvent| {
+            if ev.pubkey.is_none() {
+                ev.pubkey = carried.get(&ev.author).cloned();
+            }
+            ev
+        };
+
+        let (votes, others): (Vec<SignedEvent>, Vec<SignedEvent>) = events
+            .into_iter()
+            .map(with_key)
+            .partition(|e| matches!(e.kind, EventKind::SegmentVote | EventKind::CouncilVote));
+        if !others.is_empty() {
+            stats.absorb(self.verify_and_ingest_batch(others, IngestSource::PeerPull).await?);
+        }
+        if votes.is_empty() {
+            return Ok((stats, Vec::new()));
+        }
+
+        let rules_supported = self.db.is_rules_version_supported();
+        let parents: Vec<Option<VoteParent>> =
+            votes.iter().map(|ev| self.parent_to_check(ev, rules_supported)).collect();
+        let keep: Vec<bool> = if parents.iter().all(Option::is_none) {
+            vec![true; votes.len()]
+        } else {
+            self.db
+                .reader
+                .with_db(move |conn| {
+                    parents
+                        .iter()
+                        .map(|p| match p {
+                            Some(p) => vote_parent_is_stored(conn, p),
+                            None => Ok(true),
+                        })
+                        .collect::<Result<Vec<bool>>>()
+                })
+                .await?
+        };
+        let mut ready = Vec::with_capacity(votes.len());
+        let mut parentless = Vec::new();
+        for (ev, ok) in votes.into_iter().zip(keep) {
+            if ok {
+                ready.push(ev);
+            } else {
+                parentless.push(ev);
+            }
+        }
+        if !ready.is_empty() {
+            stats.absorb(self.verify_and_ingest_batch(ready, IngestSource::PeerPull).await?);
+        }
+        Ok((stats, parentless))
     }
 
     /// Proof-of-work every event of this kind must carry on this network, whoever signed it.
@@ -2213,15 +2381,23 @@ impl AppState {
         }
         stats.accepted = outcome.inserted;
         stats.duplicates += outcome.duplicates;
-        stats.declined += outcome.quota_rejected;
+        stats.declined += outcome.quota_rejected + outcome.parentless_rejected;
         stats.rejected = stats.invalid + stats.declined;
         stats.errors.extend(outcome.quota_errors);
+        stats.errors.extend(outcome.parentless_errors);
         self.metrics
             .ingress_accepted
             .fetch_add(outcome.inserted as u64, Ordering::Relaxed);
         self.metrics
             .ingress_duplicates
             .fetch_add(outcome.duplicates as u64, Ordering::Relaxed);
+        if outcome.parentless_rejected > 0 {
+            let n = outcome.parentless_rejected as u64;
+            self.metrics.ingress_rejected.fetch_add(n, Ordering::Relaxed);
+            self.metrics
+                .rejected_bad_payload_or_hash
+                .fetch_add(n, Ordering::Relaxed);
+        }
         if outcome.quota_rejected > 0 {
             self.metrics
                 .ingress_rejected

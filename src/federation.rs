@@ -1,5 +1,7 @@
 use crate::db::{
-    node_census as db_census, profiles as db_profiles, repo, stats as db_stats, IngestSource,
+    node_census as db_census, profiles as db_profiles,
+    repo::{self, VoteParent},
+    stats as db_stats, IngestSource,
 };
 use crate::protocol::{
     sign_node_ping_challenge, unix_ms_to_cst_date, verify_node_bridge_bind,
@@ -12,7 +14,7 @@ use crate::state::{is_allowed_peer_url, normalize_peer_url, AppState};
 use anyhow::Result;
 use rand::{rngs::OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -1060,275 +1062,147 @@ fn penalize_if_unknown_key(state: &AppState, peer_url: &str, unknown_key: usize)
     }
 }
 
-/// Every valid vote (`segment.vote` or `council.vote`) entered the network at a node that already
-/// held its parent (`segment.submit` / genesis segment, or `council.propose`). Serving a vote over
-/// federation while unable to serve its parent on `/fed/v1/events?ids=...` violates causal order:
-/// drop the parentless vote (0 bytes stored) and penalize/backoff/quarantine the peer.
-fn penalize_if_orphan_votes(state: &AppState, peer_url: &str, orphan_violations: usize) {
-    if orphan_violations > 0 {
-        let penalty = if orphan_violations >= 10 {
-            5
-        } else if orphan_violations >= 3 {
-            4
-        } else {
-            3
-        };
-        let bs = state.peers.penalize(peer_url, penalty);
-        let fails = state.peers.mark_fail(peer_url);
-        warn!(
-            "Peer {} served {} parentless orphan vote(s) without causal parent on back-fetch (bad_score={}, fail_count={}, quarantined={})",
-            peer_url,
-            orphan_violations,
-            bs,
-            fails,
-            state.peers.is_quarantined(peer_url)
-        );
-    }
-}
-
 #[derive(Debug, Default)]
 struct PeerPullIngestOutcome {
     accepted: usize,
     duplicates: usize,
     invalid: usize,
     unknown_key: usize,
-    orphan_violations: usize,
+    /// Requests made to the peer for parents of votes (they count towards a round's budget).
+    parent_requests: usize,
 }
 
-fn preserve_and_reattach_event_pubkeys(
-    events: &mut [SignedEvent],
-    carried_pubkeys: &HashMap<String, String>,
-) {
-    let mut authors_with_pk: HashSet<String> = events
-        .iter()
-        .filter(|e| e.pubkey.is_some())
-        .map(|e| e.author.clone())
-        .collect();
-    for ev in events.iter_mut() {
-        if ev.pubkey.is_none() && !authors_with_pk.contains(&ev.author) {
-            if let Some(pk) = carried_pubkeys.get(&ev.author) {
-                ev.pubkey = Some(pk.clone());
-                authors_with_pk.insert(ev.author.clone());
-            }
-        }
+impl PeerPullIngestOutcome {
+    fn add(&mut self, s: &crate::state::BatchVerifyStats) {
+        self.accepted += s.accepted;
+        self.duplicates += s.duplicates;
+        self.invalid += s.invalid;
+        self.unknown_key += s.unknown_key;
     }
 }
 
-/// Ingest a peer-pulled batch of events with causal parent verification:
-/// 1. Reorders parents (`segment.submit`, `council.propose`, etc.) ahead of child votes within the batch.
-/// 2. For any `segment.vote` / `council.vote` whose parent is absent locally and absent from this
-///    batch, performs targeted back-fetch `GET {peer_url}/fed/v1/events?ids={parent_ids}` before
-///    writing to `events`.
-/// 3. Valid returned parents are verified & ingested first; votes whose parent the peer still
-///    cannot produce are dropped (0 bytes stored) and scored as causal violations against `peer_url`.
+/// Most ids asked for in one `GET /fed/v1/events?ids=...`.
+const PARENT_FETCH_IDS: usize = 64;
+
+/// Store a page of records pulled from `peer_url`, votes last (`AppState::ingest_pulled`). For
+/// votes whose parent (`segment.submit` / `council.propose`) is not stored here, the peer is asked
+/// for the parent by id, at most once per page and parent. Votes that still have none are left
+/// out; those whose parent waits for this node's clock wait with it.
+///
+/// Leaving a vote out is NOT held against the peer and does not end the round. An honest node can
+/// well hold a vote this node finds no parent for (see `ingest_pulled`), and blaming it made one
+/// such record enough for honest nodes to quarantine each other. What a peer does answer for, a
+/// wrong hash or signature in the votes or in the parents it sends, is still counted.
 async fn ingest_peer_pulled_events(
     state: &AppState,
     peer_url: &str,
-    mut events: Vec<SignedEvent>,
+    events: Vec<SignedEvent>,
 ) -> Result<PeerPullIngestOutcome> {
     let mut outcome = PeerPullIngestOutcome::default();
     if events.is_empty() {
         return Ok(outcome);
     }
+    let offered: HashSet<String> = events.iter().map(|e| e.event_id.clone()).collect();
 
-    let mut carried_pubkeys: HashMap<String, String> = HashMap::new();
-    for ev in &events {
-        if is_lower_hex_64(&ev.author) {
-            if let Some(ref pk) = ev.pubkey {
-                if !pk.is_empty() {
-                    carried_pubkeys
-                        .entry(ev.author.clone())
-                        .or_insert_with(|| pk.clone());
+    let (stats, parentless) = state.ingest_pulled(events).await?;
+    outcome.add(&stats);
+    let parentless = state.set_aside_with_parent(parentless);
+
+    if !parentless.is_empty() {
+        // What to ask for, and what may come back. A parent that was in this very page has just
+        // been turned away: asking for it again would not change that.
+        let mut wanted: BTreeMap<String, VoteParent> = BTreeMap::new();
+        for ev in &parentless {
+            let Ok(parsed) = ev.parse_and_validate_payload() else {
+                continue;
+            };
+            let scope = SignedEvent::logical_scope_from_parsed(&parsed);
+            if let Some(parent) = VoteParent::of(&parsed, scope) {
+                if is_lower_hex_64(parent.id()) && !offered.contains(parent.id()) {
+                    wanted.insert(parent.id().to_string(), parent);
                 }
             }
         }
-    }
-
-    events.sort_by_key(|e| matches!(e.kind, EventKind::SegmentVote | EventKind::CouncilVote));
-    preserve_and_reattach_event_pubkeys(&mut events, &carried_pubkeys);
-
-    let mut batch_submits: HashMap<String, &'static str> = HashMap::new();
-    let mut batch_proposals: HashSet<String> = HashSet::new();
-    for ev in &events {
-        if ev.v != crate::protocol::PROTOCOL_VERSION {
-            continue;
-        }
-        let Ok(hash32) = ev.verify_event_id() else {
-            continue;
-        };
-        if ev.check_pow(&hash32, state.base_pow_bits(ev.kind)).is_err() {
-            continue;
-        }
-        let Ok(parsed) = ev.parse_and_validate_payload() else {
-            continue;
-        };
-        let scope = SignedEvent::logical_scope_from_parsed(&parsed);
-        match parsed {
-            crate::protocol::ParsedPayload::SegmentSubmit(_) => {
-                if state.is_service_enabled(scope) {
-                    batch_submits.insert(ev.event_id.clone(), scope);
-                }
-            }
-            crate::protocol::ParsedPayload::CouncilPropose(_) => {
-                batch_proposals.insert(ev.event_id.clone());
-            }
-            _ => {}
-        }
-    }
-
-    let mut missing_seg_parents: BTreeMap<String, &'static str> = BTreeMap::new();
-    let mut missing_council_parents: BTreeSet<String> = BTreeSet::new();
-    for ev in &events {
-        if !matches!(ev.kind, EventKind::SegmentVote | EventKind::CouncilVote) {
-            continue;
-        }
-        if state.db.has_event(&ev.event_id) || ev.v != crate::protocol::PROTOCOL_VERSION {
-            continue;
-        }
-        let Ok(hash32) = ev.verify_event_id() else {
-            continue;
-        };
-        if ev.check_pow(&hash32, state.base_pow_bits(ev.kind)).is_err() {
-            continue;
-        }
-        let Ok(parsed) = ev.parse_and_validate_payload() else {
-            continue;
-        };
-        let scope = SignedEvent::logical_scope_from_parsed(&parsed);
-        if scope != crate::sites::GLOBAL_SCOPE && !state.is_service_enabled(scope) {
-            continue;
-        }
-        match parsed {
-            crate::protocol::ParsedPayload::SegmentVote(v) => {
-                if !state.db.has_segment(&v.target_uuid)
-                    && batch_submits.get(&v.target_uuid) != Some(&scope)
-                    && is_lower_hex_64(&v.target_uuid)
-                {
-                    missing_seg_parents.insert(v.target_uuid, scope);
-                }
-            }
-            crate::protocol::ParsedPayload::CouncilVote(cv) => {
-                if !state.db.has_event(&cv.resolution_id)
-                    && !batch_proposals.contains(&cv.resolution_id)
-                    && is_lower_hex_64(&cv.resolution_id)
-                {
-                    missing_council_parents.insert(cv.resolution_id);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !missing_seg_parents.is_empty() || !missing_council_parents.is_empty() {
-        let mut all_missing: Vec<String> = missing_seg_parents
-            .keys()
-            .chain(missing_council_parents.iter())
-            .cloned()
-            .collect();
-        all_missing.sort();
-        all_missing.dedup();
-
-        for chunk in all_missing.chunks(64) {
-            let csv_ids = chunk.join(",");
-            let url = format!("{peer_url}/fed/v1/events?ids={csv_ids}");
+        let ids: Vec<String> = wanted.keys().cloned().collect();
+        for chunk in ids.chunks(PARENT_FETCH_IDS) {
+            outcome.parent_requests += 1;
+            let url = format!("{peer_url}/fed/v1/events?ids={}", chunk.join(","));
             let resp = state.http.get(&url).send().await?.error_for_status()?;
             let wire: WireEventsPage = read_json_bounded(resp, MAX_OUTBOUND_JSON_BYTES).await?;
             let page = decode_wire_events_page(wire)?;
-
-            let mut valid_parents: Vec<SignedEvent> = Vec::new();
-            for pev in page.events {
-                let Ok(parsed) = pev.parse_and_validate_payload() else {
-                    continue;
-                };
-                let p_scope = SignedEvent::logical_scope_from_parsed(&parsed);
-                let matches_expected = match parsed {
-                    crate::protocol::ParsedPayload::SegmentSubmit(_) => {
-                        missing_seg_parents.get(&pev.event_id) == Some(&p_scope)
+            let parents: Vec<SignedEvent> = page
+                .events
+                .into_iter()
+                .filter(|pev| {
+                    let Ok(parsed) = pev.parse_and_validate_payload() else {
+                        return false;
+                    };
+                    let scope = SignedEvent::logical_scope_from_parsed(&parsed);
+                    match (wanted.get(&pev.event_id), parsed) {
+                        (
+                            Some(VoteParent::Segment { scope: want, .. }),
+                            crate::protocol::ParsedPayload::SegmentSubmit(_),
+                        ) => *want == scope,
+                        (
+                            Some(VoteParent::Resolution { .. }),
+                            crate::protocol::ParsedPayload::CouncilPropose(_),
+                        ) => true,
+                        _ => false,
                     }
-                    crate::protocol::ParsedPayload::CouncilPropose(_) => {
-                        missing_council_parents.contains(&pev.event_id)
-                    }
-                    _ => false,
-                };
-                if matches_expected {
-                    valid_parents.push(pev);
-                }
-            }
-
-            let matched_in_chunk = valid_parents.len();
-            if !valid_parents.is_empty() {
-                let pres = state
-                    .verify_and_ingest_batch(valid_parents, IngestSource::PeerPull)
-                    .await?;
-                outcome.accepted += pres.accepted;
-                outcome.duplicates += pres.duplicates;
-                outcome.invalid += pres.invalid;
-                outcome.unknown_key += pres.unknown_key;
-            }
-            // Stop issuing further back-fetch chunks immediately if this peer is clearly feeding
-            // parentless spam (missing >= 4 requested parents in a single chunk).
-            if chunk.len().saturating_sub(matched_in_chunk) >= 4 {
-                break;
+                })
+                .collect();
+            if !parents.is_empty() {
+                let (stats, _) = state.ingest_pulled(parents).await?;
+                outcome.add(&stats);
             }
         }
-    }
 
-    let mut filtered: Vec<SignedEvent> = Vec::with_capacity(events.len());
-    for ev in events {
-        if matches!(ev.kind, EventKind::SegmentVote | EventKind::CouncilVote)
-            && !state.db.has_event(&ev.event_id)
-            && ev.v == crate::protocol::PROTOCOL_VERSION
-        {
-            if let Ok(hash32) = ev.verify_event_id() {
-                if ev.check_pow(&hash32, state.base_pow_bits(ev.kind)).is_ok() {
-                    if let Ok(parsed) = ev.parse_and_validate_payload() {
-                        let scope = SignedEvent::logical_scope_from_parsed(&parsed);
-                        if scope == crate::sites::GLOBAL_SCOPE || state.is_service_enabled(scope) {
-                            match parsed {
-                                crate::protocol::ParsedPayload::SegmentVote(v) => {
-                                    let has_parent = state.db.has_segment(&v.target_uuid)
-                                        || batch_submits.get(&v.target_uuid) == Some(&scope);
-                                    if !has_parent {
-                                        if state.db.is_service_genesis_ready(scope) {
-                                            outcome.orphan_violations += 1;
-                                        }
-                                        continue;
-                                    }
-                                }
-                                crate::protocol::ParsedPayload::CouncilVote(cv) => {
-                                    let has_parent = state.db.has_event(&cv.resolution_id)
-                                        || batch_proposals.contains(&cv.resolution_id);
-                                    if !has_parent {
-                                        outcome.orphan_violations += 1;
-                                        continue;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
+        let left_out = if ids.is_empty() {
+            parentless
+        } else {
+            let (stats, still_parentless) = state.ingest_pulled(parentless).await?;
+            outcome.add(&stats);
+            state.set_aside_with_parent(still_parentless)
+        };
+        if !left_out.is_empty() {
+            debug!(
+                "Left out {} vote(s) from {}: what they vote on is not known here",
+                left_out.len(),
+                peer_url
+            );
         }
-        filtered.push(ev);
-    }
-
-    preserve_and_reattach_event_pubkeys(&mut filtered, &carried_pubkeys);
-
-    if !filtered.is_empty() {
-        let res = state
-            .verify_and_ingest_batch(filtered, IngestSource::PeerPull)
-            .await?;
-        outcome.accepted += res.accepted;
-        outcome.duplicates += res.duplicates;
-        outcome.invalid += res.invalid;
-        outcome.unknown_key += res.unknown_key;
     }
 
     penalize_if_invalid(state, peer_url, outcome.invalid);
     penalize_if_unknown_key(state, peer_url, outcome.unknown_key);
-    penalize_if_orphan_votes(state, peer_url, outcome.orphan_violations);
     Ok(outcome)
+}
+
+/// Remember how far this peer's records were read.
+///
+/// A node whose software is too old for the network's rules turns away everything but council
+/// records. All of that must still lie ahead of it once it is upgraded, so until then the stored
+/// position stays where it was and progress is only kept in memory.
+async fn save_sync_position(
+    state: &AppState,
+    peer_url: &str,
+    node_pubkey: &str,
+    cursor: u64,
+) -> Result<()> {
+    if !state.db.is_rules_version_supported() {
+        state.peers.set_paused_cursor(peer_url, Some(cursor));
+        return Ok(());
+    }
+    state
+        .db
+        .update_peer_cursor(
+            peer_url.to_string(),
+            node_pubkey.to_string(),
+            cursor,
+            0,
+            state.peers.current_bad_score(peer_url),
+        )
+        .await
 }
 
 /// What the anchor list's rules need from a sync round with a peer (council.rs): that this node
@@ -1393,6 +1267,16 @@ fn build_fast_sync_scopes(local_enabled: &[String], remote_enabled: &[String]) -
     scopes.push(crate::sites::GLOBAL_SCOPE.to_string());
     scopes.extend(shared_enabled_services(local_enabled, remote_enabled));
     scopes.join(",")
+}
+
+/// The scopes to ask a peer for right now: only the council's while this node's software is too
+/// old for the network's rules (it would turn everything else away).
+fn fast_sync_scopes_now(state: &AppState, remote_enabled: &[String]) -> String {
+    if state.db.is_rules_version_supported() {
+        build_fast_sync_scopes(&state.effective_enabled_services(), remote_enabled)
+    } else {
+        crate::sites::GLOBAL_SCOPE.to_string()
+    }
 }
 
 pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usize> {
@@ -1470,6 +1354,12 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
             peer_url, cursor, info.latest_seq
         );
         cursor = 0;
+        state.peers.set_paused_cursor(peer_url, None);
+    }
+    if state.db.is_rules_version_supported() {
+        state.peers.set_paused_cursor(peer_url, None);
+    } else {
+        cursor = cursor.max(state.peers.paused_cursor(peer_url));
     }
 
     if info.latest_seq <= cursor {
@@ -1487,10 +1377,7 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
     }
 
     let mut scope_epoch = state.db.service_scope_epoch();
-    let mut scopes_csv = build_fast_sync_scopes(
-        &state.effective_enabled_services(),
-        &info.enabled_services,
-    );
+    let mut scopes_csv = fast_sync_scopes_now(state, &info.enabled_services);
 
     let mut total_accepted = 0usize;
     let mut round_fetched = 0usize;
@@ -1505,12 +1392,10 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
 
         let fetched_len = page.raw_count;
         round_fetched += fetched_len;
-        let mut had_orphan_violation = false;
         if !page.events.is_empty() {
             let res = ingest_peer_pulled_events(state, peer_url, page.events).await?;
             total_accepted += res.accepted;
             round_useful += res.accepted + res.duplicates;
-            had_orphan_violation = res.orphan_violations > 0;
         }
 
         // Critical cursor-rewind guard: if ingesting this page expanded our hosted site scope
@@ -1521,21 +1406,9 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         let cur_epoch = state.db.service_scope_epoch();
         if cur_epoch != scope_epoch {
             scope_epoch = cur_epoch;
-            scopes_csv = build_fast_sync_scopes(
-                &state.effective_enabled_services(),
-                &info.enabled_services,
-            );
+            scopes_csv = fast_sync_scopes_now(state, &info.enabled_services);
             cursor = 0;
-            state
-                .db
-                .update_peer_cursor(
-                    peer_url.to_string(),
-                    info.node_pubkey.clone(),
-                    0,
-                    0,
-                    state.peers.current_bad_score(peer_url),
-                )
-                .await?;
+            save_sync_position(state, peer_url, &info.node_pubkey, 0).await?;
             continue;
         }
 
@@ -1554,20 +1427,11 @@ pub async fn sync_one_peer_fast(state: &AppState, peer_url: &str) -> Result<usiz
         };
         if next_cursor > cursor {
             cursor = next_cursor;
-            state
-                .db
-                .update_peer_cursor(
-                    peer_url.to_string(),
-                    info.node_pubkey.clone(),
-                    cursor,
-                    0,
-                    state.peers.current_bad_score(peer_url),
-                )
-                .await?;
+            save_sync_position(state, peer_url, &info.node_pubkey, cursor).await?;
         } else {
             break;
         }
-        if reached_end || had_orphan_violation {
+        if reached_end {
             break;
         }
     }
@@ -1643,10 +1507,12 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
                 .peers
                 .record_peer_services(peer_url, info.enabled_services.clone());
             let mut scopes: Vec<String> = vec![crate::sites::GLOBAL_SCOPE.to_string()];
-            scopes.extend(shared_enabled_services(
-                &state.effective_enabled_services(),
-                &info.enabled_services,
-            ));
+            if state.db.is_rules_version_supported() {
+                scopes.extend(shared_enabled_services(
+                    &state.effective_enabled_services(),
+                    &info.enabled_services,
+                ));
+            }
 
             for scope in scopes {
                 if requests_used >= MAX_RECONCILE_REQUESTS {
@@ -1684,7 +1550,8 @@ pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usi
         }
     }
 
-    let (accepted, _) = reconcile_one_scope(state, peer_url, None, &mut requests_used).await?;
+    let scope = (!state.db.is_rules_version_supported()).then_some(crate::sites::GLOBAL_SCOPE);
+    let (accepted, _) = reconcile_one_scope(state, peer_url, scope, &mut requests_used).await?;
     Ok(total_accepted + accepted)
 }
 
@@ -1824,7 +1691,8 @@ async fn reconcile_one_scope(
                     if !page.events.is_empty() {
                         let res = ingest_peer_pulled_events(state, peer_url, page.events).await?;
                         total_accepted += res.accepted;
-                        if res.invalid > 0 || res.unknown_key > 0 || res.orphan_violations > 0 {
+                        *requests_used += res.parent_requests;
+                        if res.invalid > 0 || res.unknown_key > 0 {
                             return Ok((total_accepted, true));
                         }
                     }

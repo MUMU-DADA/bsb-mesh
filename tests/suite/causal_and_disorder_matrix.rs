@@ -1,6 +1,6 @@
 //! Comprehensive regression suite for:
 //! 1. `PeerPull` causal parent back-fetch (`segment.vote -> segment.submit`, `council.vote -> council.propose`),
-//!    in-batch parent-first ordering, and malicious parentless-orphan peer scoring & quarantine.
+//!    in-batch parent-first ordering, and parentless votes: never stored, never held against the peer.
 //! 2. Forward `active_rules_version` fail-closed write/ingest gates, `TrustSnapshot::digest()` &
 //!    `diff_affected()` rules-version tracking, and `/fed/v1/profiles` per-entry fault tolerance.
 //! 3. Full-protocol out-of-order convergence across ALL 7 on-chain `EventKind`s and ALL 3 off-chain
@@ -155,9 +155,9 @@ fn mk_vote(
     .unwrap()
 }
 
-/// 1. `PeerPull` causal parent back-fetch & malicious orphan-vote peer quarantine.
+/// 1. `PeerPull` causal parent back-fetch; votes without a parent are left out without blame.
 #[tokio::test]
-async fn peer_pull_causal_parent_backfetch_and_malicious_orphan_quarantine() {
+async fn peer_pull_causal_parent_backfetch_and_parentless_votes_left_out() {
     let root = crate::common::temp_dir("causal_orphan_guard");
     let a1 = NodeKeyPair::generate();
     let a2 = NodeKeyPair::generate();
@@ -416,7 +416,8 @@ async fn peer_pull_causal_parent_backfetch_and_malicious_orphan_quarantine() {
         "expected materialized votes >= 2 after causal back-fetch, got {votes_on_c}"
     );
 
-    // --- Part C: Malicious peer serving PoW-valid parentless orphan votes gets 0 bytes stored & quarantined ---
+    // --- Part C: A peer serving PoW-valid parentless votes: 0 bytes stored, and no blame. (An honest
+    // peer can hold such votes too, so they prove nothing about the one that relays them.) ---
     let rogue_kp = NodeKeyPair::generate();
     let mut rogue_orphans: Vec<SignedEvent> = Vec::new();
     for i in 0..4u64 {
@@ -582,7 +583,7 @@ async fn peer_pull_causal_parent_backfetch_and_malicious_orphan_quarantine() {
     assert!(st_c.peers.add_discovered(&url_rogue));
     let c_events_before = st_c.db.reconcile_index.read().unwrap().summary().0;
 
-    // Round 1 (`sync_one_peer_fast`): rogue peer feeds 6 parentless votes -> 0 stored, penalized!
+    // Round 1 (`sync_one_peer_fast`): the peer feeds 6 parentless votes -> 0 stored.
     let _ = sync_one_peer_fast(&st_c, &url_rogue).await;
     assert!(
         ids_queries.load(Ordering::Relaxed) >= 1,
@@ -600,10 +601,9 @@ async fn peer_pull_causal_parent_backfetch_and_malicious_orphan_quarantine() {
         c_events_before,
         "zero orphan bytes/events may enter local storage"
     );
-    let bs1 = st_c.peers.current_bad_score(&url_rogue);
-    assert!(bs1 >= 4, "expected bad_score >= 4 after 6 orphan violations, got {bs1}");
+    assert_eq!(st_c.peers.current_bad_score(&url_rogue), 0);
 
-    // Rounds 2 & 3: continued orphan feeding drives `bad_score >= 10` -> peer is quarantined!
+    // Rounds 2 & 3: the same again changes nothing.
     pull_specific_events(
         st_c.clone(),
         url_rogue.clone(),
@@ -616,11 +616,8 @@ async fn peer_pull_causal_parent_backfetch_and_malicious_orphan_quarantine() {
         rogue_orphans.iter().map(|e| e.event_id.clone()).collect(),
     )
     .await;
-    assert!(
-        st_c.peers.is_quarantined(&url_rogue),
-        "persistent orphan-feeding peer must be quarantined (bad_score={})",
-        st_c.peers.current_bad_score(&url_rogue)
-    );
+    assert_eq!(st_c.peers.current_bad_score(&url_rogue), 0);
+    assert!(!st_c.peers.is_quarantined(&url_rogue));
     for orphan in &rogue_orphans {
         assert!(!st_c.db.has_event(&orphan.event_id));
     }
@@ -1778,4 +1775,389 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Votes without a parent (review of 2026-12-16): one such vote on an honest node used to be
+//    enough for honest nodes to quarantine each other.
+// ---------------------------------------------------------------------------
+
+fn two_anchor_net(a1: &NodeKeyPair, a2: &NodeKeyPair) -> NetworkConfig {
+    let mut net = NetworkConfig::default();
+    net.seed_keys = sorted_pubkeys(&[a1, a2]);
+    net.submit_pow_bits = SUBMIT_BITS;
+    net.vote_pow_bits = VOTE_BITS;
+    net.council_notice_secs = 0;
+    net
+}
+
+fn bili_submit(kp: &NodeKeyPair, start_ms: u64, ts: u64) -> SignedEvent {
+    mk_submit(
+        kp,
+        EventOrigin::Native,
+        "Bilibili",
+        "BV1InBatch22",
+        "10",
+        "sponsor",
+        "skip",
+        start_ms,
+        start_ms + 10_000,
+        None,
+        ts,
+    )
+}
+
+/// A submit whose proof-of-work is too low, so that every node turns it away.
+fn weak_submit(kp: &NodeKeyPair, ts: u64) -> SignedEvent {
+    for i in 0..1_000u64 {
+        let ev = SignedEvent::build_and_sign(
+            kp,
+            EventOrigin::Native,
+            EventKind::SegmentSubmit,
+            serde_json::to_value(SegmentSubmitPayload {
+                video_id: "BV1InBatch22".into(),
+                cid: "10".into(),
+                start_ms: 1_000 + i,
+                end_ms: 9_000,
+                video_duration_ms: 300_000,
+                category: "sponsor".into(),
+                action_type: "skip".into(),
+                description: String::new(),
+                service: "Bilibili".into(),
+                legacy_user_hash: None,
+            })
+            .unwrap(),
+            ts,
+            0,
+        )
+        .unwrap();
+        let h = ev.verify_event_id().unwrap();
+        if ev.check_pow(&h, SUBMIT_BITS).is_err() {
+            return ev;
+        }
+    }
+    panic!("no weak proof-of-work found");
+}
+
+async fn post_events(url: &str, events: &[&SignedEvent]) -> Value {
+    reqwest::Client::new()
+        .post(format!("{url}/fed/v1/events"))
+        .json(&json!({ "events": events }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// Put a vote without a parent straight into a node's tables, as an older version may have left it.
+async fn plant_parentless_vote(state: &AppState, vote: &SignedEvent) {
+    let res = state
+        .verify_and_ingest_batch(vec![vote.clone()], IngestSource::PeerPull)
+        .await
+        .unwrap();
+    assert_eq!(res.accepted, 1);
+}
+
+/// The PostgreSQL test database of `BSB_TEST_POSTGRES_URL`, emptied; `None` when not configured.
+/// (Tests that use it share one database: run them with `--test-threads=1`.)
+#[cfg(feature = "postgres")]
+fn emptied_postgres_url() -> Option<String> {
+    use bsb_mesh::db::backend::{pg::PgConn, run_outside_tokio, DbConn};
+    let url = std::env::var("BSB_TEST_POSTGRES_URL").ok()?.trim().to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let admin_url = url.clone();
+    run_outside_tokio(move || {
+        let conn = PgConn::connect(&admin_url).expect("connect BSB_TEST_POSTGRES_URL");
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS \
+             display_profiles, daily_node_census, node_census_rollups, local_node_witnesses, \
+             daily_skip_counters, stats_rollups, local_skip_counters, \
+             user_names, segments_view, events_set_aside, events, keys, \
+             genesis_vip_users, lock_category_hashes, genesis_lock_categories, \
+             genesis_segments, peer_cursors, meta CASCADE;",
+        )
+        .expect("clean postgres test database");
+    });
+    Some(url)
+}
+
+/// A parent that is refused does not open the door for the vote that travelled with it, whatever
+/// the reason and whichever door. The same on both storage backends.
+#[tokio::test]
+async fn a_vote_is_not_stored_on_the_word_of_a_refused_parent() {
+    refused_parents_do_not_let_votes_in(None).await;
+    #[cfg(feature = "postgres")]
+    if let Some(url) = emptied_postgres_url() {
+        refused_parents_do_not_let_votes_in(Some(url)).await;
+    }
+}
+
+async fn refused_parents_do_not_let_votes_in(postgres_url: Option<String>) {
+    let root = crate::common::temp_dir("refused_parent");
+    let (a1, a2) = (NodeKeyPair::generate(), NodeKeyPair::generate());
+    let net = two_anchor_net(&a1, &a2);
+    let mut cfg = make_cfg(&root, "a", &net);
+    a1.save_to_file(&cfg.node.node_key_path).unwrap();
+    cfg.pow.max_daily_submits_per_untrusted = 1;
+    if let Some(pg) = postgres_url {
+        cfg.storage.backend = "postgres".into();
+        cfg.storage.url = pg;
+        cfg.storage.max_connections = 4;
+    }
+    let (st, url) = spawn_node(cfg).await;
+    let t0 = crate::common::monotonic_now_ms();
+    let user = NodeKeyPair::generate();
+    let up = |target: &str, ts: u64| {
+        mk_vote(&user, EventOrigin::Native, "Bilibili", target, 1, VoteType::Up, None, None, ts)
+    };
+
+    // Too little proof-of-work.
+    let weak = weak_submit(&user, t0);
+    let v1 = up(&weak.event_id, t0 + 1);
+    assert_eq!(post_events(&url, &[&weak, &v1]).await["accepted"], 0);
+
+    // Broken signature (taken from another record): through the public door and from a peer.
+    let mut forged = bili_submit(&user, 20_000, t0 + 2);
+    forged.sig = bili_submit(&user, 40_000, t0 + 3).sig;
+    let v2 = up(&forged.event_id, t0 + 4);
+    assert_eq!(post_events(&url, &[&forged, &v2]).await["accepted"], 0);
+    let (stats, parentless) = st.ingest_pulled(vec![v2.clone(), forged.clone()]).await.unwrap();
+    assert_eq!((stats.accepted, stats.invalid, parentless.len()), (0, 1, 1));
+
+    // Over the daily quota: only the first submit gets in, and only its vote.
+    let (s3, s4) = (bili_submit(&user, 60_000, t0 + 5), bili_submit(&user, 80_000, t0 + 6));
+    let (v3, v4) = (up(&s3.event_id, t0 + 7), up(&s4.event_id, t0 + 8));
+    assert_eq!(post_events(&url, &[&v4, &v3, &s3, &s4]).await["accepted"], 2);
+
+    // The right segment, the wrong site: refused at the door, left over when pulled.
+    let v5 = mk_vote(
+        &a2, EventOrigin::Native, "YouTube", &s3.event_id, 1, VoteType::Down, None, None, t0 + 9,
+    );
+    assert_eq!(post_events(&url, &[&v5]).await["accepted"], 0);
+    let (stats, parentless) = st.ingest_pulled(vec![v5.clone()]).await.unwrap();
+    assert_eq!((stats.accepted, stats.invalid, parentless.len()), (0, 0, 1));
+
+    // Pulled in one page, votes first: the parent is written first and the vote stays.
+    let s6 = bili_submit(&a1, 100_000, t0 + 10);
+    let v6 = up(&s6.event_id, t0 + 11);
+    let (stats, parentless) = st.ingest_pulled(vec![v6.clone(), s6]).await.unwrap();
+    assert_eq!((stats.accepted, parentless.len()), (2, 0));
+
+    for v in [&v1, &v2, &v4, &v5] {
+        assert!(!st.db.has_event(&v.event_id));
+    }
+    for v in [&v3, &v6] {
+        assert!(st.db.has_event(&v.event_id));
+    }
+}
+
+/// A vote that names another site than its segment's is refused at the door; and if a node does
+/// hold one, a node hosting only the named site leaves it out without blaming anybody.
+#[tokio::test]
+async fn a_vote_naming_the_wrong_site_is_refused_and_never_blamed_on_a_peer() {
+    let root = crate::common::temp_dir("wrong_site_vote");
+    let (a1, a2) = (NodeKeyPair::generate(), NodeKeyPair::generate());
+    let net = two_anchor_net(&a1, &a2);
+    let cfg_a = make_cfg(&root, "a", &net);
+    a1.save_to_file(&cfg_a.node.node_key_path).unwrap();
+    let (st_a, url_a) = spawn_node(cfg_a).await;
+    let mut cfg_y = make_cfg(&root, "y", &net);
+    cfg_y.node.enabled_services = vec!["YouTube".into()];
+    cfg_y.federation.pinned_peers = vec![url_a.clone()];
+    let (st_y, _) = spawn_node(cfg_y).await;
+
+    let t0 = crate::common::monotonic_now_ms();
+    let seg = bili_submit(&a1, 5_000, t0);
+    st_a.verify_and_ingest_batch(vec![seg.clone()], IngestSource::Local).await.unwrap();
+    let user = NodeKeyPair::generate();
+    let wrong = mk_vote(
+        &user, EventOrigin::Native, "YouTube", &seg.event_id, 1, VoteType::Down, None, None, t0 + 1,
+    );
+    assert_eq!(post_events(&url_a, &[&wrong]).await["accepted"], 0);
+    assert!(!st_a.db.has_event(&wrong.event_id));
+
+    plant_parentless_vote(&st_a, &wrong).await;
+    for _ in 0..4 {
+        sync_one_peer_fast(&st_y, &url_a).await.unwrap();
+        bsb_mesh::federation::reconcile_with_peer(&st_y, &url_a).await.unwrap();
+    }
+    assert!(!st_y.db.has_event(&wrong.event_id));
+    assert_eq!(st_y.peers.current_bad_score(&url_a), 0);
+}
+
+/// A parentless vote left on an honest node: the others leave it out, do not blame the node, and
+/// reconciliation still brings everything else over.
+#[tokio::test]
+async fn a_parentless_vote_does_not_stop_reconciliation_with_an_honest_node() {
+    let root = crate::common::temp_dir("parentless_reconcile");
+    let (a1, a2) = (NodeKeyPair::generate(), NodeKeyPair::generate());
+    let net = two_anchor_net(&a1, &a2);
+    let mut cfg_a = make_cfg(&root, "a", &net);
+    // Several rounds run here within one second instead of five minutes apart.
+    cfg_a.federation.max_outbound_pulls_per_ip_per_min = 10_000;
+    a1.save_to_file(&cfg_a.node.node_key_path).unwrap();
+    let (st_a, url_a) = spawn_node(cfg_a).await;
+    let mut cfg_c = make_cfg(&root, "c", &net);
+    cfg_c.federation.pinned_peers = vec![url_a.clone()];
+    let (st_c, _) = spawn_node(cfg_c).await;
+
+    let t0 = crate::common::monotonic_now_ms();
+    let user = NodeKeyPair::generate();
+    let mut good: Vec<SignedEvent> = Vec::new();
+    for i in 0..40u64 {
+        let seg = bili_submit(&a1, 1_000 + i * 5_000, t0 + i);
+        good.push(mk_vote(
+            &user, EventOrigin::Native, "Bilibili", &seg.event_id, 1, VoteType::Up, None, None,
+            t0 + 100 + i,
+        ));
+        good.push(seg);
+    }
+    st_a.ingest_pulled(good.clone()).await.unwrap();
+    let mut stray = Vec::new();
+    for i in 0..6u64 {
+        let v = mk_vote(
+            &user, EventOrigin::Native, "Bilibili", &format!("{:064x}", 0xabc0_0000u64 + i), 1,
+            VoteType::Up, None, None, t0 + 200 + i,
+        );
+        plant_parentless_vote(&st_a, &v).await;
+        stray.push(v);
+    }
+
+    // Reconciliation alone (no cursor sync) has to bring over every good record.
+    for _ in 0..4 {
+        bsb_mesh::federation::reconcile_with_peer(&st_c, &url_a).await.unwrap();
+    }
+    for ev in &good {
+        assert!(st_c.db.has_event(&ev.event_id));
+    }
+    for ev in &stray {
+        assert!(!st_c.db.has_event(&ev.event_id));
+    }
+    assert_eq!(st_c.peers.current_bad_score(&url_a), 0);
+}
+
+/// A node whose clock is slow sets parent and vote aside together, blames nobody, and stores both
+/// once its clock is right.
+#[tokio::test]
+async fn a_slow_clock_sets_parent_and_vote_aside_together() {
+    let root = crate::common::temp_dir("slow_clock");
+    let (a1, a2) = (NodeKeyPair::generate(), NodeKeyPair::generate());
+    let net = two_anchor_net(&a1, &a2);
+    let cfg_a = make_cfg(&root, "a", &net);
+    a1.save_to_file(&cfg_a.node.node_key_path).unwrap();
+    cfg_a.clock_offset_ms.store(600_000, Ordering::SeqCst);
+    let (st_a, url_a) = spawn_node(cfg_a).await;
+    let mut cfg_c = make_cfg(&root, "c", &net);
+    cfg_c.federation.pinned_peers = vec![url_a.clone()];
+    let c_clock = cfg_c.clock_offset_ms.clone();
+    let (st_c, _) = spawn_node(cfg_c).await;
+
+    let mut all = Vec::new();
+    for i in 0..4u64 {
+        let ts = st_a.now_ms();
+        let seg = bili_submit(&a1, 5_000 + i * 20_000, ts);
+        st_a.verify_and_ingest_batch(vec![seg.clone()], IngestSource::Local).await.unwrap();
+        sync_one_peer_fast(&st_c, &url_a).await.unwrap();
+        // The second voter's own clock is slow too, so the vote itself is not from the future.
+        for (kp, vote_ts) in [(&a2, ts + 1), (&a1, st_c.now_ms())] {
+            let vote = mk_vote(
+                kp, EventOrigin::Native, "Bilibili", &seg.event_id, 1, VoteType::Up, None, None,
+                vote_ts,
+            );
+            st_a.verify_and_ingest_batch(vec![vote.clone()], IngestSource::Local).await.unwrap();
+            all.push(vote);
+        }
+        sync_one_peer_fast(&st_c, &url_a).await.unwrap();
+        all.push(seg);
+    }
+    assert_eq!(st_c.peers.current_bad_score(&url_a), 0);
+    assert!(all.iter().all(|e| !st_c.db.has_event(&e.event_id)));
+
+    c_clock.store(600_000, Ordering::SeqCst);
+    st_c.retry_due_deferred_future_events().await;
+    for ev in &all {
+        assert!(st_c.db.has_event(&ev.event_id), "{:?} was lost", ev.kind);
+    }
+}
+
+/// A node too old for the network's rules keeps only council records. Its stored position must not
+/// move past what it turns away, or it would miss all of that after the upgrade.
+#[tokio::test]
+async fn an_outdated_node_does_not_move_its_stored_position() {
+    let root = crate::common::temp_dir("outdated_position");
+    let genesis = NodeKeyPair::generate();
+    let (a1, a2) = (NodeKeyPair::generate(), NodeKeyPair::generate());
+    let mut net = two_anchor_net(&a1, &a2);
+    net.genesis_keys = vec![genesis.pubkey_hex()];
+    let cfg_a = make_cfg(&root, "a", &net);
+    a1.save_to_file(&cfg_a.node.node_key_path).unwrap();
+    let (st_a, url_a) = spawn_node(cfg_a).await;
+    let mut cfg_c = make_cfg(&root, "c", &net);
+    cfg_c.federation.pinned_peers = vec![url_a.clone()];
+    let (st_c, _) = spawn_node(cfg_c).await;
+    let stored_position = || {
+        let (st, url) = (st_c.clone(), url_a.clone());
+        async move {
+            st.db
+                .reader
+                .with_db(move |conn| repo::load_peer_cursor(conn, &url))
+                .await
+                .unwrap()
+                .1
+        }
+    };
+
+    let t0 = crate::common::monotonic_now_ms();
+    let early = bili_submit(&a1, 5_000, t0);
+    st_a.verify_and_ingest_batch(vec![early.clone()], IngestSource::Local).await.unwrap();
+    sync_one_peer_fast(&st_c, &url_a).await.unwrap();
+    assert!(st_c.db.has_event(&early.event_id));
+    let before = stored_position().await;
+    assert!(before > 0);
+
+    let appoint = |epoch: u64, ts: u64| {
+        SignedEvent::build_and_sign(
+            &genesis,
+            EventOrigin::Native,
+            EventKind::CouncilAppoint,
+            serde_json::to_value(CouncilAppointPayload {
+                network: st_a.db.network.network_id.clone(),
+                epoch,
+                seq: 0,
+                sub_epoch: 0,
+                anchors: sorted_pubkeys(&[&a1, &a2]),
+                rules_version: Some(bsb_mesh::network::MAX_SUPPORTED_RULES_VERSION + 1),
+                delegate_keys: vec![],
+                delegates_required: 0,
+            })
+            .unwrap(),
+            ts,
+            SUBMIT_BITS,
+        )
+        .unwrap()
+    };
+    // Segments first, so that they are stored on A before A itself stops taking them.
+    let later = bili_submit(&a1, 25_000, t0 + 1);
+    let upgrade = appoint(1, t0 + 2);
+    st_a.verify_and_ingest_batch(vec![later.clone()], IngestSource::Local).await.unwrap();
+    st_a.verify_and_ingest_batch(vec![upgrade.clone()], IngestSource::Local).await.unwrap();
+    st_c.verify_and_ingest_batch(vec![upgrade], IngestSource::PeerPull).await.unwrap();
+    assert!(!st_c.db.is_rules_version_supported());
+
+    sync_one_peer_fast(&st_c, &url_a).await.unwrap();
+    assert!(!st_c.db.has_event(&later.event_id));
+    assert_eq!(stored_position().await, before, "the position must wait for the upgrade");
+    assert!(st_c.peers.paused_cursor(&url_a) > before);
+
+    // Council records still arrive, from where the last round stopped.
+    let next = appoint(2, t0 + 3);
+    st_a.verify_and_ingest_batch(vec![next.clone()], IngestSource::Local).await.unwrap();
+    sync_one_peer_fast(&st_c, &url_a).await.unwrap();
+    assert!(st_c.db.has_event(&next.event_id));
+    assert_eq!(stored_position().await, before);
+    assert_eq!(st_c.peers.current_bad_score(&url_a), 0);
 }

@@ -79,7 +79,8 @@ services:
       retries: 5
 
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    # Same pinned version as CLOUDFLARED_IMAGE in the Dockerfile: raise both together.
+    image: cloudflare/cloudflared:2026.12.0
     container_name: bsb-mesh-tunnel
     profiles: ["tunnel"]
     restart: unless-stopped

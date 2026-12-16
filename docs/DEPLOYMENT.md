@@ -311,7 +311,7 @@ Complete Ruleset `action_parameters` JSON example:
      -H 'Content-Type: application/json' -d '{}'
    ```
 
-> **Access control for `/api/localMonitor` and `/monitor`**: `/api/localMonitor` exposes **node-local traffic and process metrics only** (never synced to the network). It is open read-only by default for dashboard convenience; if you prefer to keep local traffic and memory metrics private, restrict `/api/localMonitor` and `/monitor` via Nginx/Caddy auth or Cloudflare Access.
+> **Access control for `/api/localMonitor` and `/monitor`**: `/api/localMonitor` exposes **node-local traffic and process metrics only** (never synced to the network). It is open read-only by default for dashboard convenience. The recent audit log in it (`recent_audit_logs`: visitors' User-Agents, refused signatures, quarantined peers) is returned only for requests carrying `Authorization: Bearer <local_api_token>`; otherwise the list is empty and `audit_logs_visible` is `false`. If you prefer to keep local traffic and memory metrics private, restrict `/api/localMonitor` and `/monitor` via Nginx/Caddy auth or Cloudflare Access.
 
 ---
 

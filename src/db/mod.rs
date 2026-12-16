@@ -1532,6 +1532,9 @@ pub struct IngestOutcome {
     pub duplicates: usize,
     pub quota_rejected: usize,
     pub quota_errors: Vec<String>,
+    /// Votes refused because what they vote on is not stored here (or belongs to another site).
+    pub parentless_rejected: usize,
+    pub parentless_errors: Vec<String>,
     pub new_event_ids: Vec<String>,
     pub latest_seq: u64,
     pub touched_prefixes: Vec<u16>,

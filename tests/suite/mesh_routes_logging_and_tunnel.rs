@@ -662,8 +662,21 @@ async fn zero_pii_bounded_audit_logging_folding_caps_and_new_prometheus_metrics(
     let lines = state.audit.take_captured_lines();
     assert!(!lines.is_empty());
 
+    // Without the operator's token the audit log stays closed; the numbers are open.
+    for token in [None, Some("not-the-token")] {
+        let mut req = http.get(format!("{base}/api/localMonitor"));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let open: Value = req.send().await.unwrap().json().await.unwrap();
+        assert_eq!(open["audit_logs_visible"], false);
+        assert_eq!(open["recent_audit_logs"], json!([]));
+        assert!(open["logs_dropped_total"].is_number());
+    }
+
     let mon_text = http
         .get(format!("{base}/api/localMonitor"))
+        .bearer_auth("real_node_admin_secret_token_998877")
         .send()
         .await
         .unwrap()
@@ -710,6 +723,9 @@ async fn zero_pii_bounded_audit_logging_folding_caps_and_new_prometheus_metrics(
         saw_carried_suppressed,
         "next window line must report suppressed=9 from previous 60s window"
     );
+    let mon: Value = serde_json::from_str(&mon_text).unwrap();
+    assert_eq!(mon["audit_logs_visible"], true);
+    assert!(!mon["recent_audit_logs"].as_array().unwrap().is_empty());
     for secret in &forbidden_secrets {
         assert!(
             !mon_text.contains(secret),

@@ -310,7 +310,7 @@ client_ip_header = "cf-connecting-ip"
      -H 'Content-Type: application/json' -d '{}'
    ```
 
-> **关于 `/api/localMonitor` 与 `/monitor` 的访问控制**：`/api/localMonitor` 统计的是**仅本机的流量与进程指标**（不向全网同步），接口本身默认对外只读开放以方便看板展示；如果运营者不希望公开本机流量与内存数据，请在 Nginx / Caddy 或 Cloudflare Access 中对 `/api/localMonitor` 与 `/monitor` 配置访问限制。
+> **关于 `/api/localMonitor` 与 `/monitor` 的访问控制**：`/api/localMonitor` 统计的是**仅本机的流量与进程指标**（不向全网同步），接口本身默认对外只读开放以方便看板展示；其中的最近审计日志（`recent_audit_logs`，含访问者 UA、签名被拒、节点被隔离等）只在请求带上 `Authorization: Bearer <local_api_token>` 时返回，否则为空列表且 `audit_logs_visible` 为 `false`。如果运营者不希望公开本机流量与内存数据，请在 Nginx / Caddy 或 Cloudflare Access 中对 `/api/localMonitor` 与 `/monitor` 配置访问限制。
 
 ---
 

@@ -178,7 +178,7 @@ view_dedup_window_secs = 300
 [logging]
 # 零敏感审计与慢请求 stdout 输出格式："text"（默认）或 "json"
 format = "text"
-# 启用有界审计与慢请求捕获（200 槽内存环形缓冲供 /api/localMonitor 实时读取 + 非阻塞 stdout 输出）
+# 启用有界审计与慢请求捕获（200 槽内存环形缓冲供 /api/localMonitor 凭 local_api_token 实时读取 + 非阻塞 stdout 输出）
 audit_enabled = true
 # 慢请求告警阈值（毫秒；0 表示关闭慢请求记录）
 slow_request_ms = 1000
