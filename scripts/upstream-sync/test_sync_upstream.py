@@ -239,8 +239,106 @@ class LocalDbPrefilterTests(unittest.TestCase):
                 yt_existing, yt_locked = pf.youtube_video_state("dQw4w9WgXcQ")
                 self.assertIn(("dQw4w9WgXcQ", "", 2000, 8000, "intro", "skip"), yt_existing)
                 self.assertIn(("dQw4w9WgXcQ", "outro", "skip"), yt_locked)
+
+                yt_existing_batch, yt_locked_batch = pf.youtube_videos_state(["dQw4w9WgXcQ", "missing1234"])
+                self.assertEqual(yt_existing_batch, yt_existing)
+                self.assertEqual(yt_locked_batch, yt_locked)
             finally:
                 pf.close()
+
+
+class PostgresPrefilterAndConfigTests(unittest.TestCase):
+    def test_load_node_config_detects_postgres_from_toml_and_fallback(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.toml")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '[node]\n'
+                    'listen = "0.0.0.0:9876"\n'
+                    'local_api_token = "tok123"\n'
+                    '[storage]\n'
+                    'backend = "postgres"\n'
+                    'url = "postgres://bsb_mesh:s3cr3t%21@bsb-mesh-pg:5432/bsb_mesh?sslmode=disable"\n'
+                )
+            cfg = su.load_node_config(cfg_path, pg_cmd_override="docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh")
+            self.assertEqual(cfg.api_url, "http://127.0.0.1:9876")
+            self.assertEqual(cfg.storage_backend, "postgres")
+            self.assertEqual(cfg.pg_cmd, "docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh")
+            self.assertEqual(cfg.local_api_token, "tok123")
+
+            # Verify fallback parser (Python 3.9/3.10 path) parses both [node] and [storage]
+            with mock.patch.object(su, "tomllib", None):
+                cfg_fb = su.load_node_config(cfg_path)
+            self.assertEqual(cfg_fb.storage_backend, "postgres")
+            self.assertIn("bsb-mesh-pg:5432/bsb_mesh", cfg_fb.storage_url)
+
+            env = su._pg_env_from_url(cfg_fb.storage_url)
+            self.assertEqual(env["PGHOST"], "bsb-mesh-pg")
+            self.assertEqual(env["PGPORT"], "5432")
+            self.assertEqual(env["PGUSER"], "bsb_mesh")
+            self.assertEqual(env["PGPASSWORD"], "s3cr3t!")
+            self.assertEqual(env["PGDATABASE"], "bsb_mesh")
+            self.assertEqual(env["PGSSLMODE"], "disable")
+
+    def test_postgres_prefilter_queries_and_read_only_mode(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        seen_sql: List[str] = []
+
+        def fake_run(argv: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            sql = kwargs.get("input", "")
+            seen_sql.append(sql)
+            self.assertTrue(sql.startswith("SET default_transaction_read_only = on;\n"))
+            if "to_regclass" in sql:
+                stdout = '["init", true]\n'
+            elif "ORDER BY time_submitted_ms DESC LIMIT 1" in sql:
+                stdout = '["max", 1797400000123]\n'
+            elif "service = 'YouTube'" in sql:
+                stdout = (
+                    '["seg", "dQw4w9WgXcQ", "", 2000, 8000, "intro", "skip"]\n'
+                    '["lock", "dQw4w9WgXcQ", "outro", "skip"]\n'
+                )
+            elif "service = 'Bilibili'" in sql:
+                stdout = (
+                    '["seg", "BV1existing", "100", 1000, 5000, "sponsor", "skip"]\n'
+                    '["lock", "BV1existing", "selfpromo", "skip"]\n'
+                )
+            else:
+                stdout = ""
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+        with mock.patch.object(su.subprocess, "run", side_effect=fake_run):
+            pf = su.PostgresDbPrefilter(pg_cmd="docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh")
+            self.assertTrue(pf.has_locks_table)
+            self.assertEqual(pf.max_time_submitted_ms("YouTube"), 1797400000123)
+
+            yt_existing, yt_locked = pf.youtube_videos_state(["dQw4w9WgXcQ", "jNQXAC9IVRw"])
+            self.assertIn(("dQw4w9WgXcQ", "", 2000, 8000, "intro", "skip"), yt_existing)
+            self.assertIn(("dQw4w9WgXcQ", "outro", "skip"), yt_locked)
+
+            bili_existing, bili_locked = pf.bilibili_bucket_state("0002", ["BV1existing"])
+            self.assertIn(("BV1existing", "100", 1000, 5000, "sponsor", "skip"), bili_existing)
+            self.assertIn(("BV1existing", "selfpromo", "skip"), bili_locked)
+            pf.close()
+
+        self.assertEqual(len(seen_sql), 4)
+        self.assertEqual(su._pg_sql_literal("a'b"), "'a''b'")
+        with self.assertRaises(ValueError):
+            su._pg_sql_literal("bad\x00id")
+
+    def test_postgres_prefilter_raises_on_nonzero_exit(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        def fake_fail(argv: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="FATAL: connection refused")
+
+        with mock.patch.object(su.subprocess, "run", side_effect=fake_fail):
+            with self.assertRaises(RuntimeError):
+                su.PostgresDbPrefilter(pg_cmd="docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh")
 
 
 class LocalNodeSubmitterTests(unittest.TestCase):
@@ -306,6 +404,23 @@ class LocalNodeSubmitterTests(unittest.TestCase):
             self.assertTrue(all(a == "Bearer test-secret-token" for a in received_auth))
             # Chunk sizes: 25, 2, then 2 (403) -> 1 (200) + 1 (403)
             self.assertEqual([len(r["segments"]) for r in received_requests], [25, 2, 2, 1, 1])
+
+            # Also test concurrent submit_workers=2 with max_submits cap
+            stats2 = su.SubmitStats()
+            submitter2 = su.LocalNodeSubmitter(
+                api_url="http://127.0.0.1:%d" % port,
+                token="test-secret-token",
+                submit_delay_ms=0,
+                workers=2,
+            )
+            batch_c = [
+                su.CandidateSegment("YouTube", "vidBBB%05d" % i, "", 1000, 5000, 60000, "sponsor", "skip", "")
+                for i in range(6)
+            ]
+            ok2 = submitter2.submit_candidates(batch_c, stats2, max_submits=4)
+            submitter2.close()
+            self.assertFalse(ok2)
+            self.assertEqual(stats2.created, 4)
         finally:
             server.shutdown()
             server.server_close()
@@ -313,15 +428,16 @@ class LocalNodeSubmitterTests(unittest.TestCase):
 
 class YoutubeCsvScanTests(unittest.TestCase):
     def test_scan_youtube_csv_respects_cutoff_and_normalization(self) -> None:
+        # Matches sponsorTimesClean.csv header (without views/userID/incorrectVotes/userAgent)
         csv_content = (
-            "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,description\n"
-            "oldVideo123,1.0,5.0,0,0,u1,usr,1000000000000,0,sponsor,skip,YouTube,60,0,0,abcd,\n"
-            "newVideo123,0.0,60.0,0,0,u2,usr,1797200000000,0,sponsor,full,YouTube,60,0,0,abcd,full ad\n"
-            "newVideo123,10.0,20.0,-1,0,u3,usr,1797200005000,0,intro,skip,YouTube,15,0,0,abcd,\n"
-            "badVideo123,10.0,20.0,-2,0,u4,usr,1797200006000,0,sponsor,skip,YouTube,60,0,0,abcd,\n"
+            "videoID,startTime,endTime,votes,locked,UUID,timeSubmitted,category,actionType,description,service,videoDuration,hidden,reputation,shadowHidden,hashedVideoID\n"
+            'oldVideo123,1.0,5.0,0,0,u1,1000000000000,sponsor,skip,"",YouTube,60,0,0,0,abcd\n'
+            'newVideo123,0.0,60.0,0,0,u2,1797200000000,sponsor,full,"full ad",YouTube,60,0,0,0,abcd\n'
+            'newVideo123,10.0,20.0,-1,0,u3,1797200005000,intro,skip,"",YouTube,15,0,0,0,abcd\n'
+            'badVideo123,10.0,20.0,-2,0,u4,1797200006000,sponsor,skip,"",YouTube,60,0,0,0,abcd\n'
         )
         with tempfile.TemporaryDirectory() as tmpdir:
-            csv_path = os.path.join(tmpdir, "sponsorTimes.csv")
+            csv_path = os.path.join(tmpdir, "sponsorTimesClean.csv")
             with open(csv_path, "w", encoding="utf-8", newline="") as fh:
                 fh.write(csv_content)
             cands, max_ts, counts = su.scan_youtube_csv(csv_path, cutoff_ms=1797190000000)
@@ -330,13 +446,13 @@ class YoutubeCsvScanTests(unittest.TestCase):
             self.assertEqual(counts["rows_after_cutoff"], 3)
             self.assertEqual(len(cands), 2)
             # full normalized to 0..0
-            self.assertEqual((cands[0].start_ms, cands[0].end_ms, cands[0].action_type), (0, 0, "full"))
+            self.assertEqual((cands[0].start_ms, cands[0].end_ms, cands[0].action_type, cands[0].description), (0, 0, "full", "full ad"))
             # votes=-1 accepted and stale duration (15s < 20s) clamped to 0
             self.assertEqual((cands[1].start_ms, cands[1].end_ms, cands[1].video_duration_ms), (10000, 20000, 0))
 
 
 class MainExecutionOrderTests(unittest.TestCase):
-    def test_all_site_runs_bilibili_before_youtube(self) -> None:
+    def test_all_site_runs_youtube_before_bilibili(self) -> None:
         from unittest import mock
 
         call_order: List[str] = []
@@ -364,7 +480,7 @@ class MainExecutionOrderTests(unittest.TestCase):
                     ]
                 )
         self.assertEqual(rc, 0)
-        self.assertEqual(call_order, ["bilibili", "youtube"])
+        self.assertEqual(call_order, ["youtube", "bilibili"])
 
 
 if __name__ == "__main__":

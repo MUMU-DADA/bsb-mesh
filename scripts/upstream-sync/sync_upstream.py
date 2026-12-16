@@ -3,13 +3,13 @@
 Daily upstream incremental segment sync for bsb-mesh.
 
 Pulls newly added active segments from:
-  - Bilibili community upstream(s) configured via `BILIBILI_UPSTREAMS` (polite Keep-Alive + ETag sweep, prioritized first)
-  - YouTube official SponsorBlock upstream (`database.json` + `rsync` delta on port 31111)
+  - YouTube official SponsorBlock upstream (`database.json` + `rsync` delta on port 31111, prioritized first during off-peak hours)
+  - Bilibili community upstream(s) configured via `BILIBILI_UPSTREAMS` (lightweight polite Keep-Alive + ETag sweep, runs after YouTube)
 
-Pre-filters candidates against the local node's read-only SQLite database (`segments_view` and
-`genesis_lock_categories`) and submits only genuinely new segments to the local bsb-mesh node via
-`POST /api/node/submitSegments`, signing them under the node's own identity so they federate across
-the mesh automatically.
+Pre-filters candidates against the local node's read-only database (SQLite or PostgreSQL,
+`segments_view` and `genesis_lock_categories`) and submits only genuinely new segments to the
+local bsb-mesh node via `POST /api/node/submitSegments`, signing them under the node's own
+identity so they federate across the mesh automatically.
 
 Zero external dependencies (Python 3.9+ stdlib only).
 """
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import csv
 import dataclasses
 import datetime
@@ -30,11 +31,14 @@ import logging
 import math
 import os
 import re
+import shlex
+import shutil
 import signal
 import sqlite3
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -56,6 +60,7 @@ MAX_BATCH_SIZE = 25
 YOUTUBE_OVERLAP_MS = 3_600_000  # 1 hour overlap safety window
 YOUTUBE_DATABASE_JSON_URL = "https://sponsor.ajay.app/database.json?generate=false"
 YOUTUBE_RSYNC_BASE = "rsync://rsync.sponsor.ajay.app:31111/sponsorblock"
+YOUTUBE_RSYNC_TABLE = "sponsorTimesClean"
 USER_AGENT = "bsb-mesh-upstream-sync/0.1"
 BUCKET_COUNT = 65_536
 CHECKPOINT_EVERY_BUCKETS = 256
@@ -140,6 +145,9 @@ class NodeConfig:
     api_url: str
     db_path: str
     local_api_token: str
+    storage_backend: str = "sqlite"
+    storage_url: str = ""
+    pg_cmd: str = ""
 
 
 @dataclasses.dataclass
@@ -306,19 +314,21 @@ def normalize_candidate(
     )
 
 
-def _parse_node_toml_fallback(path: str) -> Dict[str, str]:
-    """Minimal [node] string-key parser for Python 3.9/3.10 where tomllib is absent."""
-    result: Dict[str, str] = {}
-    in_node = False
+def _parse_toml_sections_fallback(path: str, sections: Sequence[str]) -> Dict[str, Dict[str, str]]:
+    """Minimal TOML string-key parser for Python 3.9/3.10 where tomllib is absent."""
+    wanted = set(sections)
+    result: Dict[str, Dict[str, str]] = {name: {} for name in wanted}
+    current: Optional[str] = None
     with open(path, "r", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
             if line.startswith("[") and line.endswith("]"):
-                in_node = line.strip("[] \t") == "node"
+                sec_name = line.strip("[] \t")
+                current = sec_name if sec_name in wanted else None
                 continue
-            if not in_node or "=" not in line:
+            if current is None or "=" not in line:
                 continue
             key, val = line.split("=", 1)
             key = key.strip()
@@ -337,12 +347,16 @@ def _parse_node_toml_fallback(path: str) -> Dict[str, str]:
                         break
                     else:
                         buf.append(ch)
-                result[key] = "".join(buf)
+                result[current][key] = "".join(buf)
             elif val.startswith("'"):
                 end_q = val.find("'", 1)
                 if end_q != -1:
-                    result[key] = val[1:end_q]
+                    result[current][key] = val[1:end_q]
     return result
+
+
+def _parse_node_toml_fallback(path: str) -> Dict[str, str]:
+    return _parse_toml_sections_fallback(path, ("node",))["node"]
 
 
 def _listen_to_api_url(listen: str) -> str:
@@ -363,15 +377,23 @@ def load_node_config(
     api_url_override: Optional[str] = None,
     db_path_override: Optional[str] = None,
     token_override: Optional[str] = None,
+    db_backend_override: Optional[str] = None,
+    pg_url_override: Optional[str] = None,
+    pg_cmd_override: Optional[str] = None,
 ) -> NodeConfig:
     node_sec: Dict[str, Any] = {}
+    storage_sec: Dict[str, Any] = {}
     if bsb_config_path and os.path.exists(bsb_config_path):
         if tomllib is not None:
             with open(bsb_config_path, "rb") as fh:
                 parsed = tomllib.load(fh)
-            node_sec = parsed.get("node", {}) if isinstance(parsed, dict) else {}
+            if isinstance(parsed, dict):
+                node_sec = parsed.get("node", {}) if isinstance(parsed.get("node"), dict) else {}
+                storage_sec = parsed.get("storage", {}) if isinstance(parsed.get("storage"), dict) else {}
         else:
-            node_sec = _parse_node_toml_fallback(bsb_config_path)
+            secs = _parse_toml_sections_fallback(bsb_config_path, ("node", "storage"))
+            node_sec = secs["node"]
+            storage_sec = secs["storage"]
 
     cfg_dir = os.path.dirname(os.path.abspath(bsb_config_path)) if bsb_config_path else os.getcwd()
 
@@ -380,6 +402,29 @@ def load_node_config(
 
     raw_db = db_path_override or str(node_sec.get("db_path") or "/var/lib/bsb-mesh/bsb-mesh.db")
     db_path = raw_db if os.path.isabs(raw_db) else os.path.normpath(os.path.join(cfg_dir, raw_db))
+
+    pg_cmd = (pg_cmd_override if pg_cmd_override is not None else os.environ.get("BSB_PG_CMD", "")).strip()
+    storage_url = (
+        pg_url_override
+        if pg_url_override is not None
+        else (os.environ.get("BSB_PG_URL") or str(storage_sec.get("url") or ""))
+    ).strip()
+
+    raw_backend = (db_backend_override or os.environ.get("BSB_DB_BACKEND") or "auto").strip().lower()
+    if raw_backend in ("", "auto"):
+        cfg_backend = str(storage_sec.get("backend") or "").strip().lower()
+        if pg_cmd or (pg_url_override and pg_url_override.strip()):
+            storage_backend = "postgres"
+        elif cfg_backend in ("postgres", "postgresql", "pg"):
+            storage_backend = "postgres"
+        else:
+            storage_backend = "sqlite"
+    elif raw_backend in ("postgres", "postgresql", "pg"):
+        storage_backend = "postgres"
+    elif raw_backend == "sqlite":
+        storage_backend = "sqlite"
+    else:
+        raise ValueError("Unsupported db backend: %s" % raw_backend)
 
     token = (token_override or os.environ.get("BSB_LOCAL_API_TOKEN") or str(node_sec.get("local_api_token") or "")).strip()
     if not token:
@@ -391,7 +436,14 @@ def load_node_config(
                 with open(sidecar, "r", encoding="utf-8") as fh:
                     token = fh.read().strip()
 
-    return NodeConfig(api_url=api_url, db_path=db_path, local_api_token=token)
+    return NodeConfig(
+        api_url=api_url,
+        db_path=db_path,
+        local_api_token=token,
+        storage_backend=storage_backend,
+        storage_url=storage_url,
+        pg_cmd=pg_cmd,
+    )
 
 
 def atomic_write_json(path: str, data: Any) -> None:
@@ -515,42 +567,241 @@ class LocalDbPrefilter:
                     locked.add((row[0], row[1], row[2]))
         return existing, locked
 
-    def youtube_video_state(
-        self, video_id: str
+    def youtube_videos_state(
+        self, video_ids: Iterable[str]
     ) -> Tuple[Set[Tuple[str, str, int, int, str, str]], Set[Tuple[str, str, str]]]:
         if self.conn is None:
             return set(), set()
+        vids = list(dict.fromkeys(video_ids))
+        if not vids:
+            return set(), set()
         existing: Set[Tuple[str, str, int, int, str, str]] = set()
-        cur = self.conn.execute(
-            "SELECT cid, start_ms, end_ms, category, action_type "
-            "FROM segments_view "
-            "WHERE service = 'YouTube' AND video_id = ? AND hidden = 0 AND votes > -2",
-            (video_id,),
-        )
-        for row in cur:
-            existing.add((video_id, row[0], int(row[1]), int(row[2]), row[3], row[4]))
-
         locked: Set[Tuple[str, str, str]] = set()
-        if self.has_locks_table:
-            cur2 = self.conn.execute(
-                "SELECT category, action_type FROM genesis_lock_categories "
-                "WHERE scope = 'YouTube' AND video_id = ?",
-                (video_id,),
+        for i in range(0, len(vids), 500):
+            chunk = vids[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = self.conn.execute(
+                "SELECT video_id, cid, start_ms, end_ms, category, action_type "
+                "FROM segments_view "
+                "WHERE service = 'YouTube' AND video_id IN (" + placeholders + ") AND hidden = 0 AND votes > -2",
+                chunk,
             )
-            for row in cur2:
-                locked.add((video_id, row[0], row[1]))
+            for row in cur:
+                existing.add((row[0], row[1], int(row[2]), int(row[3]), row[4], row[5]))
+            if self.has_locks_table:
+                cur2 = self.conn.execute(
+                    "SELECT video_id, category, action_type FROM genesis_lock_categories "
+                    "WHERE scope = 'YouTube' AND video_id IN (" + placeholders + ")",
+                    chunk,
+                )
+                for row in cur2:
+                    locked.add((row[0], row[1], row[2]))
         return existing, locked
+
+    def youtube_video_state(
+        self, video_id: str
+    ) -> Tuple[Set[Tuple[str, str, int, int, str, str]], Set[Tuple[str, str, str]]]:
+        return self.youtube_videos_state((video_id,))
+
+
+def _pg_sql_literal(value: str) -> str:
+    if "\0" in value:
+        raise ValueError("NUL byte not allowed in SQL literal")
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _pg_env_from_url(pg_url: str) -> Dict[str, str]:
+    """Translate a postgres:// URL into PG* env vars so passwords never appear in argv."""
+    parsed = urllib.parse.urlparse(pg_url)
+    if parsed.scheme not in ("postgres", "postgresql"):
+        raise ValueError("Unsupported PostgreSQL URL scheme: %s" % parsed.scheme)
+    env = os.environ.copy()
+    if parsed.hostname:
+        env["PGHOST"] = urllib.parse.unquote(parsed.hostname)
+    if parsed.port:
+        env["PGPORT"] = str(parsed.port)
+    if parsed.username is not None:
+        env["PGUSER"] = urllib.parse.unquote(parsed.username)
+    if parsed.password is not None:
+        env["PGPASSWORD"] = urllib.parse.unquote(parsed.password)
+    db_name = urllib.parse.unquote(parsed.path.lstrip("/"))
+    if db_name:
+        env["PGDATABASE"] = db_name
+    qs = urllib.parse.parse_qs(parsed.query)
+    if "sslmode" in qs and qs["sslmode"]:
+        env["PGSSLMODE"] = qs["sslmode"][0]
+    return env
+
+
+class PostgresDbPrefilter:
+    """Read-only PostgreSQL prefilter matching bsb-mesh's duplicate and genesis-lock queries.
+
+    Zero external Python dependencies: executes read-only batched SQL via `--pg-cmd` (e.g.
+    `docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh`) or host `psql` using PG* env vars,
+    emitting strict JSON arrays per row so output parsing has no delimiter ambiguity.
+    """
+
+    def __init__(self, pg_url: str = "", pg_cmd: str = "", timeout: float = 60.0) -> None:
+        self.pg_url = pg_url.strip()
+        self.pg_cmd = pg_cmd.strip()
+        self.timeout = timeout
+        self.has_locks_table = False
+
+        if self.pg_cmd:
+            self._argv = shlex.split(self.pg_cmd) + ["-X", "-q", "-v", "ON_ERROR_STOP=1", "-t", "-A"]
+            self._env: Optional[Dict[str, str]] = None
+        elif self.pg_url:
+            psql_bin = shutil.which("psql")
+            if not psql_bin:
+                raise RuntimeError(
+                    "PostgreSQL backend requires host `psql` or --pg-cmd / BSB_PG_CMD "
+                    "(e.g. 'docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh')"
+                )
+            self._argv = [psql_bin, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-t", "-A"]
+            self._env = _pg_env_from_url(self.pg_url)
+        else:
+            raise RuntimeError("PostgreSQL backend requires [storage].url, --pg-url, or --pg-cmd")
+
+        rows = self._run_json_queries(
+            ["SELECT json_build_array('init', to_regclass('public.genesis_lock_categories') IS NOT NULL);"]
+        )
+        for row in rows:
+            if len(row) >= 2 and row[0] == "init":
+                self.has_locks_table = bool(row[1])
+        LOG.info(
+            "Connected PostgreSQL read-only prefilter via %s (locks_table=%s)",
+            "pg_cmd" if self.pg_cmd else "psql",
+            self.has_locks_table,
+        )
+
+    def close(self) -> None:
+        pass
+
+    def _run_json_queries(self, statements: Sequence[str]) -> List[List[Any]]:
+        if not statements:
+            return []
+        sql_script = "SET default_transaction_read_only = on;\n" + "\n".join(statements) + "\n"
+        proc = subprocess.run(
+            self._argv,
+            input=sql_script,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=self.timeout,
+            env=self._env,
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise RuntimeError("PostgreSQL prefilter query failed (exit %d): %s" % (proc.returncode, err_tail))
+        out: List[List[Any]] = []
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line or not line.startswith("["):
+                continue
+            parsed = json.loads(line)
+            if isinstance(parsed, list):
+                out.append(parsed)
+        return out
+
+    def max_time_submitted_ms(self, service: str) -> int:
+        svc_lit = _pg_sql_literal(service)
+        rows = self._run_json_queries(
+            [
+                "SELECT json_build_array('max', COALESCE(("
+                "SELECT time_submitted_ms FROM segments_view "
+                "WHERE hidden = 0 AND votes > -2 AND service = " + svc_lit + " "
+                "ORDER BY time_submitted_ms DESC LIMIT 1"
+                "), 0));"
+            ]
+        )
+        for row in rows:
+            if len(row) >= 2 and row[0] == "max" and row[1] is not None:
+                return int(row[1])
+        return 0
+
+    def bilibili_bucket_state(
+        self, prefix4: str, candidate_video_ids: Iterable[str]
+    ) -> Tuple[Set[Tuple[str, str, int, int, str, str]], Set[Tuple[str, str, str]]]:
+        p4_lit = _pg_sql_literal(prefix4)
+        stmts: List[str] = [
+            "SELECT json_build_array('seg', video_id, cid, start_ms, end_ms, category, action_type) "
+            "FROM segments_view "
+            "WHERE service = 'Bilibili' AND hash_prefix4 = " + p4_lit + " AND hidden = 0 AND votes > -2;"
+        ]
+        if self.has_locks_table:
+            vids = list(dict.fromkeys(candidate_video_ids))
+            for i in range(0, len(vids), 1000):
+                chunk = vids[i : i + 1000]
+                in_list = ",".join(_pg_sql_literal(v) for v in chunk)
+                stmts.append(
+                    "SELECT json_build_array('lock', video_id, category, action_type) "
+                    "FROM genesis_lock_categories "
+                    "WHERE scope = 'Bilibili' AND video_id IN (" + in_list + ");"
+                )
+        existing: Set[Tuple[str, str, int, int, str, str]] = set()
+        locked: Set[Tuple[str, str, str]] = set()
+        for row in self._run_json_queries(stmts):
+            if row and row[0] == "seg" and len(row) >= 7:
+                existing.add((str(row[1]), str(row[2]), int(row[3]), int(row[4]), str(row[5]), str(row[6])))
+            elif row and row[0] == "lock" and len(row) >= 4:
+                locked.add((str(row[1]), str(row[2]), str(row[3])))
+        return existing, locked
+
+    def youtube_videos_state(
+        self, video_ids: Iterable[str]
+    ) -> Tuple[Set[Tuple[str, str, int, int, str, str]], Set[Tuple[str, str, str]]]:
+        vids = list(dict.fromkeys(video_ids))
+        if not vids:
+            return set(), set()
+        existing: Set[Tuple[str, str, int, int, str, str]] = set()
+        locked: Set[Tuple[str, str, str]] = set()
+        # Batch up to 5,000 video_ids (five 1,000-ID statements) per psql invocation.
+        for batch_start in range(0, len(vids), 5000):
+            batch_vids = vids[batch_start : batch_start + 5000]
+            stmts: List[str] = []
+            for i in range(0, len(batch_vids), 1000):
+                chunk = batch_vids[i : i + 1000]
+                in_list = ",".join(_pg_sql_literal(v) for v in chunk)
+                stmts.append(
+                    "SELECT json_build_array('seg', video_id, cid, start_ms, end_ms, category, action_type) "
+                    "FROM segments_view "
+                    "WHERE service = 'YouTube' AND video_id IN (" + in_list + ") AND hidden = 0 AND votes > -2;"
+                )
+                if self.has_locks_table:
+                    stmts.append(
+                        "SELECT json_build_array('lock', video_id, category, action_type) "
+                        "FROM genesis_lock_categories "
+                        "WHERE scope = 'YouTube' AND video_id IN (" + in_list + ");"
+                    )
+            for row in self._run_json_queries(stmts):
+                if row and row[0] == "seg" and len(row) >= 7:
+                    existing.add((str(row[1]), str(row[2]), int(row[3]), int(row[4]), str(row[5]), str(row[6])))
+                elif row and row[0] == "lock" and len(row) >= 4:
+                    locked.add((str(row[1]), str(row[2]), str(row[3])))
+        return existing, locked
+
+    def youtube_video_state(
+        self, video_id: str
+    ) -> Tuple[Set[Tuple[str, str, int, int, str, str]], Set[Tuple[str, str, str]]]:
+        return self.youtube_videos_state((video_id,))
+
+
+def open_local_prefilter(node_cfg: NodeConfig) -> Any:
+    if node_cfg.storage_backend == "postgres":
+        return PostgresDbPrefilter(pg_url=node_cfg.storage_url, pg_cmd=node_cfg.pg_cmd)
+    return LocalDbPrefilter(node_cfg.db_path)
 
 
 class LocalNodeSubmitter:
-    """Keep-alive HTTP client for POST /api/node/submitSegments with retry & locked-category fallback."""
+    """Keep-alive HTTP client for POST /api/node/submitSegments with retry, concurrency & 403 fallback."""
 
     def __init__(
         self,
         api_url: str,
         token: str,
         submit_delay_ms: int = 25,
-        timeout: float = 60.0,
+        timeout: float = 120.0,
+        workers: int = 1,
     ) -> None:
         parsed = urllib.parse.urlparse(api_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -562,26 +813,44 @@ class LocalNodeSubmitter:
         self.token = token
         self.submit_delay_s = max(0, submit_delay_ms) / 1000.0
         self.timeout = timeout
-        self.conn: Optional[http.client.HTTPConnection] = None
+        self.workers = max(1, int(workers))
         self._ssl_ctx = ssl.create_default_context() if self.scheme == "https" else None
+        self._tls = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: List[http.client.HTTPConnection] = []
 
     def _connect(self) -> http.client.HTTPConnection:
-        if self.conn is None:
+        conn: Optional[http.client.HTTPConnection] = getattr(self._tls, "conn", None)
+        if conn is None:
             if self.scheme == "https":
-                self.conn = http.client.HTTPSConnection(
+                conn = http.client.HTTPSConnection(
                     self.host, self.port, timeout=self.timeout, context=self._ssl_ctx
                 )
             else:
-                self.conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
-        return self.conn
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+            self._tls.conn = conn
+            with self._conns_lock:
+                self._all_conns.append(conn)
+        return conn
 
-    def close(self) -> None:
-        if self.conn is not None:
+    def _close_thread_conn(self) -> None:
+        conn: Optional[http.client.HTTPConnection] = getattr(self._tls, "conn", None)
+        if conn is not None:
             try:
-                self.conn.close()
+                conn.close()
             except Exception:
                 pass
-            self.conn = None
+            self._tls.conn = None
+
+    def close(self) -> None:
+        self._close_thread_conn()
+        with self._conns_lock:
+            for conn in self._all_conns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._all_conns.clear()
 
     def _post_raw(self, payload: Dict[str, Any]) -> Tuple[int, bytes]:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -603,7 +872,7 @@ class LocalNodeSubmitter:
                 status = resp.status
                 if status == 503:
                     last_err = "HTTP 503: %s" % data.decode("utf-8", errors="replace")[:160]
-                    self.close()
+                    self._close_thread_conn()
                     if attempt < len(backoffs):
                         time.sleep(backoffs[attempt])
                         continue
@@ -613,7 +882,7 @@ class LocalNodeSubmitter:
                 raise
             except (http.client.HTTPException, OSError, TimeoutError) as exc:
                 last_err = repr(exc)
-                self.close()
+                self._close_thread_conn()
                 if attempt < len(backoffs):
                     time.sleep(backoffs[attempt])
                     continue
@@ -627,6 +896,7 @@ class LocalNodeSubmitter:
         cid: str,
         chunk: Sequence[CandidateSegment],
         stats: SubmitStats,
+        stats_lock: Optional[threading.Lock] = None,
     ) -> None:
         max_end = max(s.end_ms for s in chunk)
         max_dur = max(s.video_duration_ms for s in chunk)
@@ -642,10 +912,25 @@ class LocalNodeSubmitter:
             payload["cid"] = cid
 
         status, data = self._post_raw(payload)
-        stats.submitted_batches += 1
+
+        def _add_stats(batches: int = 0, created: int = 0, dups: int = 0, locked: int = 0, r400: int = 0) -> None:
+            if stats_lock is not None:
+                with stats_lock:
+                    stats.submitted_batches += batches
+                    stats.created += created
+                    stats.duplicates += dups
+                    stats.skipped_locked += locked
+                    stats.rejected_400 += r400
+            else:
+                stats.submitted_batches += batches
+                stats.created += created
+                stats.duplicates += dups
+                stats.skipped_locked += locked
+                stats.rejected_400 += r400
 
         if status == 200:
             created_here = 0
+            dups_here = 0
             try:
                 parsed = json.loads(data.decode("utf-8"))
             except ValueError as exc:
@@ -653,29 +938,30 @@ class LocalNodeSubmitter:
             if isinstance(parsed, list):
                 for item in parsed:
                     if isinstance(item, dict) and item.get("duplicate"):
-                        stats.duplicates += 1
+                        dups_here += 1
                     else:
-                        stats.created += 1
                         created_here += 1
             else:
-                stats.created += len(chunk)
                 created_here = len(chunk)
+            _add_stats(batches=1, created=created_here, dups=dups_here)
             if created_here > 0 and self.submit_delay_s > 0:
                 time.sleep(self.submit_delay_s)
             return
 
+        _add_stats(batches=1)
+
         if status == 403:
             if len(chunk) > 1:
                 for seg in chunk:
-                    self._submit_chunk(service, video_id, cid, [seg], stats)
+                    self._submit_chunk(service, video_id, cid, [seg], stats, stats_lock=stats_lock)
             else:
-                stats.skipped_locked += 1
+                _add_stats(locked=1)
             return
 
         if status == 400:
             if len(chunk) > 1:
                 for seg in chunk:
-                    self._submit_chunk(service, video_id, cid, [seg], stats)
+                    self._submit_chunk(service, video_id, cid, [seg], stats, stats_lock=stats_lock)
             else:
                 seg = chunk[0]
                 snippet = data.decode("utf-8", errors="replace").strip()[:200]
@@ -690,7 +976,7 @@ class LocalNodeSubmitter:
                     seg.end_ms,
                     snippet,
                 )
-                stats.rejected_400 += 1
+                _add_stats(r400=1)
             return
 
         snippet = data.decode("utf-8", errors="replace").strip()[:200]
@@ -702,27 +988,125 @@ class LocalNodeSubmitter:
         stats: SubmitStats,
         max_submits: int = 0,
         stop_check: Optional[Any] = None,
+        progress_label: Optional[str] = None,
+        progress_every: int = 500,
     ) -> bool:
         """Group by (service, video_id, cid), batch up to 25, and submit. Returns True if completed fully."""
         grouped: Dict[Tuple[str, str, str], List[CandidateSegment]] = collections.defaultdict(list)
         for cand in candidates:
             grouped[(cand.service, cand.video_id, cand.cid)].append(cand)
 
+        total_candidates = len(candidates)
+        t0 = time.monotonic()
+
+        if self.workers <= 1:
+            processed = 0
+            next_log_at = progress_every
+            for (service, video_id, cid), segs in grouped.items():
+                for i in range(0, len(segs), MAX_BATCH_SIZE):
+                    if stop_check is not None and stop_check():
+                        return False
+                    if max_submits > 0 and stats.created >= max_submits:
+                        return False
+                    batch = segs[i : i + MAX_BATCH_SIZE]
+                    if max_submits > 0:
+                        remaining = max_submits - stats.created
+                        if remaining <= 0:
+                            return False
+                        if len(batch) > remaining:
+                            batch = batch[:remaining]
+                    self._submit_chunk(service, video_id, cid, batch, stats)
+                    processed += len(batch)
+                    if progress_label and progress_every > 0 and processed >= next_log_at:
+                        elapsed = max(0.001, time.monotonic() - t0)
+                        LOG.info(
+                            "%s submit progress: processed=%d/%d created=%d dup=%d locked=%d rate=%.2f seg/s elapsed=%.1fs",
+                            progress_label,
+                            processed,
+                            total_candidates,
+                            stats.created,
+                            stats.duplicates,
+                            stats.skipped_locked,
+                            stats.created / elapsed,
+                            elapsed,
+                        )
+                        next_log_at = processed + progress_every
+            return True
+
+        # Concurrent submission across independent (service, video_id, cid) batches.
+        work_items: List[Tuple[str, str, str, List[CandidateSegment]]] = []
+        capped_early = False
+        queued_segs = 0
         for (service, video_id, cid), segs in grouped.items():
             for i in range(0, len(segs), MAX_BATCH_SIZE):
-                if stop_check is not None and stop_check():
-                    return False
-                if max_submits > 0 and stats.created >= max_submits:
-                    return False
                 batch = segs[i : i + MAX_BATCH_SIZE]
                 if max_submits > 0:
-                    remaining = max_submits - stats.created
+                    remaining = max_submits - stats.created - queued_segs
                     if remaining <= 0:
-                        return False
+                        capped_early = True
+                        break
                     if len(batch) > remaining:
                         batch = batch[:remaining]
-                self._submit_chunk(service, video_id, cid, batch, stats)
-        return True
+                        capped_early = True
+                work_items.append((service, video_id, cid, batch))
+                queued_segs += len(batch)
+                if capped_early:
+                    break
+            if capped_early:
+                break
+
+        stats_lock = threading.Lock()
+        state = {"processed": 0, "next_log_at": progress_every, "aborted": False}
+        err_holder: List[BaseException] = []
+        idx_iter = iter(work_items)
+        iter_lock = threading.Lock()
+
+        def _worker() -> None:
+            try:
+                while True:
+                    if stop_check is not None and stop_check():
+                        with stats_lock:
+                            state["aborted"] = True
+                        return
+                    with iter_lock:
+                        if err_holder or state["aborted"]:
+                            return
+                        try:
+                            service, video_id, cid, batch = next(idx_iter)
+                        except StopIteration:
+                            return
+                    self._submit_chunk(service, video_id, cid, batch, stats, stats_lock=stats_lock)
+                    with stats_lock:
+                        state["processed"] += len(batch)
+                        if progress_label and progress_every > 0 and state["processed"] >= state["next_log_at"]:
+                            elapsed = max(0.001, time.monotonic() - t0)
+                            LOG.info(
+                                "%s submit progress: processed=%d/%d created=%d dup=%d locked=%d rate=%.2f seg/s elapsed=%.1fs",
+                                progress_label,
+                                state["processed"],
+                                total_candidates,
+                                stats.created,
+                                stats.duplicates,
+                                stats.skipped_locked,
+                                stats.created / elapsed,
+                                elapsed,
+                            )
+                            state["next_log_at"] = state["processed"] + progress_every
+            except BaseException as exc:  # noqa: BLE001
+                with iter_lock:
+                    err_holder.append(exc)
+            finally:
+                self._close_thread_conn()
+
+        n_workers = min(self.workers, max(1, len(work_items)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futs = [pool.submit(_worker) for _ in range(n_workers)]
+            for fut in futs:
+                fut.result()
+
+        if err_holder:
+            raise err_holder[0]
+        return not capped_early and not state["aborted"]
 
 
 class UpstreamKeepAliveClient:
@@ -809,32 +1193,40 @@ def fetch_youtube_dump_id(timeout: float = 20.0) -> int:
     return dump_id
 
 
-def rsync_youtube_csv(dump_id: int, yt_dir: str, csv_path: str) -> None:
+def rsync_youtube_csv(
+    dump_id: int,
+    yt_dir: str,
+    csv_path: str,
+    table: str = YOUTUBE_RSYNC_TABLE,
+) -> None:
     os.makedirs(yt_dir, exist_ok=True)
-    remote = "%s/sponsorTimes_%d.csv" % (YOUTUBE_RSYNC_BASE, dump_id)
-    cmd_lz4 = [
+    remote = "%s/%s_%d.csv" % (YOUTUBE_RSYNC_BASE, table, dump_id)
+    cmd = [
         "rsync",
         "-zt",
         "--no-W",
-        "--zc=lz4",
+        "--stats",
         "--contimeout=20",
         "--timeout=300",
         "--temp-dir=" + yt_dir,
         remote,
         csv_path,
     ]
-    LOG.info("Starting YouTube rsync delta: remote=sponsorTimes_%d.csv", dump_id)
+    LOG.info("Starting YouTube rsync delta: remote=%s_%d.csv", table, dump_id)
     t0 = time.monotonic()
-    proc = subprocess.run(cmd_lz4, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if proc.returncode != 0 and "lz4" in (proc.stderr or "").lower():
-        LOG.warning("rsync lz4 negotiation failed; retrying with default compression")
-        cmd_plain = [arg for arg in cmd_lz4 if arg != "--zc=lz4"]
-        proc = subprocess.run(cmd_plain, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
         err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
         raise RuntimeError("YouTube rsync failed (exit %d): %s" % (proc.returncode, err_tail))
     size_mb = os.path.getsize(csv_path) / (1024.0 * 1024.0) if os.path.exists(csv_path) else 0.0
-    LOG.info("YouTube rsync finished in %.1fs (file=%.1f MiB)", time.monotonic() - t0, size_mb)
+    stats_summary = ""
+    if proc.stdout:
+        rx_line = next((ln.strip() for ln in proc.stdout.splitlines() if "Total bytes received:" in ln), "")
+        lit_line = next((ln.strip() for ln in proc.stdout.splitlines() if "Literal data:" in ln), "")
+        parts = [p for p in (rx_line, lit_line) if p]
+        if parts:
+            stats_summary = " (" + "; ".join(parts) + ")"
+    LOG.info("YouTube rsync finished in %.1fs (file=%.1f MiB)%s", time.monotonic() - t0, size_mb, stats_summary)
 
 
 def scan_youtube_csv(
@@ -948,14 +1340,14 @@ def sync_youtube(
         if seeded > 0:
             watermark_ms = seeded
             yt_state["watermark_ms"] = watermark_ms
-            LOG.info("Auto-seeded YouTube watermark_ms=%d from local bsb-mesh.db", watermark_ms)
+            LOG.info("Auto-seeded YouTube watermark_ms=%d from local database", watermark_ms)
             if not dry_run:
                 atomic_write_json(state_path, state)
 
     dump_id = fetch_youtube_dump_id()
     last_dump_id = _safe_int(yt_state.get("last_dump_id"), 0)
     yt_dir = os.path.join(state_dir, "youtube")
-    csv_path = os.path.join(yt_dir, "sponsorTimes.csv")
+    csv_path = os.path.join(yt_dir, YOUTUBE_RSYNC_TABLE + ".csv")
 
     if not force_youtube and dump_id == last_dump_id and dump_id > 0:
         LOG.info("YouTube dump unchanged (lastUpdated=%d); skipping sync", dump_id)
@@ -979,7 +1371,7 @@ def sync_youtube(
         LOG.warning("YouTube CSV scan interrupted by signal; state not advanced")
         return
 
-    # Pre-filter against local read-only SQLite per videoID
+    # Batch pre-filter against local read-only DB (SQLite or PostgreSQL)
     by_video: Dict[str, List[CandidateSegment]] = collections.defaultdict(list)
     for cand in candidates:
         by_video[cand.video_id].append(cand)
@@ -987,15 +1379,27 @@ def sync_youtube(
     to_submit: List[CandidateSegment] = []
     db_existing = 0
     db_locked = 0
-    for vid, segs in by_video.items():
-        existing_set, locked_set = prefilter.youtube_video_state(vid)
-        for seg in segs:
-            if seg.dedup_key() in existing_set:
-                db_existing += 1
-            elif (seg.video_id, seg.category, seg.action_type) in locked_set:
-                db_locked += 1
-            else:
-                to_submit.append(seg)
+    if by_video:
+        if hasattr(prefilter, "youtube_videos_state"):
+            existing_set, locked_set = prefilter.youtube_videos_state(by_video.keys())
+            for segs in by_video.values():
+                for seg in segs:
+                    if seg.dedup_key() in existing_set:
+                        db_existing += 1
+                    elif (seg.video_id, seg.category, seg.action_type) in locked_set:
+                        db_locked += 1
+                    else:
+                        to_submit.append(seg)
+        else:
+            for vid, segs in by_video.items():
+                existing_set, locked_set = prefilter.youtube_video_state(vid)
+                for seg in segs:
+                    if seg.dedup_key() in existing_set:
+                        db_existing += 1
+                    elif (seg.video_id, seg.category, seg.action_type) in locked_set:
+                        db_locked += 1
+                    else:
+                        to_submit.append(seg)
 
     LOG.info(
         "YouTube scan done in %.1fs: scanned=%d after_cutoff=%d valid=%d db_existing=%d db_locked=%d new=%d",
@@ -1017,7 +1421,12 @@ def sync_youtube(
     if to_submit:
         assert submitter is not None
         completed = submitter.submit_candidates(
-            to_submit, stats, max_submits=max_submits, stop_check=stop_check
+            to_submit,
+            stats,
+            max_submits=max_submits,
+            stop_check=stop_check,
+            progress_label="YouTube",
+            progress_every=500,
         )
 
     yt_state["total_submitted"] = _safe_int(yt_state.get("total_submitted"), 0) + stats.created
@@ -1331,7 +1740,7 @@ def sync_bilibili(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Daily upstream incremental segment sync for bsb-mesh (Bilibili first, then YouTube)."
+        description="Upstream incremental segment sync for bsb-mesh (YouTube first, then Bilibili)."
     )
     parser.add_argument(
         "--bsb-config",
@@ -1340,6 +1749,22 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--api-url", default=os.environ.get("BSB_API_URL"), help="Override local node HTTP base URL")
     parser.add_argument("--db-path", default=os.environ.get("BSB_DB_PATH"), help="Override local bsb-mesh SQLite DB path")
+    parser.add_argument(
+        "--db-backend",
+        choices=("auto", "sqlite", "postgres"),
+        default=os.environ.get("BSB_DB_BACKEND", "auto"),
+        help="Local DB prefilter backend (default: auto from config.toml [storage].backend)",
+    )
+    parser.add_argument(
+        "--pg-url",
+        default=os.environ.get("BSB_PG_URL"),
+        help="Override PostgreSQL connection URL (defaults to [storage].url in config.toml)",
+    )
+    parser.add_argument(
+        "--pg-cmd",
+        default=os.environ.get("BSB_PG_CMD"),
+        help="Optional psql command prefix for PostgreSQL prefilter (e.g. 'docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh')",
+    )
     parser.add_argument(
         "--state-dir",
         default=os.environ.get("SYNC_STATE_DIR", "/var/lib/bsb-upstream-sync"),
@@ -1384,6 +1809,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=int,
         default=int(os.environ.get("SUBMIT_DELAY_MS", "25")),
         help="Milliseconds to pause after a PoW-mining submission batch (default: 25)",
+    )
+    parser.add_argument(
+        "--submit-workers",
+        type=int,
+        default=int(os.environ.get("SUBMIT_WORKERS", "1")),
+        help="Concurrent local submission workers for multi-core PG/NVMe nodes (default: 1)",
     )
     parser.add_argument(
         "--force-youtube",
@@ -1432,6 +1863,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bsb_config_path=args.bsb_config,
         api_url_override=args.api_url,
         db_path_override=args.db_path,
+        db_backend_override=args.db_backend,
+        pg_url_override=args.pg_url,
+        pg_cmd_override=args.pg_cmd,
     )
     if not args.dry_run and not node_cfg.local_api_token:
         LOG.error("Missing local_api_token (not found in %s, sidecar, or BSB_LOCAL_API_TOKEN)", args.bsb_config)
@@ -1442,19 +1876,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     etags_path = os.path.join(args.state_dir, "bilibili_etags.json")
     state = load_state(state_path)
 
-    prefilter = LocalDbPrefilter(node_cfg.db_path)
-    submitter = (
-        None
-        if args.dry_run
-        else LocalNodeSubmitter(
-            api_url=node_cfg.api_url,
-            token=node_cfg.local_api_token,
-            submit_delay_ms=args.submit_delay_ms,
-        )
-    )
-
+    prefilter: Optional[Any] = None
+    submitter: Optional[LocalNodeSubmitter] = None
     exit_code = 0
     try:
+        prefilter = open_local_prefilter(node_cfg)
+        submitter = (
+            None
+            if args.dry_run
+            else LocalNodeSubmitter(
+                api_url=node_cfg.api_url,
+                token=node_cfg.local_api_token,
+                submit_delay_ms=args.submit_delay_ms,
+                workers=args.submit_workers,
+            )
+        )
+        if args.site in ("all", "youtube") and not stop_check():
+            try:
+                sync_youtube(
+                    state=state,
+                    state_path=state_path,
+                    state_dir=args.state_dir,
+                    prefilter=prefilter,
+                    submitter=submitter,
+                    dry_run=args.dry_run,
+                    force_youtube=args.force_youtube,
+                    max_submits=args.max_submits,
+                    stop_check=stop_check,
+                )
+            except Exception as exc:
+                LOG.error("YouTube sync failed: %s", exc)
+                exit_code = 1
+
         if args.site in ("all", "bilibili") and not stop_check():
             bili_upstreams = [u.strip() for u in args.bilibili_upstreams.split(",") if u.strip()]
             if not bili_upstreams:
@@ -1485,27 +1938,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 except Exception as exc:
                     LOG.error("Bilibili sync failed: %s", exc)
                     exit_code = 1
-
-        if args.site in ("all", "youtube") and not stop_check():
-            try:
-                sync_youtube(
-                    state=state,
-                    state_path=state_path,
-                    state_dir=args.state_dir,
-                    prefilter=prefilter,
-                    submitter=submitter,
-                    dry_run=args.dry_run,
-                    force_youtube=args.force_youtube,
-                    max_submits=args.max_submits,
-                    stop_check=stop_check,
-                )
-            except Exception as exc:
-                LOG.error("YouTube sync failed: %s", exc)
-                exit_code = 1
     finally:
         if submitter is not None:
             submitter.close()
-        prefilter.close()
+        if prefilter is not None:
+            prefilter.close()
         try:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
         except OSError:

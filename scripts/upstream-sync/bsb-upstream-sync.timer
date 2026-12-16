@@ -2,7 +2,7 @@
 Description=Run BSB-Mesh Upstream Incremental Sync Daily
 
 [Timer]
-OnCalendar=*-*-* 04:15:00 UTC
+OnCalendar=*-*-* 18:30:00 UTC
 RandomizedDelaySec=15m
 Persistent=true
 Unit=bsb-upstream-sync.service

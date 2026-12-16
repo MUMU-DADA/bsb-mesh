@@ -8,15 +8,17 @@ Standalone, zero-dependency Python 3 service (`sync_upstream.py` + `systemd` one
 
 1. **YouTube Incremental Sync (`rsync` delta + timestamp watermark)**
    - Checks `https://sponsor.ajay.app/database.json?generate=false` for the latest `lastUpdated` dump timestamp.
-   - If changed, performs a delta `rsync` (`--no-W --zc=lz4`) from `rsync://rsync.sponsor.ajay.app:31111/sponsorblock/sponsorTimes_<DUMP_ID>.csv` into `<state-dir>/youtube/sponsorTimes.csv`.
-   - Streams the CSV in constant memory, selecting active rows (`hidden == 0`, `shadowHidden == 0`, `votes > -2`) newer than `watermark_ms - 1h` (on first run, `watermark_ms` is auto-seeded from `MAX(time_submitted_ms)` in the local `bsb-mesh.db`).
+   - If changed, performs a delta `rsync` (`-zt --no-W`) from `rsync://rsync.sponsor.ajay.app:31111/sponsorblock/sponsorTimesClean_<DUMP_ID>.csv` into `<state-dir>/youtube/sponsorTimesClean.csv` (using `sponsorTimesClean` avoids daily `views`-counter churn across historical blocks and dramatically reduces rsync transfer volume).
+   - Streams the CSV in constant memory, selecting active rows (`hidden == 0`, `shadowHidden == 0`, `votes > -2`) newer than `watermark_ms - 1h` (on first run, `watermark_ms` is auto-seeded from `MAX(time_submitted_ms)` in the local database).
 2. **Bilibili Incremental Sync (polite Keep-Alive + `ETag` `304` bucket sweep)**
    - Sweeps the `65,536` 4-hex SHA-256 prefix buckets (`0000`–`ffff`) against `BILIBILI_UPSTREAMS` using persistent HTTP/1.1 Keep-Alive connections and `If-None-Match` (`304 Not Modified`) caching so unchanged buckets transfer zero payload.
    - Checkpoints cursor position and ETags atomically every 256 buckets for crash-safe resumption.
-3. **Local Pre-Filter & Native Node Submission**
-   - Opens the node's local SQLite DB read-only (`?mode=ro`, `PRAGMA query_only = ON`) to skip segments already present in `segments_view` or locked in `genesis_lock_categories`.
-   - Normalizes and validates every candidate against `bsb-mesh`'s `SiteSpec` rules (`full` -> `[0, 0]`, `poi` -> `[t, t]`, UTF-8 byte-safe description limit, stale `videoDuration` clamping).
-   - Submits genuinely new segments via `POST http://127.0.0.1:<port>/api/node/submitSegments` authenticated with `local_api_token` from `/etc/bsb-mesh/config.toml`. The local node signs native `SegmentSubmit` events with its own `node.key` and federates them to all peers automatically.
+3. **Local Pre-Filter (SQLite & PostgreSQL) & Native Node Submission**
+   - Automatically detects `[storage].backend` from `config.toml`:
+     - **SQLite** (default): opens the local DB read-only (`?mode=ro`, `PRAGMA query_only = ON`).
+     - **PostgreSQL**: runs batched read-only queries (`SET default_transaction_read_only = on`) via host `psql` using `PG*` environment variables (never exposing passwords in `argv`) or a custom `--pg-cmd` / `BSB_PG_CMD` (e.g. `docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh`), with zero extra Python packages.
+   - Pre-filters candidates against `segments_view` and `genesis_lock_categories`, and normalizes/validates every candidate against `bsb-mesh`'s `SiteSpec` rules (`full` -> `[0, 0]`, `poi` -> `[t, t]`, UTF-8 byte-safe description limit, stale `videoDuration` clamping).
+   - Submits genuinely new segments via `POST http://127.0.0.1:<port>/api/node/submitSegments` authenticated with `local_api_token` from `config.toml` (with optional `--submit-workers` / `SUBMIT_WORKERS` concurrency for multi-core PostgreSQL/NVMe nodes). The local node signs native `SegmentSubmit` events with its own `node.key` and federates them to all peers automatically.
 
 ## Installation (Debian / Ubuntu with `systemd`)
 
