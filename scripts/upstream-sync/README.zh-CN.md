@@ -2,7 +2,7 @@
 
 # BSB-Mesh 每日上游增量同步工具
 
-独立、零外部依赖的 Python 3 同步脚本（`sync_upstream.py` + `systemd` 定时任务），与运行中的 `bsb-mesh` 节点解耦部署，每日自动从 YouTube 与 Bilibili 上游同步新增片段，并以本节点自身身份签名入网、自动联邦广播到全网。
+独立、零第三方 Python 包依赖的同步脚本（`sync_upstream.py`，基于 Python 3.9+ 标准库与宿主机 `rsync` / `psql` + `systemd` 定时任务），与运行中的 `bsb-mesh` 节点解耦部署，每日自动从 YouTube 与 Bilibili 上游同步新增片段，并以本节点自身身份签名入网、自动联邦广播到全网。
 
 ## 工作原理
 
@@ -18,7 +18,7 @@
      - **SQLite**（默认）：以只读模式（`?mode=ro` + `PRAGMA query_only = ON`）打开本地 `bsb-mesh.db`。
      - **PostgreSQL**：通过 `psql` 配合 `PG*` 环境变量（密码绝不进入命令行参数）或自定义 `--pg-cmd` / `BSB_PG_CMD`（如 `docker exec -i bsb-mesh-pg psql -U bsb_mesh -d bsb_mesh`）执行只读批量查询（`SET default_transaction_read_only = on`），保持零额外 Python 依赖。
    - 提前批量过滤 `segments_view` 已存在及 `genesis_lock_categories` 已锁定的片段，并严格按 `bsb-mesh` 的 `SiteSpec` 规则校验与规范化（`full` 归零为 `[0, 0]`、`poi` 对齐 `[t, t]`、UTF-8 字节安全截断描述、修正过期 `videoDuration`）。
-   - 仅将真正新增的片段通过 `POST http://127.0.0.1:<port>/api/node/submitSegments`（自动读取 `config.toml` 中的 `local_api_token`）提交给本地节点，多核 NVMe/PostgreSQL 节点可通过 `--submit-workers` / `SUBMIT_WORKERS` 开启并发提交，由节点使用 `node.key` 签名原生事件并自动广播到全网对等节点。
+   - 仅将真正新增的片段通过 `POST http://127.0.0.1:<port>/api/node/submitSegments`（自动从 `config.toml`、`<node_key_dir>/local_api.token` 或 `BSB_LOCAL_API_TOKEN` 读取令牌）提交给本地节点，多核 NVMe/PostgreSQL 节点可通过 `--submit-workers` / `SUBMIT_WORKERS` 开启并发提交，由节点使用 `node.key` 签名原生事件并自动广播到全网对等节点。
 
 ## 部署安装（Debian / Ubuntu `systemd`）
 

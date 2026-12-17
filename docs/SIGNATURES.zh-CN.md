@@ -4,9 +4,9 @@
 
 > 若中英文措辞存在歧义，以英文规范 [SIGNATURES.md](SIGNATURES.md) 为共识基准。
 
-状态：已在规则集 6–8 中实现（`RULES_VERSION = 8`、`SignedEvent` `v = 2`、`SignedStatsRollup` `v = 3`、`NodeHeartbeatProof` 与 `SignedNodeCensusRollup` `v = 1`、`SignedDisplayProfile` `v = 1`）。注：`docs/vectors/hybrid_test_vectors.json` 记录了 `rules_version = 6`，即 `v = 2` 事件与 `v = 3` 统计汇总签名格式冻结的规则集版本；其密码学传输格式在规则集 8 中保持逐字节不变。
+状态：已在规则集 6–8 中实现（`RULES_VERSION = 8`、`SignedEvent` `v = 2`、`SignedStatsRollup` `v = 3`、`NodeHeartbeatProof` 与 `SignedNodeCensusRollup` `v = 1`、`SignedDisplayProfile` `v = 1`、`SignedStatement` `v = 1`）。注：`docs/vectors/hybrid_test_vectors.json` 记录了 `rules_version = 6`，即 `v = 2` 事件与 `v = 3` 统计汇总签名格式冻结的规则集版本；其密码学传输格式在规则集 8 中保持逐字节不变。
 
-> **主网密钥隔离警告**：非议会治理记录（`segment.*`、`trust.attest`、`stats_rollup`、`display_profiles`）刻意省略 `network_id`，以使历史记录能够跨越未来的网络迁移得以保留。**切勿在主网上复用测试网密钥（节点密钥、桥接密钥或创世密钥）**——凡由主网某锚点节点密钥签名的记录，无论最初是为哪个网络创建的，在主网上都同样有效。
+> **主网密钥隔离警告**：虽然议会治理事件（`council.*`）与签名声明（`SignedStatement`）绑定 `network`（`network_id`），但核心共识数据记录（`segment.*`、`trust.attest`、`stats_rollup`、`display_profiles`）刻意省略 `network_id`，以使历史记录能够跨越未来的网络迁移得以保留。**切勿在主网上复用测试网密钥（节点密钥、桥接密钥或创世密钥）**——凡由主网某锚点节点密钥签名的记录，无论最初是为哪个网络创建的，在主网上都同样有效。
 
 ## 1. 套件（Suites）
 
@@ -86,6 +86,13 @@
 - 当 `subject_kind = "pubkey"` 时，`signer_pubkey` 必须等于 `subject_id`（自签名）。
 - 当 `subject_kind = "legacy_user"` 时，`signer_pubkey` 为签名的桥接/节点密钥，且 Lamport 哈希链原像 `lamport_proof = SHA256^(5000 - rev)(privateUserID)`（`rev` 取值 `1..=256`，通过 `SHA256^rev(lamport_proof) == subject_id` 验证）用于在不向对端暴露 `privateUserID` 的前提下证明原像持有权。由于旧版 BSB 客户端会将 `privateUserID` 发送给其所连接的桥接服务，因此联邦同步中**仅**接受来自可信签名者（锚点节点或已担保的绑定桥，即 `trust.is_trusted(&signer_pubkey)`）的 `legacy_user` 档案，并按 `(subject_kind, subject_id, signer_pubkey)` 分别存储记录行。
 
+### `SignedStatement`（`v = 1`）
+
+- 格式版本 `v = 1`；仅影响展示的自述/锚点声明信封 `{v: 1, kind, network, signer, rev, updated_at[, expires_at], body, pow_nonce, hash, sig, pubkey}`（`rev` 取值 `1..=1_000_000`；`expires_at` 仅在且必须在 `kind == "announcement"` 时出现）。
+- `hash = SHA-256(JCS({v, kind, network, signer, rev, updated_at[, expires_at], body, pow_nonce}))`，要求 `hash` 满足 `submit_pow_bits` 前导零位工作量证明。
+- 两半签名共同对 `"bsb-mesh:statement:v1:" || hash (32 raw bytes)` 签名。
+- 每条 `SignedStatement` **必须始终内联携带 `pubkey`**（且其哈希必须等于 `signer`）；声明签名者绝不会写入核心 `keys` 表。
+
 ### 域分离注册表（Domain Separation Registry）
 
 每处哈希派生与混合签名均使用显式、互不重叠的 ASCII 前缀（见 `src/crypto.rs`）：
@@ -103,14 +110,15 @@
 | `DOMAIN_NODE_CENSUS_V1` | `bsb-mesh:node-census:v1:` | `SignedNodeCensusRollup`（`v = 1`） |
 | `DOMAIN_DISPLAY_PROFILE_V1` | `bsb-mesh:display-profile:v1:` | `SignedDisplayProfile`（`v = 1`） |
 | `DOMAIN_FED_ANNOUNCE_V1` | `bsb-mesh:fed-announce:v1:` | 签名 `POST /fed/v1/announce` 通知 |
+| `DOMAIN_STATEMENT_V1` | `bsb-mesh:statement:v1:` | `SignedStatement`（`v = 1`） |
 
 ## 4. 自包含公钥分发（Self-Contained Public Key Distribution）
 
 每个节点维护一张本地数据库表 `keys(key_id TEXT PRIMARY KEY, suite INTEGER NOT NULL, pubkey BLOB/BYTEA NOT NULL)`（SQLite 与 PostgreSQL 语义完全一致）。
 
-- **自包含批次**：每个对外分页响应（`/fed/v1/events*`、`/fed/v1/stats/rollups`、`/fed/v1/stats/nodes`、`/fed/v1/profiles`）与每次提交批次，都会在其中每位不同作者/签名者的至少一条记录（具体为第一条记录）上附带 `pubkey`。协议不设单独的公钥拉取接口。
+- **自包含批次**：每个对外分页响应（`/fed/v1/events*`、`/fed/v1/stats/rollups`、`/fed/v1/stats/nodes`、`/fed/v1/profiles`、`/mesh/v1/profiles`、`/fed/v1/statements`）与每次提交批次，都会在其中每位不同作者/签名者的至少一条记录（具体为第一条记录；`SignedStatement` 为每条记录）上附带 `pubkey`。协议不设单独的公钥拉取接口。
 - **整批预扫描**：收到一个批次时，节点先扫描整个批次，收集所有能合法解码且哈希匹配其所属记录 `author`/`node_pubkey`/`anchor_pubkey`/`signer_pubkey` 的附带 `pubkey`，无论携带该公钥的记录后续是否重复或被拒收（如时钟超窗、PoW 不足、配额受限）。随后每条记录依次从自身附带的 `pubkey`、批次预扫描映射表或 `keys` 表中解析密钥。
-- **原子持久化不变量**：公钥与该作者的首条入库记录（`events`、`events_set_aside`、`stats_rollups` 或 `node_census_rollups`）在**同一个数据库事务**中写入 `keys` 表。每条已入库事件/汇总的作者在 `keys` 表中必定存在对应行。（`display_profiles` 则直接将签名者的 `pubkey` 嵌入其 `raw_json`，不将任意档案签名者写入核心 `keys` 表。）
+- **原子持久化不变量**：公钥与该作者的首条入库记录（`events`、`events_set_aside`、`stats_rollups` 或 `node_census_rollups`）在**同一个数据库事务**中写入 `keys` 表。每条已入库事件/汇总的作者在 `keys` 表中必定存在对应行。（`display_profiles` 与 `statements` 则直接将签名者的 `pubkey` 嵌入其 `raw_json`，不将任意档案/声明签名者写入核心 `keys` 表。）
 - **`unknown_key`**：若某记录的作者在当前批次和 `keys` 表中均找不到公钥，该记录会被*拒收（declined）*并返回机器可读原因 `unknown_key`。直连写入时，客户端附带 `pubkey` 重试即可；在对端拉取场景下，这属于服务规则违规（**惩罚 1 分**），因为诚实对端一定持有其所存储全部记录的公钥。
 
 ## 5. 验证顺序与防御机制（Verification Order and Defenses）
@@ -127,16 +135,17 @@
 8. **再验证 ML-DSA 半部**（置于 `catch_unwind` 保护内，使用按已验证 `key_id` 索引的 **1,024 条有界 LRU 缓存**保存已解析验证密钥）：验签失败 -> *无效（invalid）*；捕获到 ML-DSA 库内部 panic -> 判为*拒收（declined）*，记录告警日志，绝不扣罚中继对端。
 9. 每日配额检查（仅直连写入）-> 原子化写入记录及（若为新密钥）对应的 `keys` 行。
 
-- 直连写入接口（`POST /fed/v1/events`、`POST /fed/v1/stats/rollups`、`POST /fed/v1/stats/nodes`、`POST /fed/v1/profiles`、`POST /fed/v1/node-heartbeat` 以及 `POST /api/skipSegments` 上的 `signed_event`）中，凡签名或密钥形态/绑定校验失败的请求，均会计入按 IP 限流的坏签名速率限制器（每分钟 `20` 次失败签名；合法写入不消耗该额度）。
+- 直连写入接口（`POST /fed/v1/events`、`POST /mesh/v1/events`、`POST /fed/v1/stats/rollups`、`POST /fed/v1/stats/nodes`、`POST /fed/v1/profiles`、`POST /mesh/v1/profiles`、`POST /fed/v1/statements`、`POST /mesh/v1/statements`、`POST /fed/v1/node-heartbeat` 以及 `POST /api/skipSegments` 上的 `signed_event`）中，凡签名或密钥形态/绑定校验失败的请求，均会计入按 IP 限流的坏签名速率限制器（每分钟 `20` 次失败签名；合法写入不消耗该额度）。
 - 验证器版本锁定：RustCrypto `ml-dsa` 精确锁定为 `=0.1.2`（传递依赖 crate 锁定为至少发布满两周的版本）。未来任何对 ML-DSA 验证器的升级均属于共识相关变更，必须使用负面测试向量集与上一版本进行差分测试。
 
 ## 6. 传输限制与预算（Wire Limits & Budgets）
 
 - 分页字节计费按每条记录 `payload + 3750` 字节（套件 2 签名另加额外长度）再加上每份附带 `pubkey` 的实际线缆大小（约 `1808` / `3514` 字节）计算，从而将每页保持在 1 MB 软预算以内，并远低于拉取端 2 MB 上限。
-- `POST /fed/v1/events`：单次请求最多 **25** 条记录，HTTP 请求体上限 **512 KB**（此前为 100 条 / 256 KB）。
+- `POST /fed/v1/events` 与 `POST /mesh/v1/events`：单次请求最多 **25** 条记录，HTTP 请求体上限 **512 KB**（此前为 100 条 / 256 KB）。
 - `POST /fed/v1/stats/rollups`：单次请求最多 **25** 条汇总记录，HTTP 请求体上限 **512 KB**。
 - `POST /fed/v1/stats/nodes`：单次请求最多 **25** 条节点普查汇总记录，HTTP 请求体上限 **512 KB**。
-- `POST /fed/v1/profiles`：单次请求最多 **50** 条显示名档案，HTTP 请求体上限 **512 KB**。
+- `POST /fed/v1/profiles` 与 `POST /mesh/v1/profiles`：单次请求最多 **50** 条显示名档案，HTTP 请求体上限 **512 KB**。
+- `POST /fed/v1/statements` 与 `POST /mesh/v1/statements`：单次请求最多 **20** 条声明（每 IP 每分钟上限 **30** 条），HTTP 请求体上限 **512 KB**（`GET /fed/v1/statements` 分页响应软上限 **1.5 MB** / **500** 条）。
 
 ## 7. 签名方案之外的组件（Outside the Signature Scheme）
 

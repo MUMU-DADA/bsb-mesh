@@ -20,6 +20,8 @@ backend = "sqlite"
 url = ""
 # Read connection pool size; 0 = auto (SQLite reuses [node] read_pool_size, PostgreSQL defaults to 16)
 max_connections = 0
+# Optional covering partial index for 4-hex prefix queries on mechanical HDD storage nodes (default false)
+hdd_covering_index = false
 ```
 
 To switch a node to PostgreSQL:
@@ -52,7 +54,7 @@ PostgreSQL text sorting can otherwise vary by OS locale (e.g., `en_US.UTF-8` vs 
 > **Dual council-chain persistence (`council.json` + database `meta` mirror)**: the council resolution chain is stored by default in `<db_path>.council.json` and **automatically mirrored into `meta.council_chain_json`** on startup and every transition (leaving the four genesis tables untouched). If a container rebuild or stateless node loses its local `.council.json`, the node first **verifies every step of the mirrored chain against locally verified events and the network definition (`verify_mirrored_chain`)** before restoring `established = true`. Production operators should still include `node.key`, `bridge.key`, and `.council.json` in offline backups.
 >
 > **Mainnet key isolation & startup safety guards**:
-> - **Never reuse testnet `node.key`, `bridge.key`, or `genesis.key` on mainnet** (non-council records do not bind `network_id`).
+> - **Never reuse testnet `node.key`, `bridge.key`, or `genesis.key` on mainnet** (consensus data records omit `network_id`).
 > - If `config.toml` already exists while `node.key` or `bridge.key` is missing (for example, an unmounted data volume), `bsb-mesh serve` **refuses to start** rather than silently generating a fresh keypair.
 > - `bsb-mesh keygen --out <path>` refuses to overwrite an existing file by default to protect genesis and anchor keys (pass `--force` explicitly to overwrite).
 > - `serve`, `import-genesis`, and `bootstrap-genesis` share an exclusive `<db_path>.active.lock` file lock in SQLite mode so offline tools cannot overwrite an active database while the node is running.
@@ -64,7 +66,7 @@ Because a node's entire state is defined by its **immutable genesis snapshot** p
 1. Back up your existing `node.key`, `bridge.key`, and `<db_path>.council.json`.
 2. Update `[storage]` in your config (keeping the original keys and `council.json` path).
 3. Run `bsb-mesh import-genesis --config config.toml /path/to/database.zip` to load genesis data, and verify with `bsb-mesh verify-genesis --config config.toml`.
-4. Start the node; fast-path cursor sync, 65,536-bucket prefix reconciliation, skip rollups, node census rollups, and display profiles (`/fed/v1/profiles`) catch up from peers within seconds until all five root fingerprints match byte-for-byte.
+4. Start the node; fast-path cursor sync, 65,536-bucket prefix reconciliation, skip rollups, node census rollups, display profiles (`/fed/v1/profiles`), and signed statements (`/fed/v1/statements`) catch up from peers within seconds until all five root fingerprints match byte-for-byte.
 
 ### 1.4 Multi-Site Single-Database Logical Scoping, Per-Site Selection & Lossless L1/L2 Upgrade (`RULES_VERSION = 8`)
 
@@ -86,9 +88,9 @@ Because a node's entire state is defined by its **immutable genesis snapshot** p
 
 ### 2.1 Automatic Low-Memory Adaptation
 
-When host RAM is `<= 1536 MB`, `bsb-mesh` automatically activates its low-memory profile on startup:
+When usable host/cgroup RAM is `<= 2048 MiB` (`2 GiB`, minimum of host memory and Linux cgroup v2 `memory.max`), `bsb-mesh` automatically activates its low-memory profile on startup:
 
-- SQLite read-only pool sets `mmap_size = 0`, `temp_store = FILE`, and `cache_size = -2048` (~2 MB/conn); the single writer sets `cache_size = -4096`.
+- Default SQLite `read_pool_size` drops from `8` to `4`; the read-only pool sets `mmap_size = 0`, `temp_store = FILE`, and `cache_size = -2048` (~2 MB/conn); the single writer sets `cache_size = -4096`.
 - The 480,000+ segment ID in-memory deduplication set uses a compact 128-bit truncated hash table (`SegmentIdSet`, ~9 MB RAM).
 - Measured steady-state RSS on a 1 vCPU / 1 GB VPS is ~**70 MB** while serving all 480k genesis records, federation sync, and the 6-page Web console.
 
@@ -98,7 +100,7 @@ When running `bsb-mesh import-genesis` into a fresh SQLite database, `bsb-mesh` 
 
 1. Creates `<db_path>.importing.<pid>` in the same directory with `PRAGMA journal_mode = OFF; synchronous = OFF; locking_mode = EXCLUSIVE;`.
 2. Creates only base tables and primary keys, streams all 480k genesis rows, and checks `genesis_hash` (if `--expect` or configured `genesis_hash` mismatches, deletes the temp file cleanly with nothing written to the target path).
-3. Builds all 11 secondary and partial indexes sequentially afterward (letting SQLite sort B-Trees cleanly with minimal random I/O).
+3. Builds all secondary and partial indexes sequentially afterward (letting SQLite sort B-Trees cleanly with minimal random I/O).
 4. Switches back to `PRAGMA journal_mode = WAL; synchronous = NORMAL; wal_checkpoint(TRUNCATE);`, calls `fsync` on the temp file, atomically `rename`s it into place, and calls `fsync` on the parent directory.
 > Note: stop `bsb-mesh serve` before running `import-genesis` or `bootstrap-genesis` (they share the `<db_path>.active.lock` exclusive lock so an active database is never overwritten).
 
@@ -180,6 +182,21 @@ To save community operators from downloading gigabytes of genesis data onto an u
   # Or via environment variable: BSB_SKIP_PREFLIGHT=1 bsb-mesh serve --config /etc/bsb-mesh/config.toml
   ```
 
+### 2.6 Zero-PII Bounded Audit & Slow-Request Logging (`[logging]`)
+
+`bsb-mesh` includes a built-in zero-PII, anti-flood structured logger protecting 1C1G and slow-disk nodes from log-amplification DoS:
+
+```toml
+[logging]
+format = "text"          # "text" (default) or "json" on stdout
+audit_enabled = true     # 200-slot memory ring (Bearer-gated on /api/localMonitor) + non-blocking stdout
+slow_request_ms = 1000   # Log requests slower than this threshold in ms (0 disables)
+max_lines_per_min = 20   # Hard global cap on emitted audit/HTTP log lines per minute
+```
+
+- **Zero PII by construction**: never logs client IPs, `userID`, Bearer tokens, video IDs, hashes, or user `key_id`s; dynamic URL parameters are stripped down to compile-time Axum `MatchedPath` route templates (e.g. `/mesh/v1/segments/{service}/{prefix}`), with `User-Agent` sanitized to `<= 64` printable ASCII bytes.
+- **Anti-storm folding & non-blocking drain**: identical `(route, kind)` events within a 60s window fold into a single summary (`suppressed=N`), written through a bounded 256-slot non-blocking channel (`bsb_mesh_logs_dropped_total` tracks overflow without ever blocking request threads).
+
 ---
 
 ## 3. Native IPv6 Dual-Stack, Reverse Proxy, Cloudflare Proxy & Post-Quantum TLS
@@ -218,9 +235,9 @@ client_ip_header = "cf-connecting-ip"
 
 ## 4. Cloudflare Edge Cache Rule Template
 
-`bsb-mesh` emits short-TTL `Cache-Control: public, max-age=...` headers on all idempotent public read endpoints (`/api/skipSegments*`, `/api/videoLabels*`, `/api/lockCategories*`, `/api/lockReason`, `/api/overview`, `/api/leaderboard`, `/api/communityStats`, `/api/nodeStats`, `/api/nodeContribution`, etc.), and emits `Cache-Control: no-store` on capability discovery, live monitoring, and federation endpoints (`/api/ota` returns `503` + `no-store` unless `[bsb_api] ota_file` is configured, in which case it returns `200` + `public, max-age=300`).
+`bsb-mesh` emits short-TTL `Cache-Control: public, max-age=...` headers on path-scoped native `/mesh/v1/*` reads (`/mesh/v1/segments/*`, `/mesh/v1/locks/*`, `/mesh/v1/lock-reasons/*`, `/mesh/v1/avatars`, `/mesh/v1/announcements`, `/mesh/v1/nodes`) and idempotent `/api/*` public reads (`/api/skipSegments*`, `/api/videoLabels*`, `/api/lockCategories*`, `/api/lockReason`, `/api/overview`, `/api/leaderboard`, `/api/communityStats`, `/api/nodeStats`, `/api/nodeContribution`, etc.). Legacy `/api/*` reads whose site was inferred from request headers (`Origin` / `Referer` / `X-Client-Name` / `User-Agent`) without an explicit `?service=` parameter automatically emit `Cache-Control: private, max-age=...` so `respect_origin` CDN edges never mix Bilibili and YouTube responses. Capability discovery, live monitoring, user/statement state, and federation endpoints emit `Cache-Control: no-store` (`/api/ota` returns `503` + `no-store` unless `[bsb_api] ota_file` is configured, in which case it returns `200` + `public, max-age=300`).
 
-Because Cloudflare only caches static file extensions by default and skips extensionless JSON APIs, create an explicit allowlist rule under Cloudflare **Rules → Cache Rules** (phase `http_request_cache_settings`) caching only idempotent `GET /api/*` read paths for your hostnames. **NEVER cache `/fed/v1/*`, `/api/capabilities`, `/api/localMonitor`, `/api/ready`, `/api/status*`, `/metrics`, or any `POST` write endpoint**:
+Because Cloudflare only caches static file extensions by default and skips extensionless JSON APIs, create an explicit allowlist rule under Cloudflare **Rules → Cache Rules** (phase `http_request_cache_settings`) caching only idempotent `GET /api/*` and `GET /mesh/v1/*` read paths for your hostnames. **NEVER cache `/fed/v1/*`, `/mesh/v1/network`, `/mesh/v1/users/*`, `/mesh/v1/statements*`, `/mesh/v1/profiles`, `/api/capabilities`, `/api/localMonitor`, `/api/ready`, `/api/status*`, `/metrics`, or any `POST` write endpoint**:
 
 ### 4.1 Rule Expression
 
@@ -232,7 +249,13 @@ Because Cloudflare only caches static file extensions by default and skips exten
     starts_with(http.request.uri.path, "/api/skipSegments")
     or starts_with(http.request.uri.path, "/api/videoLabels")
     or starts_with(http.request.uri.path, "/api/lockCategories")
+    or starts_with(http.request.uri.path, "/mesh/v1/segments/")
+    or starts_with(http.request.uri.path, "/mesh/v1/locks/")
+    or starts_with(http.request.uri.path, "/mesh/v1/lock-reasons/")
     or http.request.uri.path in {
+      "/mesh/v1/avatars"
+      "/mesh/v1/announcements"
+      "/mesh/v1/nodes"
       "/api/lockReason"
       "/api/overview"
       "/api/leaderboard"
@@ -280,7 +303,7 @@ Complete Ruleset `action_parameters` JSON example:
    ```
 2. Confirm federation, health, and local monitor endpoints always return `cf-cache-status: DYNAMIC` (never cached at the edge):
    ```bash
-   for p in /fed/v1/info /fed/v1/network /api/localMonitor /api/ready; do
+   for p in /fed/v1/info /fed/v1/network /mesh/v1/network /api/localMonitor /api/ready; do
      echo "=== $p ==="
      curl -sI "https://node1.example.com$p" | grep -iE 'cache-control|cf-cache-status'
    done
@@ -315,22 +338,31 @@ Complete Ruleset `action_parameters` JSON example:
 
 ---
 
-## 5. Node Display Name & Local Automated Direct Submission (`/api/node/*`)
+## 5. Node Display Name, Signed Statements & Local Automated Direct Submission (`/api/node/*`)
 
-### 5.1 Configuring & Changing a Human-Readable Node Name
+### 5.1 Configuring Node Name, Bio, Pixel Avatar & Anchor Announcements
 
-Display names are purely human-readable presentation aliases for consoles and leaderboards — they never change a node's unique cryptographic identifier `node_pubkey`:
+Display names and statements are purely human-readable presentation metadata — they never change a node's unique cryptographic identifier `node_pubkey` or consensus results:
 
-- **Auto-sign on startup**: set `name = "Community-Node-NYC"` (<= 64 chars / <= 128 bytes) under `[node]` in `config.toml`; the node automatically signs and broadcasts a `SignedDisplayProfile` on startup (skipping re-signing if unchanged so revisions and PoW are not wasted).
-- **Change or clear at runtime**:
+- **Auto-sign name on startup**: set `name = "Community-Node-NYC"` (<= 64 chars / <= 128 bytes) under `[node]` in `config.toml`; the node automatically signs and broadcasts a `SignedDisplayProfile` on startup (skipping re-signing if unchanged so revisions and PoW are not wasted).
+- **Change name, bio, 32×32 pixel avatar, or anchor announcements/moderation at runtime**:
   ```bash
   bsb-mesh node set-name --config /etc/bsb-mesh/config.toml --name "Community-Node-FRA"
   bsb-mesh node set-name --config /etc/bsb-mesh/config.toml --clear
+
+  # Node introduction (<= 160 chars, single line) & 32x32 pixel avatar (generate code locally at https://<any-node>/avatar)
+  bsb-mesh node set-bio --config /etc/bsb-mesh/config.toml --text "24/7 dual-site community mirror"
+  bsb-mesh node set-avatar --config /etc/bsb-mesh/config.toml --code "<code-from-/avatar>"
+
+  # Anchor nodes only: publish/withdraw network announcements (1..=30 days) or hide abusive bios/avatars
+  bsb-mesh node announce --config /etc/bsb-mesh/config.toml --level info --title "Maintenance" --text "Rolling upgrade" --days 3
+  bsb-mesh node announce --config /etc/bsb-mesh/config.toml --withdraw
+  bsb-mesh node hide-profile --config /etc/bsb-mesh/config.toml --key <64-hex-key-id>
   ```
 
 ### 5.2 Security Boundaries & Usage for Local Automated Direct Submission
 
-`POST /api/node/submitSegments`, `POST /api/node/vote`, and `POST /api/node/profile` sign records directly with the node's own `node.key` (`origin = "native"`), persist them locally, and broadcast them across the federation with automatic intra-batch and in-DB idempotent deduplication (returning `duplicate: true/false`). This makes them ideal as the ingestion endpoint for unattended automated video-analysis pipelines.
+`POST /api/node/submitSegments`, `POST /api/node/vote`, `POST /api/node/profile`, and `POST /api/node/statement` sign records directly with the node's own `node.key` (`origin = "native"`), persist them locally, and broadcast them across the federation with automatic intra-batch and in-DB idempotent deduplication (returning `duplicate: true/false`). This makes them ideal as the ingestion endpoint for unattended automated video-analysis pipelines.
 
 - **Mandatory constant-time Bearer auth + no CORS + no cross-site browser requests**:
   - `/api/node/*` is mounted on a dedicated CORS-free router; any request carrying an `Origin` header or a non-`none` `Sec-Fetch-Site` header is immediately rejected with **`403 Forbidden`** (blocking cross-site browser calls and DNS rebinding).
@@ -383,12 +415,20 @@ docker compose run --rm bsb-mesh init --network-file /data/network.toml \
 docker compose up -d
 ```
 
-Optional Compose profiles:
+Optional container modes & Compose profiles:
+- **Single-container zero-public-port Cloudflare Tunnel (built into image, no Compose required)**: the official `bsb-mesh` image embeds a pinned static `cloudflared` (`cloudflare/cloudflared:2026.12.0`). When `CLOUDFLARE_TUNNEL_TOKEN` is unset, `docker-entrypoint.sh` `exec`s `bsb-mesh` directly with zero overhead. When `CLOUDFLARE_TUNNEL_TOKEN` is set (point your Cloudflare Zero Trust Public Hostname to `http://127.0.0.1:9876`), the entrypoint drops privileges to UID/GID `10001:10001`, scrubs the raw tunnel secret from `bsb-mesh`'s environment, auto-configures loopback `trusted_proxies` + `client_ip_header = "cf-connecting-ip"` (plus optional `BSB_PUBLIC_URL` / `BSB_NODE_NAME`), and supervises `cloudflared` in the background with exponential-backoff reconnects without ever terminating `bsb-mesh`:
+  ```bash
+  docker run -d --name bsb-mesh --init --restart unless-stopped \
+    -v ./data:/data \
+    -e CLOUDFLARE_TUNNEL_TOKEN='<tunnel-token>' \
+    -e BSB_PUBLIC_URL='https://node.example.com' \
+    ghcr.io/mumudada/bsb-mesh:latest
+  ```
 - **High-concurrency PostgreSQL 16 stack**: set `[storage] backend = "postgres"` and `url = "postgres://bsb_mesh:<password>@postgres:5432/bsb_mesh"` in `./data/config.toml`, then run:
   ```bash
   BSB_PG_PASSWORD='replace-with-strong-password' docker compose --profile postgres up -d
   ```
-- **Zero-public-port Cloudflare Tunnel stack**: point your Cloudflare Zero Trust Public Hostname to `http://bsb-mesh:9876`, add the Docker bridge CIDR (e.g., `172.16.0.0/12`) to `[node] trusted_proxies`, and set `client_ip_header = "cf-connecting-ip"`:
+- **Sidecar Cloudflare Tunnel Compose stack**: point your Cloudflare Zero Trust Public Hostname to `http://bsb-mesh:9876`, add the Docker bridge CIDR (e.g., `172.16.0.0/12`) to `[node] trusted_proxies`, and set `client_ip_header = "cf-connecting-ip"`:
   ```bash
   CLOUDFLARE_TUNNEL_TOKEN='<tunnel-token>' docker compose --profile tunnel up -d
   ```
@@ -401,16 +441,16 @@ Optional Compose profiles:
 
 ### 6.2 CI & Multi-Platform Prebuilt Releases (`.github/workflows/`)
 
-- **[ci.yml](../.github/workflows/ci.yml)**: enforces zero `rusqlite` imports outside `src/db/`, warning-free `--no-default-features` SQLite-only builds, full unit/integration tests, real PostgreSQL 16 cross-engine parity / reconnect / display-profile tests, and `Dockerfile` build verification.
+- **[ci.yml](../.github/workflows/ci.yml)**: enforces zero `rusqlite` imports outside `src/db/`, warning-free `--no-default-features` SQLite-only builds, full unit/integration tests, real PostgreSQL 16 cross-engine parity / reconnect / causal-disorder / display-profile / statement-discovery tests, and `Dockerfile` build verification.
 - **[release.yml](../.github/workflows/release.yml)**: pins every third-party GitHub Action to a full commit SHA; on `v*` tag pushes (or manual `workflow_dispatch` dry runs), after all tests pass, cross-compiles and publishes 5 single-binary release archives, `SHA256SUMS.txt`, and GitHub Sigstore **Build Provenance Attestations** (verifiable via `gh attestation verify`):
   - `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` (fully static, zero `glibc` dependency across distros)
   - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` (high-throughput `glibc 2.31` baseline, compatible with Debian 11+ / Ubuntu 20.04+ / RHEL 9+)
   - `aarch64-apple-darwin` (native macOS Apple Silicon build)
   - To also publish multi-arch `linux/amd64` + `linux/arm64` container images to GHCR, set repository variable `ENABLE_GHCR_PUBLISH = true`.
 
-### Several nodes behind one address (load balancing)
+### 6.3 Several nodes behind one address (load balancing)
 
 1. Every node keeps its OWN `public_url`; peers check that this node's key answers there, so it must not lead to another node.
-2. Give all of them the same `service_url`, the shared address clients use.
+2. Give all of them the same `service_url`, the shared address clients use (or set `service_url = ""` on a node that should not serve client traffic).
 3. **Send each user to the same node every time** (session affinity / sticky sessions). Two anchor nodes count votes separately: a user without a key who lands on another node is a second voter there, and cannot remove a segment sent in through the first one.
 4. Check with `curl https://<any node>/mesh/v1/nodes` after about 5 minutes.

@@ -22,10 +22,10 @@
 
 创世数据、创世公钥、起始锚点节点、全部规则和参数，合起来叫**网络定义**，由它算出一个网络编号。编号相同的节点才互相同步；只要有一项不同，就是另一个互不相干的网络。
 
-- **主网**：项目发起人用自己的创世密钥建立的网络。主网的定义写进程序以后，`bsb-mesh init` 默认加入主网。
+- **主网**：项目发起人用自己的创世密钥建立的网络，其公开网络定义（`networks/mainnet.toml`）已内置于程序中；`bsb-mesh init` 与 `sudo bsb-mesh join` 默认加入主网。
 - **社区自建网络**：任何人都可以用自己的创世密钥另建一个（`bsb-mesh init --new-network`），再把导出的网络文件发给别人加入（`bsb-mesh init --network-file 文件`）。程序里不带任何私钥，谁也没有别人网络的特权。
 
-> **主网密钥隔离警告**：除议会治理事件外，普通事件与声明不携带 `network_id`。**主网绝不要复用测试网的节点密钥、桥接密钥或创世密钥**，否则测试网中签发过的封禁或投票记录可以被原样重放到主网。
+> **主网密钥隔离警告**：除议会治理事件与仅影响展示的 `SignedStatement` 声明外，普通事件与声明不携带 `network_id`。**主网绝不要复用测试网的节点密钥、桥接密钥或创世密钥**，否则测试网中签发过的封禁或投票记录可以被原样重放到主网。
 
 ## 3. 一条提交怎样变成全网相同的结果
 
@@ -106,9 +106,11 @@
 **加入一个网络**
 
 ```bash
-bsb-mesh init                               # 加入主网（主网定义写进程序之后）
-bsb-mesh init --network-file 某网络.toml     # 加入别人的网络
-bsb-mesh import-genesis /path/to/database.zip
+sudo bsb-mesh join --name "社区志愿节点"     # Linux 一键注册 systemd 服务并自动 P2P 拉取创世数据
+# 或分步执行：
+bsb-mesh init                               # 加入内置主网（加入其他网络传 --network-file 某网络.toml）
+# 可选离线导入（不导则启动时自动通过 P2P 拉取并核验创世数据）：
+# bsb-mesh import-genesis /path/to/database.zip
 bsb-mesh serve
 ```
 

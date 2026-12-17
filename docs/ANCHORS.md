@@ -825,8 +825,9 @@ restart).
 
 ## 7. Changing the network definition
 
-Records are not bound to a network; council governance records (`council.appoint`,
-`council.propose`, and `council.vote`) are. Moving a network to a new
+Consensus event and rollup records are not bound to a network; council governance records
+(`council.appoint`, `council.propose`, and `council.vote`) — as well as presentation-only signed
+statements (`PROTOCOL.md` §8) — are. Moving a network to a new
 definition (new rules, another genesis key after a theft or for a new holder, other parameters)
 means: the operators who agree put the new `[network]` section in place. They keep their
 databases; the new definition's `seed_keys` name the anchor nodes to go on with, and earlier

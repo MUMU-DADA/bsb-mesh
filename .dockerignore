@@ -24,6 +24,8 @@ __pycache__
 config.toml
 database.zip
 TODO.md
+REVIEW*.md
+LOCAL*.md
 loadtest-*.json
 testnet-*.toml
 

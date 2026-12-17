@@ -13,7 +13,7 @@
 # 一旦填写，`import-genesis` 会拒绝指纹不符的文件，节点也拒绝在别的数据上启动。
 # 留空表示不锁定指纹（仅适合私有测试网）。
 genesis_hash = ""
-# 可选的按站点独立创世指纹表（默认留空；主网从 Bilibili 创世起步并增量扩展其他内置站点）。
+# 可选的按站点独立创世指纹表（默认留空；主网已锁定 Bilibili 与 YouTube 创世指纹，后续可增量扩展其他内置站点）。
 # [network.genesis_hashes]
 # Bilibili = ""
 # YouTube = ""
@@ -59,7 +59,7 @@ council_notice_secs = 259200
 # 本节点可选的人类可读展示名称（仅作界面展示别名，底层核心身份仍为 node_pubkey）。
 # 非空时节点启动会自动签发并向全网同步展示名称档案。
 name = ""
-# 同时提供 BSB 兼容 /api/* 与联邦同步 /fed/v1/* 的 HTTP 监听地址。
+# 同时提供 BSB 兼容 /api/*、原生客户端 /mesh/v1/* 与联邦同步 /fed/v1/* 的 HTTP 监听地址。
 # 设为 "[::]:9876" 可启用原生 IPv4 + IPv6 双栈监听。
 listen = "127.0.0.1:9876"
 # 向联邦对等节点通告的公网访问基地址（可选；生产环境必须为公网 https:// 地址）
@@ -74,18 +74,21 @@ db_path = "./data/bsb-mesh.db"
 node_key_path = "./data/node.key"
 # 专用的旧插件桥接签名密钥（与节点管理/信任密钥隔离）
 bridge_key_path = "./data/bridge.key"
-# SQLite 只读连接池大小
+# SQLite 只读连接池大小（缺省时运行时按宿主机内存自动选择：<= 2 GiB 主机默认 4，其余默认 8）
 read_pool_size = 8
 # 信任其转发头的反向代理 IP 或 CIDR 列表。节点进程仅监听明文 HTTP，生产环境需置于反代之后；
 # 务必在此列出反代地址，否则全部用户会共用反代 IP 的同一个限流桶。
 trusted_proxies = [
   # "127.0.0.1",
 ]
+# 可选的跨域写接口额外放行浏览器 Origin 列表（适用于 /api/*、/mesh/v1/* 与 /fed/v1/* 写接口）
+allowed_origins = []
 # 当请求来自受信任反代时用于提取真实客户端 IP 的请求头，例如 "cf-connecting-ip" 或 "x-real-ip"。
 # 留空表示解析 X-Forwarded-For（从右向左读取）。
 client_ip_header = ""
-# 本机/自动化节点直投写接口（/api/node/submitSegments、/api/node/vote、/api/node/profile）的 Bearer 令牌。
-# 这组接口始终强制常量时间 `Authorization: Bearer <token>` 鉴权（不提供免认证回环放行），
+# 本机/自动化节点直投写接口（/api/node/submitSegments、/api/node/vote、/api/node/profile、/api/node/statement）
+# 以及读取 GET /api/localMonitor 中 `recent_audit_logs` 的 Bearer 令牌。
+# `/api/node/*` 接口始终强制常量时间 `Authorization: Bearer <token>` 鉴权（不提供免认证回环放行），
 # 并拒绝携带浏览器 `Origin` 或跨站 `Sec-Fetch-Site` 头的请求。`bsb-mesh init` / `join` 会自动生成；
 # 若留空，节点启动时会自动生成 `0600` 权限的 `<node_key_dir>/local_api.token` 供 `bsb-mesh node` CLI 自动读取。
 local_api_token = ""
@@ -110,14 +113,14 @@ hdd_covering_index = false
 [bsb_api]
 # 查询无匹配片段时的 HTTP 状态码：200（默认，兼容 BilibiliSponsorBlock）或 404（YouTube SB 风格）
 empty_status = 200
-# /api/skipSegments/* 的短 TTL CDN/浏览器缓存 max-age（秒）
+# /api/skipSegments* 与 /mesh/v1/segments/* 的短 TTL CDN/浏览器缓存 max-age（秒）
 cache_max_age_secs = 15
 stale_while_revalidate_secs = 60
-# 异步 viewedVideoSponsorTime 跳过计数器的落盘刷新间隔（秒）
+# 异步 viewedVideoSponsorTime / /mesh/v1/views 跳过计数器的落盘刷新间隔（秒）
 view_flush_interval_secs = 30
 # 可选的本地 JSON 文件路径，用于提供 GET /api/ota 响应（留空则关闭，返回 503）
 ota_file = ""
-# 可选的进程内 /api/skipSegments* 响应 LRU 缓存大小（MiB；0 = 关闭）
+# 可选的进程内 /api/skipSegments* 与 /mesh/v1/segments/* 响应 LRU 缓存大小（MiB；0 = 关闭）
 segment_cache_mb = 0
 
 [legacy_bridge]
@@ -137,7 +140,7 @@ enforce_mainline_vote_rules = true
 # 自适应浪涌 PoW 防护：当本节点直接收到的无权威公钥且已过基础 PoW 的推送事件速率超过此阈值（条/秒）时，
 # 临时将直投 PoW 要求提升 +4 bits（0 表示关闭）
 adaptive_surge_per_sec = 50
-# 单个无权威作者每天可直接推送至本节点（POST /fed/v1/events）的最大事件数。
+# 单个无权威作者每天可直接推送至本节点（POST /fed/v1/events 或 POST /mesh/v1/events）的最大事件数。
 # 从对等节点拉取的历史记录不计入此配额，以免不同节点计数不一致而拒收合法历史。
 max_daily_submits_per_untrusted = 50
 max_daily_votes_per_untrusted = 200
@@ -163,7 +166,7 @@ reject_private_peers = true
 sync_interval_secs = 15
 # 慢通道全量前缀分裂对账间隔（秒）
 reconcile_interval_secs = 300
-# 出站 /fed/v1/events 接口的单 IP 速率限制（次/分钟）
+# 出站拉取接口（/fed/v1/* 与 GET /mesh/v1/profiles）的单 IP 速率限制（次/分钟）
 max_outbound_pulls_per_ip_per_min = 60
 # 仅与同一网络（相同 network_id）的对等节点交换数据。务必保持开启：关闭会把不同网络的记录混在一起，仅供实验。
 require_same_network = true
@@ -173,9 +176,13 @@ peer_round_timeout_secs = 60
 [stats]
 enabled = true
 # （哪些跳过上报算数属于网络规则：仅采信锚点节点的签名上报，并受固定每日封顶约束。）
+# 可选的本机统计采集起始日期（Asia/Shanghai "YYYY-MM-DD"，仅用于本节点遥测展示；留空自动初始化）
+collection_started_date = ""
+# 跨对等节点定期同步统计汇总的轮询间隔（秒）
+rollup_sync_interval_secs = 30
 # 同一自然日内两次签发跳过统计汇总之间的最小间隔（秒）
 rollup_sign_interval_secs = 300
-# POST /api/viewedVideoSponsorTime 的单 IP 速率限制与冷却去重窗口（秒）
+# POST /api/viewedVideoSponsorTime 与 POST /mesh/v1/views 的单 IP 速率限制与冷却去重窗口（秒）
 max_views_per_ip_per_min = 120
 view_dedup_window_secs = 300
 

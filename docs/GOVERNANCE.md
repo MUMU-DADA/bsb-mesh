@@ -22,10 +22,10 @@ Like an open cryptographic algorithm, every rule is public: anyone can replay th
 
 The genesis data fingerprint, genesis public keys, starting anchor list, and all consensus rules and parameters together form the **network definition**, whose hash is the `network_id`. Only nodes with the same `network_id` sync with each other; changing even one item creates a separate, unrelated network.
 
-- **Mainnet**: the network established by the project founders with their genesis key. Once mainnet's definition is compiled into the binary, `bsb-mesh init` joins mainnet by default.
+- **Mainnet**: the network established by the project founders with their genesis keys, whose public definition (`networks/mainnet.toml`) is compiled into the binary; `bsb-mesh init` and `sudo bsb-mesh join` join mainnet by default.
 - **Community networks**: anyone can launch an independent network with their own genesis key (`bsb-mesh init --new-network`) and share the exported network file for others to join (`bsb-mesh init --network-file <file>`). The binary contains no private keys, and nobody holds special privileges over another network.
 
-> **Mainnet key isolation warning**: Apart from council governance events, regular events and attestations do not carry `network_id`. **Never reuse testnet node keys, bridge keys, or genesis keys on mainnet** — otherwise bans or votes signed on testnet could be replayed verbatim onto mainnet.
+> **Mainnet key isolation warning**: Apart from council governance events and presentation-only `SignedStatement` records, regular events and attestations do not carry `network_id`. **Never reuse testnet node keys, bridge keys, or genesis keys on mainnet** — otherwise bans or votes signed on testnet could be replayed verbatim onto mainnet.
 
 ## 3. How a Submission Becomes the Same Result Everywhere
 
@@ -106,9 +106,11 @@ Key properties:
 **Joining a network**
 
 ```bash
-bsb-mesh init                               # Join mainnet (once mainnet is compiled in)
-bsb-mesh init --network-file network.toml   # Join a community network
-bsb-mesh import-genesis /path/to/database.zip
+sudo bsb-mesh join --name "Community Node"  # Linux one-command systemd join + automatic P2P genesis bootstrap
+# Or step by step:
+bsb-mesh init                               # Join built-in mainnet (or --network-file network.toml for a community network)
+# Optional offline import instead of automatic P2P genesis bootstrap:
+# bsb-mesh import-genesis /path/to/database.zip
 bsb-mesh serve
 ```
 

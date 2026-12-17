@@ -19,6 +19,7 @@ database.zip
 /genesis/*.csv
 TODO.md
 REVIEW*.md
+LOCAL*.md
 loadtest-*.json
 testnet-*.toml
 __pycache__/

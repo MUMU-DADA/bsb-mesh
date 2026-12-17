@@ -1,6 +1,6 @@
 # Test-Only Keys (`tests/fixtures/`) — DO NOT USE IN PRODUCTION
 
-> **WARNING / 警告**：本目录中的私钥均为**公开提交在仓库内的自动化测试专用密钥**，仅供 CI 与本地联调配合 [networks/testnet.toml](../../networks/testnet.toml) 使用，**绝不可用于主网或任何生产网络**。主网定义 [networks/mainnet.toml](../../networks/mainnet.toml) 保持留空，生产创世密钥应离线单独生成（`bsb-mesh keygen --genesis --out genesis.key`）。
+> **WARNING / 警告**：本目录中的私钥均为**公开提交在仓库内的自动化测试专用密钥**，仅供 CI 与本地联调配合 [networks/testnet.toml](../../networks/testnet.toml) 使用，**绝不可用于主网或任何生产网络**。主网定义 [networks/mainnet.toml](../../networks/mainnet.toml) 仅记录公开的主网参数与公钥 ID（绝不包含任何私钥），生产创世私钥须在离线可信机器上单独生成并冷存（`bsb-mesh keygen --genesis --out genesis.key`）。
 
 | File | Suite | Algorithm | Key ID (`SHA-256("bsb-mesh:key-id:v2:" \|\| pk)`) |
 | --- | --- | --- | --- |

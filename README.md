@@ -27,9 +27,10 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 - **Protocol-level decentralization**: post-quantum hybrid identities (`Ed25519 + ML-DSA-44/87`), JCS envelopes, LWW-CRDT votes, and dual-channel HTTP + 65,536-bucket DFS reconciliation.
 - **Multi-site single DB**: built-in `Bilibili` & `YouTube` scopes in bundled SQLite (~70 MB RSS on 1C1G) or PostgreSQL 16; anchor nodes host all sites, community nodes choose hosted sites.
 - **Zero-touch onboarding & TUI**: hardware `preflight`, automatic P2P genesis bootstrap, Linux one-command `systemd` join, and a 4-tab SSH TUI (`L` toggles `en` / `zh-CN`).
-- **Zero-dependency Web console**: 6 pages (`/dashboard`, `/stats/overview`, `/stats`, `/stats/nodes`, `/council`, `/monitor`) with live `en` / `zh-CN` switching.
+- **Zero-dependency Web console**: 6 pages (`/dashboard`, `/stats/overview`, `/stats`, `/stats/nodes`, `/council`, `/monitor`) plus browser-only pixel avatar maker (`/avatar`), with live `en` / `zh-CN` switching.
+- **Native `/mesh/v1/*` API & signed statements**: clean path-scoped client API, automatic service discovery (`/mesh/v1/nodes`), anchor announcements, user/node bios, 32×32 pixel avatars, and key deactivation.
 - **Auditable stats & 5 root hashes**: signed daily skip & node census rollups, Lamport display-name overlay, and cross-engine byte-identical verification.
-- **Production-ready**: native IPv6 dual-stack, 5-stage anti-DoS funnel, Bearer-authenticated `/api/node/*` direct write API, and multi-arch Docker / CI releases.
+- **Production-ready**: native IPv6 dual-stack, 5-stage anti-DoS funnel, zero-PII bounded audit logging, Bearer-authenticated `/api/node/*` direct write API, and multi-arch Docker (with optional built-in single-container Cloudflare Tunnel) / CI releases.
 
 > [!NOTE]
 > Deploy production nodes behind HTTPS (Nginx / Caddy / Cloudflare) via `systemd` or Docker Compose ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)). Local build commands below are for development and testing.
@@ -67,7 +68,7 @@ sudo ./target/release/bsb-mesh join --name "Community Node" --services Bilibili
 # Docker Compose (SQLite default; optional `--profile postgres` / `--profile tunnel`)
 docker compose up -d
 
-# Run test suite (78 unit + 188 integration tests; pure SQLite: `--no-default-features`)
+# Run test suite (84 unit + 208 integration tests; pure SQLite: `--no-default-features`)
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -84,11 +85,11 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | Path | Purpose |
 | --- | --- |
 | `src/` | Core node, PQ crypto, protocol, council/trust, federation, TUI, preflight, CLI, i18n |
-| `src/api/` | Upstream-compatible `/api/*`, `/fed/v1/*`, `/api/node/*`, embedded `dashboard.html` |
+| `src/api/` | Upstream-compatible `/api/*`, native `/mesh/v1/*`, `/fed/v1/*`, `/api/node/*`, embedded `dashboard.html` & `avatar.html` |
 | `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 16, snapshot import/export |
 | `networks/` | Built-in `mainnet.toml` template and `testnet.toml` fixture |
 | `docs/` | Bilingual guides, specifications, 12 SVG diagrams, and test vectors |
-| `tests/` & `scripts/` | 188-test suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
+| `tests/` & `scripts/` | 208-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
 | `Dockerfile` / `docker-compose.yml` | Multi-stage image + SQLite / PostgreSQL 16 / Cloudflare Tunnel profiles |
 | `.github/workflows/` | CI + PostgreSQL parity (`ci.yml`) and multi-arch `cargo-zigbuild` releases (`release.yml`) |
 

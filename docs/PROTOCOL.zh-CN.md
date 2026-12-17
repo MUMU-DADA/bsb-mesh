@@ -15,10 +15,10 @@
 5. **一网一结果**：创世数据指纹、创世密钥、起始锚点节点及下文规则的每一项参数共同构成*网络定义（network definition）*（第 5 节）。其哈希即为 `network_id`；节点只与 `network_id` 相同的节点交换数据。在同一个网络内，对于节点所托管的站点（社区节点为 `[node] enabled_services`；活跃锚点节点为全部内置站点），对外返回的结果是创世数据、已存储记录、生效中的锚点名单（[ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 3.4–3.5 节）以及网络定义的纯函数：不混入任何节点密钥或记录到达顺序。程序本身不内置任何密钥：使用另一把创世密钥部署即构成另一个网络。
    - **工作量证明（PoW）**：每条事件无论由谁签名都必须满足工作量证明（`submit_pow_bits` 默认 18；`vote_pow_bits` 默认 14）。它仅用于为存储定价，不能换取话语权。节点更换网络定义后，会将不满足新定义的已存储事件暂时搁置（不再计入结果，也不再向对端提供；若日后新定义重新接纳它们则会恢复）。
    - **时钟**：创建时间超前接收节点本地时钟超过 5 分钟（`MAX_FUTURE_SKEW_MS`，协议常量）的事件或汇总会被暂时拒收，直至其时间戳进入窗口（从对端拉取、超前不超过 24 小时的事件会暂存在容量上限 `<= 2,048` 的内存重试缓冲区中，待进入时间窗后自动重新入库）。连同带过期时间的声明及议会公示期计时，这是节点本地时钟介入结果的唯一之处；因此当两台节点的时钟在此类边界时刻存在偏差时，两者结果可能短暂不一致。
-   - **记录不绑定网络**（仅有一类例外）。只要一条记录的签名与工作量证明有效，它在任何地方都合法；至于它是否算数，则取决于所在网络的定义。这一设计使网络能够在更改网络定义时保留历史数据；同时也意味着一把锚点节点密钥在它担任锚点节点的每一个网络中都会生效：**切勿在主网上复用测试网密钥（节点密钥、桥接密钥或创世密钥）**。唯一的例外是议会治理事件（`council.appoint`、`council.propose` 与 `council.vote`），它们显式写明了所属的 `network`，在其他任何网络中一律无效（但仍像普通记录一样存储和转发）。
+   - **记录不绑定网络**（共识层仅有一类例外，另加第 8 节仅影响展示的 `SignedStatement` 声明）。只要一条共识事件或统计汇总记录的签名与工作量证明有效，它在任何地方都合法；至于它是否算数，则取决于所在网络的定义。这一设计使网络能够在更改网络定义时保留历史数据；同时也意味着一把锚点节点密钥在它担任锚点节点的每一个网络中都会生效：**切勿在主网上复用测试网密钥（节点密钥、桥接密钥或创世密钥）**。共识层的例外是议会治理事件（`council.appoint`、`council.propose` 与 `council.vote`），它们显式写明了所属的 `network`，在其他任何网络中一律无效（但仍像普通记录一样存储和转发）。
    - **投票权重**（完整规则见 [ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 4 节）：锚点节点或其单元内绑定桥的密钥为 `2.0`；此类绑定桥背后的旧版用户为 `1.0`，若位于创世 VIP 名单中则为 `2.0`。完整票按单元（一个锚点节点及其绑定桥）汇总，并对每个单元的总和施加上限截断，从而在存在多个锚点节点时，没有任何单一单元能独自令片段下线（`votes <= -2`）；单个锚点节点时无截断。同一旧版用户在每个单元内只计票一次。其他所有投票者均归入匿名人群：未知原生密钥为 `1.0`，其他任意桥接背后的旧版用户为 `bridge_crowd_vote_milli / 1000`（默认 `0.3`），每座此类桥接总计截断于 `±1.0`，而整个匿名人群对同一片段的净贡献总和截断于 `±crowd_cap_milli / 1000`（默认 `1.0`；且绝不超过单单元上限的一半），因此新生成的密钥或桥接绝无法凭自身改变片段分类。匿名人群绝不会推动片段跨越服务线（`-2`）（无论向下还是向上）：它不能让片段下线（即便创世数据将其初始分数定为 `-1`），也不能拉起由快照初始分加完整票置于服务线以下的片段。当存在多个锚点节点时，必须凑足规定数量的单元才能令片段下线、恢复创世数据原本下线的片段或更改片段分类；匿名人群既不能促成也不能阻挡上述任何操作。提交者自己的反对票会撤回其片段，自己的分类投票立即生效，自己的赞成票则被忽略。已锁定的片段只能通过完整票被拉下线或重分类（连提交者本人也不例外）。
    - 旧版未签名 BSB 扩展写入采用主线 5,000 轮 `getHash(userID, 5000)`（强制 64 字符小写十六进制），并使用独立隔离的 `bridge_keypair` 显式标记为 `"origin": "bridge"`。旧版身份只能向用户直接连接的桥接证明，无法向全网证明；因此某座桥接的用户只有在桥接属于某个锚点节点的单元时才计为完整票（并以原始旧版 ID 显示），否则其标识会被置于命名空间 `bridge:<桥接 key_id 前 24 位十六进制>:<legacy id>` 下。唯一会穿透该命名空间的场景是桥接自身入口：当节点响应某旧版 ID 的 `/api/userInfo` 或 `/api/contributionStats` 时，会一并统计自己桥接为该 ID 提交的记录，因此使用非锚点节点的用户依然能在该节点看到自己的提交；其他节点不会为其做此映射，且全网数据（片段、投票、排行榜、总量）不受任何影响。
-   - 每作者每日配额、峰值 PoW 上浮以及拒收被封禁密钥均属于**节点自身入口针对直连写入的本地门控策略**，绝不应用于从对端拉取的事件，以确保所有节点保存完全相同的记录集合。
+   - 每作者每日配额、峰值 PoW 上浮、拒收被封禁密钥以及拒收已主动停用密钥（`account` 声明 `{deactivated: true}`）的新直投 `segment.*` 记录均属于**节点自身入口针对直连写入的本地门控策略**，绝不应用于从对端拉取的事件，以确保所有节点保存完全相同的记录集合。
 6. **双通道 HTTP 联邦同步**：快速增量游标拉取（`/fed/v1/events?since_seq=...`，远端重建数据库时自动重置）+ 经签名、限流且按对端防抖的轻量级广播通知（`/fed/v1/announce`，对未知 URL 先经 `/fed/v1/info` 握手核验），并辅以基于 16 路自适应**字典序深度优先（lexicographic DFS）**分桶对账接口（`/fed/v1/reconcile?prefix=...`），具备**跨轮次持久化恢复游标**，按**末尾 2 字节**（`event_id[30..32]`，免疫 PoW 前导零导致的桶坍缩）建立索引并支持 `after_id` 叶节点分页。响应页同时受条数上限（500）与字节上限（约 1 MB）约束并携带 `has_more`；拉取端单次响应最多接受 2 MB，且对拉取的事件与汇总页逐条解码，确保尚未支持的未来事件类型、来源或更高格式版本被平稳跳过，既不阻塞游标、不扣罚中继节点，也不会丢失批次附带的作者公钥。从 `known_peers` 发现的对端必须先通过握手验证才会加入，且健康的动态对端绝不会被驱逐。节点严格区分**无效（invalid）**事件（`event_id` 与信封哈希不符或签名验签失败；优先检查，扣罚中继对端）与仅被**拒收（declined）**的事件（时钟超窗、缺少工作量证明、不支持的载荷，以及自身入口的配额、峰值与封禁策略：不扣罚任何节点，游标照常推进）。对端惩罚分每 10 分钟减半。
 7. **从共享日志计算权威**：谁的话算数不由单个节点本地配置。*锚点节点*从网络定义中的起始名单开始；它们通过公开的独立决议事件（`council.propose` + `council.vote`，截止前达到 `n = 2` 时 `2/2`、`n = 3` 时 `2/3`、`n >= 4` 时 `> 2/3` 赞成票，并经过公示期）自行变更名单（亦可激活网内规则升级）；紧急情况下，创世密钥可通过 `council.appoint` 直接指定名单或升级规则；锚点节点共同作出的日常裁决则源自它们的 `trust.attest` 事件（[ANCHORS.zh-CN.md](ANCHORS.zh-CN.md)）。凡是基于锚点名单计算的一切，皆是名单与记录的纯函数；节点得出该名单的过程涉及自身时钟、记忆以及置顶节点（[ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 3.4、3.5 节）。原始事件不可变；每当计算结果变化时，物化视图（`segments_view`）仅针对受影响的脏片段集合增量重算。
 
@@ -58,7 +58,7 @@
 ### 事件类型
 
 - `segment.submit`：创建一个全局 `UUID` 等于 `event_id` 的片段。载荷携带规范 `service`（`"Bilibili"` 或 `"YouTube"`）；`video_id`、`(category, action_type)`（含 YouTube 的 `hook`）与 `cid`（仅 Bilibili 具备 `uses_cid`）均依据内置站点注册表（`src/sites.rs`）校验。重叠片段排序的平票决胜顺序为 `locked > integer(vote_score) > has_genesis_base > earliest time_submitted_ms > vote_score > segment_id`，防止匿名人群投票（多锚点网络下为 `±0.5`）或 PoW ID 刷号挤掉真实片段。
-- `segment.vote`：对任意 `target_uuid`（可为 `SignedEvent` ID 或旧版创世 UUID 字符串）投票。字段包括：`target_uuid`、`service`（规范站点名，默认 `"Bilibili"`）、`rev`、`vote_type`（`"up" | "down" | "undo" | "category"`）、可选 `category`（按 `service` 校验）。物化时忽略 `service` 与目标片段规范 `service` 不匹配的投票。直连非可信 `POST /fed/v1/events` 中指向不存在片段的投票将在入口被拒收。
+- `segment.vote`：对任意 `target_uuid`（可为 `SignedEvent` ID 或旧版创世 UUID 字符串）投票。字段包括：`target_uuid`、`service`（规范站点名，默认 `"Bilibili"`）、`rev`、`vote_type`（`"up" | "down" | "undo" | "category"`）、可选 `category`（按 `service` 校验）。物化时忽略 `service` 与目标片段规范 `service` 不匹配的投票。直连写入（`POST /fed/v1/events` 或 `POST /mesh/v1/events`）中指向本地尚未存储（且未在同批次前序被接受）片段的投票将在入口被拒收。
 - `segment.cid_migrate`：在具备 `uses_cid` 的站点（`service`，默认 `"Bilibili"`；在 `"YouTube"` 等非 CID 站点上被拒绝）上将 `video_id` 下的片段从 `old_cid` 迁移至 `new_cid`。超过半数锚点节点对同一迁移签名后生效。
 - `trust.attest`：锚点节点发布的声明，或桥接针对其所属锚点节点发布的声明（`subject_type`：`"pubkey" | "legacy_user" | "segment" | "video_category"`，`subject_id`，`action`：`"trust" | "ban" | "hide" | "lock" | "revoke"`，可选 `category`，可选 `service`——对 `video_category` 必填/默认 `"Bilibili"`，对全局的 `pubkey`、`legacy_user`、`segment` 主体严格禁止/必须省略，`reason`，`expires_at`）。针对 `(service, video_id, category)` 的 `lock`（以及创世快照中的锁定行，后者严格隔离在其主创世站点作用域内）含义与主线一致：该分类不再接受新提交，且其中凡不属于创世快照的片段无论何时提交均被隐藏（仅有一个锚点节点的网络中，该节点自身密钥的原生提交豁免）；片段自身的 `locked` 标志仅来源于创世快照。声明何时生效见 [ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 4 节。
 - `council.appoint`：紧急创世母/子证书锚点名单任命（及可选网内规则升级）：`network`（网络 ID）、`epoch`（`1 ..= 2^53 - 1`）、可选 `sub_epoch`（`0 ..= 2^53 - 1`，默认 `0`，为 `0` 时省略）、`seq`（必须为 `0`）、`anchors`（1 到 32 个节点密钥，小写十六进制、已排序、无重复；始终为完整名单）、可选 `rules_version`（`RULES_VERSION ..= 1000`），以及——仅限母任命（`sub_epoch == 0`）——可选 `delegate_keys`（`1 ..= 16` 个排序去重的 64 位十六进制创世子证书公钥，为空时省略）与 `delegates_required`（`1 ..= |delegate_keys|`）。仅允许 `origin = "native"`，适用 `submit_pow_bits`，绝不因时间戳而被拒收。见 [ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 3.1–3.2 节。
@@ -70,7 +70,7 @@
 - `GET /fed/v1/info` — 返回节点公钥、协议版本、`genesis_hash`、`network_id`、`event_count`、`latest_seq`、健康的 `known_peers`、`supported_services`、`enabled_services`、`global_root_xor` 以及各站点 `site_roots_xor`。`network_id` 不一致（或缺失）的对端不会进行同步。当携带 `?challenge=<16..64 位小写十六进制>[&target_url=<url>]`（每 IP 每分钟限流 60 次）调用时，节点校验 `target_url` 是否匹配其配置的 `public_url`（不匹配返回 `400`），并使用 `node_kp`（`DOMAIN_NODE_PING_V1`）对 `{bridge_pubkey, challenge, established, genesis_hash, network_id, node_pubkey[, target_url]}` 签名，使锚点节点能够实时见证 `public` 可达性并防范反向代理劫持。
 - `GET /fed/v1/network` — 完整去中心化网络遥测：`self_node`（包含 `node_name`、`genesis_hash`、`supported_services`、`enabled_services`、`configured_services`）、`reconcile`（`root_xor_hash`、`global_root_xor`、`site_roots_xor`）、`stats_federation`（`stats_root_hash`、`site_stats_roots`、`nodes_root_hash`、`profiles_root_hash` 以及汇总/普查/档案计数）、各对端的 RTT/延迟/健康状态/创世匹配/`node_name`、5 层安全漏斗拦截明细，以及 `trust`（含各锚点节点及其 `node_name`、对应绑定桥，以及锚点晋升回填期间可选的 `promotion_notice`）。
 - `GET /metrics` — Prometheus / OpenMetrics 文本指标导出。
-- `GET /dashboard`（以及 `/`、`/stats/overview`、`/stats`、`/stats/nodes`、`/nodes`、`/council`、`/monitor`）— 内置零依赖 6 页面 Web 控制台（`本节点` / `全网总览` / `社区` / `节点` / `治理` / `本机流量`，支持明暗主题、多站点切换器与晋升提示横幅）。注：`GET /api/localMonitor` 仅报告本机流量与进程指标（不同步至对端），默认公开可读，如需访问控制请在反向代理层配置鉴权。
+- `GET /dashboard`（以及 `/`、`/stats/overview`、`/stats`、`/stats/nodes`、`/nodes`、`/council`、`/monitor`）与 `GET /avatar` — 内置零依赖 6 页面 Web 控制台（`本节点` / `全网总览` / `社区` / `节点` / `治理` / `本机流量`，支持明暗主题、多站点切换器与晋升提示横幅）及纯浏览器端 32×32 像素头像制作页（`/avatar`）。注：`GET /api/localMonitor` 仅报告本机流量与进程指标（不同步至对端）；其中的 `recent_audit_logs` 审计日志仅在请求携带 `Authorization: Bearer <local_api_token>` 时返回（否则 `audit_logs_visible: false` 且 `recent_audit_logs: []`）。
 - `GET /fed/v1/reconcile?prefix=<0..4 hex>[&scope=global|<Site>]` — 从内存中的 `ScopedReconcileIndex`（每个逻辑作用域 65,536 个桶）返回最多 16 个子前缀桶 `{ prefix, count, xor_hash }`。
 - `GET /fed/v1/events?since_seq=<u64>&limit=<1..500>[&scopes=global,<Site>,...]`、`?prefix=<1..4 hex bucket prefix>[&scope=global|<Site>]&after_id=<64 hex>&limit=<1..500>` 或 `?ids=<逗号分隔>` — 返回 `{ events, last_seq, has_more }`。快速同步请求 `scopes=global,<双方共同启用的站点>`，使选择性托管的社区节点绝不拉取未启用站点的流量。
   - **投票必须有父记录。** 节点只在本地已存有所投片段（且站点一致）时才存储 `segment.vote`，只在已存有所投提案 `council.propose` 时才存储 `council.vote`；同批次里的父记录要自身被接受后才算数。拉取到的投票找不到父记录时，节点向该对端反查（`?ids=`）；仍然没有，就不存这张票。不存这张票绝不算对端的过错（`bad_score` 不变），也不中止本轮同步：父记录可能是本节点自己拒收的（时钟、规则版本），也可能属于本节点没有托管的站点。父记录因本机时钟而暂存时，投票随它一起暂存。
@@ -88,6 +88,7 @@
 - `POST /fed/v1/stats/nodes` — 经签名、日期窗口、桥接绑定与锚点策略校验的锚点签名 `SignedNodeCensusRollup` 批量入库（上限 25 条 / 512 KB）。
 - `GET /fed/v1/profiles?since_seq=<u64>&limit=<1..500>` — 导出 `{ profiles_root_hash, profiles: [SignedDisplayProfile], last_seq, latest_seq, has_more }`，用于在对端之间同步可变显示名（导出规范自签名的 `pubkey` 档案与可信签名者的 `legacy_user` 档案）。
 - `POST /fed/v1/profiles` — 经签名、PoW 与信任策略校验的 `SignedDisplayProfile` 批量入库（上限 50 条 / 512 KB，每 IP 限流 60/min + 坏签名预算；远端 `legacy_user` 档案要求 `trust.is_trusted(&signer_pubkey)`）。
+- `GET /fed/v1/statements?since_seq=<u64>&limit=<1..500>[&if_root=<64-hex>]` 与 `POST /fed/v1/statements` — 仅影响展示的 `SignedStatement` 声明记录（第 8 节）的对端增量同步与批量入库（上限 20 条 / 512 KB，每 IP 限流 30/min + 坏签名预算）。
 
 ## 4. 锚点节点签名的跳过统计（`SignedStatsRollup`）
 
@@ -107,7 +108,7 @@
    - **对端回传节点自身汇总**：若对端返回的本节点汇总比本地已有版本更新（例如本节点重建或从旧备份恢复了数据库），本节点会采纳它，绝不使计数值低于自己曾公开签发过的数值，并从该修订号继续递增。
    - **时钟与结构保护**：严格 CST 日期边界、未来时钟偏移检查、排序去重的 `segment_id` 条目（禁止控制字符）、`skips > 0` 以及最大条目数上限。
    - **前后矛盾（Equivocation）检测**：同一修订号出现两份不同汇总，或更高修订号调低了仍列出的某片段计数，都会递增 `rollups_equivocations_detected`。这属于签发节点自身的行为；中继该汇总的对端不会受罚（仅中继哈希或签名验证失败的汇总才会受罚）。
-   - **本地客户端防刷**：`POST /api/viewedVideoSponsorTime` 强制实施按 IP 令牌桶、`(IP, UUID)` 冷却去重以及每子网每日额度（IPv4 `/24` 或 IPv6 `/48` 每日 `2,000` 次观看计数）。
+   - **本地客户端防刷**：`POST /api/viewedVideoSponsorTime` 与 `POST /mesh/v1/views` 强制实施按 IP 令牌桶、`(IP, UUID)` 冷却去重以及每子网每日额度（IPv4 `/24` 或 IPv6 `/48` 每日 `2,000` 次观看计数）。
 4. **可验证性边界**：由签名事件派生的统计（提交数、贡献者数、票数）任何人都可依据日志独立重算。跳过次数则具有*可归责性*（每个数字均由具名锚点节点签名并受上限约束）与*可复现性*（持有相同汇总的所有节点显示完全一致的总数；两节点可通过 `stats_root_hash` 互相确认），但在密码学上无法防范不诚实锚点节点在上限内虚报。
 
 ## 5. 网络定义、创世指纹与权威计算
@@ -205,7 +206,8 @@ council_notice_secs=<u64>
 - **接口列表**：
   - `POST /api/node/submitSegments` — 接受单条或批量（`1..=25`）片段（`videoID`、`cid`、`videoDuration`、`service`、`segments` 或扁平字段 `startTime`/`endTime`/`category`/`actionType`/`description`）。强制执行分类锁定规则（本节点为唯一锚点节点时豁免），并对 `(videoID, cid, start_ms, end_ms, category, actionType)` 同时执行批内与数据库幂等去重，返回 `[{ UUID, duplicate, videoID, cid, category, actionType, segment, author, origin: "native" }]`。
   - `POST /api/node/vote` — 以 `node.key` 投出或更新原生投票（`up` / `down` / `undo` / `category`，或数字 `1` / `0` / `20`），自动递增 `rev` 并返回 `{ status: "ok", duplicate, rev, eventID?, author }`。
-  - `POST /api/node/profile` — 更新或清空（`""`）本节点的可变显示名（`{ name }`），签名并广播一条 `SignedDisplayProfile`（返回 `{ nodePubkey, nodeName, rev, unchanged }`）。
+  - `POST /api/node/profile` — 更新或清空（`""`）本节点的可变显示名（`{ name }`），签名并广播一条 `SignedDisplayProfile`（返回 `{ nodePubkey, nodeName, rev, unchanged }`）；在锚点名单 `established` 之前即可调用。
+  - `POST /api/node/statement` — 使用 `node.key` 签名并广播仅影响展示的 `SignedStatement`（请求 `{ kind: "bio" | "avatar" | "announcement" | "hide", ... }`，返回 `{ kind, rev, unchanged, expires_at }`）；在 `established` 之前即可调用。
 - **鉴权边界**：
   - 挂载在宽松的公共 CORS 层之外；任何携带 `Origin` 请求头或非 `none` 的 `Sec-Fetch-Site` 请求头的请求都会立即返回 `403 Forbidden`。
   - **始终要求恒定时间比对的 `Authorization: Bearer <token>`**（缺失或不匹配时返回 `401 Unauthorized`；不存在面向本地回环的无鉴权豁免）。令牌取自 `[node] local_api_token`（执行 `init`/`join` 时自动生成）；若旧配置文件中留空，则取自自动生成的 `0600` 权限文件 `<node_key_dir>/local_api.token`，并由 `bsb-mesh node` 自动读取。
@@ -231,3 +233,16 @@ council_notice_secs=<u64>
 - `GET /mesh/v1/announcements`：当前公告，最紧急的在前。
 - `GET /mesh/v1/nodes`：客户端可用的地址。每个节点每 5 分钟自己检查一遍：地址必须由锚点节点，或昨天以来被锚点节点见证在线的节点声明，并且那里确实有一个声明了该地址的本网节点应答。客户端从任何一个已知地址取得列表，某个地址失败就换下一个。`by_anchor: false` 表示只有社区节点为该地址担保；社区节点可以随意作答，不要在用户没有选择的情况下把人带过去。
 - `POST /api/node/statement`（需要 `local_api_token`），或 `bsb-mesh node set-bio | set-avatar | announce | hide-profile`：本节点自己的声明。
+
+## 9. 原生去中心化客户端 API（`/mesh/v1/*`）
+
+`/mesh/v1/*` 是面向本地持有混合密钥对的原生客户端（如 `bsb-mesh-extension`）的专用接口层，与旧版 `/api/*` 兼容层（不经过 `normalize_legacy_api_path`、绝不接受私密 `userID`、绝不根据浏览器请求头猜测 `service`）及节点间 `/fed/v1/*` 协议物理隔离：
+
+- `GET /mesh/v1/network` — O(1) 零数据库 I/O 的节点与网络能力快照（`protocol`、`version`、`network_id`、`genesis_hash`、`node_pubkey`、`node_name`、`bridge_pubkey`、`public_url`、`service_url`、`established`、`rules_version`、`active_rules_version`、`rules_supported`、`supported_services`、`enabled_services`、`pow`、`capabilities`、`anchors`、`peers`）；`Cache-Control: no-store`。
+- `GET /mesh/v1/segments/{service}/{prefix}` — 路径显式分站的片段与全片标签合并查询（`{service}` 按内置站点表校验，`{prefix}` 为 `4..=32` 位小写十六进制，可选 `category`/`categories` 与 `actionType`/`actionTypes`；受 `established` 门控）。共享进程内 `segment_cache` 与 8 KB `full_label` 前缀位图，始终返回 `200 OK`（空结果返回 `[]`）、`ETag`/`304`、预压缩 `gzip` 与 `Cache-Control: public`。
+- `GET /mesh/v1/locks/{service}/{prefix}` 与 `GET /mesh/v1/lock-reasons/{service}/{video_id}` — 路径显式分站的锁定分类前缀查询（由 8 KB `genesis_lock` 前缀位图加速）与单视频锁定原因查询（受 `established` 门控；`Cache-Control: public`）。
+- `GET /mesh/v1/users/{key_id}` — 原生 64 位十六进制混合公钥 `key_id` 的贡献统计、权威标记（`is_anchor`、`trusted`、`banned`）及扁平化 `Introduction`（`bio`、`avatar`、`deactivated`、`hidden_by`）；拒绝旧版 `userID` 字符串（`400`；受 `established` 门控；`Cache-Control: no-store`）。
+- `POST /mesh/v1/events` — 原生客户端自签名事件批量提交（`1..=25` 条 `SignedEvent`，上限 `512 KB`，执行浏览器 `Origin` 校验与按 IP 坏签名预算）。
+- `GET /mesh/v1/profiles` 与 `POST /mesh/v1/profiles` — 查询（`?since_seq=&limit=`）与提交（`1..=50` 条，上限 `512 KB`）自签名 `SignedDisplayProfile` 显示名档案。
+- `POST /mesh/v1/views` — 原生匿名跳过上报（支持 JSON、表单或查询参数传入 `uuid`/`UUID`；共享按 IP 速率限制、`(IP, UUID)` 冷却去重与 `/24` / `/48` 每日子网配额；返回 `{ "ok": true, "recorded": bool }`，`Cache-Control: no-store`）。
+- `POST /mesh/v1/statements`、`GET /mesh/v1/statements/{key_id}`、`GET /mesh/v1/avatars`、`GET /mesh/v1/announcements`、`GET /mesh/v1/nodes` — 签名声明与经核验的客户端服务地址发现（详见第 8 节）。

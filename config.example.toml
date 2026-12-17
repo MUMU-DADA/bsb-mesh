@@ -14,8 +14,8 @@
 # With it set, `import-genesis` refuses any other file and the node refuses to start on other data.
 # Empty: not pinned (fine for a private test network).
 genesis_hash = ""
-# Optional per-site genesis fingerprints (empty by default; mainnet starts from Bilibili genesis
-# and grows additional built-in sites incrementally).
+# Optional per-site genesis fingerprints (empty by default; mainnet pins Bilibili and YouTube,
+# and can grow additional built-in sites incrementally).
 # [network.genesis_hashes]
 # Bilibili = ""
 # YouTube = ""
@@ -67,7 +67,7 @@ council_notice_secs = 259200
 # Optional human-readable display name for this node (mutable presentation alias only;
 # core identity remains node_pubkey). Auto-signed and synced across peers when non-empty.
 name = ""
-# Listening address for both BSB compatible /api/* and Federation /fed/v1/*
+# Listening address for BSB-compatible /api/*, native client /mesh/v1/*, and Federation /fed/v1/*
 # Use "[::]:9876" for native dual-stack IPv4 + IPv6 listening.
 listen = "127.0.0.1:9876"
 # Public base URL advertised to federation peers (optional; must be public https:// in production)
@@ -82,18 +82,21 @@ db_path = "./data/bsb-mesh.db"
 node_key_path = "./data/node.key"
 # Dedicated Legacy Bridge signing key (isolated from node admin/trust key)
 bridge_key_path = "./data/bridge.key"
-# Number of read-only SQLite connections
+# Number of read-only SQLite connections (runtime default when omitted: 4 on <= 2 GiB RAM hosts, 8 otherwise)
 read_pool_size = 8
 # Reverse proxies whose forwarding headers are believed (exact IPs or CIDRs). The node speaks plain
 # HTTP, so in production it sits behind one; list it here or every user shares one rate-limit bucket.
 trusted_proxies = [
   # "127.0.0.1",
 ]
+# Optional extra allowed browser Origin values for cross-origin write endpoints (/api/*, /mesh/v1/*, /fed/v1/*)
+allowed_origins = []
 # Header carrying the real client IP when the request comes from a trusted proxy, e.g.
 # "cf-connecting-ip" or "x-real-ip". Empty: use X-Forwarded-For, read from the right.
 client_ip_header = ""
 # Bearer token for local/automated node write endpoints (/api/node/submitSegments, /api/node/vote,
-# /api/node/profile). These endpoints ALWAYS require constant-time `Authorization: Bearer <token>`
+# /api/node/profile, /api/node/statement) and for reading `recent_audit_logs` on GET /api/localMonitor.
+# `/api/node/*` endpoints ALWAYS require constant-time `Authorization: Bearer <token>`
 # authentication (no unauthenticated loopback bypass) and reject browser `Origin` / cross-site
 # `Sec-Fetch-Site` requests. `bsb-mesh init` / `join` fills this automatically; if left empty, the
 # node auto-generates a `0600` `<node_key_dir>/local_api.token` sidecar read by `bsb-mesh node`.
@@ -120,14 +123,14 @@ hdd_covering_index = false
 [bsb_api]
 # Empty query HTTP status: 200 (default, matches BilibiliSponsorBlock) or 404 (YouTube SB style)
 empty_status = 200
-# Short CDN/browser cache max-age in seconds for /api/skipSegments/*
+# Short CDN/browser cache max-age in seconds for /api/skipSegments* and /mesh/v1/segments/*
 cache_max_age_secs = 15
 stale_while_revalidate_secs = 60
-# Flush interval for async viewedVideoSponsorTime counter
+# Flush interval for async viewedVideoSponsorTime / /mesh/v1/views counter
 view_flush_interval_secs = 30
 # Optional path to a local JSON file served at GET /api/ota (empty = disabled, returns 503)
 ota_file = ""
-# Optional in-process LRU response cache size in MiB for /api/skipSegments* (0 = disabled)
+# Optional in-process LRU response cache size in MiB for /api/skipSegments* and /mesh/v1/segments/* (0 = disabled)
 segment_cache_mb = 0
 
 [legacy_bridge]
@@ -148,7 +151,7 @@ enforce_mainline_vote_rules = true
 # Adaptive PoW surge protection: raise PoW by +4 bits for direct posts while more than this many
 # properly mined events per second from keys without authority are being pushed at this node (0 disables)
 adaptive_surge_per_sec = 50
-# Maximum daily events one author without authority may PUSH to this node directly (POST /fed/v1/events).
+# Maximum daily events one author without authority may PUSH to this node directly (POST /fed/v1/events or POST /mesh/v1/events).
 # Events pulled from peers are not counted: every node would count differently and reject history.
 max_daily_submits_per_untrusted = 50
 max_daily_votes_per_untrusted = 200
@@ -176,7 +179,7 @@ reject_private_peers = true
 sync_interval_secs = 15
 # Full prefix-split reconciliation interval (seconds)
 reconcile_interval_secs = 300
-# Outbound /fed/v1/events rate limit per client IP per minute
+# Outbound pull rate limit per client IP per minute (/fed/v1/* and GET /mesh/v1/profiles)
 max_outbound_pulls_per_ip_per_min = 60
 # Only exchange data with peers of the same network (same network id). Leave this on: switching it
 # off mixes the records of different networks and is only meant for experiments.
@@ -187,16 +190,20 @@ peer_round_timeout_secs = 60
 [stats]
 enabled = true
 # (Which skip reports count is a network rule: only anchor nodes' reports, within fixed caps.)
+# Optional explicit Asia/Shanghai start date ("YYYY-MM-DD") shown in local node telemetry (auto-initialized when empty)
+collection_started_date = ""
+# Periodic rollup sync interval across peers (seconds)
+rollup_sync_interval_secs = 30
 # Minimum seconds between two signed rollups for the same day
 rollup_sign_interval_secs = 300
-# Per-IP rate limit and dedup window for POST /api/viewedVideoSponsorTime
+# Per-IP rate limit and dedup window for POST /api/viewedVideoSponsorTime and POST /mesh/v1/views
 max_views_per_ip_per_min = 120
 view_dedup_window_secs = 300
 
 [logging]
 # Structured zero-PII audit & slow-request log line format on stdout: "text" (default) or "json"
 format = "text"
-# Enable bounded audit & slow-request capture (200-slot memory ring in /api/localMonitor + stdout)
+# Enable bounded audit & slow-request capture (200-slot memory ring read via /api/localMonitor with Bearer local_api_token + non-blocking stdout)
 audit_enabled = true
 # Log requests slower than this threshold in milliseconds (0 disables slow-request logging)
 slow_request_ms = 1000
