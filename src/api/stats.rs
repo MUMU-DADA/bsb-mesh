@@ -1,6 +1,7 @@
 use crate::crypto::{parse_hex_32, sha256_hex};
 use crate::db::node_census::{self as db_census, NodeLeaderboardSort};
 use crate::db::repo;
+use crate::db::statements as db_statements;
 use crate::db::stats::{self as db_stats, LeaderboardFilter, LeaderboardSort};
 use crate::state::AppState;
 use axum::{
@@ -8,7 +9,8 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 use tracing::error;
 
 const STATS_CACHE_TTL_SECS: u64 = 120;
@@ -259,6 +261,16 @@ pub async fn get_community_stats(
     }
 }
 
+/// What a person or node did, together with what it says about itself: the page shows both, and a
+/// second request for the latter would cost another trip around the world.
+#[derive(Serialize)]
+struct WithIntroduction<T> {
+    #[serde(flatten)]
+    stats: T,
+    /// `null` for users of older extensions: they have no key to sign one with.
+    introduction: Option<db_statements::Introduction>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ContributionStatsQuery {
     #[serde(rename = "publicUserID")]
@@ -296,13 +308,18 @@ pub async fn get_contribution_stats(
             let policy = st.stats_policy();
             let now_ms = st.now_ms();
             let baseline = st.db.current_genesis_baseline();
+            let rows_cap = if st.config.storage.hdd_covering_index {
+                db_stats::CONTRIBUTOR_ROWS_CAP_HDD
+            } else {
+                db_stats::CONTRIBUTOR_ROWS_CAP
+            };
             // Submissions this node's own bridge filed for the user while no anchor node answers for the bridge.
             let door_alias = repo::bridge_namespaced_id(&st.bridge_kp.pubkey_hex(), &uid);
             let cs = st
                 .db
                 .reader
                 .with_db(move |conn| {
-                    db_stats::query_bsb_contribution_stats_paginated(
+                    let stats = db_stats::query_bsb_contribution_stats_paginated(
                         conn,
                         &policy,
                         &uid,
@@ -311,7 +328,11 @@ pub async fn get_contribution_stats(
                         baseline.as_deref(),
                         parsed_cursor.as_ref(),
                         limit,
-                    )
+                        rows_cap,
+                    )?;
+                    let introduction =
+                        db_statements::introduction_if_key(conn, &policy.trust, &uid)?;
+                    Ok(WithIntroduction { stats, introduction })
                 })
                 .await?;
             Ok(serde_json::to_vec(&cs)?)
@@ -360,12 +381,14 @@ pub async fn get_node_stats(
             let policy = st.stats_policy();
             let now_ms = st.now_ms();
             let (_, _, events_root_xor) = st.db.reconcile_index.read().unwrap().summary();
+            let epoch = st.db.stats_epoch.load(Ordering::Acquire);
+            let aggregates = st.node_aggregates.clone();
             let resp = st
                 .db
                 .reader
                 .with_db(move |conn| {
                     let stats_root_hash = db_stats::query_stats_root_hash(conn, &policy)?;
-                    db_census::query_node_stats(
+                    db_census::query_node_stats_shared(
                         conn,
                         &policy,
                         now_ms,
@@ -375,6 +398,7 @@ pub async fn get_node_stats(
                         limit,
                         events_root_xor,
                         stats_root_hash,
+                        Some((&aggregates, epoch)),
                     )
                 })
                 .await?;
@@ -443,11 +467,13 @@ pub async fn get_node_contribution(
             let policy = st.stats_policy();
             let now_ms = st.now_ms();
             let pk = node_pk.clone();
+            let epoch = st.db.stats_epoch.load(Ordering::Acquire);
+            let aggregates = st.node_aggregates.clone();
             let found = st
                 .db
                 .reader
                 .with_db(move |conn| {
-                    db_census::query_node_contribution_paginated(
+                    let found = db_census::query_node_contribution_paginated(
                         conn,
                         &policy,
                         &pk,
@@ -455,7 +481,12 @@ pub async fn get_node_contribution(
                         days,
                         parsed_cursor.as_ref(),
                         limit,
-                    )
+                        Some((&aggregates, epoch)),
+                    )?;
+                    let Some(stats) = found else { return Ok(None) };
+                    let introduction =
+                        Some(db_statements::introduction_of(conn, &policy.trust, &pk)?);
+                    Ok(Some(WithIntroduction { stats, introduction }))
                 })
                 .await?;
             match found {

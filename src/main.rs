@@ -2913,17 +2913,34 @@ async fn run_server(cfg: Config) -> Result<()> {
 
     let router = api::build_router(state.clone());
     let listener = bsb_mesh::state::bind_tcp_listener(addr)?;
-    axum::serve(
+    let (stopping, stop_seen) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = stopping.send(());
+    });
+    // A statistics query on a slow disk can run for minutes. Requests get a moment to finish; what
+    // only reads after that is left behind, and a supervisor never has to kill the process.
+    tokio::select! {
+        res = server => res?,
+        _ = async {
+            let _ = stop_seen.await;
+            tokio::time::sleep(STOP_GRACE).await;
+        } => info!("stopping without waiting for the requests still running"),
+    }
 
     state.flush_view_buffer().await;
+    state.db.close_writer().await;
     info!("bsb-mesh stopped cleanly");
-    Ok(())
+    // (Returning would wait for every read still running on a blocking thread.)
+    std::process::exit(0);
 }
+
+/// How long requests may still run after the signal to stop.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn print_join_init_summary(outcome: &onboarding::JoinOutcome, locale: Locale) {
     let verb = if outcome.created_config {

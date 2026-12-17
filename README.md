@@ -7,7 +7,7 @@
 **Decentralized federated server compatible with [SponsorBlock](https://github.com/ajayyy/SponsorBlockServer) and [BilibiliSponsorBlock](https://github.com/BilibiliSponsorBlock/server) — single Rust binary with built-in `Bilibili` & `YouTube` support.**
 
 ![Rust](https://img.shields.io/badge/Rust-Single%20Binary-DEA584?style=flat-square&logo=rust&logoColor=white)
-![Storage](https://img.shields.io/badge/Storage-SQLite%20%7C%20PostgreSQL%2016-336791?style=flat-square)
+![Storage](https://img.shields.io/badge/Storage-SQLite%20%7C%20PostgreSQL%2018-336791?style=flat-square)
 ![PQ](https://img.shields.io/badge/Signatures-Ed25519%20%2B%20ML--DSA-2E7D32?style=flat-square)
 ![License](https://img.shields.io/badge/License-BSD--3--Clause-blue?style=flat-square)
 
@@ -25,7 +25,7 @@
 SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip sponsors, intros, outros, and highlights. **`bsb-mesh`** is an independent Rust server compatible with the primary upstream REST APIs and CSV snapshots while eliminating single-server lock-in: independent operators run P2P federated nodes (`/fed/v1/*`) converging on byte-identical results within the same network.
 
 - **Protocol-level decentralization**: post-quantum hybrid identities (`Ed25519 + ML-DSA-44/87`), JCS envelopes, LWW-CRDT votes, and dual-channel HTTP + 65,536-bucket DFS reconciliation.
-- **Multi-site single DB**: built-in `Bilibili` & `YouTube` scopes in bundled SQLite (~70 MB RSS on 1C1G) or PostgreSQL 16; anchor nodes host all sites, community nodes choose hosted sites.
+- **Multi-site single DB**: built-in `Bilibili` & `YouTube` scopes in bundled SQLite (~70 MB RSS on 1C1G) or PostgreSQL 18; anchor nodes host all sites, community nodes choose hosted sites.
 - **Zero-touch onboarding & TUI**: hardware `preflight`, automatic P2P genesis bootstrap, Linux one-command `systemd` join, and a 4-tab SSH TUI (`L` toggles `en` / `zh-CN`).
 - **Zero-dependency Web console**: 6 pages (`/dashboard`, `/stats/overview`, `/stats`, `/stats/nodes`, `/council`, `/monitor`) plus browser-only pixel avatar maker (`/avatar`), with live `en` / `zh-CN` switching.
 - **Native `/mesh/v1/*` API & signed statements**: clean path-scoped client API, automatic service discovery (`/mesh/v1/nodes`), anchor announcements, user/node bios, 32×32 pixel avatars, and key deactivation.
@@ -68,7 +68,7 @@ sudo ./target/release/bsb-mesh join --name "Community Node" --services Bilibili
 # Docker Compose (SQLite default; optional `--profile postgres` / `--profile tunnel`)
 docker compose up -d
 
-# Run test suite (84 unit + 208 integration tests; pure SQLite: `--no-default-features`)
+# Run test suite (85 unit + 212 integration tests; pure SQLite: `--no-default-features`)
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -86,11 +86,11 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | --- | --- |
 | `src/` | Core node, PQ crypto, protocol, council/trust, federation, TUI, preflight, CLI, i18n |
 | `src/api/` | Upstream-compatible `/api/*`, native `/mesh/v1/*`, `/fed/v1/*`, `/api/node/*`, embedded `dashboard.html` & `avatar.html` |
-| `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 16, snapshot import/export |
+| `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 18, snapshot import/export |
 | `networks/` | Built-in `mainnet.toml` template and `testnet.toml` fixture |
 | `docs/` | Bilingual guides, specifications, 12 SVG diagrams, and test vectors |
-| `tests/` & `scripts/` | 208-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
-| `Dockerfile` / `docker-compose.yml` | Multi-stage image + SQLite / PostgreSQL 16 / Cloudflare Tunnel profiles |
+| `tests/` & `scripts/` | 212-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
+| `Dockerfile` / `docker-compose.yml` | Multi-stage image + SQLite / PostgreSQL 18 / Cloudflare Tunnel profiles |
 | `.github/workflows/` | CI + PostgreSQL parity (`ci.yml`) and multi-arch `cargo-zigbuild` releases (`release.yml`) |
 
 ## Documentation
@@ -98,7 +98,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | Resource | Description |
 | --- | --- |
 | [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | Illustrated guide to anchor nodes, council resolutions, and genesis certificates |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Production deployment: TUI, `systemd`, Docker, Nginx/Cloudflare, 1C1G, PostgreSQL 16, IPv6 |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Production deployment: TUI, `systemd`, Docker, Nginx/Cloudflare, 1C1G, PostgreSQL 18, IPv6 |
 | [docs/ANCHORS.md](docs/ANCHORS.md) | Formal specification of anchor authority, Rule Set 8 council, and vote caps |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire protocol (`bsb-mesh/v1`), JCS envelopes, sync, DFS reconciliation, CRDT stats |
 | [docs/SIGNATURES.md](docs/SIGNATURES.md) | Post-quantum hybrid signatures (`Ed25519 + ML-DSA-44/87`) & 5-stage anti-DoS funnel |

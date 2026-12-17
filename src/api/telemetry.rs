@@ -80,6 +80,8 @@ pub struct SelfNodeStats {
     pub version: String,
     pub node_pubkey: String,
     pub node_name: String,
+    /// What this node says about itself (`node set-bio`), or empty.
+    pub bio: String,
     pub bridge_pubkey: String,
     pub public_url: String,
     pub genesis_hash: String,
@@ -218,6 +220,7 @@ struct CachedNetworkDbSnapshot {
     profiles_root_hash: String,
     total_profiles: usize,
     pubkey_names: std::collections::HashMap<String, String>,
+    self_bio: String,
 }
 
 pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
@@ -250,6 +253,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             let policy3 = policy.clone();
             let now_ms = st_clone.now_ms();
             let baseline = st_clone.db.current_genesis_baseline();
+            let me = st_clone.node_kp.pubkey_hex();
             let mut node_name_pks: Vec<String> = policy3.trust.anchors.iter().cloned().collect();
             node_name_pks.push(st_clone.node_kp.pubkey_hex());
             for p in st_clone.peers.list_all() {
@@ -286,6 +290,9 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
                         profiles_root_hash,
                         total_profiles,
                         pubkey_names: profile_map.pubkey,
+                        self_bio: crate::db::statements::bios_of(conn, &policy3.trust, &[&me])?
+                            .remove(&me)
+                            .unwrap_or_default(),
                     })
                 })
                 .await?;
@@ -400,6 +407,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
             node_pubkey: self_pk,
             node_name: self_node_name,
+            bio: cached_db.self_bio,
             bridge_pubkey: state.bridge_kp.pubkey_hex(),
             public_url: state.config.node.public_url.clone(),
             genesis_hash: self_genesis.clone(),

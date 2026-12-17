@@ -35,6 +35,8 @@ mod node_census;
 mod onboarding_cli;
 #[path = "suite/pq_signatures.rs"]
 mod pq_signatures;
+#[path = "suite/restart_and_kept_answers.rs"]
+mod restart_and_kept_answers;
 #[path = "suite/review6_node.rs"]
 mod review6_node;
 #[path = "suite/review6_rule.rs"]

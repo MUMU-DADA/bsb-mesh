@@ -13,7 +13,7 @@
 #        docker compose run --rm bsb-mesh import-genesis --config /data/config.toml /data/database.zip
 #
 # Optional profiles:
-#   - High-traffic PostgreSQL 16 backend:
+#   - High-traffic PostgreSQL 18 backend:
 #       BSB_PG_PASSWORD='strong-random-password' docker compose --profile postgres up -d
 #       (set [storage] backend = "postgres" and url = "postgres://bsb_mesh:<pw>@postgres:5432/bsb_mesh" in data/config.toml)
 #   - Single-container zero-open-port Cloudflare Tunnel (built into bsb-mesh image, no Compose needed):
@@ -57,7 +57,9 @@ services:
       retries: 3
 
   postgres:
-    image: postgres:16-alpine
+    # 18 is the oldest version the program accepts. Data of an older major version is not picked up
+    # (the image refuses to start on it): see section 1.4 of docs/DEPLOYMENT.md.
+    image: postgres:18-alpine
     container_name: bsb-mesh-postgres
     profiles: ["postgres"]
     restart: unless-stopped
@@ -66,7 +68,7 @@ services:
       POSTGRES_USER: ${BSB_PG_USER:-bsb_mesh}
       POSTGRES_PASSWORD: ${BSB_PG_PASSWORD:?set BSB_PG_PASSWORD in environment or .env}
     volumes:
-      - bsb_pgdata:/var/lib/postgresql/data
+      - bsb_pgdata:/var/lib/postgresql
     logging:
       driver: json-file
       options:

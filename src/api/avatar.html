@@ -19,21 +19,10 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.55 var(--sans); }
-  /* the same bar as on the console's pages */
-  .top { position: sticky; top: 0; z-index: 5; background: var(--page); border-bottom: 1px solid var(--line); }
-  .top-in { max-width: 1200px; margin: 0 auto; padding: 0 18px; display: flex; align-items: center; gap: 18px; min-height: 56px; }
-  .brand { display: flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; font-weight: 680; font-size: 16px; white-space: nowrap; }
-  .brand svg { flex: none; color: var(--accent); }
-  .nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
-  .nav::-webkit-scrollbar { display: none; }
-  .nav a { position: relative; padding: 17px 12px; color: var(--ink2); text-decoration: none; font-size: 14px; white-space: nowrap; }
-  .nav a:hover { color: var(--ink); }
-  .nav a[aria-current="page"] { color: var(--ink); font-weight: 650; }
-  .nav a[aria-current="page"]::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; }
-  .top-r { margin-left: auto; display: flex; gap: 8px; }
-  .top-r button { padding: 4px 11px; font-size: 13px; white-space: nowrap; }
-  @media (max-width: 900px) { .top-in { flex-wrap: wrap; gap: 0 12px; padding-top: 10px; } .nav { order: 3; width: 100%; } .nav a { padding: 12px 12px; } }
-  @media (max-width: 560px) { .nav { margin: 0 -7px; } .nav a { padding: 12px 7px; } }
+  .bar { display: flex; align-items: center; gap: 8px; margin-bottom: 22px; }
+  .bar a { margin-right: auto; color: var(--ink2); text-decoration: none; font-size: 14px; }
+  .bar a:hover { color: var(--ink); }
+  .bar button { padding: 4px 11px; font-size: 13px; white-space: nowrap; }
   main { max-width: 900px; margin: 0 auto; padding: 28px 18px 60px; }
   h1 { font-size: 26px; line-height: 1.25; margin: 0 0 4px; }
   p { margin: 0; color: var(--ink2); }
@@ -64,16 +53,8 @@
 </style>
 </head>
 <body>
-<header class="top" id="top" hidden>
-  <div class="top-in">
-    <a class="brand" href="/dashboard"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 4.5 5 18.5h16zM13 4.5v9.3M5 18.5l8-4.7 8 4.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" opacity=".55"/><circle cx="13" cy="4.5" r="2.6" fill="currentColor"/><circle cx="5" cy="18.5" r="2.6" fill="currentColor"/><circle cx="21" cy="18.5" r="2.6" fill="currentColor"/><circle cx="13" cy="13.8" r="2.2" fill="var(--page)" stroke="currentColor" stroke-width="1.6"/></svg><span>BSB-Mesh</span></a>
-    <nav class="nav" id="nav">
-      <a href="/dashboard" data-t="network"></a><a href="/stats/overview" data-t="overview"></a><a href="/stats" data-t="community"></a><a href="/stats/nodes" data-t="nodes"></a><a href="/council" data-t="council"></a><a href="/monitor" data-t="monitor"></a><a href="/avatar" aria-current="page" data-t="tab"></a>
-    </nav>
-    <div class="top-r"><button id="lang" lang=""></button><button id="theme" data-t="theme"></button></div>
-  </div>
-</header>
 <main>
+  <div class="bar" id="top" hidden><a id="back" href="/dashboard" data-t="back"></a><button id="lang" lang=""></button><button id="theme" data-t="theme"></button></div>
   <h1 data-t="title"></h1>
   <p data-t="intro"></p>
   <div class="cols">
@@ -119,13 +100,13 @@ document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 
 const zh = /^zh/i.test(get('bsb-lang') || navigator.language || '');
 document.documentElement.lang = zh ? 'zh-CN' : 'en';
 const T = zh ? {
-  title: '制作头像', tab: '头像', network: '本节点', overview: '全网总览', community: '社区', nodes: '节点', council: '治理', monitor: '本机流量', theme: '深色 / 浅色', intro: '32×32 像素，16 种颜色。图片只在这个浏览器里处理，不会上传。',
+  title: '制作头像', back: '← 返回控制台', theme: '深色 / 浅色', intro: '32×32 像素，16 种颜色。图片只在这个浏览器里处理，不会上传。',
   open: '选择图片', clear: '清空', zoom: '放大', lr: '左右', ud: '上下', colours: '颜色', change: '修改选中的颜色',
   pen: '画笔', fill: '填充', pick: '取色', undo: '撤销', grid: '像素网格', preview: '预览', code: '头像代码', copy: '复制代码', copycmd: '复制节点命令',
   how: '画的内容会自动保存在这个浏览器里。已有代码也可以粘贴到上面的框里继续修改。', howext: '插件用户：等插件支持头像后，在插件设置里粘贴代码。', hownode: '节点运营者：复制节点命令，在服务器上运行。',
   copied: '已复制', badcode: '这不是有效的头像代码', badfile: '无法读取这张图片', nocopy: '浏览器不允许复制，请手动选中代码', board: '画布',
 } : {
-  title: 'Make an Avatar', tab: 'Avatar', network: 'This Node', overview: 'Overview', community: 'Community', nodes: 'Nodes', council: 'Governance', monitor: 'Local Traffic', theme: 'Dark / light', intro: '32×32 pixels, 16 colours. The picture is processed in this browser only and is not uploaded.',
+  title: 'Make an Avatar', back: '← Back to the console', theme: 'Dark / light', intro: '32×32 pixels, 16 colours. The picture is processed in this browser only and is not uploaded.',
   open: 'Choose a picture', clear: 'Clear', zoom: 'Zoom', lr: 'Left/right', ud: 'Up/down', colours: 'Colours', change: 'Change the selected colour',
   pen: 'Pen', fill: 'Fill', pick: 'Pick', undo: 'Undo', grid: 'Pixel grid', preview: 'Preview', code: 'Avatar Code', copy: 'Copy code', copycmd: 'Copy node command',
   how: 'What you draw is kept in this browser. A code you already have can be pasted into the box above to go on editing.', howext: 'Extension users: paste the code into the settings of the extension, once it supports avatars.', hownode: 'Node operators: copy the node command and run it on the server.',
@@ -279,7 +260,10 @@ $('copycmd').onclick = () => copy('bsb-mesh node set-avatar --code ' + encode())
 
 // (Opened from a file there is no console to go back to.)
 $('top').hidden = !/^https?:$/.test(location.protocol);
-const here = document.querySelector('.nav [aria-current]'); $('nav').scrollLeft = here.offsetLeft;
+// Back to the very page the visitor came from, at the same place, when there is one.
+$('back').onclick = e => {
+  if (history.length > 1 && document.referrer.startsWith(location.origin + '/')) { e.preventDefault(); history.back(); }
+};
 $('lang').textContent = zh ? 'English' : '中文'; $('lang').lang = zh ? 'en' : 'zh-CN';
 $('lang').onclick = () => { set('bsb-lang', zh ? 'en' : 'zh-CN'); location.reload(); };
 $('theme').onclick = () => { const r = document.documentElement, next = r.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'; set('bsb-theme', next); r.setAttribute('data-theme', next); draw(true); };

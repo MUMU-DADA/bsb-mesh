@@ -68,7 +68,31 @@ Because a node's entire state is defined by its **immutable genesis snapshot** p
 3. Run `bsb-mesh import-genesis --config config.toml /path/to/database.zip` to load genesis data, and verify with `bsb-mesh verify-genesis --config config.toml`.
 4. Start the node; fast-path cursor sync, 65,536-bucket prefix reconciliation, skip rollups, node census rollups, display profiles (`/fed/v1/profiles`), and signed statements (`/fed/v1/statements`) catch up from peers within seconds until all five root fingerprints match byte-for-byte.
 
-### 1.4 Multi-Site Single-Database Logical Scoping, Per-Site Selection & Lossless L1/L2 Upgrade (`RULES_VERSION = 8`)
+### 1.4 Moving an Older PostgreSQL Database to 18
+
+`bsb-mesh` needs **PostgreSQL 18 or newer**. Connected to an older server it refuses to start and changes nothing. The official `postgres:18` image also keeps its data elsewhere (mount `/var/lib/postgresql`, no longer `/var/lib/postgresql/data`) and refuses to start on the data of an older version.
+
+Export and import, and keep the old database untouched so that you can go back at any time (the old container is called `bsb-pg-old` here):
+
+```bash
+# 1. Stop bsb-mesh (not the old database). Leave <db_path>.council.json, node.key and bridge.key where they are.
+# 2. Start PostgreSQL 18 with a new, empty volume, on another port than the old one:
+docker run -d --name bsb-pg18 --restart unless-stopped \
+  -e POSTGRES_USER=bsb_mesh -e POSTGRES_PASSWORD='<password>' -e POSTGRES_DB=bsb_mesh \
+  -v bsb_pg18:/var/lib/postgresql -p 127.0.0.1:5433:5432 postgres:18-alpine
+# 3. Export the old database to a file and import it into the new one:
+docker exec bsb-pg-old pg_dump -U bsb_mesh -d bsb_mesh -Fc -Z 1 > bsb-mesh.dump
+docker cp bsb-mesh.dump bsb-pg18:/tmp/bsb-mesh.dump
+docker exec bsb-pg18 pg_restore -U bsb_mesh -d bsb_mesh -j 4 --exit-on-error /tmp/bsb-mesh.dump
+docker exec bsb-pg18 psql -U bsb_mesh -d bsb_mesh -c 'VACUUM ANALYZE'
+docker exec bsb-pg18 rm /tmp/bsb-mesh.dump
+# 4. Change the port in [storage] url to 5433, check the genesis data, then start bsb-mesh:
+bsb-mesh verify-genesis --config config.toml
+```
+
+Afterwards compare the event count and root fingerprints in `/fed/v1/info` with another node, and check that `ripe_at_ms` of pending resolutions in `/fed/v1/council?detail=1` is the same as before. Delete the old database only after a few days of stable operation.
+
+### 1.5 Multi-Site Single-Database Logical Scoping, Per-Site Selection & Lossless L1/L2 Upgrade (`RULES_VERSION = 8`)
 
 - **Single-database logical scoping**: whether hosting one site or all built-in sites (currently `Bilibili` and `YouTube`), a node always uses a single physical SQLite file (`bsb-mesh.db`) or a single PostgreSQL database, logically partitioned into a network-wide **`global` scope** and per-site **`site` scopes**.
 - **Community node per-site selection (`[node] enabled_services`)**:
@@ -424,7 +448,7 @@ Optional container modes & Compose profiles:
     -e BSB_PUBLIC_URL='https://node.example.com' \
     ghcr.io/mumudada/bsb-mesh:latest
   ```
-- **High-concurrency PostgreSQL 16 stack**: set `[storage] backend = "postgres"` and `url = "postgres://bsb_mesh:<password>@postgres:5432/bsb_mesh"` in `./data/config.toml`, then run:
+- **High-concurrency PostgreSQL 18 stack**: set `[storage] backend = "postgres"` and `url = "postgres://bsb_mesh:<password>@postgres:5432/bsb_mesh"` in `./data/config.toml`, then run:
   ```bash
   BSB_PG_PASSWORD='replace-with-strong-password' docker compose --profile postgres up -d
   ```
@@ -441,7 +465,7 @@ Optional container modes & Compose profiles:
 
 ### 6.2 CI & Multi-Platform Prebuilt Releases (`.github/workflows/`)
 
-- **[ci.yml](../.github/workflows/ci.yml)**: enforces zero `rusqlite` imports outside `src/db/`, warning-free `--no-default-features` SQLite-only builds, full unit/integration tests, real PostgreSQL 16 cross-engine parity / reconnect / causal-disorder / display-profile / statement-discovery tests, and `Dockerfile` build verification.
+- **[ci.yml](../.github/workflows/ci.yml)**: enforces zero `rusqlite` imports outside `src/db/`, warning-free `--no-default-features` SQLite-only builds, full unit/integration tests, real PostgreSQL 18 cross-engine parity / reconnect / causal-disorder / display-profile / statement-discovery tests, and `Dockerfile` build verification.
 - **[release.yml](../.github/workflows/release.yml)**: pins every third-party GitHub Action to a full commit SHA; on `v*` tag pushes (or manual `workflow_dispatch` dry runs), after all tests pass, cross-compiles and publishes 5 single-binary release archives, `SHA256SUMS.txt`, and GitHub Sigstore **Build Provenance Attestations** (verifiable via `gh attestation verify`):
   - `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` (fully static, zero `glibc` dependency across distros)
   - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` (high-throughput `glibc 2.31` baseline, compatible with Debian 11+ / Ubuntu 20.04+ / RHEL 9+)

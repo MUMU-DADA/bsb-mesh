@@ -1445,7 +1445,40 @@ pub mod pg {
     /// Initialize the full PostgreSQL schema using explicit `TEXT COLLATE "C"` binary byte
     /// ordering on every text column so query ordering and all four cryptographic roots match
     /// SQLite identically regardless of server locale.
+    /// The oldest PostgreSQL major version this program works with.
+    pub const MIN_POSTGRES_MAJOR: i64 = 18;
+
+    fn require_supported_server(conn: &PgConn) -> Result<()> {
+        let found: i64 = conn.query_row(
+            "SELECT CAST(current_setting('server_version_num') AS BIGINT)",
+            sql_params![],
+            |r| r.get(0),
+        )?;
+        check_server_version(found)
+    }
+
+    /// `version_num` as PostgreSQL reports it: 180007 is 18.7.
+    pub(crate) fn check_server_version(version_num: i64) -> Result<()> {
+        let major = version_num / 10_000;
+        anyhow::ensure!(
+            major >= MIN_POSTGRES_MAJOR,
+            "PostgreSQL {major} is too old: bsb-mesh needs PostgreSQL {MIN_POSTGRES_MAJOR} or newer. \
+             Nothing was changed. Move the database first: see section 1.4 of \
+             docs/DEPLOYMENT.md"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_supported_postgresql_versions_are_accepted() {
+        assert!(check_server_version(180_000).is_ok() && check_server_version(190_002).is_ok());
+        let refused = check_server_version(170_006).unwrap_err().to_string();
+        assert!(refused.contains("PostgreSQL 17 is too old"), "{refused}");
+    }
+
     pub fn init_postgres_schema(conn: &PgConn) -> Result<()> {
+        require_supported_server(conn)?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (
@@ -1526,6 +1559,7 @@ pub mod pg {
             ALTER TABLE events ADD COLUMN IF NOT EXISTS scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili';
             ALTER TABLE events_set_aside ADD COLUMN IF NOT EXISTS scope TEXT COLLATE "C" NOT NULL DEFAULT 'Bilibili';
             CREATE INDEX IF NOT EXISTS idx_ev_author ON events(author);
+            CREATE INDEX IF NOT EXISTS idx_ev_origin ON events(origin);
             CREATE INDEX IF NOT EXISTS idx_ev_target ON events(target_uuid);
             CREATE INDEX IF NOT EXISTS idx_ev_kind_author ON events(kind, author);
             CREATE INDEX IF NOT EXISTS idx_ev_video ON events(video_id);
@@ -1650,6 +1684,14 @@ pub mod pg {
                 stat_date TEXT COLLATE "C" NOT NULL,
                 visible_submissions BIGINT NOT NULL,
                 PRIMARY KEY (scope, stat_date)
+            );
+
+            CREATE TABLE IF NOT EXISTS genesis_video_counts (
+                scope TEXT COLLATE "C" NOT NULL,
+                video_id TEXT COLLATE "C" NOT NULL,
+                all_cnt BIGINT NOT NULL,
+                visible_cnt BIGINT NOT NULL,
+                PRIMARY KEY (scope, video_id)
             );
 
             CREATE TABLE IF NOT EXISTS genesis_stats_contributors (

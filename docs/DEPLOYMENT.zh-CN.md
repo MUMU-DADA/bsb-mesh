@@ -68,7 +68,31 @@ PostgreSQL 默认可能受操作系统 locale（如 `en_US.UTF-8` / `zh_CN.UTF-8
 3. 执行 `bsb-mesh import-genesis --config config.toml /path/to/database.zip` 导入创世数据，并用 `bsb-mesh verify-genesis --config config.toml` 核验指纹。
 4. 启动节点后，快通道游标同步、65,536 桶前缀对账、跳过统计汇总、节点普查汇总、展示名称（`/fed/v1/profiles`）与签名声明（`/fed/v1/statements`）会在数秒内自动从对端追平至五项根指纹完全一致。
 
-### 1.4 多站点单库逻辑分域、按需选站与 L1/L2 无损升级（`RULES_VERSION = 8`）
+### 1.4 从旧版 PostgreSQL 搬到 18
+
+`bsb-mesh` 只支持 **PostgreSQL 18 及以上**，连到更旧的版本会直接拒绝启动，不改动任何数据。官方 `postgres:18` 镜像的数据目录也换了位置（挂载 `/var/lib/postgresql`，不再是 `/var/lib/postgresql/data`），遇到旧版数据同样拒绝启动。
+
+用导出再导入的方式搬，旧库原样留着，随时可以切回去（下面假设旧容器名为 `bsb-pg-old`）：
+
+```bash
+# 1. 先停 bsb-mesh（不要停旧数据库）。<db_path>.council.json、node.key、bridge.key 留在原处，不要动。
+# 2. 用一个全新的空数据卷启动 PostgreSQL 18，端口与旧库错开：
+docker run -d --name bsb-pg18 --restart unless-stopped \
+  -e POSTGRES_USER=bsb_mesh -e POSTGRES_PASSWORD='<密码>' -e POSTGRES_DB=bsb_mesh \
+  -v bsb_pg18:/var/lib/postgresql -p 127.0.0.1:5433:5432 postgres:18-alpine
+# 3. 从旧库导出到文件，再导入新库：
+docker exec bsb-pg-old pg_dump -U bsb_mesh -d bsb_mesh -Fc -Z 1 > bsb-mesh.dump
+docker cp bsb-mesh.dump bsb-pg18:/tmp/bsb-mesh.dump
+docker exec bsb-pg18 pg_restore -U bsb_mesh -d bsb_mesh -j 4 --exit-on-error /tmp/bsb-mesh.dump
+docker exec bsb-pg18 psql -U bsb_mesh -d bsb_mesh -c 'VACUUM ANALYZE'
+docker exec bsb-pg18 rm /tmp/bsb-mesh.dump
+# 4. 把 [storage] url 的端口改成 5433，核对创世数据，再启动 bsb-mesh：
+bsb-mesh verify-genesis --config config.toml
+```
+
+启动后确认 `/fed/v1/info` 的事件数和根指纹与其他节点一致，`/fed/v1/council?detail=1` 里在途决议的 `ripe_at_ms` 与搬家前相同。稳定运行几天后再删旧库。
+
+### 1.5 多站点单库逻辑分域、按需选站与 L1/L2 无损升级（`RULES_VERSION = 8`）
 
 - **单库逻辑分域**：无论托管 1 个还是全部内置站点（当前内置 `Bilibili`、`YouTube`），节点始终只使用单一物理 SQLite 文件（`bsb-mesh.db`）或单一 PostgreSQL Database；数据库逻辑划分为全网共享的 **`global` 域**与按站隔离的 **`site` 域**。
 - **社区节点按需选站（`[node] enabled_services`）**：
@@ -423,7 +447,7 @@ docker compose up -d
     -e BSB_PUBLIC_URL='https://node.example.com' \
     ghcr.io/mumudada/bsb-mesh:latest
   ```
-- **高并发 PostgreSQL 16 组合**：在 `./data/config.toml` 中设置 `[storage] backend = "postgres"` 与 `url = "postgres://bsb_mesh:<密码>@postgres:5432/bsb_mesh"` 后启动：
+- **高并发 PostgreSQL 18 组合**：在 `./data/config.toml` 中设置 `[storage] backend = "postgres"` 与 `url = "postgres://bsb_mesh:<密码>@postgres:5432/bsb_mesh"` 后启动：
   ```bash
   BSB_PG_PASSWORD='replace-with-strong-password' docker compose --profile postgres up -d
   ```
@@ -440,7 +464,7 @@ docker compose up -d
 
 ### 6.2 CI 与多平台预编译发布（`.github/workflows/`）
 
-- **[ci.yml](../.github/workflows/ci.yml)**：自动校验 `src/db/` 外零 `rusqlite` 引用、`--no-default-features` 纯 SQLite 零警告编译、全量单元/集成测试、真实 PostgreSQL 16 跨引擎对等/断线重连/因果乱序收敛/展示名/签名声明与服务发现测试，以及 `Dockerfile` 构建验证。
+- **[ci.yml](../.github/workflows/ci.yml)**：自动校验 `src/db/` 外零 `rusqlite` 引用、`--no-default-features` 纯 SQLite 零警告编译、全量单元/集成测试、真实 PostgreSQL 18 跨引擎对等/断线重连/因果乱序收敛/展示名/签名声明与服务发现测试，以及 `Dockerfile` 构建验证。
 - **[release.yml](../.github/workflows/release.yml)**：所有第三方 GitHub Action 均锁定到完整 commit SHA；推送 `v*` 标签（或手动 `workflow_dispatch` 预演）时，在全量测试通过后自动交叉编译并打包 5 份单二进制发行包、`SHA256SUMS.txt` 以及 GitHub Sigstore **Build Provenance Attestation**（可通过 `gh attestation verify` 校验）：
   - `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`（全静态链接，跨发行版零 `glibc` 依赖）
   - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`（基于 `glibc 2.31` 目标的高吞吐发行版，兼容 Debian 11+ / Ubuntu 20.04+ / RHEL 9+）

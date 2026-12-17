@@ -252,6 +252,16 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             PRIMARY KEY (scope, stat_date)
         );
 
+        -- How many genesis segments a video has, for the videos the statistics asked about.
+        -- Only a cache: filled while running, dropped when the genesis data changes.
+        CREATE TABLE IF NOT EXISTS genesis_video_counts (
+            scope TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            all_cnt INTEGER NOT NULL,
+            visible_cnt INTEGER NOT NULL,
+            PRIMARY KEY (scope, video_id)
+        ) WITHOUT ROWID;
+
         CREATE TABLE IF NOT EXISTS genesis_stats_contributors (
             scope TEXT NOT NULL,
             contributor_id TEXT NOT NULL,
@@ -434,6 +444,7 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
         CREATE INDEX IF NOT EXISTS idx_lock_hash4 ON lock_category_hashes(hash_prefix4);
 
         CREATE INDEX IF NOT EXISTS idx_ev_author ON events(author);
+        CREATE INDEX IF NOT EXISTS idx_ev_origin ON events(origin);
         CREATE INDEX IF NOT EXISTS idx_ev_target ON events(target_uuid);
         CREATE INDEX IF NOT EXISTS idx_ev_kind_author ON events(kind, author);
         CREATE INDEX IF NOT EXISTS idx_ev_video ON events(video_id);
@@ -1808,6 +1819,14 @@ pub enum WriteCommand {
         value: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// Keep per-video genesis counts that `baseline` had to look up.
+    KeepVideoCounts {
+        baseline: Arc<stats::GenesisStatsBaseline>,
+        rows: Vec<stats::VideoCountRow>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Finish what was queued before this, close the database and answer.
+    Close { reply: oneshot::Sender<()> },
 }
 
 struct WriterInner {
@@ -2110,6 +2129,7 @@ impl SegmentIdSet {
 }
 
 const META_GENESIS_PREFIX_BITMAPS_V1: &str = "genesis_prefix_bitmaps_v1";
+const META_FULL_LABEL_OVERLAY_V1: &str = "full_label_overlay_v1";
 
 /// Lock-free 65,536-bit (`8 KB`) prefix4 existence bitmap (`0x0000..=0xffff`).
 /// While `ready` is `false`, [`Self::may_contain`] conservatively returns `true` so callers fall
@@ -2164,6 +2184,10 @@ impl PrefixBitmap64k {
         self.ready.store(true, Ordering::Release);
     }
 
+    fn words(&self) -> [u64; 1024] {
+        std::array::from_fn(|i| self.words[i].load(Ordering::Relaxed))
+    }
+
     pub fn or_words(&self, src: &[u64; 1024]) {
         for (i, &w) in src.iter().enumerate() {
             if w != 0 {
@@ -2209,6 +2233,17 @@ struct PersistedGenesisPrefixBitmaps {
     ready_sites: Vec<String>,
     full_hex: BTreeMap<String, String>,
     lock_hex: BTreeMap<String, String>,
+}
+
+/// The `full` labels that events brought in, up to and including `upto_seq`. Whether a segment is a
+/// `full` label and which prefix it belongs to never changes after it is stored, so a later start
+/// only has to look at the events after `upto_seq`.
+#[derive(Serialize, Deserialize)]
+struct PersistedFullLabelOverlay {
+    genesis_hash: String,
+    ready_sites: Vec<String>,
+    upto_seq: i64,
+    full_hex: BTreeMap<String, String>,
 }
 
 /// Per-site 8 KB `hash_prefix4` existence bitmaps for `/api/videoLabels` (`action_type = 'full'`)
@@ -2273,23 +2308,121 @@ impl ServicePrefixBitmaps {
             .all(|(_, b)| b.full_labels.is_ready() && b.genesis_locks.is_ready())
     }
 
-    pub(crate) fn overlay_event_touched_full_labels(&self, conn: &dyn DbConn) -> Result<()> {
-        conn.query_each(
-            "SELECT s.service, s.hash_prefix4
-             FROM segments_view s
-             WHERE s.segment_id IN (SELECT DISTINCT target_uuid FROM events WHERE target_uuid IS NOT NULL)
-               AND s.action_type = 'full'",
+    /// Mark the prefixes of all `full` labels that events refer to. Every one of them costs a
+    /// random read in the largest table (minutes on a hard disk, with the port still closed), so
+    /// what was found is kept and the next start continues from there.
+    /// Returns how many events it had to look at.
+    pub(crate) fn overlay_event_touched_full_labels(
+        &self,
+        conn: &dyn DbConn,
+        genesis_hash: &str,
+        ready_sites: &BTreeSet<String>,
+    ) -> Result<u64> {
+        let keep = !genesis_hash.is_empty() && genesis_hash != "none";
+        let newest: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(ingest_seq), 0) FROM events",
             sql_params![],
-            |r| {
-                let svc: String = r.get(0)?;
-                let p4_s: String = r.get(1)?;
-                if let Ok(p4) = u16::from_str_radix(&p4_s, 16) {
-                    self.record_full_label(&svc, p4);
-                }
-                Ok(())
-            },
+            |r| r.get(0),
         )?;
-        Ok(())
+        let known = if keep {
+            Self::load_overlay(conn, genesis_hash, ready_sites)?.filter(|(upto, _)| *upto <= newest)
+        } else {
+            None
+        };
+        let mut mark = |r: &backend::DbRow<'_>| -> Result<()> {
+            let svc: String = r.get(0)?;
+            let p4_s: String = r.get(1)?;
+            if let Ok(p4) = u16::from_str_radix(&p4_s, 16) {
+                self.record_full_label(&svc, p4);
+            }
+            Ok(())
+        };
+        let looked_at = match known {
+            Some((upto, words)) => {
+                for (name, b) in &self.sites {
+                    if let Some(w) = words.get(name) {
+                        b.full_labels.or_words(w);
+                    }
+                }
+                if upto == newest {
+                    return Ok(0);
+                }
+                conn.query_each(
+                    "SELECT s.service, s.hash_prefix4
+                     FROM segments_view s
+                     WHERE s.segment_id IN (
+                         SELECT DISTINCT target_uuid FROM events
+                         WHERE ingest_seq > ?1 AND target_uuid IS NOT NULL
+                     ) AND s.action_type = 'full'",
+                    sql_params![upto],
+                    &mut mark,
+                )?;
+                (newest - upto) as u64
+            }
+            None => {
+                conn.query_each(
+                    "SELECT s.service, s.hash_prefix4
+                     FROM segments_view s
+                     WHERE s.segment_id IN (SELECT DISTINCT target_uuid FROM events WHERE target_uuid IS NOT NULL)
+                       AND s.action_type = 'full'",
+                    sql_params![],
+                    &mut mark,
+                )?;
+                newest as u64
+            }
+        };
+        if keep {
+            let state = PersistedFullLabelOverlay {
+                genesis_hash: genesis_hash.to_string(),
+                ready_sites: ready_sites.iter().cloned().collect(),
+                upto_seq: newest,
+                full_hex: self
+                    .sites
+                    .iter()
+                    .map(|(name, b)| {
+                        (name.to_string(), PrefixBitmap64k::encode_words_hex(&b.full_labels.words()))
+                    })
+                    .collect(),
+            };
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                sql_params![META_FULL_LABEL_OVERLAY_V1, &serde_json::to_string(&state)?],
+            )?;
+        }
+        Ok(looked_at)
+    }
+
+    /// What an earlier start kept, if it belongs to the same genesis data and the same sites.
+    #[allow(clippy::type_complexity)]
+    fn load_overlay(
+        conn: &dyn DbConn,
+        genesis_hash: &str,
+        ready_sites: &BTreeSet<String>,
+    ) -> Result<Option<(i64, BTreeMap<&'static str, [u64; 1024]>)>> {
+        let raw: Option<String> = conn.query_opt(
+            "SELECT value FROM meta WHERE key = ?1",
+            sql_params![META_FULL_LABEL_OVERLAY_V1],
+            |r| r.get(0),
+        )?;
+        let Some(p) = raw.and_then(|s| serde_json::from_str::<PersistedFullLabelOverlay>(&s).ok())
+        else {
+            return Ok(None);
+        };
+        if p.genesis_hash != genesis_hash
+            || !p.ready_sites.iter().eq(ready_sites.iter())
+            || p.upto_seq < 0
+        {
+            return Ok(None);
+        }
+        let mut words = BTreeMap::new();
+        for s in crate::sites::BUILTIN_SITES {
+            match p.full_hex.get(s.name).and_then(|h| PrefixBitmap64k::decode_words_hex(h)) {
+                Some(w) => words.insert(s.name, w),
+                None => return Ok(None),
+            };
+        }
+        Ok(Some((p.upto_seq, words)))
     }
 
     pub(crate) fn compute_genesis_bitmaps_from_conn(
@@ -2458,7 +2591,9 @@ impl ServicePrefixBitmaps {
         ready_sites: &BTreeSet<String>,
         hdd_covering_index: bool,
     ) -> Result<()> {
-        self.overlay_event_touched_full_labels(conn)?;
+        // New genesis rows: events that came first may refer to them, so nothing kept counts.
+        conn.execute("DELETE FROM meta WHERE key = ?1", sql_params![META_FULL_LABEL_OVERLAY_V1])?;
+        self.overlay_event_touched_full_labels(conn, genesis_hash, ready_sites)?;
         let (full_map, lock_map) =
             Self::compute_genesis_bitmaps_from_conn(conn, hdd_covering_index)?;
         self.apply_computed_and_mark_ready(&full_map, &lock_map);
@@ -2480,7 +2615,14 @@ impl ServicePrefixBitmaps {
         ready_sites: &BTreeSet<String>,
         hdd_covering_index: bool,
     ) -> Result<()> {
-        self.overlay_event_touched_full_labels(conn)?;
+        let started = std::time::Instant::now();
+        let looked_at = self.overlay_event_touched_full_labels(conn, genesis_hash, ready_sites)?;
+        if looked_at > 0 {
+            info!(
+                "Checked {looked_at} event(s) for full-video labels in {:.1}s",
+                started.elapsed().as_secs_f64()
+            );
+        }
         if self.try_load_persisted(conn, genesis_hash, ready_sites)? {
             return Ok(());
         }
@@ -3313,6 +3455,37 @@ impl DbHandle {
             Err(e) => {
                 warn!("Background prefix4 existence bitmap warmup failed (continuing with DB fallback): {e:#}");
             }
+        }
+    }
+
+    /// Keep the per-video genesis counts looked up since the last call, so that they are there
+    /// after a restart. In small portions: other writes do not wait behind them.
+    pub async fn keep_video_counts(&self) -> Result<usize> {
+        let Some(baseline) = self.genesis_baseline.read().unwrap().clone() else {
+            return Ok(0);
+        };
+        let rows = baseline.take_new_video_counts();
+        for part in rows.chunks(1_000) {
+            let (tx, rx) = oneshot::channel();
+            self.writer_tx()
+                .send(WriteCommand::KeepVideoCounts {
+                    baseline: baseline.clone(),
+                    rows: part.to_vec(),
+                    reply: tx,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("writer channel closed"))?;
+            rx.await.map_err(|_| anyhow::anyhow!("writer channel closed"))??;
+        }
+        Ok(rows.len())
+    }
+
+    /// Finish the queued writes and close the writing connection. Every later write fails, so
+    /// this is the last thing before the process ends.
+    pub async fn close_writer(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.writer_tx().send(WriteCommand::Close { reply: tx }).await.is_ok() {
+            let _ = rx.await;
         }
     }
 
@@ -4774,6 +4947,25 @@ fn writer_loop(
                     )
                     .map(|_| ());
                 let _ = reply.send(res);
+            }
+            WriteCommand::KeepVideoCounts { baseline, rows, reply } => {
+                // Counts of genesis data that was replaced meanwhile are worth nothing.
+                let current = genesis_baseline
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|b| Arc::ptr_eq(b, &baseline));
+                let res = if current {
+                    stats::GenesisStatsBaseline::store_video_counts(conn.as_ref(), &rows)
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(res);
+            }
+            WriteCommand::Close { reply } => {
+                drop(conn);
+                let _ = reply.send(());
+                return;
             }
         }
     }

@@ -21,7 +21,11 @@ use std::sync::{
 };
 
 const MAX_GENESIS_LOOKUP_CACHE_ENTRIES: usize = 250_000;
-const MEGA_CONTRIBUTOR_GENESIS_PROBE_CAP: i64 = 5_000;
+/// Above this many segments an account's sums come from the summary tables, and of its genesis
+/// segments only some are listed: reading them all is one random disk read for each.
+pub(crate) const CONTRIBUTOR_ROWS_CAP: i64 = 5_000;
+/// The same on a hard disk, which manages about a hundred such reads a second.
+pub(crate) const CONTRIBUTOR_ROWS_CAP_HDD: i64 = 300;
 
 /// Parse an opaque keyset pagination cursor `"<time_submitted_ms>:<segment_id>"`.
 pub fn parse_segment_cursor(raw: Option<&str>) -> Option<(i64, String)> {
@@ -580,6 +584,9 @@ pub struct ScopeStatsBaseline {
     pub daily_submissions: HashMap<Box<str>, u64>,
 }
 
+/// `(scope, video_id, genesis segments, visible genesis segments)`
+pub(crate) type VideoCountRow = (String, String, i32, i32);
+
 /// Persisted per-site & global immutable aggregates over genesis rows (`has_genesis_base = 1`).
 ///
 /// Loaded in O(1) (`< 2 ms`, `< 1 MiB` RAM) at `DbHandle::open` from `genesis_stats_scalars`,
@@ -597,6 +604,8 @@ pub struct GenesisStatsBaseline {
     /// Immutable `(scope_key, video_id) -> (all_genesis_cnt, visible_genesis_cnt)` lookup memo,
     /// eliminating thousands of random 4KB page reads into 23M-row `segments_view` on cache misses.
     genesis_video_counts: DashMap<(String, String), (i32, i32)>,
+    /// Those of them that are not in the database table of the same name yet.
+    new_video_counts: std::sync::Mutex<Vec<VideoCountRow>>,
     /// Immutable `(scope_key, contributor_id) -> Option<(vis_subs, base_skips, base_saved_ms)>` memo.
     genesis_contrib_totals: DashMap<(String, String), Option<(u64, u64, u64)>>,
     /// Epoch-keyed `scope_key -> (stats_epoch, Arc<ViewDelta>)` memo when attached to `DbHandles`.
@@ -618,6 +627,7 @@ impl GenesisStatsBaseline {
             sole_site_scope,
             empty_scope: ScopeStatsBaseline::default(),
             genesis_video_counts: DashMap::new(),
+            new_video_counts: std::sync::Mutex::new(Vec::new()),
             genesis_contrib_totals: DashMap::new(),
             view_delta_cache: DashMap::new(),
             stats_epoch: RwLock::new(None),
@@ -674,7 +684,73 @@ impl GenesisStatsBaseline {
         if self.genesis_video_counts.len() >= MAX_GENESIS_LOOKUP_CACHE_ENTRIES {
             self.genesis_video_counts.clear();
         }
+        let mut new = self.new_video_counts.lock().unwrap_or_else(|e| e.into_inner());
+        if new.len() < MAX_GENESIS_LOOKUP_CACHE_ENTRIES {
+            new.push((key.0.clone(), key.1.clone(), counts.0, counts.1));
+        }
+        drop(new);
         self.genesis_video_counts.insert(key, counts);
+        Ok(counts)
+    }
+
+    pub(crate) fn take_new_video_counts(&self) -> Vec<VideoCountRow> {
+        std::mem::take(&mut *self.new_video_counts.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Write `rows` to `genesis_video_counts`. The table belongs to one state of the genesis data
+    /// (the one the summary tables were built from); rows of another one go first.
+    pub(crate) fn store_video_counts<C: DbConn + ?Sized>(
+        conn: &C,
+        rows: &[VideoCountRow],
+    ) -> Result<()> {
+        conn.with_tx(|tx| {
+            if !Self::video_counts_are_current(tx)? {
+                tx.execute("DELETE FROM genesis_video_counts", sql_params![])?;
+                tx.execute("DELETE FROM meta WHERE key = 'genesis_video_counts_v'", sql_params![])?;
+                tx.execute(
+                    "INSERT INTO meta (key, value)
+                     SELECT 'genesis_video_counts_v', value FROM meta
+                     WHERE key = 'genesis_stats_baseline_v'",
+                    sql_params![],
+                )?;
+            }
+            for (scope, video_id, all, visible) in rows {
+                tx.execute(
+                    "INSERT INTO genesis_video_counts (scope, video_id, all_cnt, visible_cnt)
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT(scope, video_id) DO NOTHING",
+                    sql_params![scope, video_id, i64::from(*all), i64::from(*visible)],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn video_counts_are_current<C: DbConn + ?Sized>(conn: &C) -> Result<bool> {
+        Ok(conn
+            .query_opt(
+                "SELECT 1 FROM meta a JOIN meta b ON a.value = b.value
+                 WHERE a.key = 'genesis_video_counts_v' AND b.key = 'genesis_stats_baseline_v'",
+                sql_params![],
+                |_| Ok(true),
+            )?
+            .unwrap_or(false))
+    }
+
+    fn load_video_counts<C: DbConn + ?Sized>(
+        conn: &C,
+    ) -> Result<DashMap<(String, String), (i32, i32)>> {
+        let counts = DashMap::new();
+        if Self::video_counts_are_current(conn)? {
+            conn.query_each(
+                "SELECT scope, video_id, all_cnt, visible_cnt FROM genesis_video_counts LIMIT ?1",
+                sql_params![MAX_GENESIS_LOOKUP_CACHE_ENTRIES as i64],
+                |r| {
+                    let n = (r.get::<i64>(2)? as i32, r.get::<i64>(3)? as i32);
+                    counts.insert((r.get::<String>(0)?, r.get::<String>(1)?), n);
+                    Ok(())
+                },
+            )?;
+        }
         Ok(counts)
     }
 
@@ -1237,7 +1313,8 @@ impl GenesisStatsBaseline {
             scopes,
             sole_site_scope,
             empty_scope: ScopeStatsBaseline::default(),
-            genesis_video_counts: DashMap::new(),
+            genesis_video_counts: Self::load_video_counts(conn)?,
+            new_video_counts: std::sync::Mutex::new(Vec::new()),
             genesis_contrib_totals: DashMap::new(),
             view_delta_cache: DashMap::new(),
             stats_epoch: RwLock::new(None),
@@ -3752,6 +3829,7 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
         None,
         None,
         20,
+        CONTRIBUTOR_ROWS_CAP,
     )
 }
 
@@ -3765,6 +3843,7 @@ pub fn query_bsb_contribution_stats_paginated<C: DbConn + ?Sized>(
     baseline: Option<&GenesisStatsBaseline>,
     cursor: Option<&(i64, String)>,
     limit: usize,
+    rows_cap: i64,
 ) -> Result<BsbContributionStatsResponse> {
     let _snap = ReadSnapshotGuard::enter(conn)?;
     let limit = limit.clamp(1, 50);
@@ -3795,7 +3874,7 @@ pub fn query_bsb_contribution_stats_paginated<C: DbConn + ?Sized>(
             "SELECT COUNT(*) FROM (
                  SELECT 1 FROM segments_view WHERE contributor_id = ?1 LIMIT ?2
              ) AS p",
-            sql_params![public_user_id, MEGA_CONTRIBUTOR_GENESIS_PROBE_CAP + 1],
+            sql_params![public_user_id, rows_cap + 1],
             |r| r.get(0),
         )?
     } else {
@@ -3838,7 +3917,7 @@ pub fn query_bsb_contribution_stats_paginated<C: DbConn + ?Sized>(
         }
     };
 
-    if let (true, Some(b_all)) = (probe_cnt > MEGA_CONTRIBUTOR_GENESIS_PROBE_CAP, baseline) {
+    if let (true, Some(b_all)) = (probe_cnt > rows_cap, baseline) {
         // O(1) precomputed genesis summary + exact mainnet non-genesis scan via partial index
         let scope_key = b_all.contributors_scope_key(None);
         let (b_sub, b_sk, b_sv) = b_all

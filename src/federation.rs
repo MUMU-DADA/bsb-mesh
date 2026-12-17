@@ -683,6 +683,9 @@ pub fn spawn_background_loops(state: AppState) {
         tokio::spawn(async move {
             st.db.warm_and_persist_prefix_bitmaps().await;
             crate::api::bsb::warm_total_stats_summary_caches(&st).await;
+            if let Err(e) = st.db.keep_video_counts().await {
+                warn!("could not keep the per-video counts for the next start: {e:#}");
+            }
         });
     }
 
@@ -808,6 +811,9 @@ pub fn spawn_background_loops(state: AppState) {
                     }
                     Ok(_) => {}
                     Err(e) => warn!("DB maintenance failed: {e:#}"),
+                }
+                if let Err(e) = st.db.keep_video_counts().await {
+                    warn!("could not keep the per-video counts for the next start: {e:#}");
                 }
             }
         });

@@ -1580,6 +1580,7 @@ pub struct AppState {
     pub view_dedup: Arc<DashMap<String, Instant>>,
     pub stats_cache: Arc<DashMap<String, (u64, Instant, Vec<u8>)>>,
     pub stats_singleflight: Arc<DashMap<String, Arc<AsyncMutex<()>>>>,
+    pub node_aggregates: Arc<crate::db::node_census::NodeAggregateCache>,
     pub segment_cache: Arc<SegmentResponseCache>,
     pub user_hash_cache: Arc<DashMap<String, String>>,
     pub flush_lock: Arc<AsyncMutex<()>>,
@@ -1732,6 +1733,7 @@ impl AppState {
             view_dedup: Arc::new(DashMap::new()),
             stats_cache: Arc::new(DashMap::new()),
             stats_singleflight: Arc::new(DashMap::new()),
+            node_aggregates: Arc::default(),
             segment_cache: Arc::new(SegmentResponseCache::new(segment_cache_bytes)),
             user_hash_cache: Arc::new(DashMap::new()),
             flush_lock: Arc::new(AsyncMutex::new(())),
@@ -2541,47 +2543,70 @@ impl AppState {
         compute: F,
     ) -> Result<Vec<u8>>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Vec<u8>>> + Send + 'static,
     {
         if !allow_cache {
             return self.run_heavy(compute()).await;
         }
-        let epoch = self.db.stats_epoch.load(Ordering::Relaxed);
-        if let Some(entry) = self.stats_cache.get(cache_key) {
-            let (ce, cat, bytes) = entry.value();
-            if *ce == epoch && cat.elapsed().as_secs() < ttl_secs {
-                self.traffic
-                    .stats_cache_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(bytes.clone());
-            }
+        let arrived = Instant::now();
+        if let Some(bytes) = self.cached_stats_json(cache_key, ttl_secs, None) {
+            return Ok(bytes);
         }
 
-        // Singleflight mutex per cache_key so concurrent misses compute only ONCE
+        // One computation per key at a time. A caller who leaves while waiting here just leaves.
         let lock = self
             .stats_singleflight
             .entry(cache_key.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone();
-        let _sf_guard = lock.lock().await;
-
-        // Re-check cache after acquiring singleflight lock
-        let epoch2 = self.db.stats_epoch.load(Ordering::Relaxed);
-        if let Some(entry) = self.stats_cache.get(cache_key) {
-            let (ce, cat, bytes) = entry.value();
-            if *ce == epoch2 && cat.elapsed().as_secs() < ttl_secs {
-                self.traffic
-                    .stats_cache_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(bytes.clone());
-            }
+        let guard = lock.lock_owned().await;
+        if let Some(bytes) = self.cached_stats_json(cache_key, ttl_secs, Some(arrived)) {
+            return Ok(bytes);
         }
 
         self.traffic
             .stats_cache_misses
             .fetch_add(1, Ordering::Relaxed);
-        let bytes = self.run_heavy(compute()).await?;
+        // From here on the work belongs to a task of its own, together with the lock: when the
+        // caller goes away (a closed page, a proxy that gives up after 100 seconds) the answer is
+        // still finished and kept, and nobody starts the same query a second time meanwhile.
+        let state = self.clone();
+        let key = cache_key.to_string();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let epoch = state.db.stats_epoch.load(Ordering::Relaxed);
+            let bytes = state.run_heavy(compute()).await?;
+            state.keep_stats_json(key, ttl_secs, epoch, bytes.clone());
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("statistics task failed: {e}"))?
+    }
+
+    /// The kept answer for `cache_key`, if it still holds: same data, not older than `ttl_secs`.
+    /// With `finished_after`, an answer completed since then is good as well: it was being
+    /// computed while the caller waited, and on a slow disk new events arrive faster than that.
+    fn cached_stats_json(
+        &self,
+        cache_key: &str,
+        ttl_secs: u64,
+        finished_after: Option<Instant>,
+    ) -> Option<Vec<u8>> {
+        let entry = self.stats_cache.get(cache_key)?;
+        let (epoch, finished_at, bytes) = entry.value();
+        let current = *epoch == self.db.stats_epoch.load(Ordering::Relaxed)
+            && finished_at.elapsed().as_secs() < ttl_secs;
+        if !current && !finished_after.is_some_and(|t| *finished_at >= t) {
+            return None;
+        }
+        self.traffic
+            .stats_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
+        Some(bytes.clone())
+    }
+
+    fn keep_stats_json(&self, cache_key: String, ttl_secs: u64, epoch: u64, bytes: Vec<u8>) {
         let now = Instant::now();
         if self.stats_cache.len() >= MAX_STATS_CACHE_ENTRIES {
             self.stats_cache
@@ -2607,11 +2632,10 @@ impl AppState {
             }
         }
         self.stats_cache
-            .insert(cache_key.to_string(), (epoch2, now, bytes.clone()));
+            .insert(cache_key, (epoch, now, bytes));
         if self.stats_singleflight.len() > MAX_STATS_CACHE_ENTRIES * 2 {
             self.stats_singleflight.retain(|k, _| self.stats_cache.contains_key(k));
         }
-        Ok(bytes)
     }
 
     /// Run a whole-table statistics computation under `heavy_read_sem` (at most two at a time).
@@ -4228,8 +4252,18 @@ impl AppState {
             let merged = self.db.merge_statements(good).await?;
             out.accepted += merged.accepted;
             out.duplicates += merged.duplicates;
+            if merged.accepted > 0 {
+                self.forget_shown_introductions();
+            }
         }
         Ok(out)
+    }
+
+    /// Kept answers that show what keys say about themselves are out of date after a new
+    /// statement. (The sums in them are not, and what those take long for is kept separately.)
+    fn forget_shown_introductions(&self) {
+        const SHOWN_IN: [&str; 3] = ["user:", "nodeStats:", "internal:network_db_snapshot:"];
+        self.stats_cache.retain(|key, _| !SHOWN_IN.iter().any(|p| key.starts_with(p)));
     }
 
     /// Sign a statement with this node's key, store it and pass it on. Returns it and whether it
@@ -4266,6 +4300,7 @@ impl AppState {
         .await
         .map_err(|e| anyhow::anyhow!("statement signing task failed: {e}"))??;
         self.db.merge_statements(vec![st.clone()]).await?;
+        self.forget_shown_introductions();
         crate::federation::broadcast_statements(self, vec![serde_json::to_value(&st)?]);
         Ok((st, true))
     }

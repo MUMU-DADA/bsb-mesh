@@ -138,6 +138,14 @@
   .news-t { white-space: pre-line; overflow-wrap: anywhere; }
   .news-m { color: var(--ink2); font-size: 12.5px; margin-top: 4px; }
   .bio { margin-top: 12px; color: var(--ink2); overflow-wrap: anywhere; }
+  .bio.muted { color: var(--ink3); }
+  .bio1 { color: var(--ink2); font-size: 12.5px; margin: 3px 0 0 38px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .how { margin: 8px 0 0; padding: 0; border: 0; font-size: 13px; color: var(--ink2); }
+  .how summary { cursor: pointer; width: max-content; max-width: 100%; color: var(--ink3); }
+  .how summary:hover { color: var(--ink); }
+  .how p { margin: 8px 0 0; }
+  .how .cmd { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+  .how .cmd code { font: 12px/1.5 var(--mono); background: var(--card2); border: 1px solid var(--line); border-radius: 8px; padding: 5px 9px; overflow-wrap: anywhere; min-width: 0; }
   .lead { color: var(--ink2); font-size: 14px; margin: -4px 0 16px; max-width: 76ch; }
 
   /* ---- figures ---- */
@@ -397,7 +405,6 @@
       <a href="/stats/nodes" data-nav="nodes" data-i18n="nav.nodes">Nodes</a>
       <a href="/council" data-nav="council" data-i18n="nav.council">Governance</a>
       <a href="/monitor" data-nav="monitor" data-i18n="nav.monitor">Local Traffic</a>
-      <a href="/avatar" data-i18n="nav.avatar">Avatar</a>
     </nav>
     <div class="top-r">
       <span class="live" id="live"><span class="dot"></span><b data-i18n="live.connecting">Connecting</b></span>
@@ -595,8 +602,13 @@ const I18N = {
     'nav.nodes': 'Nodes',
     'nav.council': 'Governance',
     'nav.monitor': 'Local Traffic',
-    'nav.avatar': 'Avatar',
-    'av.mine': 'Make one for yourself',
+    'av.mine': 'Make an avatar for yourself',
+    'in.none': 'No introduction yet',
+    'in.how': 'How to set an introduction and avatar',
+    'in.hNode': 'The operator runs this on the server:',
+    'in.hNodeText': 'your introduction',
+    'in.hUser': 'Only the owner can set them, with a client that signs with their own key. IDs from older extensions have no key and cannot set them.',
+    'in.hAv': 'Draw an avatar',
     'live.connecting': 'Connecting',
     'live.disconnected': 'Disconnected',
     'live.retrying': 'Retrying',
@@ -1143,8 +1155,13 @@ const I18N = {
     'nav.nodes': '节点',
     'nav.council': '治理',
     'nav.monitor': '本机流量',
-    'nav.avatar': '头像',
     'av.mine': '我也做一个头像',
+    'in.none': '还没有写简介',
+    'in.how': '怎样设置简介和头像',
+    'in.hNode': '由节点运营者在服务器上运行：',
+    'in.hNodeText': '写一句简介',
+    'in.hUser': '只有本人能设置，需要用支持自有密钥签名的客户端。老版插件的 ID 没有密钥，不能设置。',
+    'in.hAv': '画一个头像',
     'live.connecting': '连接中',
     'live.disconnected': '连接中断',
     'live.retrying': '正在重试',
@@ -2453,6 +2470,7 @@ function renderNetwork() {
         ${copyBtn(me.node_pubkey)}
         <span class="badges">${roleBadge(tr.self_is_anchor ? 'anchor' : 'community', selfAnchor && selfAnchor.seed)}${sites.map(s => ' ' + `<span class="b" data-tip="${esc(siteNote)}">${esc(siteName(s))}</span>`).join('')}</span>
       </div>
+      ${me.bio ? `<p class="bio">${esc(me.bio)}</p>` : howIntro(true)}
       <div class="meta">${esc(t('nw.meta', { ver: me.version, up: span(me.uptime_secs), rules: tr.rules_version }))}${me.public_url ? ` · <span class="mono">${esc(me.public_url)}</span>` : ''}${(me.node_name || '').trim() ? '' : esc(t('nw.meta.nameHint'))}</div>
     </div><ul class="chk">${checks}</ul></div>`);
 
@@ -2658,7 +2676,7 @@ function renderNodes() {
   const rows = d.rows || [];
   put('nd-lb', rows.length ? `<div class="tw"><table><thead><tr><th class="rk">#</th><th>${esc(t('nd.col.node'))}</th><th>${esc(t('nd.col.id'))}</th><th>${esc(t('nd.col.online'))}</th><th class="n">${esc(t('nd.col.written'))}</th><th class="n hs">${esc(t('nd.col.served'))}</th><th class="n">${esc(t('nd.col.skips'))}</th></tr></thead><tbody>`
     + rows.map(r => `<tr><td class="rk">${int(r.rank)}</td>
-        <td>${nodeWho(r.nodePubkey, r.nodeName, r.publicUrl || t('nd.noPublicUrl'))}</td>
+        <td>${nodeWho(r.nodePubkey, r.nodeName, r.publicUrl || t('nd.noPublicUrl'))}${r.bio ? `<div class="bio1" data-tip="${esc(r.bio)}">${esc(r.bio)}</div>` : ''}</td>
         <td style="white-space:nowrap">${roleBadge(r.role, r.isSeed)}<div class="sub">${esc(t('nd.idSub', { reach: reachLabel(r.reachability), ver: r.version, suite: r.suite }))}</div></td>
         <td><b>${int(r.activeDays)}</b> ${esc(isZh() ? '天' : pl(r.activeDays, 'day'))} ${num(r.witnessAnchorsToday) > 0 ? `<span class="dot good" style="display:inline-block;margin-left:4px" data-tip="${esc(t('nd.witYes', { n: int(r.witnessAnchorsToday), unit: pl(r.witnessAnchorsToday, 'node') }))}"></span>` : `<span class="dot" style="display:inline-block;margin-left:4px" data-tip="${esc(t('nd.witNo'))}"></span>`}<div class="sub" style="white-space:nowrap" data-tip="${esc(t('nd.seenTip', { first: r.firstSeenDate, last: r.lastSeenDate }))}">${esc(t('nd.since', { date: String(r.firstSeenDate || '').slice(5) }))}</div></td>
         <td class="n"><b>${int(r.validSubmissions)}</b><div class="sub">${esc(t('nd.subDetail', { b: int(r.bridgedSubmissions), n: int(r.nativeSubmissions), v: int(r.votesRelayed) }))}</div></td>
@@ -2895,18 +2913,20 @@ function openDrawer(kind, id) {
   $('drawer').focus({ preventScroll: true });
   const db = $('drawer-b'); if (db) db.scrollTop = 0;
   fetchDrawer(false);
-  if (/^[0-9a-f]{64}$/.test(id)) {
-    const dr = S.drawer;
-    api('/mesh/v1/statements/' + id).then(d => { dr.intro = d; if (S.drawer === dr) renderDrawer(); }, () => {});
-  }
 }
-// What the key says about itself.
-function introBlock(dr) {
-  const x = dr && dr.intro; if (!x) return '';
+// What a key says about itself, and how to set it. Users of older extensions have no key: nothing.
+function howIntro(isNode) {
+  const cmd = `bsb-mesh node set-bio --text "${t('in.hNodeText')}"`;
+  return `<details class="how"><summary>${esc(t('in.how'))}</summary>${isNode
+    ? `<p>${esc(t('in.hNode'))}</p><div class="cmd"><code>${esc(cmd)}</code>${copyBtn(cmd)}</div>`
+    : `<p>${esc(t('in.hUser'))}</p>`}<p><a class="link" href="/avatar">${esc(t('in.hAv'))} →</a></p></details>`;
+}
+function introBlock(x, isNode) {
+  if (!x) return '';
   if (x.deactivated) return `<p style="margin-top:14px">${badge('warn', t('dr.off'))}</p>`;
   if ((x.hidden_by || []).length) return `<p class="bio muted">${esc(t('dr.bioHidden'))}</p>`;
-  return (x.bio ? `<p class="bio">${esc(x.bio)}</p>` : '')
-    + (x.avatar ? `<p style="margin-top:8px"><a class="link" href="/avatar">${esc(t('av.mine'))} →</a></p>` : '');
+  return `<p class="bio${x.bio ? '' : ' muted'}">${esc(x.bio || t('in.none'))}</p>`
+    + (x.avatar ? `<p style="margin-top:8px"><a class="link" href="/avatar">${esc(t('av.mine'))} →</a></p>` : howIntro(isNode));
 }
 function closeDrawer() {
   if (drawerCtrl) { try { drawerCtrl.abort(); } catch (_) {} drawerCtrl = null; }
@@ -2925,7 +2945,7 @@ function userDrawer(uid, d, dr) {
   const totalListed = d.totalListedSubmissions != null ? num(d.totalListedSubmissions) : Math.max(num(lt.submissions), rec.length);
   const pager = drawerPager(dr, totalListed);
   return `<div class="dh">${avatar(uid, 52, true)}<div style="min-width:0"><div class="nm">${esc(named ? d.userName : shortId(uid))}</div><div class="id"><span>${esc(shortId(uid))}</span>${copyBtn(uid)}</div></div></div>
-    ${introBlock(dr)}
+    ${introBlock(d.introduction, false)}
     ${d.isNode ? `<p style="margin-top:14px">${roleBadge(d.nodeRole || 'community', d.isSeed)} <button class="btn" data-node="${esc(uid)}" style="margin-left:6px">${esc(t('dr.viewNode'))}</button></p>` : ''}
     <div class="dt">
       <div class="tile"><div class="l">${esc(t('dr.u.subs'))}</div><div class="v" title="${int(lt.submissions)}">${big(lt.submissions)}</div><div class="s">${esc(t('dr.u.subsSub', { used: compact(lt.usedSegments), today: int(d.todaySubmissions) }))}</div></div>
@@ -2947,7 +2967,7 @@ function nodeDrawer(d, dr) {
   const totalSegs = d.totalSegments != null ? num(d.totalSegments) : Math.max(num(n.validSubmissions), segs.length);
   const pager = drawerPager(dr, totalSegs);
   return `<div class="dh">${avatar(n.nodePubkey, 52, false)}<div style="min-width:0"><div class="nm">${esc((n.nodeName || '').trim() || shortId(n.nodePubkey))}</div><div class="id"><span>${esc(shortId(n.nodePubkey))}</span>${copyBtn(n.nodePubkey)}</div></div></div>
-    ${introBlock(dr)}
+    ${introBlock(d.introduction, true)}
     <p style="margin-top:14px">${roleBadge(n.role, n.isSeed)} ${reachBadge(n.reachability)} ${badge('', `v${n.version}`)} ${badge('', t('dr.n.suite', { suite: n.suite }))}</p>
     <p class="meta mono" style="overflow-wrap:anywhere">${esc(n.publicUrl || t('nd.noPublicUrl'))}</p>
     <div class="dt">

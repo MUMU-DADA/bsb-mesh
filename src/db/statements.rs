@@ -339,6 +339,48 @@ pub fn introduction_of<C: DbConn + ?Sized>(
     Ok(out)
 }
 
+/// The same for an id that may also be a user of an older extension. Those have no key, so they
+/// cannot sign an introduction: `None`.
+pub fn introduction_if_key<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    id: &str,
+) -> Result<Option<Introduction>> {
+    let has_key = conn
+        .query_opt(
+            "SELECT 1 FROM keys WHERE key_id = ?1
+             UNION SELECT 1 FROM statements WHERE signer = ?1 LIMIT 1",
+            sql_params![id],
+            |_| Ok(true),
+        )?
+        .unwrap_or(false);
+    has_key.then(|| introduction_of(conn, trust, id)).transpose()
+}
+
+/// The introductions to show for `keys`, for lists; keys without one are left out.
+pub fn bios_of<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    keys: &[&str],
+) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for key in keys.iter().filter(|k| !trust.is_banned(k)) {
+        let st = load_statement(conn, StatementKind::Bio, key)?;
+        if let Some(StatementBody::Bio(b)) = st.and_then(|s| s.body()) {
+            if !b.text.is_empty() {
+                out.insert(key.to_string(), b.text);
+            }
+        }
+    }
+    if !out.is_empty() {
+        let found: Vec<&str> = out.keys().map(String::as_str).collect();
+        let off = deactivated_among(conn, &found)?;
+        let hidden = hidden_keys(conn, trust)?;
+        out.retain(|k, _| !off.contains(k) && !hidden.contains_key(k));
+    }
+    Ok(out)
+}
+
 /// The pictures to show for `keys`; keys without one are left out.
 pub fn avatars_of<C: DbConn + ?Sized>(
     conn: &C,

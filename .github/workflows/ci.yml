@@ -49,11 +49,11 @@ jobs:
         run: cargo test --locked
 
   postgres-parity:
-    name: PostgreSQL 16 Cross-Backend Parity & Hardening
+    name: PostgreSQL 18 Cross-Backend Parity & Hardening
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: bsb_mesh
           POSTGRES_PASSWORD: bsb_ci_password
@@ -83,7 +83,7 @@ jobs:
           cargo test --locked --test suite --
           --test-threads=1 --nocapture
           storage_backends ipv6_and_db_hardening identities_and_node_submit
-          causal_and_disorder_matrix statements_and_discovery
+          causal_and_disorder_matrix statements_and_discovery restart_and_kept_answers
 
   docker-build:
     name: Docker Image Build Check

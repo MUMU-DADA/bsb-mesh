@@ -15,6 +15,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Approximate byte budget for a single `/fed/v1/stats/nodes` response page (under 2 MB sync cap).
 const CENSUS_PAGE_BYTE_BUDGET: usize = 900 * 1024;
@@ -137,6 +138,9 @@ pub struct NodeLeaderboardRow {
     pub node_pubkey: String,
     #[serde(rename = "nodeName")]
     pub node_name: String,
+    /// What the node says about itself; filled in lists only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bio: String,
     pub role: String,
     #[serde(rename = "isAnchor")]
     pub is_anchor: bool,
@@ -1052,6 +1056,7 @@ impl NodeAgg {
             rank,
             node_pubkey: self.node_pubkey.clone(),
             node_name,
+            bio: String::new(),
             role: self.role_str().to_string(),
             is_anchor: self.is_anchor,
             is_seed: self.is_seed,
@@ -1405,6 +1410,57 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
     events_root_xor: String,
     stats_root_hash: String,
 ) -> Result<NodeStatsResponse> {
+    query_node_stats_shared(
+        conn, policy, now_ms, days, sort, page, limit, events_root_xor, stats_root_hash, None,
+    )
+}
+
+/// The per-node sums behind the node list and every single node's page. They take a pass over all
+/// events and segments, so they are computed once for each state of the data and then shared.
+#[derive(Default)]
+pub struct NodeAggregateCache {
+    #[allow(clippy::type_complexity)]
+    kept: std::sync::Mutex<Option<(u64, std::time::Instant, Arc<BTreeMap<String, NodeAgg>>)>>,
+}
+
+/// The cache, and the `stats_epoch` read before the database was asked.
+pub type SharedNodeAggregates<'a> = Option<(&'a NodeAggregateCache, u64)>;
+
+const NODE_AGGREGATES_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn node_aggregates<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    shared: SharedNodeAggregates<'_>,
+) -> Result<Arc<BTreeMap<String, NodeAgg>>> {
+    let Some((cache, epoch)) = shared else {
+        return Ok(Arc::new(build_all_node_aggregates(conn, policy)?.0));
+    };
+    // (Held while computing: whoever asks meanwhile waits for this result.)
+    let mut kept = cache.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((e, at, nodes)) = kept.as_ref() {
+        if *e == epoch && at.elapsed() < NODE_AGGREGATES_TTL {
+            return Ok(nodes.clone());
+        }
+    }
+    let nodes = Arc::new(build_all_node_aggregates(conn, policy)?.0);
+    *kept = Some((epoch, std::time::Instant::now(), nodes.clone()));
+    Ok(nodes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_node_stats_shared<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    now_ms: u64,
+    days: usize,
+    sort: NodeLeaderboardSort,
+    page: usize,
+    limit: usize,
+    events_root_xor: String,
+    stats_root_hash: String,
+    shared: SharedNodeAggregates<'_>,
+) -> Result<NodeStatsResponse> {
     let _snap = ReadSnapshotGuard::enter(conn)?;
     let days = days.clamp(1, 90);
     let page = page.max(1);
@@ -1414,7 +1470,7 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
 
     let (nodes_root_hash, reporting_anchors, total_census_rollups) =
         scan_node_census_root(conn, policy)?;
-    let (nodes, _) = build_all_node_aggregates(conn, policy)?;
+    let nodes = node_aggregates(conn, policy, shared)?;
     let node_pks: Vec<String> = nodes.keys().cloned().collect();
     let profiles = crate::db::profiles::load_display_profiles_for_subjects(
         conn,
@@ -1594,7 +1650,7 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
         total.div_ceil(limit)
     };
     let offset = (page - 1).saturating_mul(limit);
-    let rows: Vec<NodeLeaderboardRow> = ranked
+    let mut rows: Vec<NodeLeaderboardRow> = ranked
         .into_iter()
         .skip(offset)
         .take(limit)
@@ -1607,6 +1663,11 @@ pub fn query_node_stats<C: DbConn + ?Sized>(
             )
         })
         .collect();
+    let on_page: Vec<&str> = rows.iter().map(|r| r.node_pubkey.as_str()).collect();
+    let mut bios = crate::db::statements::bios_of(conn, &policy.trust, &on_page)?;
+    for r in &mut rows {
+        r.bio = bios.remove(&r.node_pubkey).unwrap_or_default();
+    }
 
     Ok(NodeStatsResponse {
         api_version: 1,
@@ -1744,9 +1805,10 @@ pub fn query_node_contribution<C: DbConn + ?Sized>(
     now_ms: u64,
     days: usize,
 ) -> Result<Option<NodeContributionResponse>> {
-    query_node_contribution_paginated(conn, policy, node_pubkey, now_ms, days, None, 20)
+    query_node_contribution_paginated(conn, policy, node_pubkey, now_ms, days, None, 20, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn query_node_contribution_paginated<C: DbConn + ?Sized>(
     conn: &C,
     policy: &StatsPolicyFilter,
@@ -1755,13 +1817,14 @@ pub fn query_node_contribution_paginated<C: DbConn + ?Sized>(
     days: usize,
     cursor: Option<&(i64, String)>,
     limit: usize,
+    shared: SharedNodeAggregates<'_>,
 ) -> Result<Option<NodeContributionResponse>> {
     let _snap = ReadSnapshotGuard::enter(conn)?;
     let days = days.clamp(1, 90);
     let limit = limit.clamp(1, 50);
     let today = unix_ms_to_cst_date(now_ms);
     let dates = last_n_cst_dates(now_ms, days);
-    let (nodes, _) = build_all_node_aggregates(conn, policy)?;
+    let nodes = node_aggregates(conn, policy, shared)?;
     let Some(agg) = nodes.get(node_pubkey) else {
         return Ok(None);
     };

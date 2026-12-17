@@ -7,7 +7,7 @@
 **天然去中心化、兼容 [SponsorBlock](https://github.com/ajayyy/SponsorBlockServer) 与 [BilibiliSponsorBlock](https://github.com/BilibiliSponsorBlock/server) 的联邦服务端（Rust 单二进制，内置 `Bilibili` / `YouTube` 多站点）。**
 
 ![Rust](https://img.shields.io/badge/Rust-Single%20Binary-DEA584?style=flat-square&logo=rust&logoColor=white)
-![Storage](https://img.shields.io/badge/Storage-SQLite%20%7C%20PostgreSQL%2016-336791?style=flat-square)
+![Storage](https://img.shields.io/badge/Storage-SQLite%20%7C%20PostgreSQL%2018-336791?style=flat-square)
 ![PQ](https://img.shields.io/badge/Signatures-Ed25519%20%2B%20ML--DSA-2E7D32?style=flat-square)
 ![License](https://img.shields.io/badge/License-BSD--3--Clause-blue?style=flat-square)
 
@@ -25,7 +25,7 @@
 SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记视频中的赞助广告、片头片尾与高能时刻实现自动跳过。**`bsb-mesh`** 是独立从零编写的 Rust 服务端，兼容上游主要 REST API 与 CSV 快照格式，并消除单一中心服务器瓶颈：独立运维者运行 P2P 联邦节点（`/fed/v1/*`），在同一网络内确定性收敛出逐字节一致的结果。
 
 - **协议级去中心化**：抗量子混合身份（`Ed25519 + ML-DSA-44/87`）、JCS 规范信封、LWW-CRDT 投票与双通道 HTTP + 65,536 桶 DFS 对账。
-- **多站点单库**：内置 `Bilibili` / `YouTube` 逻辑分域，支持内置 SQLite（1C1G 稳态约 70 MB RSS）或 PostgreSQL 16；锚点节点自动全站托管，社区节点按需选站。
+- **多站点单库**：内置 `Bilibili` / `YouTube` 逻辑分域，支持内置 SQLite（1C1G 稳态约 70 MB RSS）或 PostgreSQL 18；锚点节点自动全站托管，社区节点按需选站。
 - **零门槛入网与 TUI**：硬件 `preflight` 预检、P2P 自动引导创世数据、Linux 一键 `systemd` 入网与 4 分页全屏 SSH TUI（按 `L` 热切中英文）。
 - **零依赖 Web 控制台**：内置 6 个核心页面（`/dashboard`、`/stats/overview`、`/stats`、`/stats/nodes`、`/council`、`/monitor`）与纯前端像素头像制作页（`/avatar`），顶栏一键切换 `EN / 中文`。
 - **原生 `/mesh/v1/*` 接口与签名声明**：分站路径隔离客户端 API、自动服务发现（`/mesh/v1/nodes`）、主网公告、用户/节点个性签名、32×32 像素头像与密钥停用。
@@ -68,7 +68,7 @@ sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilib
 # Docker Compose（默认 SQLite；可选 `--profile postgres` / `--profile tunnel`）
 docker compose up -d
 
-# 运行测试套件（84 项单测 + 208 项集成测试；纯 SQLite 加 `--no-default-features`）
+# 运行测试套件（85 项单测 + 212 项集成测试；纯 SQLite 加 `--no-default-features`）
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -86,11 +86,11 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | --- | --- |
 | `src/` | 节点核心、抗量子密码学、线协议、议会与信任、联邦同步、TUI、预检、CLI 与国际化 |
 | `src/api/` | 上游兼容 `/api/*`、原生 `/mesh/v1/*`、`/fed/v1/*`、`/api/node/*` 与内嵌 `dashboard.html` / `avatar.html` |
-| `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 16、快照导入导出 |
+| `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 18、快照导入导出 |
 | `networks/` | 内嵌 `mainnet.toml` 主网模板与 `testnet.toml` 测试网配置 |
 | `docs/` | 中英双语指南、规范、12 张 SVG 架构图与测试向量 |
-| `tests/` 与 `scripts/` | 208 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
-| `Dockerfile` / `docker-compose.yml` | 多阶段容器构建 + SQLite / PostgreSQL 16 / Cloudflare Tunnel 编排 |
+| `tests/` 与 `scripts/` | 212 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
+| `Dockerfile` / `docker-compose.yml` | 多阶段容器构建 + SQLite / PostgreSQL 18 / Cloudflare Tunnel 编排 |
 | `.github/workflows/` | CI + PostgreSQL 跨库检查（`ci.yml`）与多架构 `cargo-zigbuild` 发布（`release.yml`） |
 
 ## 文档导航
@@ -98,7 +98,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | 文档 / 资料 | 说明 |
 | --- | --- |
 | [docs/GOVERNANCE.zh-CN.md](docs/GOVERNANCE.zh-CN.md) | 锚点节点、议会决议与创世证书图文指南 |
-| [docs/DEPLOYMENT.zh-CN.md](docs/DEPLOYMENT.zh-CN.md) | 生产部署：TUI、`systemd`、Docker、Nginx/Cloudflare、1C1G、PostgreSQL 16、IPv6 |
+| [docs/DEPLOYMENT.zh-CN.md](docs/DEPLOYMENT.zh-CN.md) | 生产部署：TUI、`systemd`、Docker、Nginx/Cloudflare、1C1G、PostgreSQL 18、IPv6 |
 | [docs/ANCHORS.zh-CN.md](docs/ANCHORS.zh-CN.md) | 锚点权威、Rule Set 8 议会机制与票重封顶完整规范 |
 | [docs/PROTOCOL.zh-CN.md](docs/PROTOCOL.zh-CN.md) | 联邦线协议（`bsb-mesh/v1`）、JCS 信封、同步、DFS 对账与 CRDT 统计 |
 | [docs/SIGNATURES.zh-CN.md](docs/SIGNATURES.zh-CN.md) | 抗量子混合签名（`Ed25519 + ML-DSA-44/87`）与 5 层防 DoS 验签漏斗 |

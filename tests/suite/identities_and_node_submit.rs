@@ -5,7 +5,7 @@
 //! - Node-as-submitter automated ingestion (`POST /api/node/submitSegments` & `POST /api/node/vote`),
 //!   loopback + reverse-proxy header defense + Bearer token auth, idempotent dedup, and
 //!   `/api/leaderboard?filter=all|users|nodes` with node identity badges
-//! - PostgreSQL 16 cross-backend parity when `BSB_TEST_POSTGRES_URL` is provided
+//! - PostgreSQL 18 cross-backend parity when `BSB_TEST_POSTGRES_URL` is provided
 
 use bsb_mesh::api::build_router;
 use bsb_mesh::config::Config;
