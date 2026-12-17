@@ -153,6 +153,12 @@ pub fn supported_service_names() -> Vec<String> {
     BUILTIN_SITES.iter().map(|s| s.name.to_string()).collect()
 }
 
+/// Whether a 4-digit hash prefix of this site stands for hundreds of segments. (The genesis data
+/// has about 290 for each prefix of YouTube and 7 for each of Bilibili.)
+pub fn has_wide_prefixes(service: &str) -> bool {
+    lookup_site(service).is_some_and(|s| s.name == "YouTube")
+}
+
 /// Case-insensitive lookup by canonical name or alias (for HTTP query params, CLI flags, config).
 pub fn lookup_site(raw: &str) -> Option<&'static SiteSpec> {
     let trimmed = raw.trim();

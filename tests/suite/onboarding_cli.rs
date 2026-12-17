@@ -328,6 +328,22 @@ fn join_print_unit_and_rootless_systemd_staging_idempotency_and_uninstall() {
     assert_eq!(cfg2.node.name, "升级后节点");
     assert_eq!(cfg2.bsb_api.segment_cache_mb, 64);
 
+    // 3b. A new version of the program for a service that is there already: the config alone says
+    // which network it is, nothing in it changes, and a unit changed by hand is kept.
+    assert!(out2.old_unit.is_none());
+    let before = std::fs::read(&etc_cfg).unwrap();
+    std::fs::write(&out2.unit_path, out2.unit_content.clone() + "MemoryMax=1G\n").unwrap();
+    let req_same = SystemdInstallRequest {
+        target: JoinTarget::AsConfigured,
+        overrides: NodeOverrides::default(),
+        ..req2.clone()
+    };
+    let same = onboarding::stage_systemd_files(&req_same, None, "bsb-mesh").unwrap();
+    assert_eq!(std::fs::read(&etc_cfg).unwrap(), before);
+    assert_eq!(same.join.node_pubkey, out1.join.node_pubkey);
+    assert!(std::fs::read_to_string(same.old_unit.unwrap()).unwrap().ends_with("MemoryMax=1G\n"));
+    assert_eq!(std::fs::read_to_string(&same.unit_path).unwrap(), same.unit_content);
+
     // 4. Switching to another network without `--force-config` is refused; with `force_config=true` succeeds.
     let other_net_path = root.join("other_net.toml");
     let other_net = NetworkFile {

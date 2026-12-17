@@ -356,6 +356,9 @@ pub async fn post_fed_events(
     headers: HeaderMap,
     Json(payload): Json<IngestEventsPayload>,
 ) -> Response {
+    if let Some(busy) = crate::api::bsb::refused_while_paused(&state) {
+        return busy;
+    }
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }

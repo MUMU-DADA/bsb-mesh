@@ -819,6 +819,40 @@ pub fn spawn_background_loops(state: AppState) {
         });
     }
 
+    // 1c2. Indexes that came with an update (`LATE_INDEXES`) are built right after the start, next to
+    //      everything else. That reads large tables once (some minutes on a slow disk); an SQLite
+    //      node takes no submissions meanwhile. Whoever updates a node restarts it at a time that
+    //      suits them, so there is nothing to wait for.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let _ = st.db.missing_late_indexes().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                ticker.tick().await;
+                let missing = match st.db.missing_late_indexes().await {
+                    Ok(none) if none.is_empty() => return,
+                    Ok(some) => some,
+                    Err(e) => {
+                        warn!("could not look for missing indexes: {e:#}");
+                        continue;
+                    }
+                };
+                for name in missing {
+                    info!("Building the index {name}; this can take a while");
+                    let started = std::time::Instant::now();
+                    match st.db.build_late_index(&st.config, name).await {
+                        Ok(()) => info!("Built the index {name} in {:.0}s", started.elapsed().as_secs_f64()),
+                        Err(e) => warn!("could not build the index {name}: {e:#}"),
+                    }
+                }
+                // (The next round sees what is there, notes it, and ends this loop if it is all.)
+                let _ = st.db.missing_late_indexes().await;
+            }
+        });
+    }
+
     // 1d. Proactive in-memory dashboard stats cache pre-warmer: warms standard dashboard views at
     //     startup and immediately whenever `stats_epoch` increments (or before TTL expiry) so
     //     human UI interactions hit pre-serialized RAM entries in <1 ms instead of cold DB scans.

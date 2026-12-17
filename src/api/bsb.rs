@@ -205,6 +205,8 @@ fn infer_site_from_headers(hdrs: &HeaderMap) -> Option<&'static str> {
                 || low.contains("bilidroid")
                 || low.contains("bilipai")
                 || low.contains("bilisb")
+                || low.contains("bbzq")
+                || low.contains("myblbl")
             {
                 return Some("Bilibili");
             }
@@ -269,6 +271,64 @@ pub(crate) fn resolve_or_infer_video_service(
     resolve_requested_service(state, Some(inferred))
 }
 
+/// The answer to a submission while the database takes no writes for some minutes.
+pub(crate) fn refused_while_paused(state: &AppState) -> Option<Response> {
+    state.db.writes_paused().then(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, HeaderValue::from_static("600"))],
+            "maintenance in progress, try again in a few minutes or use another node",
+        )
+            .into_response()
+    })
+}
+
+/// The hash-prefix endpoints of the older extensions, which often do not say which site they mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixEndpoint {
+    Segments,
+    Labels,
+    Locks,
+}
+
+/// How the site of such a request was found (`bsb_mesh_prefix_requests_total` in `/metrics`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteFoundBy {
+    Service,
+    Header,
+    Categories,
+    BareAddress,
+    /// Not at all: answered for all sites.
+    Nothing,
+}
+
+impl PrefixEndpoint {
+    pub const ALL: [(Self, &'static str); 3] =
+        [(Self::Segments, "skip_segments"), (Self::Labels, "video_labels"), (Self::Locks, "lock_categories")];
+}
+
+impl SiteFoundBy {
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::Service, "service"),
+        (Self::Header, "header"),
+        (Self::Categories, "categories"),
+        (Self::BareAddress, "bare_address"),
+        (Self::Nothing, "nothing"),
+    ];
+}
+
+/// An address without any query string is how the Bilibili extension asks for the segments and the
+/// labels of a prefix. SponsorBlock for YouTube and its ports (FreeTube, yt-dlp, iSponsorBlockTV,
+/// PipePipe, mpv) send categories or other parameters along. (LibreTube asks for labels without
+/// any, but its server address is built in.) Answering such a request for both sites would read
+/// some forty times as many segments, only for the extension to drop them.
+///
+/// Locks are different: both extensions ask for them in the same way.
+fn site_of_bare_address(endpoint: PrefixEndpoint, raw_query: Option<&str>) -> Option<&'static str> {
+    let bare = raw_query.is_none_or(|q| q.bytes().all(|b| b == b'&'));
+    (bare && endpoint != PrefixEndpoint::Locks).then_some(crate::sites::DEFAULT_SITE)
+}
+
 /// Resolve target service(s) for hash-prefix legacy endpoints (`/api/skipSegments/{prefix}`,
 /// `/api/videoLabels/{prefix}`, `/api/lockCategories/{prefix}`), along with `varied_by_header`:
 /// `true` iff HTTP request headers (`Origin` / `Referer` / `X-Client-Name` / `User-Agent`)
@@ -276,25 +336,42 @@ pub(crate) fn resolve_or_infer_video_service(
 /// site-unique `?categories=`.
 fn resolve_prefix_services(
     state: &AppState,
+    endpoint: PrefixEndpoint,
+    raw_query: Option<&str>,
     explicit_service: Option<&str>,
     headers: &HeaderMap,
     categories: &[String],
 ) -> Result<(Vec<&'static str>, bool), Response> {
+    let count = |by| state.traffic.count_prefix_request(endpoint, by);
     if let Some(raw) = explicit_service.map(str::trim).filter(|s| !s.is_empty()) {
         if !raw.eq_ignore_ascii_case("all") {
             let site = resolve_requested_service(state, Some(raw))?;
+            count(SiteFoundBy::Service);
             return Ok((vec![site.name], false));
         }
     } else {
-        let cat_hint = infer_site_from_categories(categories).filter(|h| state.is_service_enabled(h));
-        let hdr_hint = infer_site_from_headers(headers).filter(|h| state.is_service_enabled(h));
-        if let Some(hint) = hdr_hint.or(cat_hint) {
+        let enabled = |h: &&'static str| state.is_service_enabled(h);
+        let by_categories = infer_site_from_categories(categories).filter(enabled);
+        let by_address = site_of_bare_address(endpoint, raw_query).filter(enabled);
+        // What the address alone says is the same for everybody who asks for it.
+        let from_url = by_categories.or(by_address);
+        let from_header = infer_site_from_headers(headers).filter(enabled);
+        if let Some(hint) = from_header.or(from_url) {
             let site = resolve_requested_service(state, Some(hint))?;
             let multi_site = state.effective_enabled_services().len() > 1;
-            let varied_by_header = multi_site && cat_hint != Some(site.name);
+            let varied_by_header = multi_site && from_url != Some(site.name);
+            // (The header counts only where the address did not say the same already.)
+            count(if by_categories == Some(site.name) {
+                SiteFoundBy::Categories
+            } else if from_url == Some(site.name) {
+                SiteFoundBy::BareAddress
+            } else {
+                SiteFoundBy::Header
+            });
             return Ok((vec![site.name], varied_by_header));
         }
     }
+    count(SiteFoundBy::Nothing);
 
     let enabled_names = state.effective_enabled_services();
     let mut sites: Vec<&'static str> = Vec::with_capacity(enabled_names.len());
@@ -908,6 +985,8 @@ pub async fn get_skip_segments_by_hash(
     };
     let (services, varied_by_header) = match resolve_prefix_services(
         &state,
+        PrefixEndpoint::Segments,
+        raw_query.as_deref(),
         filters.service.as_deref(),
         &headers,
         &filters.categories,
@@ -944,10 +1023,10 @@ pub async fn get_skip_segments_by_hash(
     let p_clone = prefix.clone();
     let cats = filters.categories;
     let acts = filters.action_types;
+    let asked = services.clone();
     let res = state
         .db
-        .reader
-        .with_db(move |conn| {
+        .read_by_prefix(&asked, prefix.len(), move |conn| {
             let mut merged = Vec::new();
             for &svc in &services {
                 merged.extend(repo::query_by_hash_prefix(
@@ -1069,8 +1148,7 @@ pub async fn get_skip_segments(
 
     let res = state
         .db
-        .reader
-        .with_db(move |conn| {
+        .quick_read(move |conn| {
             repo::query_by_video_id(conn, &video_id, cid.as_deref(), &cats, &acts, &svc)
         })
         .await;
@@ -1257,6 +1335,9 @@ pub async fn post_skip_segments(
     headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
+    if let Some(busy) = refused_while_paused(&state) {
+        return busy;
+    }
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
@@ -1677,6 +1758,9 @@ pub async fn post_vote_on_sponsor_time(
     headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
+    if let Some(busy) = refused_while_paused(&state) {
+        return busy;
+    }
     if !check_write_origin(&state, &headers) {
         return (StatusCode::FORBIDDEN, "cross-origin write forbidden").into_response();
     }
@@ -2443,6 +2527,9 @@ pub async fn post_node_submit_segments(
     headers: HeaderMap,
     Json(body): Json<NodeSubmitBody>,
 ) -> Response {
+    if let Some(busy) = refused_while_paused(&state) {
+        return busy;
+    }
     if let Err(err) = check_local_node_api_auth(&state, addr, &headers) {
         return err.into_response();
     }
@@ -2738,6 +2825,9 @@ pub async fn post_node_vote(
     headers: HeaderMap,
     Json(body): Json<NodeVoteBody>,
 ) -> Response {
+    if let Some(busy) = refused_while_paused(&state) {
+        return busy;
+    }
     if let Err(err) = check_local_node_api_auth(&state, addr, &headers) {
         return err.into_response();
     }
@@ -3006,6 +3096,8 @@ pub async fn get_lock_categories_by_hash(
     };
     let (services, varied_by_header) = match resolve_prefix_services(
         &state,
+        PrefixEndpoint::Locks,
+        raw_query.as_deref(),
         filters.service.as_deref(),
         &headers,
         &filters.categories,
@@ -3037,8 +3129,7 @@ pub async fn get_lock_categories_by_hash(
     };
     match state
         .db
-        .reader
-        .with_db(move |conn| {
+        .quick_read(move |conn| {
             let mut merged = Vec::new();
             for &svc in &services {
                 merged.extend(db_stats::query_lock_categories_by_hash(
@@ -3259,8 +3350,7 @@ pub async fn get_video_labels(
     let vid = video_id.to_string();
     match state
         .db
-        .reader
-        .with_db(move |conn| repo::query_video_labels_by_video_id(conn, &vid, service))
+        .quick_read(move |conn| repo::query_video_labels_by_video_id(conn, &vid, service))
         .await
     {
         Ok(labels) => {
@@ -3285,6 +3375,7 @@ pub async fn get_video_labels_by_hash(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(prefix): Path<String>,
+    RawQuery(raw_query): RawQuery,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     state
@@ -3304,6 +3395,8 @@ pub async fn get_video_labels_by_hash(
     }
     let (services, varied_by_header) = match resolve_prefix_services(
         &state,
+        PrefixEndpoint::Labels,
+        raw_query.as_deref(),
         q.get("service").map(String::as_str),
         &headers,
         &[],
@@ -3352,8 +3445,7 @@ pub async fn get_video_labels_by_hash(
     let p_clone = prefix.clone();
     match state
         .db
-        .reader
-        .with_db(move |conn| {
+        .quick_read(move |conn| {
             let mut merged = Vec::new();
             for &svc in &services {
                 merged.extend(repo::query_video_labels_by_hash(conn, &p_clone, svc)?);

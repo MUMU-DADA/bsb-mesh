@@ -26,7 +26,7 @@ SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记�
 
 - **协议级去中心化**：抗量子混合身份（`Ed25519 + ML-DSA-44/87`）、JCS 规范信封、LWW-CRDT 投票与双通道 HTTP + 65,536 桶 DFS 对账。
 - **多站点单库**：内置 `Bilibili` / `YouTube` 逻辑分域，支持内置 SQLite（1C1G 稳态约 70 MB RSS）或 PostgreSQL 18；锚点节点自动全站托管，社区节点按需选站。
-- **零门槛入网与 TUI**：硬件 `preflight` 预检、P2P 自动引导创世数据、Linux 一键 `systemd` 入网与 4 分页全屏 SSH TUI（按 `L` 热切中英文）。
+- **零门槛入网与 TUI**：硬件 `preflight` 预检、P2P 自动引导创世数据、Linux 一键 `systemd` 入网与可以一直挂着看的终端监视界面（按 `L` 热切中英文）。
 - **零依赖 Web 控制台**：内置 6 个核心页面（`/dashboard`、`/stats/overview`、`/stats`、`/stats/nodes`、`/council`、`/monitor`）与纯前端像素头像制作页（`/avatar`），顶栏一键切换 `EN / 中文`。
 - **原生 `/mesh/v1/*` 接口与签名声明**：分站路径隔离客户端 API、自动服务发现（`/mesh/v1/nodes`）、主网公告、用户/节点个性签名、32×32 像素头像与密钥停用。
 - **防作弊统计与五项根指纹**：签名按日跳过汇总与节点普查、Lamport 可变展示名称，跨引擎逐字节核验一致。
@@ -68,7 +68,7 @@ sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilib
 # Docker Compose（默认 SQLite；可选 `--profile postgres` / `--profile tunnel`）
 docker compose up -d
 
-# 运行测试套件（85 项单测 + 212 项集成测试；纯 SQLite 加 `--no-default-features`）
+# 运行测试套件（134 项单测 + 215 项集成测试；纯 SQLite 加 `--no-default-features`）
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -89,7 +89,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 18、快照导入导出 |
 | `networks/` | 内嵌 `mainnet.toml` 主网模板与 `testnet.toml` 测试网配置 |
 | `docs/` | 中英双语指南、规范、12 张 SVG 架构图与测试向量 |
-| `tests/` 与 `scripts/` | 212 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
+| `tests/` 与 `scripts/` | 215 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
 | `Dockerfile` / `docker-compose.yml` | 多阶段容器构建 + SQLite / PostgreSQL 18 / Cloudflare Tunnel 编排 |
 | `.github/workflows/` | CI + PostgreSQL 跨库检查（`ci.yml`）与多架构 `cargo-zigbuild` 发布（`release.yml`） |
 

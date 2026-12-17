@@ -301,8 +301,9 @@ pub async fn get_mesh_segments(
     let acts = filters.action_types;
     match state
         .db
-        .reader
-        .with_db(move |conn| repo::query_by_hash_prefix(conn, &p_clone, &cats, &acts, svc))
+        .read_by_prefix(&[svc], prefix.len(), move |conn| {
+            repo::query_by_hash_prefix(conn, &p_clone, &cats, &acts, svc)
+        })
         .await
     {
         Ok(groups) => {
@@ -381,8 +382,7 @@ pub async fn get_mesh_locks(
     let svc = site.name;
     match state
         .db
-        .reader
-        .with_db(move |conn| {
+        .quick_read(move |conn| {
             db_stats::query_lock_categories_by_hash(conn, &trust, &prefix, &action_types, svc)
         })
         .await

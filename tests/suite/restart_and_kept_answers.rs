@@ -45,7 +45,8 @@ fn write_genesis(dir: &Path, videos: &[&str], per_video: usize) {
     )
     .unwrap();
     std::fs::write(dir.join("vipUsers.csv"), "userID\n").unwrap();
-    std::fs::write(dir.join("userNames.csv"), "userID,userName,locked\n").unwrap();
+    let names = "u1,小林,0\nu2,小林的猫,0\nu3,Mint,0\nu4,peppermint,0\nu5,小林,0\n";
+    std::fs::write(dir.join("userNames.csv"), format!("userID,userName,locked\n{names}")).unwrap();
 }
 
 /// A single anchor node `name` with its own genesis data.
@@ -419,4 +420,187 @@ async fn details_come_with_the_introduction_and_the_shared_sums() {
         })
         .await
         .unwrap();
+}
+
+/// Eleven characters each (a YouTube id), all under one four-digit prefix, not all under one of five.
+fn videos_of_one_bucket(n: usize) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut fifth = std::collections::BTreeSet::new();
+    for i in 0.. {
+        let vid = format!("vid{i:08}");
+        let hash = video_id_sha256_hex(&vid);
+        if hash.starts_with("0abc") {
+            fifth.insert(hash.as_bytes()[4]);
+            found.push((vid, hash));
+            if found.len() >= n && fifth.len() >= 3 {
+                return found;
+            }
+        }
+    }
+    unreachable!()
+}
+
+#[tokio::test]
+async fn a_longer_prefix_reads_its_own_part_of_the_bucket_only() {
+    long_prefix(None).await;
+    #[cfg(feature = "postgres")]
+    if let Some(url) = crate::causal_and_disorder_matrix::emptied_postgres_url() {
+        long_prefix(Some(url)).await;
+    }
+}
+
+async fn long_prefix(pg: Option<String>) {
+    let root = temp_dir("long_prefix");
+    let mut cfg = node_with_genesis(&root, "a", pg, 2);
+    cfg.node.enabled_services = vec!["Bilibili".into(), "YouTube".into()];
+    let st = AppState::build(cfg.clone()).unwrap();
+    let user = NodeKeyPair::generate();
+    let videos = videos_of_one_bucket(6);
+    for (i, (vid, _)) in videos.iter().enumerate() {
+        let mut ev = segment(&user, vid, "skip", 10_000 + i as u64 * 1_000);
+        let mut payload = ev.payload.clone();
+        payload["service"] = json!("YouTube");
+        payload["cid"] = json!("");
+        ev = SignedEvent::build_and_sign(
+            &user, EventOrigin::Native, EventKind::SegmentSubmit, payload, monotonic_now_ms(), 2,
+        )
+        .unwrap();
+        add(&st, vec![ev]).await;
+    }
+    let ask = |st: &AppState, prefix: String| {
+        let db = st.db.clone();
+        async move {
+            db.reader
+                .with_db(move |c| {
+                    let found = bsb_mesh::db::repo::query_by_hash_prefix(c, &prefix, &[], &[], "YouTube")?;
+                    Ok(found.into_iter().map(|(vid, _, _)| vid).collect::<Vec<_>>())
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let check = |st: AppState| {
+        let videos = videos.clone();
+        async move {
+            let all = ask(&st, "0abc".into()).await;
+            assert_eq!(all.len(), videos.len());
+            for (_, hash) in &videos {
+                for len in [5, 6, 8, 9, 12, 32] {
+                    let want: Vec<String> = all
+                        .iter()
+                        .filter(|v| video_id_sha256_hex(v).starts_with(&hash[..len]))
+                        .cloned()
+                        .collect();
+                    assert_eq!(ask(&st, hash[..len].into()).await, want, "{len} digits");
+                }
+            }
+            let free = ('0'..='9').find(|d| !videos.iter().any(|(_, h)| h.as_bytes()[4] == *d as u8));
+            if let Some(d) = free {
+                assert!(ask(&st, format!("0abc{d}")).await.is_empty());
+            }
+        }
+    };
+
+    // The same answers without the index, with it, and after a restart.
+    assert_eq!(st.db.missing_late_indexes().await.unwrap(), ["idx_seg_hash8", "idx_unames_name"]);
+    check(st.clone()).await;
+    st.db.run_maintenance().await.unwrap();
+    st.db.build_late_index(&cfg, "idx_seg_hash8").await.unwrap();
+    if cfg.storage.backend != "postgres" {
+        assert_eq!(to_be_examined(&cfg), "", "a new index must not make it read the whole table");
+    }
+    assert_eq!(st.db.missing_late_indexes().await.unwrap(), ["idx_unames_name"]);
+    assert!(!st.db.writes_paused() && st.db.build_late_index(&cfg, "other").await.is_err());
+    check(st.clone()).await;
+    add(&st, vec![segment(&user, "BV1After0001", "skip", 1_000)]).await;
+    if cfg.storage.backend != "postgres" {
+        let plan = st
+            .db
+            .reader
+            .with_db(|c| {
+                let mut out = Vec::new();
+                let sql = format!("EXPLAIN QUERY PLAN {}", bsb_mesh::db::repo::SQL_SKIP_SEGMENTS_LONG_PREFIX);
+                c.query_each(&sql, sql_params!["0abc", "YouTube", "1", "1g"], |r| {
+                    out.push(r.get::<String>(3)?);
+                    Ok(())
+                })?;
+                Ok(out.join("; "))
+            })
+            .await
+            .unwrap();
+        assert!(plan.contains("idx_seg_hash8 (hash_prefix4=? AND service=? AND <expr>>? AND <expr><?)"), "{plan}");
+    }
+    stop(st).await;
+    let st = AppState::build(cfg).unwrap();
+    assert_eq!(st.db.missing_late_indexes().await.unwrap(), ["idx_unames_name"]);
+    check(st).await;
+}
+
+/// What the next `PRAGMA optimize` would examine in the two tables that got an index.
+fn to_be_examined(cfg: &Config) -> String {
+    let conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+    // (What the node runs is 0xfffe; the last bit only lists what would be done.)
+    let mut stmt = conn.prepare("PRAGMA optimize(0xffff)").unwrap();
+    let all = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    let mut out: Vec<String> = all.map(Result::unwrap).collect();
+    out.retain(|s| s.contains("segments_view") || s.contains("user_names"));
+    out.join("; ")
+}
+
+/// Names are found the same way with and without their index, and on SQLite through it.
+#[tokio::test]
+async fn contributors_are_found_by_name_through_an_index() {
+    by_name(None).await;
+    #[cfg(feature = "postgres")]
+    if let Some(url) = crate::causal_and_disorder_matrix::emptied_postgres_url() {
+        by_name(Some(url)).await;
+    }
+}
+
+async fn by_name(pg: Option<String>) {
+    let root = temp_dir("by_name");
+    let cfg = node_with_genesis(&root, "a", pg, 2);
+    let st = AppState::build(cfg.clone()).unwrap();
+    let find = |st: AppState, name: &'static str, exact: bool| async move {
+        st.db
+            .reader
+            .with_db(move |c| {
+                let trust = bsb_mesh::trust::TrustSnapshot::default();
+                let found = bsb_mesh::db::stats::query_user_ids_by_username(c, &trust, name, exact)?;
+                Ok(found.into_iter().map(|u| u.user_id).collect::<Vec<_>>().join(" "))
+            })
+            .await
+            .unwrap()
+    };
+    for round in 0..2 {
+        assert_eq!(find(st.clone(), "小林", true).await, "u1 u5", "{round}");
+        assert_eq!(find(st.clone(), "MINT", false).await, "u3 u4", "{round}");
+        assert_eq!(find(st.clone(), "小林的", false).await, "u2", "{round}");
+        if round == 0 {
+            st.db.run_maintenance().await.unwrap();
+            st.db.build_late_index(&cfg, "idx_unames_name").await.unwrap();
+            if cfg.storage.backend != "postgres" {
+                assert_eq!(to_be_examined(&cfg), "");
+            }
+        }
+    }
+    if cfg.storage.backend != "postgres" {
+        for (filter, way) in [("user_name = ?1", "SEARCH"), ("LOWER(user_name) LIKE ?1", "SCAN")] {
+            let plan = st
+                .db
+                .reader
+                .with_db(move |c| {
+                    let sql = format!(
+                        "EXPLAIN QUERY PLAN SELECT public_user_id, user_name FROM user_names WHERE {filter}
+                         ORDER BY user_name ASC, public_user_id ASC LIMIT 100"
+                    );
+                    c.query_opt(&sql, sql_params!["x"], |r| r.get::<String>(3))
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(plan.starts_with(way) && plan.contains("COVERING INDEX idx_unames_name"), "{plan}");
+        }
+    }
+    stop(st).await;
 }

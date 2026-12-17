@@ -166,7 +166,7 @@ Wants=network-online.target
 Type=simple
 User=bsb-mesh
 Group=bsb-mesh
-WorkingDirectory="/var/lib/bsb-mesh"
+WorkingDirectory=/var/lib/bsb-mesh
 Environment="RUST_LOG=bsb_mesh=info,tower_http=info"
 Environment="SQLITE_TMPDIR=/var/lib/bsb-mesh"
 ExecStart="/usr/local/bin/bsb-mesh" serve --config "/etc/bsb-mesh/config.toml"
@@ -182,13 +182,34 @@ ReadWritePaths="/var/lib/bsb-mesh"
 WantedBy=multi-user.target
 ```
 
+装新版本时（再次运行 `bsb-mesh join`，或在 TUI 里选“把服务换成这个版本”）会重写这个文件；原来的内容若不同，会留一份 `bsb-mesh.service.old`。自己加的限制或环境变量请写进 drop-in（`sudo systemctl edit bsb-mesh`），它不会被改动。
+
 ### 2.5 交互式终端 TUI 向导、控制台、硬件预检与内置双语（`bsb-mesh tui` / `preflight`）
 
 为了避免社区志愿者在磁盘或内存不足的 VPS 上白白下载数 GB 创世快照后启动失败，`bsb-mesh` 内置了**两道入网前硬件预检闸门**和**全屏 SSH 终端控制台**：
 
-- **无参数自动启动全屏 TUI**：在交互式 SSH 终端中直接执行 `./bsb-mesh`（需安装/控制 `systemd` 服务时执行 `sudo ./bsb-mesh`，或显式运行 `bsb-mesh tui` / `bsb-mesh setup`）：
-  - 未检测到现有配置时自动落在 **`[4 部署与配置向导]`**：实时探测目标主网引导节点的数据量，展示稳态库大小、首次 P2P 暂存归并排序峰值磁盘与宿主机/容器 cgroup 内存余量；支持上下键切换托管站点、反代预设（Cloudflare / Nginx / 直连）、缓存与 HDD 索引，一键注册并启用 `systemd` 后台服务。
-  - 已部署节点自动落在 **`[1 实时总览]`**，可在纯 SSH 终端内实时查看节点健康状态、五项一致性根指纹、**首次后台 P2P 创世下载进度条**、`[2 节点与流量]` 近 60 分钟请求柱图与安全漏斗、`[3 议会治理]` 纪元/子证书与决议详情，以及在线改名与服务热重启；按 `q` 退出控制台不会停止后台节点。
+- **终端界面**：在 SSH 终端里直接运行 `./bsb-mesh`，或者 `bsb-mesh tui --config /etc/bsb-mesh/config.toml`。要看日志、改设置、装服务，需要用 `sudo` 启动（要读配置文件里的本机令牌）。
+
+  想先看看它长什么样，不需要节点：`bsb-mesh tui --demo`。节点和数据都是编的，可以随便按，不联网，也不会改动任何东西。
+
+  Docker 部署在容器里打开：`docker exec -it bsb-mesh bsb-mesh tui`。
+
+  | 按键 | 页面 | 内容 |
+  | --- | --- | --- |
+  | `1` | 监视 | 适合一直挂着：每秒请求的曲线、响应时间分布、内存 / 负载 / 缓存 / 硬盘、正在发生的提交和投票。空格暂停，`f` 只看曲线，`t` 在实时和最近一小时之间切换 |
+  | `2` | 社区 | 今天的总数、贡献总榜（`s` 换排序，`f` 用户或节点，`w` 站点，`t` 今日榜单），开着时箭头标出谁升谁降 |
+  | `3` | 节点 | 对等节点的状态，以及连不上的原因；`c` 和所有节点核对数据是否一致 |
+  | `4` | 治理 | 锚点名单、决议和倒计时；`v` 投票（锚点节点） |
+  | `5` | 搜索 | 用户和节点（名字的一部分、节点网址、公钥），视频的全部标注（BV 号、YouTube 视频号或链接，包括已隐藏的），片段编号。任何页面按 `/` 直接搜 |
+  | `6` | 日志 | 慢请求、出错、限流；`f` 筛选 |
+  | `7` | 设置 | 语言、鼠标；名字、简介、头像、公告；启动 / 重启 / 停止服务；改配置文件。还没有节点时，这里就是部署向导：先按这台机器的内存和硬盘评估带不带得动，再一键装成后台服务 |
+
+  - 凡是显示用户或节点的地方，选中后按回车（或用鼠标再点一下）就能看详情，内容和网页上的一样。
+  - 鼠标开着时想选中文字复制：iTerm2 按住 Option，Windows 终端按住 Shift；也可以在设置里关掉鼠标。
+  - 「访客入口」只是告诉节点访客经过什么连进来，好认出真实地址。**它不会安装或连接 Cloudflare 隧道、Nginx、Caddy**，这些要自己准备（只有官方 Docker 镜像带了 `cloudflared`，见第 6 节）。
+  - 会改动东西的操作都会先说明并等待确认。改配置只写入改过的项，自己写的其他设置保持原样。
+  - 曲线里不包含界面自己发出的请求；颜色变橙表示有访客被限流，变红表示有请求出错。
+  - 首次部署时，第 1 页显示创世数据的下载进度。按 `q` 退出界面，后台节点照常运行。
 - **内置中英双语（i18n）**：
   - **CLI 与 TUI 语言**：可通过全局参数 `--lang en|zh-CN` 或环境变量 `BSB_LANG=en|zh-CN` 显式指定（未指定时自动按终端 locale 检测，回退英文）；在全屏 TUI 内可随时按 **`L`** 键实时切换中英文界面。
   - **Web 控制台**：6 页内置控制台顶部导航栏均提供一键语言切换器（English / 简体中文），自动记忆浏览器偏好，无需修改服务端配置。

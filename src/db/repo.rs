@@ -1997,6 +1997,17 @@ pub const SQL_SKIP_SEGMENTS_PREFIX: &str =
      FROM segments_view
      WHERE hash_prefix4 = ?1 AND service = ?2 AND hidden = 0 AND votes > -2";
 
+/// The same for a prefix of more than four digits: `?3` is what follows the fourth (up to the
+/// eighth), `?4` the same with a `g` behind it, which sorts after every hex digit. SponsorBlock
+/// for YouTube sends five, so only a sixteenth of the bucket is wanted; with `idx_seg_hash8` only
+/// that much is read.
+pub const SQL_SKIP_SEGMENTS_LONG_PREFIX: &str =
+    "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
+            category, action_type, description, votes, vote_score, locked, service
+     FROM segments_view
+     WHERE hash_prefix4 = ?1 AND service = ?2 AND hidden = 0 AND votes > -2
+       AND substr(hash_full, 5, 4) >= ?3 AND substr(hash_full, 5, 4) < ?4";
+
 /// Production covering-index SQL for `GET /api/videoLabels/{prefix}` across all sites.
 /// Covered 100% by `idx_seg_full_labels` (SSD) and `idx_seg_prefix_cover` (HDD).
 pub const SQL_VIDEO_LABELS_PREFIX: &str =
@@ -2121,11 +2132,17 @@ pub fn query_by_hash_prefix<C: DbConn + ?Sized>(
         Ok(())
     };
 
-    conn.query_each(
-        SQL_SKIP_SEGMENTS_PREFIX,
-        sql_params![prefix4, req_norm],
-        &mut push_row,
-    )?;
+    let more = &prefix[4..prefix.len().min(8)];
+    if more.is_empty() {
+        conn.query_each(SQL_SKIP_SEGMENTS_PREFIX, sql_params![prefix4, req_norm], &mut push_row)?;
+    } else {
+        let end = format!("{more}g");
+        conn.query_each(
+            SQL_SKIP_SEGMENTS_LONG_PREFIX,
+            sql_params![prefix4, req_norm, more, &end],
+            &mut push_row,
+        )?;
+    }
 
     let mut out = Vec::with_capacity(by_video.len());
     for (vid, (h, mut segs)) in by_video {

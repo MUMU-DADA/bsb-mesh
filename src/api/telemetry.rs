@@ -1,3 +1,4 @@
+use crate::api::bsb::{PrefixEndpoint, SiteFoundBy};
 use crate::db::node_census as db_census;
 use crate::db::profiles as db_profiles;
 use crate::db::repo::{self, DbNetworkBreakdown};
@@ -551,7 +552,7 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
     let fed_rpc = t.federation_rpc.load(Ordering::Relaxed);
     let ui_and_metrics = t.stats_and_ui_reads.load(Ordering::Relaxed);
 
-    let body = format!(
+    let mut body = format!(
         "# HELP bsb_mesh_uptime_seconds Node uptime in seconds\n\
          # TYPE bsb_mesh_uptime_seconds gauge\n\
          bsb_mesh_uptime_seconds {}\n\
@@ -739,6 +740,18 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         lat_sum_ms,
         lat_count,
     );
+    body.push_str(
+        "# HELP bsb_mesh_prefix_requests_total Hash-prefix requests of older extensions by how their site was found\n\
+         # TYPE bsb_mesh_prefix_requests_total counter\n",
+    );
+    for (endpoint, e) in PrefixEndpoint::ALL {
+        for (by, b) in SiteFoundBy::ALL {
+            let n = state.traffic.prefix_requests(endpoint, by);
+            body += &format!(
+                "bsb_mesh_prefix_requests_total{{endpoint=\"{e}\",site_by=\"{b}\"}} {n}\n"
+            );
+        }
+    }
     (
         StatusCode::OK,
         [(

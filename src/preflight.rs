@@ -127,7 +127,7 @@ pub fn detect_host_specs(target_data_dir: &Path, db_path: &Path) -> HostSpecs {
     }
 }
 
-fn deepest_existing_ancestor(path: &Path) -> PathBuf {
+pub(crate) fn deepest_existing_ancestor(path: &Path) -> PathBuf {
     let abs = crate::onboarding::absolutize_path(path).unwrap_or_else(|_| path.to_path_buf());
     for anc in abs.ancestors() {
         if anc.exists() {
@@ -137,7 +137,7 @@ fn deepest_existing_ancestor(path: &Path) -> PathBuf {
     PathBuf::from(".")
 }
 
-fn detect_ram_bytes() -> (Option<u64>, Option<u64>) {
+pub(crate) fn detect_ram_bytes() -> (Option<u64>, Option<u64>) {
     #[cfg(target_os = "linux")]
     {
         let mut mem_total: Option<u64> = None;
@@ -280,7 +280,7 @@ fn detect_macos_avail_ram_bytes() -> Option<u64> {
     }
 }
 
-fn detect_disk_bytes(path: &Path) -> (Option<u64>, Option<u64>) {
+pub(crate) fn detect_disk_bytes(path: &Path) -> (Option<u64>, Option<u64>) {
     #[cfg(unix)]
     {
         use std::ffi::CString;

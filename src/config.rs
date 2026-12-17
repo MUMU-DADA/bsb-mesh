@@ -487,15 +487,20 @@ impl Config {
         {
             use std::io::Write;
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let secret = !self.node.local_api_token.trim().is_empty();
+            let before = std::fs::metadata(path).ok().map(|m| m.permissions().mode());
             let mut opts = std::fs::OpenOptions::new();
             opts.create(true).write(true).truncate(true);
-            if !self.node.local_api_token.trim().is_empty() {
+            if secret {
                 opts.mode(0o600);
             }
             let mut f = opts.open(path)?;
             f.write_all(text.as_bytes())?;
-            if !self.node.local_api_token.trim().is_empty() {
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            if secret {
+                // The group keeps what it had: an installed service reads its config through it
+                // (root:bsb-mesh 0640) and could not start again after a save that took it away.
+                let mode = before.map_or(0o600, |m| 0o600 | (m & 0o060));
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
             }
         }
         #[cfg(not(unix))]

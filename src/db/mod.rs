@@ -513,6 +513,7 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
     if hdd_covering_index {
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_seg_hash4;
+             DROP INDEX IF EXISTS idx_seg_hash8;
              DROP INDEX IF EXISTS idx_seg_full_labels;",
         )?;
     } else {
@@ -634,6 +635,7 @@ pub(crate) fn sync_hdd_covering_index<C: DbConn + ?Sized>(conn: &C, enabled: boo
     let has_full_lbl = index_def("idx_seg_full_labels")?.is_some();
 
     if enabled {
+        conn.execute("DROP INDEX IF EXISTS idx_seg_hash8", sql_params![])?;
         if has_cover && !has_hash4 && !has_full_lbl {
             return Ok(());
         }
@@ -718,6 +720,51 @@ pub(crate) fn sync_hdd_covering_index<C: DbConn + ?Sized>(conn: &C, enabled: boo
             );
         }
     }
+    Ok(())
+}
+
+/// Finds the segments under a prefix of five to eight digits without reading the whole four-digit
+/// bucket. `idx_seg_hash4` stays next to it for now, so that the previous version still finds what
+/// it needs.
+const LONG_PREFIX_INDEX: &str = "idx_seg_hash8
+    ON segments_view(hash_prefix4, service, substr(hash_full, 5, 4)) WHERE hidden = 0 AND votes > -2";
+
+/// Finds contributors by their name (`/api/userID`). Without it the whole table is read, page by
+/// page all over the disk: more than a minute on a hard disk. A part of a name is still looked for
+/// in every name, but the index holds them side by side.
+const NAME_INDEX: &str = "idx_unames_name ON user_names(user_name, public_user_id)";
+
+/// Indexes that are not made at the start, because that means reading large tables while nobody is
+/// answered: [`DbHandle::build_late_index`] adds them while the node is running.
+const LATE_INDEXES: [(&str, &str); 2] =
+    [("idx_seg_hash8", LONG_PREFIX_INDEX), ("idx_unames_name", NAME_INDEX)];
+
+/// Tell SQLite what a new index is like. An index without statistics makes the next `PRAGMA
+/// optimize` examine the whole table it belongs to, which on a slow disk keeps the writer busy for
+/// more than ten minutes. The numbers are the rows, and how many share the first column, the first
+/// two, and so on.
+fn note_index_statistics(tx: &dyn DbConn, index: &str) -> Result<()> {
+    let there = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'";
+    if tx.query_opt(there, sql_params![], |_| Ok(()))?.is_none() {
+        // Nothing was examined yet, so that is still to come for everything.
+        return Ok(());
+    }
+    let (table, stat) = if index == LATE_INDEXES[0].0 {
+        // The groups of `idx_seg_hash4`, divided by one more digit.
+        let old: Option<String> = tx.query_opt(
+            "SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_seg_hash4'",
+            sql_params![],
+            |r| r.get(0),
+        )?;
+        let n: Vec<u64> = old.iter().flat_map(|s| s.split(' ')).filter_map(|n| n.parse().ok()).collect();
+        let [rows, bucket, site, ..] = n[..] else { return Ok(()) };
+        ("segments_view", format!("{rows} {bucket} {site} {}", (site / 16).max(1)))
+    } else {
+        let rows = tx.query_opt("SELECT COUNT(*) FROM user_names", sql_params![], |r| r.get::<i64>(0))?;
+        ("user_names", format!("{} 2 1", rows.unwrap_or(0)))
+    };
+    tx.execute("DELETE FROM sqlite_stat1 WHERE idx = ?1", sql_params![index])?;
+    tx.execute("INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?1, ?2, ?3)", sql_params![table, index, &stat])?;
     Ok(())
 }
 
@@ -1334,6 +1381,9 @@ enum ReadPoolInner {
     Postgres(backend::pg::PostgresPool),
 }
 
+/// SQLite connections reserved for [`DbHandle::quick_read`].
+const QUICK_READ_CONNECTIONS: usize = 4;
+
 /// Backend-agnostic pool of read connections (SQLite read-only pool or PostgreSQL connection pool).
 pub struct ReadPool {
     inner: ReadPoolInner,
@@ -1825,6 +1875,8 @@ pub enum WriteCommand {
         rows: Vec<stats::VideoCountRow>,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// Add one of [`LATE_INDEXES`] (SQLite). Nothing else is written meanwhile.
+    BuildLateIndex { name: &'static str, definition: &'static str, reply: oneshot::Sender<Result<()>> },
     /// Finish what was queued before this, close the database and answer.
     Close { reply: oneshot::Sender<()> },
 }
@@ -2649,6 +2701,15 @@ impl ServicePrefixBitmaps {
 #[derive(Clone)]
 pub struct DbHandle {
     pub reader: Arc<ReadPool>,
+    /// Connections for lookups that read a handful of rows (see [`Self::quick_read`]).
+    /// On PostgreSQL the same pool as `reader`.
+    quick_reader: Arc<ReadPool>,
+    /// How many wide prefix lookups may run at once (see [`Self::read_by_prefix`]).
+    wide_reads: Arc<Semaphore>,
+    /// [`LONG_PREFIX_INDEX`] was seen to be there.
+    long_prefix_ready: Arc<AtomicBool>,
+    /// The writer is busy for minutes: new submissions are refused instead of left waiting.
+    writes_paused: Arc<AtomicBool>,
     writer: Arc<WriterInner>,
     pub reconcile_index: Arc<RwLock<ScopedReconcileIndex>>,
     pub trust_snapshot: Arc<RwLock<TrustSnapshot>>,
@@ -3280,6 +3341,18 @@ impl DbHandle {
         };
 
         let reader = Arc::new(ReadPool::open_for_config(cfg)?);
+        let quick_reader = match cfg.storage_backend_kind()? {
+            StorageBackendKind::Sqlite => {
+                Arc::new(ReadPool::open(&cfg.node.db_path, QUICK_READ_CONNECTIONS)?)
+            }
+            StorageBackendKind::Postgres => reader.clone(),
+        };
+        let slow_disk = cfg.storage.hdd_covering_index || crate::config::is_low_memory_host();
+        let wide_reads = Arc::new(Semaphore::new(if slow_disk {
+            1
+        } else {
+            (cfg.effective_max_connections() / 2).max(2)
+        }));
         let reconcile_index = Arc::new(RwLock::new(reconcile));
         let trust_snapshot = Arc::new(RwLock::new(trust_snap));
         let known_event_ids = Arc::new(RwLock::new(known_ids));
@@ -3372,6 +3445,10 @@ impl DbHandle {
 
         Ok(Self {
             reader,
+            quick_reader,
+            wide_reads,
+            long_prefix_ready: Arc::default(),
+            writes_paused: Arc::default(),
             writer: Arc::new(WriterInner {
                 tx: Some(tx),
                 join: Mutex::new(Some(join)),
@@ -3403,6 +3480,41 @@ impl DbHandle {
             deactivated_keys,
             statements_root: Arc::default(),
         })
+    }
+
+    /// Run a lookup that reads only a few rows: one video, the labels of a prefix, locks. These are
+    /// nearly all of the requests of viewers, so they have connections of their own and never
+    /// stand in line behind statistics or wide prefix lookups.
+    pub async fn quick_read<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn DbConn) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.quick_reader.with_db(f).await
+    }
+
+    /// Run a lookup of all segments under one hash prefix on `services`. For a site with hundreds
+    /// of segments per prefix that means hundreds of reads all over the disk, so on a slow disk
+    /// those run one after the other and leave it free for everybody else in between. With more
+    /// than four digits it is a small part of them, once an index can find that part.
+    pub async fn read_by_prefix<F, R>(&self, services: &[&str], digits: usize, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn DbConn) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let finds_part = self.hdd_covering_index || self.long_prefix_ready.load(Ordering::Acquire);
+        let wide = services.iter().any(|s| crate::sites::has_wide_prefixes(s));
+        if !wide || (digits > 4 && finds_part) {
+            return self.quick_read(f).await;
+        }
+        let permit = self.wide_reads.clone().acquire_owned().await?;
+        self.reader
+            .with_db(move |conn| {
+                // (Held until the query is over, also when nobody waits for the answer any more.)
+                let _permit = permit;
+                f(conn)
+            })
+            .await
     }
 
     pub fn current_genesis_baseline(&self) -> Option<Arc<stats::GenesisStatsBaseline>> {
@@ -3478,6 +3590,81 @@ impl DbHandle {
             rx.await.map_err(|_| anyhow::anyhow!("writer channel closed"))??;
         }
         Ok(rows.len())
+    }
+
+    pub fn writes_paused(&self) -> bool {
+        self.writes_paused.load(Ordering::Acquire)
+    }
+
+    /// The names of those [`LATE_INDEXES`] that are still to be built. The one for longer prefixes
+    /// is not needed next to the covering index, which holds the hash itself.
+    pub async fn missing_late_indexes(&self) -> Result<Vec<&'static str>> {
+        let there: Vec<bool> = self
+            .reader
+            .with_db(|conn| {
+                let sql = match conn.dialect() {
+                    SqlDialect::Sqlite => "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    SqlDialect::Postgres => {
+                        "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                         JOIN pg_namespace n ON n.oid = c.relnamespace
+                         WHERE c.relname = ?1 AND n.nspname = current_schema() AND i.indisvalid"
+                    }
+                };
+                LATE_INDEXES
+                    .iter()
+                    .map(|(name, _)| Ok(conn.query_opt(sql, sql_params![*name], |_| Ok(()))?.is_some()))
+                    .collect()
+            })
+            .await?;
+        self.long_prefix_ready.store(there[0], Ordering::Release);
+        Ok(LATE_INDEXES
+            .iter()
+            .zip(there)
+            .filter(|((name, _), there)| !there && !(self.hdd_covering_index && *name == LATE_INDEXES[0].0))
+            .map(|((name, _), _)| *name)
+            .collect())
+    }
+
+    /// Add one of [`LATE_INDEXES`] while the node keeps answering. On SQLite nothing can be written
+    /// until it is done (`writes_paused`); PostgreSQL builds it next to everything else.
+    /// Broken off in the middle, it leaves nothing behind that counts as finished.
+    pub async fn build_late_index(&self, cfg: &Config, name: &str) -> Result<()> {
+        let Some((name, definition)) = LATE_INDEXES.into_iter().find(|i| i.0 == name) else {
+            anyhow::bail!("unknown index {name}");
+        };
+        match cfg.storage_backend_kind()? {
+            StorageBackendKind::Sqlite => {
+                struct Pause(Arc<AtomicBool>);
+                impl Drop for Pause {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                self.writes_paused.store(true, Ordering::Release);
+                let _pause = Pause(self.writes_paused.clone());
+                let (tx, rx) = oneshot::channel();
+                self.writer_tx()
+                    .send(WriteCommand::BuildLateIndex { name, definition, reply: tx })
+                    .await
+                    .map_err(|_| anyhow::anyhow!("writer channel closed"))?;
+                rx.await.map_err(|_| anyhow::anyhow!("writer channel closed"))?
+            }
+            #[cfg(feature = "postgres")]
+            StorageBackendKind::Postgres => {
+                let url = cfg.storage.url.clone();
+                tokio::task::spawn_blocking(move || {
+                    backend::run_outside_tokio(move || {
+                        let conn = backend::pg::PgConn::connect(&url)?;
+                        // (What an earlier attempt left unfinished would count as existing.)
+                        conn.execute_batch(&format!("DROP INDEX CONCURRENTLY IF EXISTS {name}"))?;
+                        conn.execute_batch(&format!("CREATE INDEX CONCURRENTLY {definition}"))
+                    })
+                })
+                .await?
+            }
+            #[cfg(not(feature = "postgres"))]
+            StorageBackendKind::Postgres => unreachable!(),
+        }
     }
 
     /// Finish the queued writes and close the writing connection. Every later write fails, so
@@ -4960,6 +5147,19 @@ fn writer_loop(
                 } else {
                     Ok(())
                 };
+                let _ = reply.send(res);
+            }
+            WriteCommand::BuildLateIndex { name, definition, reply } => {
+                // The sorting goes to a file: on a small machine there is no memory for it.
+                let keep = if crate::config::is_low_memory_host() { "FILE" } else { "MEMORY" };
+                let res = conn.execute_batch("PRAGMA temp_store = FILE;").and_then(|_| {
+                    conn.with_tx(|tx| {
+                        tx.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {definition};"))?;
+                        note_index_statistics(tx, name)
+                    })
+                });
+                // (The second statement only reads the statistics again.)
+                let _ = conn.execute_batch(&format!("PRAGMA temp_store = {keep}; ANALYZE sqlite_schema;"));
                 let _ = reply.send(res);
             }
             WriteCommand::Close { reply } => {

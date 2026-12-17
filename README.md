@@ -26,7 +26,7 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 
 - **Protocol-level decentralization**: post-quantum hybrid identities (`Ed25519 + ML-DSA-44/87`), JCS envelopes, LWW-CRDT votes, and dual-channel HTTP + 65,536-bucket DFS reconciliation.
 - **Multi-site single DB**: built-in `Bilibili` & `YouTube` scopes in bundled SQLite (~70 MB RSS on 1C1G) or PostgreSQL 18; anchor nodes host all sites, community nodes choose hosted sites.
-- **Zero-touch onboarding & TUI**: hardware `preflight`, automatic P2P genesis bootstrap, Linux one-command `systemd` join, and a 4-tab SSH TUI (`L` toggles `en` / `zh-CN`).
+- **Zero-touch onboarding & TUI**: hardware `preflight`, automatic P2P genesis bootstrap, Linux one-command `systemd` join, and a terminal interface with a live monitor to leave open (`L` toggles `en` / `zh-CN`).
 - **Zero-dependency Web console**: 6 pages (`/dashboard`, `/stats/overview`, `/stats`, `/stats/nodes`, `/council`, `/monitor`) plus browser-only pixel avatar maker (`/avatar`), with live `en` / `zh-CN` switching.
 - **Native `/mesh/v1/*` API & signed statements**: clean path-scoped client API, automatic service discovery (`/mesh/v1/nodes`), anchor announcements, user/node bios, 32×32 pixel avatars, and key deactivation.
 - **Auditable stats & 5 root hashes**: signed daily skip & node census rollups, Lamport display-name overlay, and cross-engine byte-identical verification.
@@ -68,7 +68,7 @@ sudo ./target/release/bsb-mesh join --name "Community Node" --services Bilibili
 # Docker Compose (SQLite default; optional `--profile postgres` / `--profile tunnel`)
 docker compose up -d
 
-# Run test suite (85 unit + 212 integration tests; pure SQLite: `--no-default-features`)
+# Run test suite (134 unit + 215 integration tests; pure SQLite: `--no-default-features`)
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -89,7 +89,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 18, snapshot import/export |
 | `networks/` | Built-in `mainnet.toml` template and `testnet.toml` fixture |
 | `docs/` | Bilingual guides, specifications, 12 SVG diagrams, and test vectors |
-| `tests/` & `scripts/` | 212-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
+| `tests/` & `scripts/` | 215-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
 | `Dockerfile` / `docker-compose.yml` | Multi-stage image + SQLite / PostgreSQL 18 / Cloudflare Tunnel profiles |
 | `.github/workflows/` | CI + PostgreSQL parity (`ci.yml`) and multi-arch `cargo-zigbuild` releases (`release.yml`) |
 

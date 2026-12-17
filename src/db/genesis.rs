@@ -1077,6 +1077,7 @@ pub(crate) fn sqlite_bulk_worker_threads() -> usize {
 fn drop_bulk_secondary_indexes_sqlite(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DROP INDEX IF EXISTS idx_seg_hash4;
+         DROP INDEX IF EXISTS idx_seg_hash8;
          DROP INDEX IF EXISTS idx_seg_full_labels;
          DROP INDEX IF EXISTS idx_seg_prefix_cover;
          DROP INDEX IF EXISTS idx_seg_vid_cid;
@@ -1092,6 +1093,7 @@ fn drop_bulk_secondary_indexes_sqlite(conn: &Connection) -> Result<()> {
          DROP INDEX IF EXISTS idx_glc_video;
          DROP INDEX IF EXISTS idx_gvip_uid;
          DROP INDEX IF EXISTS idx_unames_uid;
+         DROP INDEX IF EXISTS idx_unames_name;
          DROP INDEX IF EXISTS idx_lock_hash4;
          DROP INDEX IF EXISTS idx_gsc_subs;
          DROP INDEX IF EXISTS idx_gsc_saved;
@@ -2144,6 +2146,7 @@ fn pg_begin_segments_bulk_stage<C: DbConn + ?Sized>(tx: &C) -> Result<(bool, boo
             .is_some();
         tx.execute_batch(
             "DROP INDEX IF EXISTS idx_seg_hash4;
+             DROP INDEX IF EXISTS idx_seg_hash8;
              DROP INDEX IF EXISTS idx_seg_full_labels;
              DROP INDEX IF EXISTS idx_seg_prefix_cover;
              DROP INDEX IF EXISTS idx_seg_vid_cid;

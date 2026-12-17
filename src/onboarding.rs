@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_SYSTEMD_CONFIG: &str = "/etc/bsb-mesh/config.toml";
 pub const DEFAULT_SYSTEMD_DATA_DIR: &str = "/var/lib/bsb-mesh";
@@ -42,6 +43,8 @@ pub enum JoinTarget {
     BuiltinMainnet,
     /// Join the network described by an explicit TOML network file.
     NetworkFile(PathBuf),
+    /// Stay in the network that the existing config names.
+    AsConfigured,
 }
 
 /// Result of preparing/updating a node config and identity keys to join a network.
@@ -84,7 +87,11 @@ pub struct SystemdInstallOutcome {
     pub install_bin: PathBuf,
     pub unit_path: PathBuf,
     pub unit_content: String,
+    /// Where a different unit file that was there before is kept.
+    pub old_unit: Option<PathBuf>,
     pub restarted_existing: bool,
+    /// The node ended right after its start: the last lines of its log.
+    pub ended_at_once: Option<String>,
 }
 
 /// Validate and apply explicit CLI overrides onto `cfg`.
@@ -253,6 +260,7 @@ pub fn resolve_join_network_file(
                  'bsb-mesh init --new-network' to start a private network"
             ),
         },
+        JoinTarget::AsConfigured => bail!("there is no config yet that names a network"),
     }
 }
 
@@ -319,7 +327,18 @@ pub fn prepare_join_config(
         data_dir.to_path_buf()
     };
 
-    let (net_file, network_desc) = resolve_join_network_file(target, builtin_mainnet)?;
+    let (net_file, network_desc) = if *target == JoinTarget::AsConfigured && config_path.exists() && !force_config {
+        let c = Config::load(&config_path)?;
+        let file = NetworkFile {
+            name: String::new(),
+            bootstrap_peers: c.federation.pinned_peers,
+            genesis_data: String::new(),
+            network: c.network,
+        };
+        (file, "the network of its config".to_string())
+    } else {
+        resolve_join_network_file(target, builtin_mainnet)?
+    };
     let network_id = if !net_file.network.genesis_hash.trim().is_empty()
         || !net_file.network.genesis_hashes.is_empty()
     {
@@ -652,16 +671,26 @@ pub fn check_service_user_path_access(service_user: &str, path: &Path) -> Result
     Ok(())
 }
 
-/// Quote a path for systemd unit directives (`ExecStart`, `WorkingDirectory`, `ReadWritePaths`, etc.).
-pub fn systemd_quote_path(path: &Path) -> Result<String> {
+/// A path as it is written in a systemd unit, where `%` begins a placeholder.
+fn systemd_path(path: &Path) -> Result<String> {
     let s = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("path '{}' is not valid UTF-8", path.display()))?;
     if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
         bail!("path '{}' contains control characters", path.display());
     }
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    Ok(format!("\"{escaped}\""))
+    Ok(s.replace('%', "%%"))
+}
+
+/// Quote a path for the systemd directives that take a list of words (`ExecStart`,
+/// `ReadWritePaths`, `Environment`). `WorkingDirectory` is not one of them: it takes the whole line
+/// as the path, and with quotes around it the unit is refused.
+pub fn systemd_quote_path(path: &Path) -> Result<String> {
+    Ok(quoted_word(&systemd_path(path)?))
+}
+
+fn quoted_word(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Render a hardened `systemd` `.service` unit file for `bsb-mesh`.
@@ -700,17 +729,8 @@ pub fn render_systemd_unit(
 
     let quoted_bin = systemd_quote_path(&install_bin)?;
     let quoted_cfg = systemd_quote_path(&config_path)?;
-    let quoted_data = systemd_quote_path(&data_dir)?;
-    let tmpdir_env = {
-        let s = data_dir
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("data_dir '{}' is not valid UTF-8", data_dir.display()))?;
-        if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            bail!("data_dir '{}' contains control characters", data_dir.display());
-        }
-        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"SQLITE_TMPDIR={escaped}\"")
-    };
+    let plain_data = systemd_path(&data_dir)?;
+    let tmpdir_env = quoted_word(&format!("SQLITE_TMPDIR={plain_data}"));
 
     let mut quoted_rw = Vec::with_capacity(rw_dirs.len());
     for dir in &rw_dirs {
@@ -727,7 +747,7 @@ pub fn render_systemd_unit(
          Type=simple\n\
          User={user}\n\
          Group={group}\n\
-         WorkingDirectory={quoted_data}\n\
+         WorkingDirectory={plain_data}\n\
          Environment=\"RUST_LOG=bsb_mesh=info,tower_http=info\"\n\
          Environment={tmpdir_env}\n\
          ExecStart={quoted_bin} serve --config {quoted_cfg}\n\
@@ -785,6 +805,14 @@ pub fn preview_systemd_unit(
         &cfg,
     )?;
     Ok((unit, net_file, network_id))
+}
+
+/// The file of the running program. If it was replaced or deleted since the start (a new version put
+/// in its place while the TUI was open), Linux still gives access to what is running.
+pub fn own_program() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let running = Path::new("/proc/self/exe");
+    Ok(if exe.exists() || !running.exists() { exe } else { running.to_path_buf() })
 }
 
 /// Atomically install `src_exe` onto `dest_bin` with mode `0755`, avoiding `ETXTBSY` when
@@ -891,6 +919,51 @@ fn set_unix_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Directories that a node never has for itself. Its data directory is handed over to the service
+/// user with everything in it, which must not happen to somebody's home or to `/var/lib`.
+fn is_shared_place(dir: &Path) -> bool {
+    const TOP: [&str; 19] = [
+        "bin", "boot", "dev", "etc", "home", "lib", "lib64", "media", "mnt", "opt", "proc", "root",
+        "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+    ];
+    const IN_VAR: [&str; 10] =
+        ["backups", "cache", "db", "lib", "log", "mail", "opt", "spool", "tmp", "www"];
+    let parts: Vec<&str> = dir
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(p) => Some(p.to_str().unwrap_or("")),
+            _ => None,
+        })
+        .collect();
+    match parts[..] {
+        [] => true,
+        [top] => TOP.contains(&top),
+        ["home" | "usr", _] => true,
+        ["var", one] => IN_VAR.contains(&one),
+        _ => false,
+    }
+}
+
+/// Refuse, before anything is written, what `install_and_enable_systemd` must not hand over.
+fn check_own_directories(config_path: &Path, data_dir: &Path) -> Result<()> {
+    let mut dirs = vec![data_dir.to_path_buf()];
+    if config_path.exists() {
+        let node = Config::load(config_path)?.node;
+        for file in [&node.db_path, &node.node_key_path, &node.bridge_key_path] {
+            dirs.extend(absolutize_path(file)?.parent().map(Path::to_path_buf));
+        }
+    }
+    if let Some(dir) = dirs.iter().find(|d| is_shared_place(d)) {
+        bail!(
+            "the node's files are in {}, which also holds other things; move them to a directory of \
+             their own (and change the paths in {}) before making it a service",
+            dir.display(),
+            config_path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Stage the installed binary, config + keys, and `.service` unit file on disk without invoking
 /// `useradd`, `chown`, or `systemctl`. Used by `install_and_enable_systemd` and by rootless tests.
 pub fn stage_systemd_files(
@@ -910,6 +983,11 @@ pub fn stage_systemd_files(
     check_service_user_path_access(&user, &install_bin)?;
     check_service_user_path_access(&user, &config_path)?;
     check_service_user_path_access(&user, &data_dir)?;
+    if !req.force_config {
+        check_own_directories(&config_path, &data_dir)?;
+    } else if is_shared_place(&data_dir) {
+        bail!("{} cannot be the data directory of a service: it also holds other things", data_dir.display());
+    }
 
     let join = prepare_join_config(
         &config_path,
@@ -934,6 +1012,15 @@ pub fn stage_systemd_files(
         &join.cfg,
     )?;
     let unit_path = unit_dir.join(format!("{svc}.service"));
+    // Somebody may have added limits or variables by hand, which must not be lost.
+    let old_unit = match std::fs::read_to_string(&unit_path) {
+        Ok(old) if old != unit_content => {
+            let kept = unit_dir.join(format!("{svc}.service.old"));
+            atomic_write_file(&kept, &old, 0o644)?;
+            Some(kept)
+        }
+        _ => None,
+    };
     atomic_write_file(&unit_path, &unit_content, 0o644)?;
 
     Ok(SystemdInstallOutcome {
@@ -944,7 +1031,9 @@ pub fn stage_systemd_files(
         install_bin,
         unit_path,
         unit_content,
+        old_unit,
         restarted_existing: false,
+        ended_at_once: None,
     })
 }
 
@@ -1001,16 +1090,16 @@ fn ensure_system_user(service_user: &str, data_dir: &Path) -> Result<String> {
                 nologin,
                 service_user,
             ])
-            .status();
+            .output();
 
         let ok = match created {
-            Ok(s) if s.success() => true,
+            Ok(o) if o.status.success() => true,
             _ => {
                 // Fallback for BusyBox / Alpine `adduser`
                 Command::new("adduser")
                     .args(["-S", "-D", "-H", "-h", &home_str, "-s", nologin, service_user])
-                    .status()
-                    .map(|s| s.success())
+                    .output()
+                    .map(|o| o.status.success())
                     .unwrap_or(false)
             }
         };
@@ -1074,7 +1163,7 @@ pub fn install_and_enable_systemd(
         set_unix_mode(&outcome.join.cfg.node.bridge_key_path, 0o600)?;
     }
     if let Some(cfg_parent) = outcome.join.config_path.parent() {
-        if !cfg_parent.as_os_str().is_empty() && cfg_parent != Path::new("/etc") {
+        if !cfg_parent.as_os_str().is_empty() && !is_shared_place(cfg_parent) {
             let _ = set_unix_mode(cfg_parent, 0o755);
         }
     }
@@ -1118,8 +1207,53 @@ pub fn install_and_enable_systemd(
         run_checked_cmd("systemctl", &["start", &unit_name])?;
         outcome.restarted_existing = false;
     }
+    outcome.ended_at_once = ended_at_once(&unit_name);
 
     Ok(outcome)
+}
+
+/// What the log of a program that ended says about the reason: from its last error on, or its last
+/// lines, without colours.
+fn last_words(log: &str) -> String {
+    let mut plain = String::with_capacity(log.len());
+    let mut rest = log.chars();
+    while let Some(c) = rest.next() {
+        match c {
+            // (A colour: ESC [ ... m)
+            '\x1b' => drop(rest.by_ref().find(|c| c.is_ascii_alphabetic())),
+            '\n' => plain.push('\n'),
+            c if c.is_control() => plain.push(' '),
+            c => plain.push(c),
+        }
+    }
+    let lines: Vec<&str> = plain.lines().filter(|l| !l.trim().is_empty()).collect();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("Error: ") || l.starts_with("thread '"))
+        .unwrap_or(lines.len().saturating_sub(4));
+    lines[from..].iter().take(8).copied().collect::<Vec<_>>().join("\n")
+}
+
+/// Starting a service only means that the program was launched. Watch it for a few seconds; if it
+/// ended again (a port in use, a config that does not work), return the last lines of its log.
+pub fn ended_at_once(unit_name: &str) -> Option<String> {
+    const WATCHED: Duration = Duration::from_secs(5);
+    let since = Instant::now();
+    while since.elapsed() < WATCHED {
+        let out = Command::new("systemctl").args(["show", "-p", "ActiveState", unit_name]).output().ok()?;
+        // ("activating" is the pause before systemd tries again.)
+        if !String::from_utf8_lossy(&out.stdout).trim().ends_with("=active") {
+            // (Not with `-u`, which adds what systemd itself says.)
+            let of_unit = format!("_SYSTEMD_UNIT={unit_name}");
+            let log = Command::new("journalctl")
+                .args([&of_unit, "-n", "40", "-o", "cat", "--no-pager", "-q"])
+                .output()
+                .map(|o| last_words(&String::from_utf8_lossy(&o.stdout)));
+            return Some(log.unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
 }
 
 /// Parameters for removing the `systemd` service unit (and optionally binary/data).
@@ -1149,7 +1283,8 @@ pub fn uninstall_systemd_service(req: &SystemdUninstallRequest) -> Result<Vec<St
     if !req.skip_systemctl {
         let _ = Command::new("systemctl")
             .args(["disable", "--now", &unit_name])
-            .status();
+            // (Its words would land right across the TUI.)
+            .output();
         actions.push(format!("stopped and disabled {unit_name}"));
     }
 
@@ -1315,7 +1450,7 @@ mod tests {
 
         assert!(unit.contains("Description=bsb-mesh decentralized SponsorBlock node (bsb-mesh)"));
         assert!(unit.contains("Environment=\"SQLITE_TMPDIR=/var/lib/bsb mesh\""));
-        assert!(unit.contains("WorkingDirectory=\"/var/lib/bsb mesh\""));
+        assert!(unit.contains("\nWorkingDirectory=/var/lib/bsb mesh\n"));
         assert!(unit.contains("ExecStart=\"/usr/local/bin/bsb-mesh\" serve --config \"/etc/bsb mesh/config.toml\""));
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("ReadWritePaths=\"/mnt/big disk/db\" \"/var/lib/bsb mesh\""));
@@ -1326,6 +1461,62 @@ mod tests {
         assert!(validate_service_user("bad user").is_err());
         assert!(check_service_user_path_access("bsb-mesh", Path::new("/root/data")).is_err());
         assert!(check_service_user_path_access("root", Path::new("/root/data")).is_ok());
+    }
+
+    #[test]
+    fn the_reason_is_found_in_the_log() {
+        let log = "\x1b[2m2026-12-17T16:18:30Z\x1b[0m \x1b[32m INFO\x1b[0m Starting\n\
+                   Error: cannot listen on 127.0.0.1:9876\n\nCaused by:\n    Address already in use\n";
+        assert_eq!(
+            last_words(log),
+            "Error: cannot listen on 127.0.0.1:9876\nCaused by:\n    Address already in use"
+        );
+        assert_eq!(last_words("\x1b[32m INFO\x1b[0m a\nb\tc"), " INFO a\nb c");
+        assert_eq!(last_words(""), "");
+    }
+
+    #[test]
+    fn what_others_use_too_is_never_handed_over() {
+        for dir in ["/", "/mnt", "/home/me", "/var/lib", "/usr/local", "/srv"] {
+            assert!(is_shared_place(Path::new(dir)), "{dir}");
+        }
+        for dir in ["/var/lib/bsb-mesh", "/data", "/mnt/disk", "/opt/bsb-mesh", "/home/me/data", "/var/bsb"] {
+            assert!(!is_shared_place(Path::new(dir)), "{dir}");
+        }
+        // A database right in somebody's home, named by a config that is there already.
+        let path = std::env::temp_dir().join(format!("bsb_mesh_home_db_{}.toml", std::process::id()));
+        let mut cfg = Config::default();
+        cfg.node.db_path = "/home/me/bsb-mesh.db".into();
+        cfg.node.node_key_path = "/home/me/data/node.key".into();
+        cfg.node.bridge_key_path = "/home/me/data/bridge.key".into();
+        cfg.save(&path).unwrap();
+        let own = Path::new("/var/lib/bsb-mesh");
+        assert!(check_own_directories(&path, own).unwrap_err().to_string().contains("/home/me,"));
+        cfg.node.db_path = "/home/me/data/bsb-mesh.db".into();
+        cfg.save(&path).unwrap();
+        check_own_directories(&path, own).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_config_stays_readable_for_the_service() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("bsb_mesh_config_mode_{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let mut cfg = Config::default();
+        cfg.node.local_api_token = "t".into();
+        cfg.save(&path).unwrap();
+        assert_eq!(mode(), 0o600, "a new file is for its owner only");
+        // As the installation leaves it (root:bsb-mesh).
+        set_unix_mode(&path, 0o640).unwrap();
+        cfg.save(&path).unwrap();
+        assert_eq!(mode(), 0o640);
+        set_unix_mode(&path, 0o644).unwrap();
+        cfg.save(&path).unwrap();
+        assert_eq!(mode(), 0o640, "never for everybody");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

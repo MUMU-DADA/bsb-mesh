@@ -6,6 +6,7 @@ pub mod api;
 pub mod config;
 #[forbid(unsafe_code)]
 pub mod council;
+pub mod council_client;
 #[forbid(unsafe_code)]
 pub mod crypto;
 #[forbid(unsafe_code)]

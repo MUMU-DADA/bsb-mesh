@@ -84,6 +84,9 @@ enum Commands {
         /// Optional node HTTP base URL override (e.g. `http://127.0.0.1:9876`)
         #[arg(short, long)]
         url: Option<String>,
+        /// Try the interface with a made-up node: no connection, no config, nothing is changed
+        #[arg(long, conflicts_with_all = ["config", "url"])]
+        demo: bool,
     },
     /// Probe target network data volume and assess whether this host has enough disk, RAM, and CPU
     /// before downloading genesis snapshots
@@ -642,7 +645,7 @@ async fn main() -> Result<()> {
 
     let Some(command) = cli.command else {
         if is_tui {
-            return tui::run_tui(None, None, cli_lang).await;
+            return tui::run_tui(None, None, cli_lang, false).await;
         } else {
             cmd.print_help()?;
             println!();
@@ -651,8 +654,8 @@ async fn main() -> Result<()> {
     };
 
     match command {
-        Commands::Tui { config, url } => {
-            tui::run_tui(config, url, cli_lang).await?;
+        Commands::Tui { config, url, demo } => {
+            tui::run_tui(config, url, cli_lang, demo).await?;
         }
         Commands::Preflight {
             mainnet,
@@ -910,10 +913,10 @@ async fn main() -> Result<()> {
                     service_user,
                     install_bin,
                     unit_dir: PathBuf::from(onboarding::DEFAULT_SYSTEMD_UNIT_DIR),
-                    source_exe: std::env::current_exe()?,
+                    source_exe: onboarding::own_program()?,
                 };
                 let outcome = onboarding::install_and_enable_systemd(&req, builtin)?;
-                print_systemd_install_summary(&outcome, locale);
+                print_systemd_install_summary(&outcome, locale)?;
             }
         }
         Commands::UninstallService {
@@ -998,10 +1001,10 @@ async fn main() -> Result<()> {
                     service_user,
                     install_bin,
                     unit_dir: PathBuf::from(onboarding::DEFAULT_SYSTEMD_UNIT_DIR),
-                    source_exe: std::env::current_exe()?,
+                    source_exe: onboarding::own_program()?,
                 };
                 let outcome = onboarding::install_and_enable_systemd(&req, builtin)?;
-                print_systemd_install_summary(&outcome, locale);
+                print_systemd_install_summary(&outcome, locale)?;
             } else {
                 let config = config.unwrap_or_else(|| PathBuf::from("config.toml"));
                 let data_dir = data_dir.unwrap_or_else(|| PathBuf::from("./data"));
@@ -2912,7 +2915,8 @@ async fn run_server(cfg: Config) -> Result<()> {
     federation::spawn_background_loops(state.clone());
 
     let router = api::build_router(state.clone());
-    let listener = bsb_mesh::state::bind_tcp_listener(addr)?;
+    let listener = bsb_mesh::state::bind_tcp_listener(addr)
+        .map_err(|e| anyhow::anyhow!("cannot listen on {addr}: {e}"))?;
     let (stopping, stop_seen) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(
         listener,
@@ -2932,15 +2936,25 @@ async fn run_server(cfg: Config) -> Result<()> {
         } => info!("stopping without waiting for the requests still running"),
     }
 
-    state.flush_view_buffer().await;
-    state.db.close_writer().await;
-    info!("bsb-mesh stopped cleanly");
+    // The writer may be in the middle of something long (the first statistics of a new index on a
+    // slow disk). Both databases undo an unfinished write by themselves at the next start.
+    let finish = async {
+        state.flush_view_buffer().await;
+        state.db.close_writer().await;
+    };
+    if tokio::time::timeout(FINISH_LIMIT, finish).await.is_ok() {
+        info!("bsb-mesh stopped cleanly");
+    } else {
+        tracing::warn!("stopped while a long write was still running; it will be undone at the next start");
+    }
     // (Returning would wait for every read still running on a blocking thread.)
     std::process::exit(0);
 }
 
 /// How long requests may still run after the signal to stop.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the last writes may take after that.
+const FINISH_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn print_join_init_summary(outcome: &onboarding::JoinOutcome, locale: Locale) {
     let verb = if outcome.created_config {
@@ -3082,7 +3096,10 @@ fn print_join_init_summary(outcome: &onboarding::JoinOutcome, locale: Locale) {
     );
 }
 
-fn print_systemd_install_summary(outcome: &onboarding::SystemdInstallOutcome, locale: Locale) {
+fn print_systemd_install_summary(
+    outcome: &onboarding::SystemdInstallOutcome,
+    locale: Locale,
+) -> anyhow::Result<()> {
     let action = if outcome.restarted_existing {
         locale.pick("restarted", "重启")
     } else {
@@ -3121,6 +3138,15 @@ fn print_systemd_install_summary(outcome: &onboarding::SystemdInstallOutcome, lo
         "  enabled_services = [{}]",
         outcome.join.cfg.node.enabled_services.join(", ")
     );
+    if let Some(old) = &outcome.old_unit {
+        println!("  old_unit_file    = {}", old.display());
+    }
+    if let Some(log) = &outcome.ended_at_once {
+        match locale {
+            Locale::En => anyhow::bail!("the service is installed, but the node ended right after its start:\n{log}"),
+            Locale::ZhCn => anyhow::bail!("服务已装好，但节点启动后马上就退出了：\n{log}"),
+        }
+    }
     let local_url = state::local_connect_url_for_listen(&outcome.join.cfg.node.listen);
     match locale {
         Locale::En => println!(
@@ -3150,6 +3176,7 @@ fn print_systemd_install_summary(outcome: &onboarding::SystemdInstallOutcome, lo
             outcome.service_name
         ),
     }
+    Ok(())
 }
 
 fn set_arg_help(cmd: clap::Command, id: &str, help: &'static str) -> clap::Command {
@@ -3220,7 +3247,8 @@ fn localize_clap_command(cmd: clap::Command, locale: Locale) -> clap::Command {
     let cmd = localize_sub(cmd, "tui", |s| {
         let s = s.about("启动全屏交互式终端 TUI 控制台（部署向导与实时监控）；交互式终端无参数运行 bsb-mesh 时也会自动进入");
         let s = set_arg_help(s, "config", "可选的 config.toml 路径（留空则自动探测）");
-        set_arg_help(s, "url", "可选的节点 HTTP 基础地址覆盖（例如 http://127.0.0.1:9876）")
+        let s = set_arg_help(s, "url", "可选的节点 HTTP 基础地址覆盖（例如 http://127.0.0.1:9876）");
+        set_arg_help(s, "demo", "用编出来的节点体验界面：不联网、不读配置、不改动任何东西")
     });
 
     let cmd = localize_sub(cmd, "preflight", |s| {

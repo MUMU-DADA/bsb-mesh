@@ -166,7 +166,7 @@ Wants=network-online.target
 Type=simple
 User=bsb-mesh
 Group=bsb-mesh
-WorkingDirectory="/var/lib/bsb-mesh"
+WorkingDirectory=/var/lib/bsb-mesh
 Environment="RUST_LOG=bsb_mesh=info,tower_http=info"
 Environment="SQLITE_TMPDIR=/var/lib/bsb-mesh"
 ExecStart="/usr/local/bin/bsb-mesh" serve --config "/etc/bsb-mesh/config.toml"
@@ -182,13 +182,34 @@ ReadWritePaths="/var/lib/bsb-mesh"
 WantedBy=multi-user.target
 ```
 
+Installing a newer version (`bsb-mesh join` again, or "Install this version and restart" in the TUI) writes this file anew. A unit that was different is kept as `bsb-mesh.service.old`. Put limits or variables of your own into a drop-in (`sudo systemctl edit bsb-mesh`), which is never touched.
+
 ### 2.5 Interactive Terminal TUI Wizard, Dashboard, Hardware Preflight & Built-in i18n (`bsb-mesh tui` / `preflight`)
 
 To save community operators from downloading gigabytes of genesis data onto an undersized VPS only to fail on startup, `bsb-mesh` includes **two pre-join hardware preflight gates** and a **full-screen SSH terminal console**:
 
-- **Zero-argument full-screen TUI**: run `./bsb-mesh` directly in an interactive SSH terminal (use `sudo ./bsb-mesh` to install/manage the `systemd` service, or invoke `bsb-mesh tui` / `bsb-mesh setup` explicitly):
-  - When no existing config is found, it opens **`[4 Setup & Config Wizard]`**: probes live bootstrap peers for actual per-site dataset sizes, reports steady-state DB size, initial P2P staging merge-sort peak disk, and host/cgroup RAM headroom, lets you pick hosted sites, reverse-proxy presets (Cloudflare / Nginx / direct), cache size, and HDD indexing with arrow keys, and registers/starts the `systemd` service in one click.
-  - On an already-deployed node, it opens **`[1 Live Overview]`**: displays real-time health, all five consistency root fingerprints, an **initial background P2P genesis download progress bar**, **`[2 Peers & Traffic]`** (60-minute request bar chart and security funnel), **`[3 Council Governance]`** (epochs, child certificates, and resolution breakdowns), plus online node renaming and hot service restart. Pressing `q` exits the TUI without stopping the background node.
+- **Terminal interface**: run `./bsb-mesh` in an SSH terminal, or `bsb-mesh tui --config /etc/bsb-mesh/config.toml`. The log, the settings and the service need `sudo` (the local token is read from the config file).
+
+  To see what it looks like without having a node: `bsb-mesh tui --demo`. The node and its data are made up; everything can be tried, nothing is sent and nothing is changed.
+
+  With Docker, open it inside the container: `docker exec -it bsb-mesh bsb-mesh tui`.
+
+  | Key | Page | What it shows |
+  | --- | --- | --- |
+  | `1` | Monitor | Made to be left open: the curve of requests per second, answer times, memory / load / cache / disk, and the submissions and votes as they arrive. Space halts it, `f` shows only the curve, `t` switches between live and the last hour |
+  | `2` | Community | Today's totals and the all-time leaderboard (`s` order, `f` users or nodes, `w` site, `t` today's lists); arrows show who moved since it was opened |
+  | `3` | Nodes | The state of every peer and why one is not connected; `c` compares the data with all peers |
+  | `4` | Council | The anchor nodes, resolutions and the time left; `v` votes (anchor nodes) |
+  | `5` | Search | Users and nodes (part of a name, a node's address, a key), all segments of a video, hidden ones too (BV id, YouTube id or the link), the id of a segment. `/` searches from any page |
+  | `6` | Log | Slow, failed and rate limited requests; `f` filters |
+  | `7` | Settings | Language, mouse; name, introduction, picture, announcement; start / restart / stop the service; the config file. Without a node this is the deployment wizard: it checks whether memory and disk of this machine suffice and then installs the service |
+
+  - Wherever a user or a node is shown, Enter (or a second click) opens its record, with the same content as on the web console.
+  - To mark text while the mouse is on, hold Option (iTerm2) or Shift (Windows Terminal), or switch the mouse off in the settings.
+  - "Visitors via" only tells the node what visitors pass through, so that it can tell them apart. **It does not install or connect a Cloudflare tunnel, Nginx or Caddy**; those are yours to set up (only the official Docker image brings `cloudflared` along, see section 6).
+  - Everything that changes something is explained and confirmed first. Only the values changed here are written to the config file; what you wrote there yourself stays.
+  - The curve leaves out the requests of the interface itself. It turns orange where visitors were rate limited and red where requests failed.
+  - During the first deployment, page 1 shows how much of the genesis data has arrived. `q` quits the interface; the node keeps running.
 - **Built-in bilingual i18n (English & Simplified Chinese)**:
   - **CLI & TUI**: select language explicitly via the global flag `--lang en|zh-CN` or environment variable `BSB_LANG=en|zh-CN` (defaults to terminal locale detection with English fallback). Inside the full-screen TUI, press **`L`** at any time to toggle live between English and Simplified Chinese.
   - **Web console**: all 6 built-in Web pages include a top-bar language switcher (`EN` / `中文`) persisted in browser storage, requiring no server-side configuration.

@@ -25,6 +25,7 @@ use crate::protocol::{
     SignedEvent, SignedNodeCensusRollup, SignedStatsRollup, DISPLAY_PROFILE_FORMAT_VERSION,
     DISPLAY_PROFILE_MAX_POW_BITS, NODE_CENSUS_FORMAT_VERSION,
 };
+use crate::api::bsb::{PrefixEndpoint, SiteFoundBy};
 use crate::statements::{SignedStatement, StatementBody, StatementKind};
 use anyhow::Result;
 use dashmap::DashMap;
@@ -315,6 +316,7 @@ pub struct LocalTrafficMetrics {
     pub response_bytes_total: AtomicU64,
     pub stats_cache_hits: AtomicU64,
     pub stats_cache_misses: AtomicU64,
+    prefix_requests: [[AtomicU64; 5]; 3],
     latency_buckets: [AtomicU64; 8],
     pub latency_sum_ms: AtomicU64,
     pub latency_count: AtomicU64,
@@ -341,6 +343,7 @@ impl Default for LocalTrafficMetrics {
             response_bytes_total: AtomicU64::new(0),
             stats_cache_hits: AtomicU64::new(0),
             stats_cache_misses: AtomicU64::new(0),
+            prefix_requests: Default::default(),
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_ms: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),
@@ -350,6 +353,14 @@ impl Default for LocalTrafficMetrics {
 }
 
 impl LocalTrafficMetrics {
+    pub fn count_prefix_request(&self, endpoint: PrefixEndpoint, by: SiteFoundBy) {
+        self.prefix_requests[endpoint as usize][by as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn prefix_requests(&self, endpoint: PrefixEndpoint, by: SiteFoundBy) -> u64 {
+        self.prefix_requests[endpoint as usize][by as usize].load(Ordering::Relaxed)
+    }
+
     pub fn record_http(
         &self,
         category: TrafficRouteCategory,

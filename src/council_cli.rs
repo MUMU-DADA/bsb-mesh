@@ -6,23 +6,22 @@
 use anyhow::{anyhow, bail, Context, Result};
 use bsb_mesh::config::Config;
 use bsb_mesh::council::{
-    self, short, Agreement, Alarm, AnchorGovernanceStats, ChainState, ChainStore, CouncilRules,
-    GovernanceTotals, MemberBallotStatus, PeerReport, ResolutionStatus, ResolutionView,
-    VoterBallotInfo,
+    self, short, ChainState, ChainStore, CouncilRules, MemberBallotStatus, PeerReport,
+    ResolutionStatus, ResolutionView,
+};
+use bsb_mesh::council_client::{
+    cast_vote, check_signing_preconditions, fetch_status, http, local_rules, post_event, status_str,
 };
 use bsb_mesh::crypto::NodeKeyPair;
 use bsb_mesh::db;
-use bsb_mesh::federation::FedIngestResponse;
 use bsb_mesh::i18n::{active_locale, Locale};
 use bsb_mesh::network::NetworkParams;
 use bsb_mesh::protocol::{
-    self, now_unix_ms, CouncilProposePayload, CouncilVoteChoice, CouncilVotePayload, EventKind,
-    EventOrigin, SignedEvent,
+    now_unix_ms, CouncilProposePayload, CouncilVoteChoice, EventKind, EventOrigin, SignedEvent,
 };
 use bsb_mesh::trust::MembershipRules;
 use clap::{Args, Subcommand, ValueEnum};
-use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -250,14 +249,6 @@ fn node_url(config: &Path, url: Option<String>) -> Result<String> {
     Ok(bsb_mesh::state::local_connect_url_for_listen(&cfg.node.listen))
 }
 
-fn http() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?)
-}
-
 fn local(config: &Path) -> Result<(CouncilRules, Box<dyn db::backend::DbConn + Send>, PathBuf)> {
     db::backend::run_outside_tokio(|| {
         let cfg = Config::load(config)?;
@@ -273,113 +264,6 @@ fn local(config: &Path) -> Result<(CouncilRules, Box<dyn db::backend::DbConn + S
         let path = ChainStore::path_for(&cfg.node.db_path);
         Ok((rules, conn, path))
     })
-}
-
-fn local_rules(config: &Path) -> Result<CouncilRules> {
-    let cfg = Config::load(config)?;
-    let genesis = if let Some(found) = db::genesis::read_genesis_fingerprint_for_config(&cfg)? {
-        found
-    } else if !cfg.network.genesis_hash.trim().is_empty() {
-        cfg.network.genesis_hash.trim().to_ascii_lowercase()
-    } else if !cfg.network.genesis_hashes.is_empty() {
-        "none".to_string()
-    } else {
-        bail!(
-            "database {} does not exist yet: start the node once first, or pin [network] genesis_hash",
-            cfg.node.db_path.display()
-        );
-    };
-    let net = NetworkParams::resolve(&cfg.network, &genesis)?;
-    Ok(MembershipRules::from_network(&net).council)
-}
-
-#[derive(Debug, Deserialize)]
-struct StatusResponse {
-    network_id: String,
-    established: bool,
-    epoch: u64,
-    #[serde(default)]
-    sub_epoch: u64,
-    #[serde(default)]
-    delegate_keys: Vec<String>,
-    #[serde(default)]
-    delegates_required: u32,
-    #[serde(default)]
-    decided: Vec<council::StepReport>,
-    #[serde(default)]
-    notice_secs: u64,
-    #[serde(default)]
-    grace_secs: u64,
-    #[serde(default)]
-    default_voting_secs: u64,
-    #[serde(default)]
-    min_voting_secs: u64,
-    #[serde(default)]
-    max_voting_secs: u64,
-    #[serde(default)]
-    now_ms: u64,
-    #[serde(default)]
-    list: Vec<String>,
-    #[serde(default)]
-    needed: usize,
-    #[serde(default)]
-    anchors_in_force: Vec<String>,
-    #[serde(default)]
-    active_rules_version: u32,
-    #[serde(default)]
-    chain_digest: String,
-    #[serde(default)]
-    resolutions: Vec<ResolutionView>,
-    #[serde(default)]
-    resolutions_total: usize,
-    #[serde(default)]
-    member_stats: Vec<AnchorGovernanceStats>,
-    #[serde(default)]
-    totals: GovernanceTotals,
-    #[serde(default)]
-    voter_ballots: BTreeMap<String, VoterBallotInfo>,
-    #[serde(default)]
-    node_pubkey: String,
-    #[serde(default)]
-    on_its_own: bool,
-    #[serde(default)]
-    fresh: Vec<u64>,
-    #[serde(default)]
-    alarms: Vec<Alarm>,
-    #[serde(default)]
-    pinned_peers: Agreement,
-    #[serde(default)]
-    waiting: Option<String>,
-}
-
-async fn fetch_status(
-    client: &reqwest::Client,
-    base: &str,
-    voter: Option<&str>,
-    resolution: Option<&str>,
-    include_closed: bool,
-) -> Result<(StatusResponse, serde_json::Value)> {
-    let mut url = format!("{base}/fed/v1/council?detail=1");
-    if include_closed {
-        url.push_str("&include_closed=1");
-    }
-    if let Some(k) = voter {
-        url.push_str(&format!("&voter={k}"));
-    }
-    if let Some(p) = resolution {
-        url.push_str(&format!("&resolution={p}"));
-    }
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("cannot reach {base}: is the node running?"))?;
-    if !resp.status().is_success() {
-        bail!("{base} returned {}", resp.status());
-    }
-    let raw: serde_json::Value = resp.json().await?;
-    let parsed: StatusResponse = serde_json::from_value(raw.clone())?;
-    Ok((parsed, raw))
 }
 
 fn fmt_epoch(epoch: u64, sub_epoch: u64) -> String {
@@ -405,19 +289,6 @@ fn span(ms: u64) -> String {
             7200..=172_799 => format!("{} 小时 {} 分", s / 3600, s % 3600 / 60),
             _ => format!("{} 天 {} 小时", s / 86_400, s % 86_400 / 3600),
         },
-    }
-}
-
-fn status_str(s: ResolutionStatus) -> &'static str {
-    let loc = active_locale();
-    match s {
-        ResolutionStatus::Voting => loc.pick("VOTING", "投票中"),
-        ResolutionStatus::Notice => loc.pick("NOTICE", "公示中"),
-        ResolutionStatus::Settling => loc.pick("SETTLING", "确认中"),
-        ResolutionStatus::Passed => loc.pick("PASSED", "已通过"),
-        ResolutionStatus::Rejected => loc.pick("REJECTED", "已否决"),
-        ResolutionStatus::Expired => loc.pick("EXPIRED", "已过期"),
-        ResolutionStatus::Moot => loc.pick("MOOT", "已失效"),
     }
 }
 
@@ -945,61 +816,6 @@ async fn show_stats(url: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn check_signing_preconditions(
-    st: &StatusResponse,
-    rules: &CouncilRules,
-    base: &str,
-    me: &str,
-    force: bool,
-) -> Result<()> {
-    if st.network_id != rules.network_id {
-        bail!(
-            "the node at {base} is on network {}, this config describes network {}",
-            short(&st.network_id),
-            short(&rules.network_id)
-        );
-    }
-    if !st.established {
-        bail!(
-            "the node at {base} is not established ({})",
-            st.waiting.as_deref().unwrap_or("waiting for its pinned peers")
-        );
-    }
-    if !st.list.contains(&me.to_string()) {
-        bail!("this node's key {me} is not on the current anchor list");
-    }
-    if st.node_pubkey != me && !force {
-        bail!(
-            "the node at {base} is not this key's own node (its key is {}). Sign through your own node, or pass --force",
-            if st.node_pubkey.is_empty() { "unknown".to_string() } else { short(&st.node_pubkey) }
-        );
-    }
-    if st.pinned_peers.differ > 0 && !force {
-        bail!(
-            "one of this node's pinned peers decided a step differently from this node: inspect `bsb-mesh council status` first, or pass --force"
-        );
-    }
-    Ok(())
-}
-
-async fn post_event(client: &reqwest::Client, base: &str, ev: &SignedEvent) -> Result<FedIngestResponse> {
-    let resp = client
-        .post(format!("{base}/fed/v1/events"))
-        .json(&serde_json::json!({ "events": [ev] }))
-        .send()
-        .await
-        .with_context(|| format!("could not publish to {base}"))?;
-    let status = resp.status();
-    let body: FedIngestResponse = resp
-        .json()
-        .await
-        .map_err(|e| anyhow!("{base} returned {status} (not JSON: {e})"))?;
-    if body.accepted == 0 && body.duplicates == 0 {
-        bail!("{base} refused the record ({status}): {}", body.errors.join("; "));
-    }
-    Ok(body)
-}
-
 async fn propose(
     at: SignArgs,
     add_raw: Vec<String>,
@@ -1286,91 +1102,15 @@ async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
 }
 
 async fn vote(at: SignArgs, res_prefix: String, choice: CouncilVoteChoice, reason: String) -> Result<()> {
-    let cfg = Config::load(&at.config)?;
-    let kp = NodeKeyPair::load(&cfg.node.node_key_path)
-        .with_context(|| format!("cannot read this node's key {}", cfg.node.node_key_path.display()))?;
-    let me = kp.pubkey_hex();
-    let base = match &at.url {
-        Some(url) => url.trim_end_matches('/').to_string(),
-        None => bsb_mesh::state::local_connect_url_for_listen(&cfg.node.listen),
-    };
-    let wanted = res_prefix.trim().to_ascii_lowercase();
-    if wanted.is_empty() || !wanted.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("'{res_prefix}' is not a valid hex resolution id or prefix");
-    }
-    let client = http()?;
-    let (st, _) = fetch_status(&client, &base, Some(&me), Some(&wanted), true).await?;
-    let rules = local_rules(&at.config)?;
-    check_signing_preconditions(&st, &rules, &base, &me, at.force)?;
-
-    let hits: Vec<&ResolutionView> = st
-        .resolutions
-        .iter()
-        .filter(|r| r.resolution_id.starts_with(&wanted))
-        .collect();
-    let res = match hits.as_slice() {
-        [one] => *one,
-        [] => bail!("no resolution starts with '{wanted}' (`bsb-mesh council list`)"),
-        _ => bail!("several resolutions start with '{wanted}': give more hex characters"),
-    };
-    if !res.status.is_open() {
-        bail!(
-            "resolution {} is already closed ({}): cannot vote on it",
-            short(&res.resolution_id),
-            status_str(res.status)
-        );
-    }
-    if res.is_self_resignation && res.proposer != me {
-        bail!(
-            "resolution {} is a unilateral self-resignation by {}: only the resigning anchor may withdraw or update it during the notice period",
-            short(&res.resolution_id),
-            short(&res.proposer)
-        );
-    }
-    if choice == CouncilVoteChoice::Approve && st.now_ms > res.deadline_ms {
-        bail!(
-            "resolution {} is past its voting deadline: new approvals are no longer accepted (reject/abstain retraction is still allowed before finalization)",
-            short(&res.resolution_id)
-        );
-    }
-    let prev = st.voter_ballots.get(&res.resolution_id);
-    if let Some(p) = prev {
-        if p.choice == choice && !at.force {
-            bail!(
-                "your current ballot on {} is already {:?} (rev {}); pass --force to re-sign",
-                short(&res.resolution_id),
-                choice,
-                p.effective_rev
-            );
-        }
-    }
-    let next_rev = prev.map(|p| p.explicit_rev + 1).unwrap_or(1);
-    if next_rev > protocol::MAX_VOTE_REV {
-        bail!("maximum vote revision ({}) reached for this resolution", protocol::MAX_VOTE_REV);
-    }
-
-    let payload = serde_json::to_value(CouncilVotePayload {
-        network: st.network_id.clone(),
-        resolution_id: res.resolution_id.clone(),
-        choice,
-        rev: next_rev,
-        reason: reason.clone(),
-    })?;
-    let ev = SignedEvent::build_and_sign(
-        &kp,
-        EventOrigin::Native,
-        EventKind::CouncilVote,
-        payload,
-        now_unix_ms(),
-        cfg.network.vote_pow_bits,
-    )?;
-    post_event(&client, &base, &ev).await?;
+    let done =
+        cast_vote(&at.config, at.url.as_deref(), at.force, &res_prefix, choice, &reason).await?;
+    let (next_rev, base) = (done.rev, &done.base);
 
     match active_locale() {
         Locale::En => println!(
             "Published ballot {:?} (rev {next_rev}) on resolution {} ({base}).",
             choice,
-            short(&res.resolution_id)
+            short(&done.resolution_id)
         ),
         Locale::ZhCn => {
             let choice_zh = match choice {
@@ -1380,7 +1120,7 @@ async fn vote(at: SignArgs, res_prefix: String, choice: CouncilVoteChoice, reaso
             };
             println!(
                 "已发布对决议 {} 的「{choice_zh}」表决票（rev {next_rev}，推送至 {base}）。",
-                short(&res.resolution_id)
+                short(&done.resolution_id)
             );
         }
     }

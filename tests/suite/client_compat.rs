@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use zip::write::SimpleFileOptions;
 
@@ -1290,12 +1291,54 @@ async fn community_ecosystem_clients_compat_end_to_end() {
         .any(|g| g["videoID"] == "BV1PiliPlus01"));
 
     // 5. URL base variants (`/skipSegments/...` without `/api`, `/api/api/...`, form-urlencoded lowercase `uuid`)
-    let bare_yt = get_json(&http, format!("{url}/skipSegments/{yt_prefix4}")).await;
-    assert!(bare_yt
+    let no_api = get_json(
+        &http,
+        format!("{url}/skipSegments/{yt_prefix4}?categories=%5B%22sponsor%22%5D"),
+    )
+    .await;
+    assert!(no_api
         .as_array()
         .unwrap()
         .iter()
         .any(|g| g["videoID"] == yt_vid));
+
+    // Without any parameter only the Bilibili extension asks: no YouTube segments for it. An
+    // explicit `service=all` or a YouTube client's header still gets them.
+    let has_yt = |v: &Value| v.as_array().unwrap().iter().any(|g| g["videoID"] == yt_vid);
+    let bare = format!("{url}/api/skipSegments/{yt_prefix4}");
+    assert!(!has_yt(&get_json(&http, bare.clone()).await));
+    assert!(!has_yt(&get_json(&http, format!("{bare}?")).await));
+    assert!(has_yt(&get_json(&http, format!("{bare}?service=all")).await));
+    let by_header = http.get(&bare).header("X-CLIENT-NAME", "SponsorBlock/5").send().await.unwrap();
+    assert!(by_header.headers()["cache-control"].to_str().unwrap().starts_with("private"));
+    assert!(has_yt(&by_header.json().await.unwrap()));
+
+    // The same for labels; SponsorBlock for YouTube asks with `hasStartSegment`.
+    let yt_label = http
+        .post(format!("{url}/api/skipSegments"))
+        .json(&json!({
+            "videoID": yt_vid, "userID": "yt-label-user-secret-0123456789abcdef", "service": "YouTube",
+            "videoDuration": 212.0,
+            "segments": [{ "segment": [0.0, 0.0], "category": "exclusive_access", "actionType": "full" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(yt_label.status(), 200);
+    let labels = format!("{url}/api/videoLabels/{yt_prefix4}");
+    assert!(!has_yt(&get_json(&http, labels.clone()).await));
+    assert!(has_yt(&get_json(&http, format!("{labels}?hasStartSegment=true")).await));
+
+    // How the site was found is counted, and nothing else about the request.
+    let metrics = http.get(format!("{url}/metrics")).send().await.unwrap().text().await.unwrap();
+    let counted = |e: &str, by: &str| -> u64 {
+        let line = format!("bsb_mesh_prefix_requests_total{{endpoint=\"{e}\",site_by=\"{by}\"}} ");
+        metrics.lines().find_map(|l| l.strip_prefix(&line)).unwrap().parse().unwrap()
+    };
+    assert!(counted("skip_segments", "bare_address") >= 3);
+    assert!(counted("skip_segments", "header") >= 1);
+    assert!(counted("skip_segments", "categories") >= 1);
+    assert_eq!((counted("video_labels", "bare_address"), counted("video_labels", "nothing")), (1, 1));
 
     let dup_api = get_json(
         &http,
@@ -1438,10 +1481,10 @@ async fn prefix_bitmaps_cache_privacy_and_startup_warmup_regression() {
     // 3a. Header-narrowed without `?service=` -> `Cache-Control: private` (both 200 and 404).
     let empty_p4 = if p4_str == "ffff" { "fffe" } else { "ffff" };
     for path in [
-        format!("{url}/api/videoLabels/{p4_str}"),
+        format!("{url}/api/videoLabels/{p4_str}?hasStartSegment=true"),
         format!("{url}/api/lockCategories/{p4_str}"),
-        format!("{url}/api/skipSegments/{p4_str}"),
-        format!("{url}/api/skipSegments/{empty_p4}"),
+        format!("{url}/api/skipSegments/{p4_str}?actionTypes=%5B%22full%22%5D"),
+        format!("{url}/api/skipSegments/{empty_p4}?actionTypes=%5B%22full%22%5D"),
     ] {
         let resp = http
             .get(&path)
@@ -1467,6 +1510,22 @@ async fn prefix_bitmaps_cache_privacy_and_startup_warmup_regression() {
             vary.contains("Origin"),
             "header-narrowed response for {path} must Vary on Origin, got '{vary}'"
         );
+    }
+
+    // (The bare address means Bilibili whoever asks, so the header adds nothing: `public`.)
+    for path in [
+        format!("skipSegments/{p4_str}"),
+        format!("skipSegments/{empty_p4}"),
+        format!("videoLabels/{p4_str}"),
+        format!("videoLabels/{empty_p4}"),
+    ] {
+        let resp = http
+            .get(format!("{url}/api/{path}"))
+            .header("Origin", "https://www.bilibili.com")
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.headers()["cache-control"].to_str().unwrap().starts_with("public"));
     }
 
     // 3b. Explicit `?service=Bilibili` (even with Origin header) -> `Cache-Control: public`.
@@ -1542,4 +1601,58 @@ async fn prefix_bitmaps_cache_privacy_and_startup_warmup_regression() {
         single_cc.starts_with("public"),
         "single-site node response must remain public, got '{single_cc}'"
     );
+}
+
+/// Viewers of the site with few segments per prefix do not wait behind the other one: neither
+/// for a connection nor for the one wide lookup a slow disk gets at a time.
+#[tokio::test]
+async fn quick_lookups_do_not_wait_behind_wide_ones() {
+    let root = temp_dir("quick_lane");
+    let mut cfg = node_cfg(&root, "anchor");
+    cfg.storage.hdd_covering_index = true;
+    cfg.node.read_pool_size = 2;
+    let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    cfg.network.seed_keys = vec![own.pubkey_hex()];
+    let (state, url) = spawn(cfg).await;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+
+    // Both shared connections and the slot for wide lookups are taken.
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let block = |st: bsb_mesh::state::AppState, wide: bool| {
+        let gate = gate.clone();
+        tokio::spawn(async move {
+            let wait = move |_: &dyn bsb_mesh::db::backend::DbConn| {
+                let _ = gate.lock().unwrap().recv();
+                Ok(())
+            };
+            if wide {
+                st.db.read_by_prefix(&["YouTube"], 4, wait).await.unwrap();
+            } else {
+                st.db.reader.with_db(wait).await.unwrap();
+            }
+        })
+    };
+    let (a, b) = (block(state.clone(), true), block(state.clone(), false));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    for path in [
+        "/api/skipSegments/abcd",
+        "/api/skipSegments/abcd?service=Bilibili",
+        "/api/skipSegments?videoID=BV1Quick0001",
+        "/api/videoLabels/abcd",
+        "/mesh/v1/segments/Bilibili/abcd",
+        "/mesh/v1/segments/YouTube/abcde",
+    ] {
+        let resp = http.get(format!("{url}{path}")).send().await;
+        assert!(resp.is_ok_and(|r| r.status() == 200), "{path} had to wait");
+    }
+    let wide = http.get(format!("{url}/mesh/v1/segments/YouTube/abcd")).send().await;
+    assert!(wide.is_err_and(|e| e.is_timeout()), "a second wide lookup waits for its turn");
+
+    drop(release);
+    a.await.unwrap();
+    b.await.unwrap();
+    let wide = http.get(format!("{url}/mesh/v1/segments/YouTube/abcd")).send().await.unwrap();
+    assert_eq!(wide.status(), 200);
 }
