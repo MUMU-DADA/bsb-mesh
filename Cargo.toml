@@ -1,6 +1,6 @@
 [package]
 name = "bsb-mesh"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Decentralized federated SponsorBlock-compatible node for Bilibili & YouTube (hybrid Ed25519 + ML-DSA signed events, prefix-split reconciliation, self-governing anchor council)"
 license = "BSD-3-Clause"
