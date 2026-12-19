@@ -678,9 +678,14 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
                 }
             }
 
+            // (Appointments, resolutions and ballots are outside every quota of a door.)
             let quota_key = if source == IngestSource::DirectPost
                 && !trust_snap.is_trusted(&ev.author)
                 && ev.author != node_pubkey
+                && !matches!(
+                    ev.kind,
+                    EventKind::CouncilAppoint | EventKind::CouncilPropose | EventKind::CouncilVote
+                )
             {
                 let limit = match ev.kind {
                     EventKind::SegmentVote => max_daily_votes,
@@ -1314,7 +1319,8 @@ fn is_same_identity(submitter: &Identity<'_>, voter: &Identity<'_>, trust: &Trus
 ///   or 2000 if the user is on the genesis VIP list. They are summed per unit (an anchor node and
 ///   its bridges) and each unit's sum is clamped to `±unit_cap_milli()`: with several anchor nodes
 ///   no unit alone takes a segment out of service (a bridge can claim any number of users); with
-///   a single anchor node there is no cap. One legacy user counts once per unit;
+///   a single anchor node there is no cap. One legacy user counts once per unit (from rule
+///   set 9 on: once in all, their newest vote, in the unit that received it);
 /// - everyone else is the crowd: an unknown key 1000, a legacy user behind a bridge no anchor node
 ///   answers for `bridge_weight_milli`, each such bridge clamped to ±1000 in total, and the whole
 ///   crowd's net effect on one segment clamped to `±crowd_cap_milli` (never more than half a
@@ -1331,6 +1337,16 @@ fn is_same_identity(submitter: &Identity<'_>, voter: &Identity<'_>, trust: &Trus
 /// - a challenging category has to beat the original one's head start
 ///   (`TrustSnapshot::original_category_milli`): fewer than `k(n)` units cannot, even with the
 ///   whole crowd, and the crowd cannot stop `k(n)` units (`crowd_category_cap_milli`).
+///
+/// From rule set 9 on (formal/BsbMeshRules/Rules9.lean):
+/// - the votes of regular keys (`TrustSnapshot::is_regular`) are no longer part of the crowd.
+///   They are the community's, one each: the regular keys against a segment, less at most two
+///   of those for it, take it out of service at three, whatever the units say; and the same
+///   numbers move it to another category (the one with most votes, then the smaller name);
+/// - not when the segment is protected: it is locked, it was submitted by an anchor node or a
+///   key of a unit, or such a key itself voted for it (for the category: voted on its
+///   category). And the community moves nothing out of or into a category that is locked for
+///   the video, and never brings back what is out of service.
 ///
 /// A locked `(video, category[, action])` hides every submission in it that is neither part of the
 /// genesis snapshot nor (where there is a single anchor node) a native submission by that node's key,
@@ -1576,10 +1592,17 @@ pub fn materialize_one_segment_with_bitmaps<C: DbConn + ?Sized>(
             if win.origin != EventOrigin::Bridge || !bridge_is_vouched(&win.author, trust) {
                 continue;
             }
-            // Once per unit: the same legacy ID at two anchor nodes is two votes (each inside its
-            // unit's cap), so no anchor node can replace a vote that came in through another.
-            let unit = trust.unit(&win.author).unwrap_or(win.author.as_str());
-            let slot = format!("{unit}\u{0}{lh}");
+            // Rule set 8, once per unit: the same legacy ID at two anchor nodes is two votes
+            // (each inside its unit's cap), so no anchor node can replace a vote that came in
+            // through another. That let one person stand behind two units and take a segment
+            // out of service alone. Rule set 9, once in all: the newest vote of a legacy ID
+            // counts, in the unit that received it (formal/BsbMeshRules/Identity.lean).
+            let slot = if trust.rules9() {
+                lh.to_string()
+            } else {
+                let unit = trust.unit(&win.author).unwrap_or(win.author.as_str());
+                format!("{unit}\u{0}{lh}")
+            };
             let cand = (key.clone(), win.created_at, win.event_id.clone());
             match shared.get(&slot) {
                 Some(cur) if (cur.1, &cur.2) >= (cand.1, &cand.2) => {}
@@ -1623,6 +1646,11 @@ pub fn materialize_one_segment_with_bitmaps<C: DbConn + ?Sized>(
     let mut crowd_bridge_cat: BTreeMap<(String, String), i64> = BTreeMap::new();
     let mut self_removed = false;
     let mut self_category: Option<String> = None;
+    // Rule set 9: the community (regular keys), and what protects a segment from it.
+    let rules9 = trust.rules9();
+    let (mut community_down, mut community_up) = (0i64, 0i64);
+    let mut community_cat: BTreeMap<String, i64> = BTreeMap::new();
+    let (mut full_up, mut full_cat) = (false, false);
 
     for win in winners.into_values() {
         let standing = trust.standing(&win.author);
@@ -1656,6 +1684,33 @@ pub fn materialize_one_segment_with_bitmaps<C: DbConn + ?Sized>(
                 VoteType::Up | VoteType::Undo => {}
             }
             continue;
+        }
+
+        // Rule set 9: a regular key's vote is the community's, one each, and not the crowd's.
+        if rules9
+            && win.origin == EventOrigin::Native
+            && standing == AuthorStanding::Neutral
+            && trust.is_regular(&win.author)
+        {
+            match win.payload.vote_type {
+                VoteType::Down => community_down += 1,
+                VoteType::Up => community_up += 1,
+                VoteType::Category => {
+                    if let Some(cat) = win.payload.category.clone() {
+                        *community_cat.entry(cat).or_insert(0) += 1;
+                    }
+                }
+                VoteType::Undo => {}
+            }
+            continue;
+        }
+        // An anchor node, or a key of a unit, voting itself (not a legacy user through a bridge).
+        if standing == AuthorStanding::Trusted && win.origin == EventOrigin::Native {
+            match win.payload.vote_type {
+                VoteType::Up => full_up = true,
+                VoteType::Category => full_cat = true,
+                VoteType::Down | VoteType::Undo => {}
+            }
         }
 
         #[derive(Clone, Copy, PartialEq)]
@@ -1786,6 +1841,21 @@ pub fn materialize_one_segment_with_bitmaps<C: DbConn + ?Sized>(
     if self_removed {
         vote_score_milli = vote_score_milli.min(-2000);
     }
+    // Rule set 9: three regular keys against the segment, less at most two of those for it,
+    // take it out of service, unless it is protected. (The community only takes out: nothing
+    // here raises a score.)
+    let trusted_author = !seg.is_genesis && seg.origin == "native" && trust.is_trusted(&seg.author);
+    let community_reaches = |votes: i64, other_side: i64| {
+        votes - other_side.min(crate::network::COMMUNITY_OFFSET_CAP) >= crate::network::COMMUNITY_LINE
+    };
+    if rules9
+        && locked == 0
+        && !trusted_author
+        && !full_up
+        && community_reaches(community_down, community_up)
+    {
+        vote_score_milli = vote_score_milli.min(OUT_OF_SERVICE);
+    }
 
     // Category scores. The original category starts with a score a challenger has to beat: one
     // vote where a single anchor node is the authority; where there are several, more than
@@ -1825,6 +1895,50 @@ pub fn materialize_one_segment_with_bitmaps<C: DbConn + ?Sized>(
         }
     }
 
+    // Is this category locked for the video (by the anchor nodes, or in the genesis data)?
+    let locked_for_video = |category: &str| -> Result<bool> {
+        if trust.is_category_locked(&seg.service, &seg.video_id, category) {
+            return Ok(true);
+        }
+        Ok(tx
+            .query_opt(
+                "SELECT 1 FROM genesis_lock_categories
+                 WHERE scope = ?1 AND video_id = ?2 AND category = ?3 AND action_type = ?4
+                 LIMIT 1",
+                sql_params![&seg.service, seg.video_id, category, seg.action_type],
+                |_| Ok(true),
+            )?
+            .unwrap_or(false))
+    };
+
+    // Rule set 9: the community moves an unprotected segment to the category three regular
+    // keys ask for, less at most two for the category it has; among several, the one with most
+    // votes, then the smaller name. Nothing moves out of or into a locked category.
+    if rules9
+        && !community_cat.is_empty()
+        && locked == 0
+        && !trusted_author
+        && !full_cat
+        && !locked_for_video(&final_category)?
+    {
+        let for_present = community_cat.get(&final_category).copied().unwrap_or(0);
+        let mut best: Option<(i64, String)> = None;
+        // (Ascending names, and only strictly more votes replace: the smaller name wins a tie.)
+        for (cat, n) in &community_cat {
+            if *cat == final_category
+                || !community_reaches(*n, for_present)
+                || best.as_ref().is_some_and(|(most, _)| *most >= *n)
+                || locked_for_video(cat)?
+            {
+                continue;
+            }
+            best = Some((*n, cat.clone()));
+        }
+        if let Some((_, cat)) = best {
+            final_category = cat;
+        }
+    }
+
     // 4. Visibility arbitration from TrustSnapshot + genesis_lock_categories
     let author_banned = if seg.is_genesis {
         trust.is_legacy_user_banned(&seg.contributor_id)
@@ -1844,18 +1958,7 @@ pub fn materialize_one_segment_with_bitmaps<C: DbConn + ?Sized>(
     // A locked (service, video, category) means moderators decided what belongs there: submissions
     // that are not part of the genesis snapshot and do not come from the single anchor node's own
     // key are not served.
-    let mut category_locked = trust.is_category_locked(&seg.service, &seg.video_id, &final_category);
-    if !category_locked {
-        category_locked = tx
-            .query_opt(
-                "SELECT 1 FROM genesis_lock_categories
-                 WHERE scope = ?1 AND video_id = ?2 AND category = ?3 AND action_type = ?4
-                 LIMIT 1",
-                sql_params![&seg.service, seg.video_id, final_category, seg.action_type],
-                |_| Ok(true),
-            )?
-            .unwrap_or(false);
-    }
+    let category_locked = locked_for_video(&final_category)?;
     // (Only where a single anchor node is the whole authority can its own key write into a
     // locked category; with several, no anchor node has powers of its own.)
     let submitted_by_trusted_key =
@@ -2835,6 +2938,84 @@ pub fn user_has_visible_submission<C: DbConn + ?Sized>(
         }
     }
     Ok(false)
+}
+
+/// A regular contributor, as a bridge's door sees a legacy user: at least this many segments in
+/// service, each submitted at least this long ago.
+pub const LEGACY_REGULAR_MIN_SEGMENTS: usize = 5;
+pub const LEGACY_REGULAR_MIN_AGE_MS: u64 = 7 * 86_400_000;
+/// The door reads at most this many of a user's segments to find out (first a few, which is
+/// enough for almost everybody who is one).
+const LEGACY_REGULAR_READS: [i64; 2] = [20, 200];
+
+/// Does this legacy user (under any of the ids a bridge knows them by) have
+/// `LEGACY_REGULAR_MIN_SEGMENTS` segments in service that are `LEGACY_REGULAR_MIN_AGE_MS` old?
+/// A door policy, not a rule of the network: the read is bounded, so a user with very many
+/// segments of which very few are in service may be missed.
+pub fn legacy_user_is_regular<C: DbConn + ?Sized>(
+    conn: &C,
+    contributor_ids: &[&str],
+    now_ms: u64,
+) -> Result<bool> {
+    let before = now_ms.saturating_sub(LEGACY_REGULAR_MIN_AGE_MS) as i64;
+    for limit in LEGACY_REGULAR_READS {
+        let (mut standing, mut read) = (0usize, 0i64);
+        for id in contributor_ids {
+            conn.query_each(
+                "SELECT hidden, votes, time_submitted_ms FROM segments_view
+                 WHERE contributor_id = ?1 LIMIT ?2",
+                sql_params![*id, limit],
+                |r| {
+                    read += 1;
+                    let (hidden, votes, at): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                    if hidden == 0 && votes > -2 && at <= before {
+                        standing += 1;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if standing >= LEGACY_REGULAR_MIN_SEGMENTS {
+            return Ok(true);
+        }
+        // Everything this user has was read: no need for the larger read.
+        if read < limit {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+/// The other bridges through which this legacy user has a vote in force on `target_uuid`
+/// (their newest there is not "undo").
+pub fn other_bridges_voted_through<C: DbConn + ?Sized>(
+    conn: &C,
+    target_uuid: &str,
+    legacy_user_hash: &str,
+    own_bridge: &str,
+) -> Result<Vec<String>> {
+    let mut authors: BTreeSet<String> = BTreeSet::new();
+    conn.query_each(
+        "SELECT author, legacy_user_hash FROM events
+         WHERE target_uuid = ?1 AND kind = 'segment.vote' AND origin = 'bridge'",
+        sql_params![target_uuid],
+        |r| {
+            let author: String = r.get(0)?;
+            let lh: Option<String> = r.get(1)?;
+            if author != own_bridge && lh.as_deref() == Some(legacy_user_hash) {
+                authors.insert(author);
+            }
+            Ok(())
+        },
+    )?;
+    let mut out = Vec::new();
+    for author in authors {
+        let state = voter_state(conn, &author, target_uuid, Some(legacy_user_hash))?;
+        if matches!(state.current, Some((vt, _)) if vt != VoteType::Undo) {
+            out.push(author);
+        }
+    }
+    Ok(out)
 }
 
 pub fn find_duplicate_segment<C: DbConn + ?Sized>(

@@ -134,6 +134,12 @@ max_pow_concurrency = 4
 pow_wait_timeout_secs = 10
 # 本节点桥接是否启用主线投票规则：普通用户须在同分类已有可见提交，且同一客户端 IP 对同一片段只算一个用户。
 enforce_mainline_vote_rules = true
+# 本节点的桥接属于某个锚点节点的单元时，它的用户的票按完整票计，所以入口对这些票更谨慎：
+# 反对片段的票（反对票、改分类票）只接受“有至少 5 个在服务中、且各自提交已满 7 天的片段”的用户的，
+# 每个用户每天最多 20 张，其中针对同一作者的片段每天最多 3 张；规则集 8 生效期间，
+# 如果用户已经经另一个锚点节点的桥接对同一片段投过票，这里不再接受他的票。
+# 桥接不属于任何单元的节点不受此项影响。
+guard_votes = true
 
 [pow]
 # （基础 PoW 难度属于网络定义的一部分，请见 [network] 段。）
@@ -185,6 +191,24 @@ rollup_sign_interval_secs = 300
 # POST /api/viewedVideoSponsorTime 与 POST /mesh/v1/views 的单 IP 速率限制与冷却去重窗口（秒）
 max_views_per_ip_per_min = 120
 view_dedup_window_secs = 300
+
+[settlement]
+# 仅锚点节点使用（规则集 9）：节点每天一次为符合条件的密钥签发“老用户”声明，
+# 并对不再符合的撤回声明（docs/ANCHORS.zh-CN.md 第 4.6 节）。
+# 每个锚点节点按自己的配置判断，由超过半数的锚点节点决定。
+enabled = true
+# 每天几点之后执行结算（Asia/Shanghai）
+hour_cst = 5
+# 密钥符合条件：有至少这么多个自己提交且在服务中的片段，并且本节点至少在这么多天前就收到了它们……
+min_segments = 5
+min_age_days = 7
+# ……除非最近 hold_days 天里有某一天，本节点收到它签名的投票超过 max_votes_per_day 张，
+# 或其中反对片段的票超过 max_against_per_day 张
+max_votes_per_day = 100
+max_against_per_day = 20
+hold_days = 30
+# 刚启动的节点等这么久之后才结算，以便先追上记录
+min_uptime_secs = 1800
 
 [logging]
 # 零敏感审计与慢请求 stdout 输出格式："text"（默认）或 "json"

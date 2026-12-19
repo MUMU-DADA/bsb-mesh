@@ -1037,6 +1037,7 @@ async fn l1_index_slimming_migration_query_plans_and_space_savings() {
                 service: None,
                 reason: "vouch".into(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })
             .unwrap(),
             now.saturating_sub(5_000),
@@ -1198,6 +1199,7 @@ async fn l1_index_slimming_migration_query_plans_and_space_savings() {
             service: None,
             reason: "l1-ban-check".into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now.saturating_sub(1_000),
@@ -2016,4 +2018,327 @@ async fn optional_segment_response_cache_serves_gzip_and_raw_and_invalidates_per
             && !returned_uuids.contains(&challenger_id.as_str()),
         "Phase-2 lazy hydration must preserve has_genesis_base tie-break winner; got {returned_uuids:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Rule set 9 on both backends
+// ---------------------------------------------------------------------------
+
+/// What rule set 9 makes of one set of records, read through the storage abstraction only.
+#[derive(Debug, PartialEq, Eq)]
+struct Rules9Snapshot {
+    regular: Vec<String>,
+    /// `(segment, votes, category)` of the four genesis segments that are voted on.
+    view: Vec<(String, i64, String)>,
+    settlement: bsb_mesh::settlement::Plan,
+    door_regular: (bool, bool),
+    other_bridges: Vec<String>,
+}
+
+/// The keys of the scenario, the same for both backends.
+struct Rules9Keys {
+    anchor: NodeKeyPair,
+    bridge: NodeKeyPair,
+    b: NodeKeyPair,
+    bridge_b: NodeKeyPair,
+    genesis: NodeKeyPair,
+    regs: Vec<NodeKeyPair>,
+    user: String,
+    newcomer: String,
+}
+
+fn build_rules9_zip(path: &Path, user: &str, newcomer: &str) {
+    let mut rows = String::from(
+        "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n",
+    );
+    for i in 1..=4 {
+        rows.push_str(&format!(
+            "BVr9t{i},10.0,40.0,0,0,g-{i},{:064x},1700000000000,7,sponsor,skip,Bilibili,600.0,0,0,,100,\n",
+            1
+        ));
+    }
+    for i in 0..5 {
+        rows.push_str(&format!(
+            "BVr9u{i},10.0,40.0,0,0,u-{i},{user},1700000000000,7,sponsor,skip,Bilibili,600.0,0,0,,100,\n"
+        ));
+    }
+    rows.push_str(&format!(
+        "BVr9n0,10.0,40.0,0,0,n-0,{newcomer},1700000000000,7,sponsor,skip,Bilibili,600.0,0,0,,100,\n"
+    ));
+    let f = File::create(path).unwrap();
+    let mut zw = zip::ZipWriter::new(f);
+    zw.start_file("sponsorTimes.csv", SimpleFileOptions::default()).unwrap();
+    zw.write_all(rows.as_bytes()).unwrap();
+    zw.finish().unwrap();
+}
+
+/// A node (anchor node A of two) on the backend `cfg` names.
+fn rules9_node(mut cfg: Config, zip_path: &Path, keys: &Rules9Keys) -> AppState {
+    let dir = cfg.node.db_path.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    keys.anchor.save_to_file(&cfg.node.node_key_path).unwrap();
+    keys.bridge.save_to_file(&cfg.node.bridge_key_path).unwrap();
+    let import_rep = DbHandle::import_genesis(&cfg, zip_path, None).unwrap();
+    cfg.network.genesis_hash = import_rep.genesis_hash;
+    cfg.network.seed_keys = vec![keys.anchor.pubkey_hex(), keys.b.pubkey_hex()];
+    cfg.network.genesis_keys = vec![keys.genesis.pubkey_hex()];
+    cfg.network.council_notice_secs = 0;
+    cfg.network.submit_pow_bits = 4;
+    cfg.network.vote_pow_bits = 4;
+    cfg.federation.enabled = false;
+    // (The segments of the regular keys arrive during the test.)
+    cfg.settlement.min_age_days = 0;
+    AppState::build(cfg).unwrap()
+}
+
+fn rules9_events(network: &str, keys: &Rules9Keys) -> Vec<SignedEvent> {
+    use bsb_mesh::protocol::{
+        CouncilAppointPayload, SegmentSubmitPayload, SegmentVotePayload, TrustAction,
+        TrustAttestPayload, TrustSubjectType, VoteType,
+    };
+    let attest = |kp: &NodeKeyPair, st: TrustSubjectType, id: &str, more: &[String], action, cat: Option<&str>| {
+        SignedEvent::build_and_sign(
+            kp,
+            EventOrigin::Native,
+            EventKind::TrustAttest,
+            serde_json::to_value(TrustAttestPayload {
+                subject_type: st,
+                subject_id: id.into(),
+                action,
+                category: cat.map(str::to_string),
+                service: (st == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
+                reason: String::new(),
+                expires_at: None,
+                subject_ids: more.to_vec(),
+            })
+            .unwrap(),
+            crate::common::monotonic_now_ms(),
+            4,
+        )
+        .unwrap()
+    };
+    let vote = |kp: &NodeKeyPair, origin, target: &str, vt, cat: Option<&str>, legacy: Option<String>, at: u64| {
+        SignedEvent::build_and_sign(
+            kp,
+            origin,
+            EventKind::SegmentVote,
+            serde_json::to_value(SegmentVotePayload {
+                target_uuid: target.into(),
+                service: "Bilibili".into(),
+                rev: 1,
+                vote_type: vt,
+                category: cat.map(str::to_string),
+                legacy_user_hash: legacy,
+            })
+            .unwrap(),
+            at,
+            4,
+        )
+        .unwrap()
+    };
+    let now = now_unix_ms();
+    let (a, b) = (&keys.anchor, &keys.b);
+    let mut events = vec![
+        attest(a, TrustSubjectType::Pubkey, &keys.bridge.pubkey_hex(), &[], TrustAction::Trust, None),
+        attest(&keys.bridge, TrustSubjectType::Pubkey, &a.pubkey_hex(), &[], TrustAction::Trust, None),
+        attest(b, TrustSubjectType::Pubkey, &keys.bridge_b.pubkey_hex(), &[], TrustAction::Trust, None),
+        attest(&keys.bridge_b, TrustSubjectType::Pubkey, &b.pubkey_hex(), &[], TrustAction::Trust, None),
+    ];
+    let mut list = vec![a.pubkey_hex(), b.pubkey_hex()];
+    list.sort();
+    events.push(
+        SignedEvent::build_and_sign(
+            &keys.genesis,
+            EventOrigin::Native,
+            EventKind::CouncilAppoint,
+            serde_json::to_value(CouncilAppointPayload {
+                network: network.to_string(),
+                epoch: 1,
+                sub_epoch: 0,
+                seq: 0,
+                anchors: list,
+                rules_version: Some(bsb_mesh::network::RULES_V9),
+                delegate_keys: vec![],
+                delegates_required: 0,
+            })
+            .unwrap(),
+            now,
+            4,
+        )
+        .unwrap(),
+    );
+    // Three keys with five segments each, called regular by both anchor nodes, one record each.
+    for (i, r) in keys.regs.iter().enumerate() {
+        for j in 0..5 {
+            events.push(
+                SignedEvent::build_and_sign(
+                    r,
+                    EventOrigin::Native,
+                    EventKind::SegmentSubmit,
+                    serde_json::to_value(SegmentSubmitPayload {
+                        video_id: format!("BVr9k{i}x{j}"),
+                        cid: "100".into(),
+                        start_ms: 10_000,
+                        end_ms: 40_000,
+                        video_duration_ms: 600_000,
+                        category: "sponsor".into(),
+                        action_type: "skip".into(),
+                        description: "".into(),
+                        service: "Bilibili".into(),
+                        legacy_user_hash: None,
+                    })
+                    .unwrap(),
+                    now,
+                    4,
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let mut regulars: Vec<String> = keys.regs.iter().map(|r| r.pubkey_hex()).collect();
+    regulars.sort();
+    for anchor in [a, b] {
+        events.push(attest(anchor, TrustSubjectType::Pubkey, &regulars[0], &regulars[1..], TrustAction::Regular, None));
+    }
+    // The community takes g-1 out of service and moves g-2 to another category; the same votes
+    // do not move g-3, whose target category the anchor nodes locked for that video.
+    for anchor in [a, b] {
+        events.push(attest(anchor, TrustSubjectType::VideoCategory, "BVr9t3", &[], TrustAction::Lock, Some("intro")));
+    }
+    for r in &keys.regs {
+        events.push(vote(r, EventOrigin::Native, "g-1", VoteType::Down, None, None, now));
+        events.push(vote(r, EventOrigin::Native, "g-2", VoteType::Category, Some("intro"), None, now));
+        events.push(vote(r, EventOrigin::Native, "g-3", VoteType::Category, Some("intro"), None, now));
+    }
+    // One legacy user votes g-4 down at both anchor nodes: one vote, the newer.
+    events.push(vote(&keys.bridge, EventOrigin::Bridge, "g-4", VoteType::Down, None, Some(keys.user.clone()), now - 2_000));
+    events.push(vote(&keys.bridge_b, EventOrigin::Bridge, "g-4", VoteType::Down, None, Some(keys.user.clone()), now - 1_000));
+    events
+}
+
+async fn rules9_snapshot(state: &AppState, events: &[SignedEvent], keys: &Rules9Keys) -> Rules9Snapshot {
+    use bsb_mesh::db::backend::DbConnExt;
+    let res = state
+        .verify_and_ingest_batch(events.to_vec(), IngestSource::PeerPull)
+        .await
+        .unwrap();
+    assert_eq!((res.accepted, res.rejected), (events.len(), 0), "{:?}", res.errors.first());
+    let trust = state.db.current_trust();
+    assert!(trust.rules9());
+    let mut regular: Vec<String> = trust.regular_pubkeys.iter().cloned().collect();
+    regular.sort();
+    let (user, newcomer) = (keys.user.clone(), keys.newcomer.clone());
+    let own_bridge = keys.bridge.pubkey_hex();
+    let now_ms = state.now_ms();
+    let (view, door_regular, other_bridges) = state
+        .db
+        .reader
+        .with_db(move |conn| {
+            let mut view = Vec::new();
+            conn.query_each(
+                "SELECT segment_id, votes, category FROM segments_view
+                 WHERE segment_id IN ('g-1', 'g-2', 'g-3', 'g-4') ORDER BY segment_id",
+                bsb_mesh::sql_params![],
+                |r| {
+                    view.push((r.get::<String>(0)?, r.get::<i64>(1)?, r.get::<String>(2)?));
+                    Ok(())
+                },
+            )?;
+            let door = (
+                bsb_mesh::db::repo::legacy_user_is_regular(conn, &[user.as_str()], now_ms)?,
+                bsb_mesh::db::repo::legacy_user_is_regular(conn, &[newcomer.as_str()], now_ms)?,
+            );
+            let others = bsb_mesh::db::repo::other_bridges_voted_through(conn, "g-4", &user, &own_bridge)?;
+            Ok((view, door, others))
+        })
+        .await
+        .unwrap();
+    Rules9Snapshot {
+        regular,
+        view,
+        settlement: bsb_mesh::settlement::run(state, true).await.unwrap(),
+        door_regular,
+        other_bridges,
+    }
+}
+
+/// Rule set 9 (regular keys in one record, community votes, the community's category and its
+/// lock lookup, one legacy user one vote, the settlement's reads, the door's reads) gives the
+/// same on SQLite and, when `BSB_TEST_POSTGRES_URL` is set, on PostgreSQL.
+#[tokio::test]
+async fn rule_set_9_gives_the_same_on_both_backends() {
+    let tmp = crate::common::temp_dir("rules9_backends");
+    let k = NodeKeyPair::generate;
+    let keys = Rules9Keys {
+        anchor: k(),
+        bridge: k(),
+        b: k(),
+        bridge_b: k(),
+        genesis: k(),
+        regs: (0..3).map(|_| k()).collect(),
+        user: format!("{:064x}", 0x5151),
+        newcomer: format!("{:064x}", 0x5252),
+    };
+    let zip_path = tmp.as_path().join("database.zip");
+    build_rules9_zip(&zip_path, &keys.user, &keys.newcomer);
+
+    let mut sqlite_cfg = Config::default();
+    let sqlite_dir = tmp.as_path().join("sqlite_node");
+    sqlite_cfg.node.db_path = sqlite_dir.join("bsb-mesh.db");
+    sqlite_cfg.node.node_key_path = sqlite_dir.join("node.key");
+    sqlite_cfg.node.bridge_key_path = sqlite_dir.join("bridge.key");
+    sqlite_cfg.storage.backend = "sqlite".into();
+    let sqlite = rules9_node(sqlite_cfg, &zip_path, &keys);
+    let events = rules9_events(&sqlite.db.network.network_id, &keys);
+    let sq = rules9_snapshot(&sqlite, &events, &keys).await;
+
+    let mut regulars: Vec<String> = keys.regs.iter().map(|r| r.pubkey_hex()).collect();
+    regulars.sort();
+    assert_eq!(sq.regular, regulars);
+    assert_eq!(
+        sq.view,
+        vec![
+            ("g-1".to_string(), -2, "sponsor".to_string()),
+            ("g-2".to_string(), 0, "intro".to_string()),
+            ("g-3".to_string(), 0, "sponsor".to_string()),
+            ("g-4".to_string(), -1, "sponsor".to_string()),
+        ]
+    );
+    // This node's own statements are in the records already: all three qualify, nothing to sign.
+    assert_eq!((sq.settlement.qualify, sq.settlement.grant.len(), sq.settlement.revoke.len()), (3, 0, 0));
+    assert_eq!(sq.door_regular, (true, false));
+    assert_eq!(sq.other_bridges, vec![keys.bridge_b.pubkey_hex()]);
+
+    #[cfg(feature = "postgres")]
+    if let Ok(pg_url) = std::env::var("BSB_TEST_POSTGRES_URL") {
+        let pg_url = pg_url.trim().to_string();
+        if !pg_url.is_empty() {
+            use bsb_mesh::db::backend::{pg::PgConn, run_outside_tokio, DbConn};
+            let admin_url = pg_url.clone();
+            run_outside_tokio(move || {
+                let conn = PgConn::connect(&admin_url).expect("connect BSB_TEST_POSTGRES_URL");
+                conn.execute_batch(
+                    "DROP TABLE IF EXISTS \
+                     display_profiles, statements, daily_node_census, node_census_rollups, local_node_witnesses, \
+                     daily_skip_counters, stats_rollups, local_skip_counters, \
+                     user_names, segments_view, events_set_aside, events, keys, \
+                     genesis_vip_users, lock_category_hashes, genesis_lock_categories, \
+                     genesis_segments, peer_cursors, meta CASCADE;",
+                )
+                .expect("clean postgres test database");
+            });
+            let mut pg_cfg = Config::default();
+            let pg_dir = tmp.as_path().join("pg_node");
+            pg_cfg.node.db_path = pg_dir.join("bsb-mesh.db");
+            pg_cfg.node.node_key_path = pg_dir.join("node.key");
+            pg_cfg.node.bridge_key_path = pg_dir.join("bridge.key");
+            pg_cfg.storage.backend = "postgres".into();
+            pg_cfg.storage.url = pg_url;
+            pg_cfg.storage.max_connections = 4;
+            let postgres = rules9_node(pg_cfg, &zip_path, &keys);
+            assert_eq!(postgres.db.network.network_id, sqlite.db.network.network_id);
+            let pg = rules9_snapshot(&postgres, &events, &keys).await;
+            assert_eq!(pg, sq, "rule set 9 diverged between SQLite and PostgreSQL");
+        }
+    }
 }

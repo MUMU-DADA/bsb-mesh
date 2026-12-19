@@ -145,6 +145,13 @@ pow_wait_timeout_secs = 10
 # Mainline voting rules at this node's bridge: a vote is only passed on if the user already has a
 # visible submission in the same category, and only one user per client IP may vote on a segment.
 enforce_mainline_vote_rules = true
+# Where this node's bridge belongs to an anchor node's unit, its users' votes count in full, so
+# the door is careful with them: a vote against a segment (a downvote, a vote for another
+# category) is taken only from a user with at least 5 segments in service that are each at least
+# 7 days old, at most 20 a day per user and 3 a day against the segments of one author; and while
+# rule set 8 is in force, no vote is taken from a user who already has one on that segment
+# through another anchor node's bridge. No effect on a node whose bridge is in no unit.
+guard_votes = true
 
 [pow]
 # (The proof-of-work level itself is part of the network definition: see [network].)
@@ -199,6 +206,25 @@ rollup_sign_interval_secs = 300
 # Per-IP rate limit and dedup window for POST /api/viewedVideoSponsorTime and POST /mesh/v1/views
 max_views_per_ip_per_min = 120
 view_dedup_window_secs = 300
+
+[settlement]
+# Anchor nodes only (rule set 9): once a day the node signs for the keys that qualify as regular
+# contributors, and takes its statement back for those that no longer do (docs/ANCHORS.md 4.6).
+# Each anchor node judges by its own settings; more than half of the anchor nodes decide.
+enabled = true
+# The hour of the day (Asia/Shanghai) after which the settlement runs
+hour_cst = 5
+# A key qualifies with this many segments of its own in service that this node received at least
+# this many days ago ...
+min_segments = 5
+min_age_days = 7
+# ... unless on one of the last `hold_days` days this node received more votes signed by it than
+# `max_votes_per_day`, or more votes against segments than `max_against_per_day`
+max_votes_per_day = 100
+max_against_per_day = 20
+hold_days = 30
+# A node that just started waits this long before it settles, so that it has caught up first
+min_uptime_secs = 1800
 
 [logging]
 # Structured zero-PII audit & slow-request log line format on stdout: "text" (default) or "json"

@@ -275,8 +275,8 @@ fn p0_1_council_quorum_retraction_lockout_and_historical_quorum() {
         "valid historical chain where quorum existed simultaneously before late reject must verify"
     );
 
-    // 1c. Simultaneous historical quorum check: A proposes (rev=0), A immediately retracts (rev=1)
-    // BEFORE B ever votes Approve -> concurrent approves never reached 2!
+    // 1c. A proposes (rev=0), A immediately retracts (rev=1) BEFORE B ever votes Approve:
+    // the two approvals never stood at the same time.
     let a_retract_early = CouncilEvent::Vote {
         event_id: "5".repeat(64),
         voter: a.clone(),
@@ -297,10 +297,34 @@ fn p0_1_council_quorum_retraction_lockout_and_historical_quorum() {
         rev: 1,
         reason: String::new(),
     };
-    let non_simultaneous_events = vec![prop.clone(), a_retract_early, b_approve_after];
+    let non_simultaneous_events = vec![prop.clone(), a_retract_early.clone(), b_approve_after];
+    // No node that follows the rules decides it: the resolution never has its quorum.
+    let mut live = ChainState::new(&rules, true, t0);
+    let _ = live.advance(
+        &rules,
+        &non_simultaneous_events,
+        t0 + 3_000,
+        &PeerView::alone(t0 + 3_000),
+    );
     assert!(
-        !chain_decided.verify_mirrored_chain(&rules, &non_simultaneous_events),
-        "sequential non-overlapping approvals must NEVER satisfy historical quorum"
+        live.pending.is_empty() && live.decided.is_empty(),
+        "sequential non-overlapping approvals never start a notice period"
+    );
+    // The test of a step that somebody else reports (pinned peers, the chain kept in the
+    // database) no longer replays the ballots. A replay could be defeated after the fact: one
+    // member signing one more ballot dated back, after a step was final, kept every later node
+    // out for good, and the records of a step that passed plus such a ballot are exactly the
+    // records below (formal/BsbMeshRules/Council.lean, `no_check_keeps_both_promises`). The test
+    // now asks what the records can still tell: did enough members of the list sign an approval
+    // of this resolution in time (the proposer by proposing). Both did here.
+    assert!(
+        chain_decided.verify_mirrored_chain(&rules, &non_simultaneous_events),
+        "enough members backed the resolution in time: the records do not refuse the step"
+    );
+    // With one backer too few they do refuse it.
+    assert!(
+        !chain_decided.verify_mirrored_chain(&rules, &[prop.clone(), a_retract_early]),
+        "a step fewer members backed than the quorum is never borne out"
     );
 
     // 1d. Tampered mirrored ChainState (forged anchor list in decided step) must be rejected.
@@ -347,7 +371,7 @@ async fn p0_1_and_sec3_3_in_network_rules_upgrade_propose_and_appoint_fail_close
     assert!(st_a.db.is_rules_version_supported());
 
     let now = st_a.now_ms();
-    let target_rv = RULES_VERSION + 1;
+    let target_rv = bsb_mesh::network::MAX_SUPPORTED_RULES_VERSION + 1;
     let prop_ev = SignedEvent::build_and_sign(
         &a1,
         EventOrigin::Native,
@@ -623,6 +647,7 @@ async fn p0_3_4_5_6_multisite_pinning_control_chars_orphan_votes_and_overlap_ran
             service: Some("YouTube".into()),
             reason: "must fail".into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now,
@@ -1517,6 +1542,7 @@ async fn sec2_profiles_3col_pk_remote_trust_gate_and_ban_uncovering() {
             service: None,
             reason: "rogue bridge".into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         st1.now_ms() + 200,
@@ -1535,6 +1561,7 @@ async fn sec2_profiles_3col_pk_remote_trust_gate_and_ban_uncovering() {
             service: None,
             reason: "rogue bridge".into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         st1.now_ms() + 201,

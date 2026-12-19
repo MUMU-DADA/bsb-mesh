@@ -27,6 +27,8 @@ pub mod preflight;
 #[forbid(unsafe_code)]
 pub mod protocol;
 #[forbid(unsafe_code)]
+pub mod settlement;
+#[forbid(unsafe_code)]
 pub mod sites;
 #[forbid(unsafe_code)]
 pub mod state;

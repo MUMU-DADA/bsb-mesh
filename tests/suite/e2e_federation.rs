@@ -98,6 +98,7 @@ fn attest(
             service: (subject_type == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: reason.into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         crate::common::monotonic_now_ms(),
@@ -1459,6 +1460,7 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
                 service: None,
                 reason: "temp hide".into(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })
             .unwrap(),
             at,

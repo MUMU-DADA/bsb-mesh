@@ -1628,6 +1628,15 @@ pub async fn post_skip_segments(
 
     // Mainline BSB 5,000-round SHA-256 `publicUserID` (aligns 1:1 with database.zip & extension!)
     let legacy_user_hash = state.cached_public_user_id(&user_id);
+    // A banned user is turned away at the door: what they submit would be stored on every node
+    // for good and never served.
+    {
+        let trust = state.db.current_trust();
+        let namespaced = repo::bridge_namespaced_id(&state.bridge_kp.pubkey_hex(), &legacy_user_hash);
+        if trust.is_legacy_user_banned(&legacy_user_hash) || trust.is_legacy_user_banned(&namespaced) {
+            return (StatusCode::FORBIDDEN, "user is banned").into_response();
+        }
+    }
     let pow_bits = state.bridge_pow_bits(EventKind::SegmentSubmit);
     let now = state.now_ms();
 
@@ -1742,6 +1751,10 @@ struct VoteContext {
     is_own_segment: bool,
     has_submission_in_category: bool,
     is_genesis_vip: bool,
+    /// Who submitted the segment (as the statistics name them).
+    author: String,
+    /// Other bridges through which this user has a vote in force on the segment.
+    other_bridges: Vec<String>,
 }
 
 /// Drop-in compatible `GET/POST /api/voteOnSponsorTime`: merges Query String + JSON Body.
@@ -1864,6 +1877,8 @@ pub async fn post_vote_on_sponsor_time(
                     &brief.category,
                 )?,
                 is_genesis_vip: db_stats::is_genesis_vip(conn, &lh_clone)?,
+                other_bridges: repo::other_bridges_voted_through(conn, &t_clone, &lh_clone, &bridge_pk)?,
+                author: brief.contributor_id,
             }))
         })
         .await
@@ -1886,6 +1901,16 @@ pub async fn post_vote_on_sponsor_time(
                 return (StatusCode::BAD_REQUEST, "invalid category for service").into_response();
             }
         }
+    }
+
+    // A banned user is turned away at the door (their records would be stored for good and
+    // never count).
+    let trust = state.db.current_trust();
+    let own_bridge = state.bridge_kp.pubkey_hex();
+    if trust.is_legacy_user_banned(&legacy_user_hash)
+        || trust.is_legacy_user_banned(&repo::bridge_namespaced_id(&own_bridge, &legacy_user_hash))
+    {
+        return (StatusCode::FORBIDDEN, "user is banned").into_response();
     }
 
     if state.config.legacy_bridge.enforce_mainline_vote_rules
@@ -1912,9 +1937,47 @@ pub async fn post_vote_on_sponsor_time(
         }
     }
 
+    // Where this bridge belongs to an anchor node's unit its users' votes count in full
+    // (`[legacy_bridge] guard_votes`). Like mainline, a vote that is not taken is answered "OK".
+    let guarded = state.config.legacy_bridge.guard_votes
+        && trust.unit(&own_bridge).is_some()
+        && !ctx.is_own_segment
+        && !ctx.is_genesis_vip;
+    let against = matches!(vote_type, VoteType::Down | VoteType::Category);
+    if guarded {
+        // Rule set 8 counts a legacy user once per unit: the same person at two anchor nodes
+        // stood behind two units. Rule set 9 counts them once in all, the newest vote.
+        if !trust.rules9() && ctx.other_bridges.iter().any(|b| trust.unit(b).is_some()) {
+            state.metrics.rejected_bridge_policy.fetch_add(1, Ordering::Relaxed);
+            return (StatusCode::OK, "OK").into_response();
+        }
+        if against {
+            match state.legacy_user_is_regular(&legacy_user_hash).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    state.metrics.rejected_bridge_policy.fetch_add(1, Ordering::Relaxed);
+                    return (StatusCode::OK, "OK").into_response();
+                }
+                Err(e) => {
+                    error!("post_vote_on_sponsor_time db error: {e}");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+                }
+            }
+        }
+    }
+
     // Same vote as the one already on record: nothing to add.
     if ctx.voter.current.as_ref() == Some(&(vote_type, category.clone())) {
         return (StatusCode::OK, "OK").into_response();
+    }
+
+    if guarded && against && !state.take_legacy_against_budget(&legacy_user_hash, &ctx.author) {
+        state.metrics.rejected_bridge_policy.fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many votes against segments today; try again tomorrow",
+        )
+            .into_response();
     }
 
     let payload = SegmentVotePayload {

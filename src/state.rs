@@ -1567,6 +1567,22 @@ impl SegmentResponseCache {
     }
 }
 
+/// How long the door keeps its answer to "is this legacy user a regular contributor".
+pub const LEGACY_REGULAR_CACHE_SECS: u64 = 600;
+/// Votes against segments (downvotes, votes for another category) the door of a bridge that
+/// belongs to an anchor node's unit takes from one legacy user in a day, and of those against
+/// the segments of one author (`[legacy_bridge] guard_votes`).
+pub const LEGACY_AGAINST_PER_DAY: u32 = 20;
+pub const LEGACY_AGAINST_PER_AUTHOR_DAY: u32 = 3;
+
+/// One legacy user's votes against segments on one day (Asia/Shanghai), at this node's door.
+#[derive(Debug, Clone)]
+pub struct LegacyAgainstBudget {
+    pub day: String,
+    pub total: u32,
+    pub per_author: HashMap<String, u32>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -1610,6 +1626,11 @@ pub struct AppState {
     pub last_rollup_signed: Arc<DashMap<(String, String), Instant>>,
     /// `(client ip, segment)` -> legacy user that voted from there (mainline: one user per IP per segment).
     pub vote_ip_guard: Arc<DashMap<String, (String, Instant)>>,
+    /// legacy user -> (is a regular contributor, when that was looked up). Door policy only
+    /// (`[legacy_bridge] guard_votes`).
+    pub legacy_regular_cache: Arc<DashMap<String, (bool, Instant)>>,
+    /// legacy user -> the votes against segments taken from them today at this node's door.
+    pub legacy_against_budget: Arc<DashMap<String, LegacyAgainstBudget>>,
     /// Random 32-byte per-boot HMAC secret for stateless 60s NAT heartbeat challenges.
     pub challenge_secret: [u8; 32],
     /// Bilateral binding signature signed once at boot by `bridge_kp` proving `bridge_pubkey -> node_pubkey`.
@@ -1758,6 +1779,8 @@ impl AppState {
             heavy_read_sem: Arc::new(Semaphore::new(2)),
             last_rollup_signed: Arc::new(DashMap::new()),
             vote_ip_guard: Arc::new(DashMap::new()),
+            legacy_regular_cache: Arc::new(DashMap::new()),
+            legacy_against_budget: Arc::new(DashMap::new()),
             challenge_secret,
             own_bridge_bind_sig,
             fed_challenge_limiter: Arc::new(RateLimiter::new()),
@@ -2265,9 +2288,15 @@ impl AppState {
                 ));
                 decline!(rejected_low_pow, format!("{}: {e}", ev.event_id));
             }
+            // (Never for an appointment, a resolution or a ballot: no surge at a node's door
+            // may keep the genesis key or the anchor nodes from changing the list.)
             if base > 0
                 && source == IngestSource::DirectPost
                 && !trust.is_trusted(&ev.author)
+                && !matches!(
+                    ev.kind,
+                    EventKind::CouncilAppoint | EventKind::CouncilPropose | EventKind::CouncilVote
+                )
                 && self
                     .surge_monitor
                     .record_and_check_surge(self.config.pow.adaptive_surge_per_sec)
@@ -2503,6 +2532,51 @@ impl AppState {
     }
 
     /// Cached 5,000-round BSB mainline `getHash(private_user_id, 5000)` matching `database.zip` & extension.
+    /// Is this legacy user a regular contributor (door policy of `[legacy_bridge] guard_votes`)?
+    /// The answer is kept for a while; `lookup` reads the database on a miss.
+    pub async fn legacy_user_is_regular(&self, legacy_user_hash: &str) -> Result<bool> {
+        if let Some(hit) = self.legacy_regular_cache.get(legacy_user_hash) {
+            if hit.1.elapsed().as_secs() < LEGACY_REGULAR_CACHE_SECS {
+                return Ok(hit.0);
+            }
+        }
+        let own = crate::db::repo::bridge_namespaced_id(&self.bridge_kp.pubkey_hex(), legacy_user_hash);
+        let plain = legacy_user_hash.to_string();
+        let now_ms = self.now_ms();
+        let regular = self
+            .db
+            .reader
+            .with_db(move |conn| {
+                crate::db::repo::legacy_user_is_regular(conn, &[plain.as_str(), own.as_str()], now_ms)
+            })
+            .await?;
+        if self.legacy_regular_cache.len() < 200_000 {
+            self.legacy_regular_cache
+                .insert(legacy_user_hash.to_string(), (regular, Instant::now()));
+        }
+        Ok(regular)
+    }
+
+    /// Count one vote against a segment of `author` for this legacy user today. `false`: the
+    /// user has used up the day's votes against segments, or those against this author.
+    pub fn take_legacy_against_budget(&self, legacy_user_hash: &str, author: &str) -> bool {
+        let today = crate::protocol::unix_ms_to_cst_date(self.now_ms());
+        let mut entry = self
+            .legacy_against_budget
+            .entry(legacy_user_hash.to_string())
+            .or_insert_with(|| LegacyAgainstBudget { day: today.clone(), total: 0, per_author: HashMap::new() });
+        if entry.day != today {
+            *entry = LegacyAgainstBudget { day: today, total: 0, per_author: HashMap::new() };
+        }
+        let of_author = entry.per_author.get(author).copied().unwrap_or(0);
+        if entry.total >= LEGACY_AGAINST_PER_DAY || of_author >= LEGACY_AGAINST_PER_AUTHOR_DAY {
+            return false;
+        }
+        entry.total += 1;
+        entry.per_author.insert(author.to_string(), of_author + 1);
+        true
+    }
+
     pub fn cached_public_user_id(&self, private_user_id: &str) -> String {
         let key = sha256_hex(private_user_id.as_bytes());
         if let Some(cached) = self.user_hash_cache.get(&key) {
@@ -2832,6 +2906,16 @@ impl AppState {
             let now = Instant::now();
             self.vote_ip_guard
                 .retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < 3600);
+        }
+        // ... and what the door remembers about legacy users' votes against segments.
+        if !self.legacy_regular_cache.is_empty() {
+            let now = Instant::now();
+            self.legacy_regular_cache
+                .retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < LEGACY_REGULAR_CACHE_SECS);
+        }
+        if !self.legacy_against_budget.is_empty() {
+            let today = crate::protocol::unix_ms_to_cst_date(self.now_ms());
+            self.legacy_against_budget.retain(|_, b| b.day == today);
         }
 
         // Prune stale dedup entries periodically

@@ -216,6 +216,7 @@ fn hide(kp: &NodeKeyPair, segment: &str) -> SignedEvent {
             service: None,
             reason: String::new(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now_unix_ms(),

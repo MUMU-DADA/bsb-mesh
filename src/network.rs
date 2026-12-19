@@ -24,7 +24,17 @@ pub const RULES_VERSION: u32 = 8;
 /// Highest in-network `active_rules_version` this binary knows how to evaluate.
 /// If governance (`council.appoint` or `council.propose`) activates a higher rules version,
 /// outdated nodes fail closed (`503`) until upgraded.
-pub const MAX_SUPPORTED_RULES_VERSION: u32 = 8;
+pub const MAX_SUPPORTED_RULES_VERSION: u32 = 9;
+/// Rule set 9 (docs/ANCHORS.md): in force while `active_rules_version >= RULES_V9`. It is enacted
+/// inside a network (a resolution of the anchor nodes or an appointment); `RULES_VERSION` above
+/// stays what it is, so the network id does not change.
+pub const RULES_V9: u32 = 9;
+/// Rule set 9, community votes: the regular keys against a segment, less at most
+/// `COMMUNITY_OFFSET_CAP` of those for it, take it out of service at `COMMUNITY_LINE` (and move
+/// it to another category at the same numbers). Part of rule set 9, not of the network
+/// definition (formal/BsbMeshRules/Rules9.lean).
+pub const COMMUNITY_LINE: i64 = 3;
+pub const COMMUNITY_OFFSET_CAP: i64 = 2;
 /// Upper bound on valid `rules_version` values accepted in governance records.
 pub const MAX_FUTURE_RULES_VERSION: u32 = 1_000;
 

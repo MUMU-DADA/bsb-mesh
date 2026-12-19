@@ -497,5 +497,16 @@ Optional container modes & Compose profiles:
 
 1. Every node keeps its OWN `public_url`; peers check that this node's key answers there, so it must not lead to another node.
 2. Give all of them the same `service_url`, the shared address clients use (or set `service_url = ""` on a node that should not serve client traffic).
-3. **Send each user to the same node every time** (session affinity / sticky sessions). Two anchor nodes count votes separately: a user without a key who lands on another node is a second voter there, and cannot remove a segment sent in through the first one.
+3. **Send each user to the same node every time** (session affinity / sticky sessions). Under rule set 8 two anchor nodes count votes separately: a user without a key who lands on another node is a second voter there (the door of an anchor node's bridge turns such a second vote away). From rule set 9 on such a user is one voter and the newest vote counts. Either way they cannot remove a segment sent in through the first node.
 4. Check with `curl https://<any node>/mesh/v1/nodes` after about 5 minutes.
+
+## 7. Putting Rule Set 9 in Force
+
+Rule set 9 (regular contributors, one legacy user one vote; [ANCHORS.md](ANCHORS.md) sections 4.3 and 4.6) does not change the network id. A binary that knows it goes on applying rule set 8 until the anchor nodes put rule set 9 in force:
+
+1. **Every node upgrades first.** A node whose binary does not know the rule set in force stops serving (`503`, alarm `unsupported_rules_upgrade`) until it is upgraded; at its first start with the new binary it counts every voted-on segment again, and the alarm goes away. Check the versions under `GET /mesh/v1/nodes` and announce the date (`bsb-mesh node announce`).
+2. **One anchor node proposes, the others approve**: `bsb-mesh council propose --upgrade-rules-to 9 --reason "rule set 9"`, then `bsb-mesh council sign --proposal <id>` on the others. After the quorum, the notice period (3 days on the main network) and the confirmation, every node switches by itself and counts every voted-on segment again.
+3. **Within the day each anchor node's settlement signs for the regular keys** (`[settlement]`; `bsb-mesh node settle --dry-run` shows what it would sign).
+4. Until then nothing changes for users, with one exception: the door of an anchor node's bridge is careful with votes against segments from the moment the new binary runs (`[legacy_bridge] guard_votes`).
+
+An emergency appointment made afterwards has to name the rules version (`bsb-mesh appoint --rules-version 9 ...`); the command refuses to leave it out.

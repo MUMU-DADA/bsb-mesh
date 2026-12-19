@@ -744,6 +744,7 @@ async fn in_repo_test_genesis_key_and_testnet_end_to_end() {
             service: None,
             reason: "testnet verification".into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now,

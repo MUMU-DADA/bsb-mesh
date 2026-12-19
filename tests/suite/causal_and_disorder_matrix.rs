@@ -1101,6 +1101,7 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
                 action: TrustAction::Trust,
                 reason: "c3 claims br3 before promotion".into(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })
             .unwrap(),
             base_ts + 300,
@@ -1121,6 +1122,7 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
                 action: TrustAction::Trust,
                 reason: "br3 binds to c3".into(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })
             .unwrap(),
             base_ts + 310,
@@ -1243,6 +1245,7 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
                 action: TrustAction::Trust,
                 reason: String::new(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })
             .unwrap(),
             base_ts + 600,
@@ -1263,6 +1266,7 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
                 action: TrustAction::Trust,
                 reason: String::new(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })
             .unwrap(),
             base_ts + 610,
@@ -1443,6 +1447,7 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
                     action: TrustAction::Ban,
                     reason: "spammer".into(),
                     expires_at: None,
+                    subject_ids: Vec::new(),
                 })
                 .unwrap(),
                 ts,
@@ -1463,6 +1468,7 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
                     action: TrustAction::Lock,
                     reason: "mod lock".into(),
                     expires_at: None,
+                    subject_ids: Vec::new(),
                 })
                 .unwrap(),
                 ts + 1,
@@ -1490,6 +1496,7 @@ async fn all_seven_event_kinds_and_three_offchain_records_permutation_convergenc
                     action: act,
                     reason: String::new(),
                     expires_at: None,
+                    subject_ids: Vec::new(),
                 })
                 .unwrap(),
                 ts,

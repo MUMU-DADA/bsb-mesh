@@ -221,7 +221,14 @@ pub enum TrustAction {
     Hide,
     Lock,
     Revoke,
+    /// Rule set 9: this key is a regular contributor (docs/ANCHORS.md section 4.1). Counted from
+    /// rule set 9 on; a binary that does not know it declines the record.
+    Regular,
 }
+
+/// Most additional subjects one `trust.attest` record names in `subject_ids` (the record still
+/// fits `MAX_EVENT_CANONICAL_BYTES`).
+pub const MAX_ATTEST_SUBJECT_IDS: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -240,6 +247,12 @@ pub struct TrustAttestPayload {
     /// Optional expiration unix ms (0 or None = no expiry)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// Rule set 9: more subjects of the same statement, so that one record can speak about many
+    /// keys. Only for `pubkey` subjects with `regular` or `revoke`: lowercase 64-hex key ids,
+    /// strictly ascending, none of them `subject_id`, at most `MAX_ATTEST_SUBJECT_IDS`. Left out
+    /// when empty, so records without it are byte for byte what they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subject_ids: Vec<String>,
 }
 
 /// Most anchor nodes one appointment can name.
@@ -1026,6 +1039,42 @@ impl TrustAttestPayload {
         }
         if self.subject_type == TrustSubjectType::Pubkey {
             let _ = parse_hex_32(&self.subject_id)?;
+        }
+        if self.action == TrustAction::Regular && self.subject_type != TrustSubjectType::Pubkey {
+            return Err(ProtocolError::InvalidPayload(
+                ctx.into(),
+                "regular is a statement about a pubkey".into(),
+            ));
+        }
+        if !self.subject_ids.is_empty() {
+            if self.subject_type != TrustSubjectType::Pubkey
+                || !matches!(self.action, TrustAction::Regular | TrustAction::Revoke)
+            {
+                return Err(ProtocolError::InvalidPayload(
+                    ctx.into(),
+                    "subject_ids is for regular or revoke statements about pubkeys".into(),
+                ));
+            }
+            if self.subject_ids.len() > MAX_ATTEST_SUBJECT_IDS {
+                return Err(ProtocolError::InvalidPayload(
+                    ctx.into(),
+                    format!("subject_ids names more than {MAX_ATTEST_SUBJECT_IDS} keys"),
+                ));
+            }
+            let first = self.subject_id.to_ascii_lowercase();
+            let mut prev: Option<&str> = None;
+            for id in &self.subject_ids {
+                let _ = parse_hex_32(id)?;
+                let lower = !id.bytes().any(|b| b.is_ascii_uppercase());
+                if !lower || *id == first || prev.is_some_and(|p| p >= id.as_str()) {
+                    return Err(ProtocolError::InvalidPayload(
+                        ctx.into(),
+                        "subject_ids must be lowercase, strictly ascending and not repeat subject_id"
+                            .into(),
+                    ));
+                }
+                prev = Some(id);
+            }
         }
         match self.subject_type {
             TrustSubjectType::Pubkey

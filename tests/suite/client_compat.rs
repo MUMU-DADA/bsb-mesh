@@ -320,6 +320,7 @@ async fn own_numbers_survive_the_bridge_gaining_standing() {
             service: None,
             reason: String::new(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now_unix_ms(),
@@ -344,6 +345,7 @@ async fn own_numbers_survive_the_bridge_gaining_standing() {
             service: None,
             reason: String::new(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now_unix_ms(),
@@ -441,6 +443,7 @@ async fn hash_prefix_lock_categories_segment_info_and_forward_compat_sync() {
             service: Some("Bilibili".to_string()),
             reason: "anchor locked outro".to_string(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now_unix_ms(),
@@ -1460,6 +1463,7 @@ async fn prefix_bitmaps_cache_privacy_and_startup_warmup_regression() {
             action: bsb_mesh::protocol::TrustAction::Lock,
             reason: "locked in test".to_string(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         crate::common::monotonic_now_ms(),

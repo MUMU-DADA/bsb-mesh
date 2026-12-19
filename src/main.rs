@@ -393,7 +393,7 @@ enum Commands {
         subject_type: String,
         #[arg(long)]
         subject_id: String,
-        /// trust | ban | hide | lock | revoke
+        /// trust | ban | hide | lock | regular | revoke
         #[arg(long)]
         action: String,
         #[arg(long)]
@@ -599,6 +599,15 @@ enum NodeCliCommand {
         /// Show them again
         #[arg(long, default_value_t = false)]
         undo: bool,
+    },
+    /// Run this anchor node's settlement now: sign for the keys that qualify as regular
+    /// contributors and take the statement back for those that no longer do (rule set 9)
+    Settle {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// Only say what would change; sign nothing
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
 }
 
@@ -1844,6 +1853,7 @@ async fn main() -> Result<()> {
                 "hide" => TrustAction::Hide,
                 "lock" => TrustAction::Lock,
                 "revoke" => TrustAction::Revoke,
+                "regular" => TrustAction::Regular,
                 other => anyhow::bail!("invalid action '{other}'"),
             };
             let resolved_service = match (st, service.as_deref()) {
@@ -1883,6 +1893,7 @@ async fn main() -> Result<()> {
                 service: resolved_service,
                 reason,
                 expires_at: expires_in_days.map(|d| now.saturating_add(d.saturating_mul(86_400_000))),
+                subject_ids: Vec::new(),
             })?;
             let ev = SignedEvent::build_and_sign(
                 &kp,
@@ -2052,6 +2063,7 @@ async fn main() -> Result<()> {
                 };
                 let net = bsb_mesh::network::NetworkParams::resolve(&cfg.network, &genesis)?;
                 let rules = bsb_mesh::trust::MembershipRules::from_network(&net).council;
+                let chain_file = bsb_mesh::council::ChainStore::path_for(&cfg.node.db_path);
                 let used = if has_db {
                     let wanted = bsb_mesh::council::Wanted {
                         network_id: net.network_id.clone(),
@@ -2070,6 +2082,35 @@ async fn main() -> Result<()> {
                     Vec::new()
                 };
                 let in_force = bsb_mesh::council::epoch_start(&rules, &used);
+
+                // An appointment starts its epoch from the rules version it names, not from the
+                // one in force: what the anchor nodes raised by resolution since does not carry
+                // over (docs/ANCHORS.md section 3.2). So whoever signs has to say which rules
+                // the new epoch runs under; leaving it out would quietly put older rules back.
+                let version_in_force = bsb_mesh::council::ChainStore::read_file(&chain_file)
+                    .ok()
+                    .flatten()
+                    .filter(|c| c.network_id == net.network_id)
+                    .map(|c| c.applied_rules_version())
+                    .unwrap_or(in_force.rules_version)
+                    .max(in_force.rules_version);
+                let base_version = if sub_number == 0 {
+                    bsb_mesh::network::RULES_VERSION
+                } else {
+                    in_force.rules_version
+                };
+                match rules_version {
+                    None if has_db && version_in_force > base_version => anyhow::bail!(
+                        "rule set {version_in_force} is in force, and an appointment without --rules-version starts its epoch under rule set {base_version}. Pass --rules-version {version_in_force} to keep the rules in force, or --rules-version {base_version} to go back to the older ones on purpose."
+                    ),
+                    Some(rv) if has_db && rv < version_in_force => eprintln!(
+                        "WARNING: rule set {version_in_force} is in force; this appointment puts rule set {rv} back in force."
+                    ),
+                    None if !has_db => eprintln!(
+                        "NOTE: without a database this command cannot see which rules version is in force. An appointment without --rules-version starts its epoch under rule set {base_version}."
+                    ),
+                    _ => {}
+                }
 
                 let required_sigs = if sub_number == 0 {
                     if !net.genesis_keys.contains(&kp.pubkey_hex()) {
@@ -2468,6 +2509,22 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
             let body = serde_json::json!({ "kind": "hide", "key": key, "hidden": !undo });
             let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
             post_node_statement(&client, &base, &tok, &body).await?;
+        }
+        NodeCliCommand::Settle { node, dry_run } => {
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            let mut req = client
+                .post(format!("{base}/api/node/settle"))
+                .json(&serde_json::json!({ "dry_run": dry_run }));
+            if !tok.is_empty() {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                anyhow::bail!("POST /api/node/settle failed ({status}): {text}");
+            }
+            println!("{text}");
         }
     }
     Ok(())
@@ -3379,7 +3436,7 @@ fn localize_clap_command(cmd: clap::Command, locale: Locale) -> clap::Command {
     let cmd = localize_sub(cmd, "sign-attest", |s| {
         let s = s.about("以锚点节点身份签名 trust.attest 事件（信任绑定桥/隐藏片段/锁定分类/封禁用户/撤销）并输出 JSON");
         let s = set_arg_help(s, "subject_type", "客体类型：pubkey | legacy_user | segment | video_category");
-        let s = set_arg_help(s, "action", "动作：trust | ban | hide | lock | revoke");
+        let s = set_arg_help(s, "action", "动作：trust | ban | hide | lock | regular | revoke");
         let s = set_arg_help(s, "expires_in_days", "多少天后自动失效（默认持续有效直至撤销）");
         set_arg_help(s, "out", "将签名后的 JSON 写入指定文件")
     });
@@ -3479,10 +3536,14 @@ fn localize_clap_command(cmd: clap::Command, locale: Locale) -> clap::Command {
             let c = c.about("设置或清除（--clear）本节点的头像（32×32 像素，16 色）");
             set_arg_help(c, "code", "头像代码，在任一节点的 /avatar 页面制作")
         });
-        localize_sub(s, "hide-profile", |c| {
+        let s = localize_sub(s, "hide-profile", |c| {
             let c = c.about("屏蔽某把密钥的违规简介和头像，或用 --undo 恢复显示（仅限锚点节点）");
             let c = set_arg_help(c, "key", "用户或节点的密钥编号");
             set_arg_help(c, "undo", "恢复显示")
+        });
+        localize_sub(s, "settle", |c| {
+            let c = c.about("立即执行本锚点节点的结算：为符合条件的密钥签发老用户身份，对不再符合的撤回（规则集 9）");
+            set_arg_help(c, "dry_run", "只列出会有哪些变化，不签发任何记录")
         })
     });
 

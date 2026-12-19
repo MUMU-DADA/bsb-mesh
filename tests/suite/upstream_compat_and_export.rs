@@ -459,6 +459,7 @@ async fn export_snapshot_cli_round_trip_and_concurrent_live_serve() {
             service: Some("Bilibili".into()),
             reason: "council locked".into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now + 1,

@@ -1,4 +1,4 @@
-# Who holds authority: the genesis key and the anchor nodes (rule set 8)
+# Who holds authority: the genesis key and the anchor nodes (rule sets 8 and 9)
 
 **English | [简体中文](ANCHORS.zh-CN.md)**
 
@@ -34,6 +34,14 @@ For a shorter introduction with diagrams, see [GOVERNANCE.md](GOVERNANCE.md) (En
   belongs offline in cold storage.
 - Anchor nodes hold authority **together**: with more than one anchor node, no single one can hide
   a segment, ban a user or take a segment out of service with votes of its own.
+- From **rule set 9** on, the **regular contributors** have a say next to the anchor nodes:
+  three regular keys take a segment out of service or move it to another category, unless an
+  anchor node protects it; and one legacy user is one voter, at however many anchor nodes they
+  vote (sections 4.3 and 4.6). Rule set 9 is put in force inside a network, by a resolution of
+  the anchor nodes or by an appointment; the network id stays what it is. This document says
+  "from rule set 9 on" wherever the two rule sets differ.
+- The rules are also written down as a formal model that a machine checks
+  ([`formal/`](../formal/README.md)), and the node is tested against that model.
 - Everything a node computes FROM the list of anchor nodes (which segments are served, votes,
   bans, statistics) is a function of the list and the signed records in the shared log, and of
   nothing else. How a node arrives at the list is the one place where its own clock and memory
@@ -166,10 +174,13 @@ passed on by every node whether or not they count.
    ```
 
    - `choice`: `"approve"`, `"reject"`, or `"abstain"`.
-   - `rev`: explicit monotonic revision `1 ..= 32` per `(author, resolution_id)`. Ballots are
-     normalized so higher `rev` never takes an earlier effective timestamp than a lower `rev`
-     (`effective_ts = max(created_at, prev_rev_effective_ts)`), resolved via deterministic LWW order
-     `(rev, created_at, event_id)`.
+   - `rev`: explicit monotonic revision `1 ..= 32` per `(author, resolution_id)`. Which ballots of
+     a voter count: of several with the same `rev`, the last in the order `(rev, created_at,
+     event_id)`; a ballot dated before the one with the next lower `rev` that counts (for the
+     proposer: before the proposal) is left out; the last that remains is the voter's ballot.
+     **From rule set 9 on**, an `approve` dated after `deadline_ms` is left out before all of
+     that, so it displaces nothing. (Under rule set 8 it did not count either, but it had
+     already displaced a `reject` with the same `rev`, and the approval before it stood again.)
    - `reason`: optional vote rationale, at most 256 UTF-8 bytes.
    - The resolution's proposer holds an **implicit `approve` (`rev = 0`, timestamp `propose.created_at`)**
      which they may override with an explicit `council.vote` (`rev >= 1`).
@@ -184,7 +195,13 @@ Input: the network definition and the `council.appoint` records a node holds.
    - They are grouped by `(epoch, anchors, rules_version, delegate_keys, delegates_required)`. A
      group is **complete** when `genesis_keys_required` different genesis keys signed it.
    - The complete group with the highest `epoch` wins as the active parent appointment (ties under
-     the same `epoch` break deterministically by lowest canonical tuple).
+     the same `epoch` break deterministically by lowest canonical tuple). A node that holds
+     another complete group with that number switches to the winner, whichever of the two it
+     received first.
+   - An appointment starts its epoch under the `rules_version` it names, and under the base
+     version of the network definition when it names none: what the anchor nodes raised by
+     resolution since is not carried over. Whoever signs an appointment names the version in
+     force (`bsb-mesh appoint` refuses to leave it out while a higher one is in force).
    - No complete parent group: `(epoch = 0, sub_epoch = 0)`, starting from `seed_keys` with no
      child delegate keys.
 2. **Stage 2 — Child (Delegate) Sub-Epoch (`sub_epoch >= 1` under the winning parent `epoch`):**
@@ -245,13 +262,20 @@ current anchor list at the step in progress (at step 1: the list the epoch start
   past `deadline_ms` **during the voting and notice periods** so anchors can still change their vote
   and cancel passage before the notice period completes. **Once the notice period finishes and the
   step is decided (settling/grace), vote retractions are locked out** and cannot cancel passage.
-- **Simultaneous historical proof for finalized steps.** Once a step is finalized, a resolution is
-  **historically borne out** against that step's list `L` only if replaying its normalized monotonic
-  `(rev, created_at)` ballot timeline reaches `>= need(|L|)` **simultaneous** effective `approve`
-  ballots at some moment `<= deadline_ms` (a member who approved and later retracted before quorum
-  was reached does not count toward quorum). Thus a compromised key casting a `rev + 1` `reject`
-  *after* finalization cannot brick newly joining nodes, while forged histories that never held
-  simultaneous quorum are rejected.
+- **What bears out a step somebody else reports.** A node takes a step that its pinned peers
+  report (3.4), that its own database kept, or that its operator adopts, only when its own
+  records **bear the step out**: at least `need(|L|)` members of that step's list `L` backed the
+  resolution, that is, proposed it or signed an `approve` of it dated `<= deadline_ms`, whatever
+  they signed afterwards (a self-resignation: its proposer is in `L`). The ballots are not
+  replayed for this. A ballot carries the date its signer wrote, so a test that asks "did they
+  all approve at one moment" can be defeated after the fact: a member whose approval was needed
+  signs one more ballot, dated back, long after the step is final, and no node that joins later
+  finds the quorum. No replay repairs that, because the records of a step that passed plus such
+  a ballot are exactly the records of a resolution that never had its quorum. Whether the
+  quorum held at one moment, and through the notice period, is judged by the nodes that are
+  there when it happens (3.4); what the records show afterwards is that enough members signed,
+  and no record that arrives later takes that away. (The replay is still what raises the
+  `former_roster_quorum` alarm.)
 - **Audit states & participation statistics.** Every resolution in the current epoch has a
   deterministic audit status (`voting`, `notice`, `settling`, `passed`, `rejected`, `expired`, or
   `moot`). A resolution is `rejected` as soon as `reject + abstain` makes reaching `need(L)`
@@ -284,8 +308,7 @@ for each step and whether that is final, and the set `ripe` of resolutions whose
 elapsed on that peer for its step in progress. An answer counts for 10 minutes, and only from a
 peer that is established, on this network, and in the same epoch with the same epoch start as the
 node. A step a pinned peer reports is only ever taken if the records the node itself holds **bear it
-out**: for a final step, the resolution is historically borne out against the node's own list at
-that step; for a non-final step, it is live-complete against that list.
+out** (3.3): enough members of the node's own list at that step backed the resolution.
 
 For a node that is *established* (section 3.5) and has pinned peers:
 
@@ -313,13 +336,13 @@ c. **Deciding itself (canonical tie-breaker, no Void).** Otherwise, a resolution
 
 d. **Until a decision is final** the node goes on listening to its pinned peers:
    - if more than half of them report a `resolution_id` for the step as final, and it is
-     historically borne out, the node takes that outcome as final (also when it is the outcome the
+     borne out, the node takes that outcome as final (also when it is the outcome the
      node already holds);
    - else if `R` lost live quorum AND no pinned peer has finalized `R` AND this node is an unbacked
      minority (`<= 1/2` of pinned peers reporting `R` while peers are undecided or backing another
      resolution), the premature unfinalized decision is dropped so the node rejoins the undecided
      majority (otherwise, post-notice retractions are locked out once `R` has settled);
-   - else if more than half of the pinned peers have converged on a different historically borne-out
+   - else if more than half of the pinned peers have converged on a different borne-out
      `resolution_id` for the step (or a different locally-ripe conflicting resolution with an
      earlier `(created_at, resolution_id)`), the node switches to it;
    - otherwise a settled decision `R` becomes final when the pinned peers **back** `R` deep enough
@@ -327,7 +350,7 @@ d. **Until a decision is final** the node goes on listening to its pinned peers:
      with it: the highest number `n` for which more than half of the pinned peers report the
      **same** `resolution_id = R` for that step, each with a count of at least `n - 1` (or as
      `final`; no such `n`: 0). `R` becomes **final** when its count reaches 8, it has stood for `G`,
-     and it is historically borne out.
+     and it is borne out.
 
    In plain words: a decision is final when peers back the exact same resolution eight levels deep.
    Nodes that back each other (a clique, a ring, two nodes that pin each other) raise each other's
@@ -410,7 +433,7 @@ no anchor nodes as far as it is concerned), serves no segments or statistics (`5
   also automatically mirrored to `meta.council_chain_json` inside the database (SQLite or
   PostgreSQL, leaving the four immutable genesis tables untouched). When `.council.json`
   is absent, the mirrored JSON is restored automatically only after `verify_mirrored_chain` verifies
-  its `network_id`, `epoch_start`, and that every finalized step is historically borne out by the
+  its `network_id`, `epoch_start`, and that every finalized step is borne out by the
   node's own signed event log (so a tampered database mirror cannot forge an anchor roster). A
   corrupted chain file that cannot be read stops a node that is starting; a running node goes on
   with the copy it holds in memory, writes the file again and says so. A chain made under another
@@ -453,6 +476,9 @@ With `T > 0`, for honest nodes:
   as the deciding node knows it. Fewer cannot pass a resolution (and non-voters never shrink the
   threshold). Pinned peers cannot invent a list either: what they report counts only where the
   node's own records bear it out.
+- **A ballot signed later keeps nobody out.** What bears out a step is that enough members
+  signed for it in time; a ballot dated back and signed after the step is final changes that
+  on no node, old or new.
 - **Fewer than half of a node's pinned peers, lying or silent, cannot make it take an
   outcome.**
 - **An ordinary change goes through by itself** on every node for which more than half of its
@@ -485,8 +511,10 @@ Known limits. These are the fires the genesis key is for, or the operator's job.
    an established node it is the step in progress: together with more than two thirds of the
    anchor keys they can make the node take a change BEFORE its own notice period is over, and
    they can stall the node by not answering. They cannot invent a list nobody signed, and they
-   cannot change a step that is final on the node. The answer of a pinned peer is not signed; it
-   is as good as the connection to it (use `https`).
+   cannot change a step that is final on the node. (What the records bear out is that enough
+   members signed for a resolution in time, not that they stood behind it at one moment: for a
+   step a node takes from its pinned peers, that they did is the pinned peers' word.) The
+   answer of a pinned peer is not signed; it is as good as the connection to it (use `https`).
 5. **Pinned peers have to answer, and to decide.** With not more than half of its pinned peers
    answering `/fed/v1/council`, a node decides nothing and makes nothing final: with one or two
    pinned peers it needs every one of them, with three two, with five three. Pinned peers that
@@ -544,7 +572,14 @@ For each author only the newest statement about a subject counts (by `created_at
 | `ban` a legacy user | more than half |
 | `ban` a key that is not an anchor node | more than half |
 | `trust` a key (its bridge) | see units below; one anchor node's own business |
+| `regular` a key (rule set 9) | more than half; signed by each anchor node's settlement (4.6) |
 | `revoke` | takes the author's own statement back |
+
+From rule set 9 on, a `regular` or `revoke` statement about a key can name up to 50 more keys in
+`subject_ids` (lowercase key ids, strictly ascending, none of them `subject_id`); it is its
+author's statement about each of them. Under rule set 8 a record with `regular` or `subject_ids`
+counts for nothing, and in particular does not stand in the place of an older statement of its
+author: a node whose binary predates rule set 9 declines such a record and never holds it.
 
 An anchor node's statement about another anchor node's key is ignored (anchor nodes join and
 leave by a change of the list, section 3, not by each other's statements), and so is a statement
@@ -578,8 +613,12 @@ Weights, in thousandths of a vote:
 
 - **full votes**: the key of an anchor node or of a bridge in a unit `2000`; a legacy user behind
   a bridge in a unit `1000`, or `2000` if the user is on the genesis VIP list. One legacy user
-  counts once per unit (the newest of their votes there).
-- **the crowd**: any other key `1000`; a legacy user behind any other bridge
+  counts once per unit (the newest of their votes there). **From rule set 9 on: once in all**,
+  the newest of their votes at any bridge of a unit, in the unit that received it. (Once per
+  unit let one person stand behind two units by voting at two anchor nodes, and so take a
+  segment out of service alone.)
+- **the crowd**: any other key `1000` (from rule set 9 on: any other key that is not regular,
+  see "The community" below); a legacy user behind any other bridge
   `bridge_crowd_vote_milli`, each such bridge limited to `±1000` in total.
 
 Full votes are added up **per unit** and each unit's sum is limited to `±U`:
@@ -633,6 +672,25 @@ votes a segment up counts against taking it out of service.)
 A submitter's own downvote withdraws their segment, and their own category vote wins, when it
 comes through the same bridge key that filed the submission (a native key: the same key).
 
+**The community (rule set 9).** The votes of regular keys (4.1, 4.6) are not part of the crowd.
+They are counted one each:
+
+- A segment is out of service when the regular keys against it, less at most 2 of those for it,
+  are 3 or more. Two are never enough; three are when nobody of the community voted for the
+  segment; five always are. The community only takes out of service: it never brings back what
+  the units or the genesis data left out.
+- A segment moves to another category when the regular keys that ask for that category, less
+  at most 2 of those who ask for the category it has by the rules above, are 3 or more; among
+  several such categories the one with most votes, then the one that sorts first.
+- Not when the segment is **protected**: it is locked; or it was submitted by an anchor node or
+  a key of a unit with that key itself (not by a legacy user through a bridge); or such a key
+  itself voted for it (for the category: voted on its category). So any one anchor node keeps a
+  segment in service against the community by voting for it. And the community moves nothing
+  out of or into a category that is locked for the video.
+- A key has one vote on a segment, its newest (`up`, `down`, `undo` or a category), and a
+  submitter's own votes are the submitter's (above), so nobody is counted twice. When a key
+  stops being regular its votes are the crowd's again, at once.
+
 ### 4.4 Statistics
 
 Skip counts come from anonymous viewers and cannot be checked by anybody. Only the reports signed
@@ -647,6 +705,42 @@ With `n = 1` the anchor node is the whole authority and behaves like a stand-alo
 statements apply at once, its unit's votes are not limited, a legacy user is "the submitter"
 through any of its bridges (also for genesis segments), and submissions by its own key pass a
 locked category. None of this holds for an anchor node that is one of several.
+
+### 4.6 Regular keys and the settlement (rule set 9)
+
+A key is **regular** while more than half of the anchor nodes say so in their newest statement
+about it (`regular`), and it is neither banned nor a key that carries authority itself. Like
+every statement it is asked now.
+
+Nobody signs these statements by hand. Once a day (after 05:00 Asia/Shanghai, and soon after
+rule set 9 comes into force) each anchor node goes through the records it holds, signs for the
+keys that qualify, and takes its statement back (`revoke`) for those that no longer do. This is
+what an anchor node does, not something every node computes: each anchor node judges by its own
+records, clock and settings (`[settlement]`), and more than half of them decide. With the
+default settings a key qualifies when
+
+- it has at least 5 segments of its own in service that the anchor node received at least 7
+  days ago (the day a record ARRIVED: the date in a record is written by its author);
+- on no day of the last 30 the anchor node received more than 100 votes signed by it, or more
+  than 20 votes against segments (downvotes and votes for another category). A node's door
+  holds its own users to limits; somebody who runs a node of their own is behind no door, and
+  is held to them here;
+- it is not banned and not a key of a unit, and this anchor node's own newest statement about
+  it is not a ban (a ban one anchor node signed is not in force yet, but that node does not
+  call the key regular in the meantime).
+
+An anchor node that has 20 statements or more does not take back more than half of them in one
+settlement: that is what a node with half its records missing would do.
+
+A statement an operator signs by hand (`bsb-mesh sign-attest --action regular`) is a statement
+like the others: the next settlement takes it back if the key does not qualify by that anchor
+node's own records. An operator who wants to decide by hand switches the settlement off
+(`[settlement] enabled = false`).
+
+A legacy user (no key) is not regular in this sense: their votes are part of the unit of the
+bridge they vote through, or of the crowd (4.3). A bridge that belongs to a unit asks at its own
+door whether a user is a regular contributor before it takes a vote against a segment
+(PROTOCOL.md section 1).
 
 ## 5. The genesis key (parent & child certificates)
 
@@ -744,6 +838,10 @@ bsb-mesh council veto --proposal <id>        # shorthand for `council vote --cho
 bsb-mesh council list [--all]                # list active resolutions (--all includes closed history)
 bsb-mesh council show <id>                   # full audit detail & every anchor's ballot on one resolution
 bsb-mesh council stats                       # per-anchor participation stats (approve/reject/abstain/missed)
+bsb-mesh council propose --upgrade-rules-to 9 --reason "rule set 9"
+                                             # put a newer rule set in force. Every node has to run
+                                             # a binary that knows it by then: one that does not
+                                             # stops serving (3.4 f)
 ```
 
 - Multiple resolutions can be proposed and voted on in parallel. The proposer starts with an
@@ -792,7 +890,10 @@ curl -X POST https://any-node.example/fed/v1/events \
 For a parent appointment, `--number` is one more than `appointment_seq` in `/fed/v1/network-definition`.
 For a child appointment, `--number` equals the active parent `appointment_seq` and `--sub-number` is
 one more than `appointment_sub_seq` (starting at `1`). With M-of-N keys, `M` holders sign the exact
-same parameters and POST each signed JSON event.
+same parameters and POST each signed JSON event. An appointment starts its epoch under the rules
+version given with `--rules-version` (without it: the base version of the network definition).
+Where the anchor nodes have raised the version by resolution, `bsb-mesh appoint` refuses to sign
+without `--rules-version`: pass the version in force to keep it.
 
 **A node's own record of the list** (its chain, section 3.5):
 
@@ -822,6 +923,13 @@ bsb-mesh council establish --yes             # "nothing has been decided in this
 
 A node that becomes an anchor node signs for its bridge within the hour (at once after a
 restart).
+
+**Regular keys (rule set 9)** are signed for by each anchor node's daily settlement (4.6):
+
+```bash
+bsb-mesh node settle --dry-run               # what this anchor node's settlement would change
+bsb-mesh node settle                         # run it now
+```
 
 ## 7. Changing the network definition
 

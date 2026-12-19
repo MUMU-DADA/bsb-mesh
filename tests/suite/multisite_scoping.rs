@@ -314,6 +314,7 @@ async fn scenario1_bilibili_genesis_youtube_isolation_and_hash_invariance() {
             service: None,
             reason: "trigger recompute".into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         crate::common::monotonic_now_ms(),
@@ -637,6 +638,7 @@ async fn scenario3_three_node_mixed_site_federation_and_selective_hosting() {
             service: None,
             reason: "global trust".into(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         crate::common::monotonic_now_ms(),

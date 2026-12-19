@@ -107,6 +107,7 @@ fn attest(kp: &NodeKeyPair, st: TrustSubjectType, subject: &str, action: TrustAc
             service: (st == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: String::new(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         crate::common::monotonic_now_ms(),
@@ -574,6 +575,7 @@ fn f6_a_seventeenth_key_joins_a_unit_through_another_anchors_signature() {
                     service: None,
                     reason: String::new(),
                     expires_at: None,
+                    subject_ids: Vec::new(),
                 },
             },
         ));
@@ -703,6 +705,7 @@ async fn f9_a_unit_that_forms_at_an_expiry_is_swept() {
             service: None,
             reason: String::new(),
             expires_at: Some(now + 1_500),
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now,

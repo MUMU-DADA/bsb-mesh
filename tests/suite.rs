@@ -17,6 +17,8 @@ mod client_compat;
 mod council_rules;
 #[path = "suite/e2e_federation.rs"]
 mod e2e_federation;
+#[path = "suite/formal_vectors.rs"]
+mod formal_vectors;
 #[path = "suite/i18n_support.rs"]
 mod i18n_support;
 #[path = "suite/identities_and_node_submit.rs"]
@@ -61,6 +63,8 @@ mod review_round4_orders;
 mod review_round5;
 #[path = "suite/review_round5_orders.rs"]
 mod review_round5_orders;
+#[path = "suite/settlement.rs"]
+mod settlement;
 #[path = "suite/statements_and_discovery.rs"]
 mod statements_and_discovery;
 #[path = "suite/storage_backends.rs"]
@@ -69,5 +73,7 @@ mod storage_backends;
 mod upstream_compat_and_export;
 #[path = "suite/view_equals_recompute.rs"]
 mod view_equals_recompute;
+#[path = "suite/vote_door.rs"]
+mod vote_door;
 #[path = "suite/votes_equal_recompute.rs"]
 mod votes_equal_recompute;

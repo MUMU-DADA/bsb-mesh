@@ -99,6 +99,11 @@ pub struct TrustSnapshot {
     /// an anchor node can change the snapshot. (Bounded by `MAX_UNIT_KEYS` per anchor node; not
     /// part of the digest.)
     pub claimed_keys: HashSet<String>,
+    /// Rule set 9: the regular keys. A key is regular while more than half of the anchor nodes
+    /// say so in their newest statement about it, and it is neither banned nor a key that carries
+    /// authority itself. Its votes are the community's (docs/ANCHORS.md section 4.3). Empty under
+    /// earlier rules.
+    pub regular_pubkeys: HashSet<String>,
 }
 
 /// The newest live rule of one author per subject.
@@ -110,7 +115,7 @@ struct AuthorRules {
     lock: BTreeMap<(String, String, String), TrustAction>,
 }
 
-fn reduce_author_rules(mut list: Vec<Attestation>, now_ms: u64) -> AuthorRules {
+fn reduce_author_rules(mut list: Vec<Attestation>, now_ms: u64, rules9: bool) -> AuthorRules {
     // Arrival order differs from node to node; the author's own clock plus the event id does not.
     list.sort_by(|a, b| (a.created_at, &a.event_id).cmp(&(b.created_at, &b.event_id)));
     // The newest statement per subject wins first; only then is it asked whether it still applies.
@@ -118,14 +123,22 @@ fn reduce_author_rules(mut list: Vec<Attestation>, now_ms: u64) -> AuthorRules {
     let mut out = AuthorRules::default();
     for att in list {
         let r = att.rule;
+        // What rule set 9 added to the record (`regular`, `subject_ids`) does not exist under
+        // earlier rules: a node whose binary predates it never stored such a record, so a node
+        // that did store it must not let it stand in the place of an older statement either.
+        if !rules9 && (r.action == TrustAction::Regular || !r.subject_ids.is_empty()) {
+            continue;
+        }
         let live = !is_expired(&r, now_ms);
         match r.subject_type {
             TrustSubjectType::Pubkey => {
-                let key = r.subject_id.to_ascii_lowercase();
-                if live {
-                    out.pubkey.insert(key, r.action);
-                } else {
-                    out.pubkey.remove(&key);
+                let first = r.subject_id.to_ascii_lowercase();
+                for key in std::iter::once(first).chain(r.subject_ids.iter().cloned()) {
+                    if live {
+                        out.pubkey.insert(key, r.action);
+                    } else {
+                        out.pubkey.remove(&key);
+                    }
                 }
             }
             TrustSubjectType::LegacyUser => {
@@ -160,6 +173,32 @@ fn reduce_author_rules(mut list: Vec<Attestation>, now_ms: u64) -> AuthorRules {
         }
     }
     out
+}
+
+/// The keys an author's newest statements call regular (rule set 9), out of all the
+/// `trust.attest` records of that author.
+pub fn regular_subjects(list: Vec<Attestation>, now_ms: u64) -> BTreeSet<String> {
+    reduce_author_rules(list, now_ms, true)
+        .pubkey
+        .into_iter()
+        .filter(|(_, action)| *action == TrustAction::Regular)
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// What one author's newest statements say, out of all the `trust.attest` records of that
+/// author: per key, legacy user and segment the action in force (`revoke` included: the author
+/// took an earlier statement back). For the tools of an anchor node's operator.
+#[derive(Debug, Default, Clone)]
+pub struct Says {
+    pub pubkey: BTreeMap<String, TrustAction>,
+    pub legacy: BTreeMap<String, TrustAction>,
+    pub segment: BTreeMap<String, TrustAction>,
+}
+
+pub fn author_says(list: Vec<Attestation>, now_ms: u64, rules9: bool) -> Says {
+    let r = reduce_author_rules(list, now_ms, rules9);
+    Says { pubkey: r.pubkey, legacy: r.legacy, segment: r.segment }
 }
 
 /// Most keys per anchor node that are considered for its unit.
@@ -209,13 +248,15 @@ impl TrustSnapshot {
         // (Kept in step with `majority()`.)
         // key -> the anchors that signed `trust` for it.
         let mut bridge_claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let rules9 = snap.active_rules_version >= crate::network::RULES_V9;
         let mut ban_key: BTreeMap<String, usize> = BTreeMap::new();
+        let mut regular: BTreeMap<String, usize> = BTreeMap::new();
         let mut ban_legacy: BTreeMap<String, usize> = BTreeMap::new();
         let mut hide: BTreeMap<String, usize> = BTreeMap::new();
         let mut lock: BTreeMap<(String, String, String), usize> = BTreeMap::new();
         // Anchors in key order, so "the smallest anchor key that trusts it" is the first one seen.
         for a in &anchors {
-            let r = reduce_author_rules(load(a)?, now_ms);
+            let r = reduce_author_rules(load(a)?, now_ms, rules9);
             for (key, action) in r.pubkey {
                 // Anchor nodes are named and removed by appointment, not by each other; and the
                 // key that appoints is out of the anchor nodes' reach (a banned key is turned
@@ -228,6 +269,7 @@ impl TrustSnapshot {
                         bridge_claims.entry(key).or_default().push(a.clone());
                     }
                     TrustAction::Ban => *ban_key.entry(key).or_default() += 1,
+                    TrustAction::Regular => *regular.entry(key).or_default() += 1,
                     _ => {}
                 }
             }
@@ -287,7 +329,7 @@ impl TrustSnapshot {
                 continue;
             }
             snap.claimed_keys.insert(bridge.clone());
-            let own = reduce_author_rules(load(bridge)?, now_ms);
+            let own = reduce_author_rules(load(bridge)?, now_ms, rules9);
             let trusted_anchors: Vec<&String> = own
                 .pubkey
                 .iter()
@@ -308,8 +350,26 @@ impl TrustSnapshot {
             snap.pubkey_standing.insert(bridge.clone(), AuthorStanding::Trusted);
             snap.trusted_pubkeys.insert(bridge.clone());
         }
+        // Regular keys (rule set 9; `regular` is empty under earlier rules): more than half of
+        // the anchor nodes, and the key is neither banned nor a key of a unit (whose votes count
+        // in full already).
+        for (k, n) in regular {
+            if n >= need && !snap.banned_pubkeys.contains(&k) && !snap.trusted_pubkeys.contains(&k) {
+                snap.regular_pubkeys.insert(k);
+            }
+        }
         snap.anchors = anchors;
         Ok(snap)
+    }
+
+    /// Is rule set 9 in force?
+    pub fn rules9(&self) -> bool {
+        self.active_rules_version >= crate::network::RULES_V9
+    }
+
+    /// Is this a regular key (rule set 9)? Its votes are counted as the community's.
+    pub fn is_regular(&self, pubkey: &str) -> bool {
+        self.regular_pubkeys.contains(pubkey)
     }
 
     /// The most all votes of one unit together can move a segment, in milli-votes
@@ -412,6 +472,18 @@ impl TrustSnapshot {
         );
         if self.active_rules_version > crate::network::RULES_VERSION {
             feed("rules_version", vec![self.active_rules_version.to_string()]);
+        }
+        if !self.regular_pubkeys.is_empty() {
+            feed("regular", self.regular_pubkeys.iter().cloned().collect());
+        }
+        // Which rule set this program counted by. A program older than the rule set in force
+        // stops serving but still writes its view, counted the old way, and marks it with the
+        // fingerprint it knows, which has no such line. Once that node is upgraded the two
+        // differ, and the whole view is counted again. (Without this line an upgraded node took
+        // the old program's view for current: seen in the mixed-version rehearsal, 2026-12-19.)
+        if self.rules9() {
+            let counted = self.active_rules_version.min(crate::network::MAX_SUPPORTED_RULES_VERSION);
+            feed("counted_as", vec![counted.to_string()]);
         }
         hex::encode(h.finalize())
     }
@@ -539,6 +611,10 @@ impl TrustSnapshot {
                 changed_pubkeys.insert(k.clone());
             }
         }
+        // A key that became regular or stopped being regular: its votes count differently.
+        for k in self.regular_pubkeys.symmetric_difference(&other.regular_pubkeys) {
+            changed_pubkeys.insert(k.clone());
+        }
         // The caps every vote sum is cut to depend on how many anchor nodes there are: when they
         // move, every voted-on segment can change. (A key changing unit only touches what that
         // key signed, which is covered above.)
@@ -650,6 +726,7 @@ mod tests {
                         service: (st == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
                         reason: String::new(),
                         expires_at,
+                        subject_ids: Vec::new(),
                     },
                 },
             ));
@@ -657,6 +734,32 @@ mod tests {
 
         fn add(&mut self, author: &str, at: u64, st: TrustSubjectType, subject: &str, action: TrustAction) {
             self.add_full(author, at, st, subject, action, None);
+        }
+
+        /// One statement about several keys (rule set 9).
+        fn add_many(&mut self, author: &str, at: u64, subjects: &[String], action: TrustAction) {
+            self.add_full(author, at, TrustSubjectType::Pubkey, &subjects[0], action, None);
+            let last = self.0.last_mut().unwrap();
+            last.1.rule.subject_ids = subjects[1..].to_vec();
+            last.1.rule.validate("trust.attest").unwrap();
+        }
+
+        /// The genesis key names the same anchor nodes again and puts rule set 9 in force.
+        fn with_rules9(mut self, anchors: &[char]) -> Self {
+            let mut list: Vec<String> = anchors.iter().map(|c| key(*c)).collect();
+            list.sort();
+            self.1.push(crate::council::CouncilEvent::Appoint {
+                event_id: key('f'),
+                author: key('9'),
+                network: "net".into(),
+                epoch: 1,
+                sub_epoch: 0,
+                anchors: list,
+                rules_version: Some(crate::network::RULES_V9),
+                delegate_keys: Vec::new(),
+                delegates_required: 0,
+            });
+            self
         }
 
         fn compile(&self, rules: &MembershipRules) -> TrustSnapshot {
@@ -959,5 +1062,159 @@ mod tests {
         assert!(!one.diff_affected(&one).weights_changed && one.diff_affected(&one).is_empty());
         assert_ne!(one.digest(), two.digest());
         assert_ne!(one.members_digest(), two.members_digest());
+    }
+
+    /// The fingerprint as the released 0.1.7 program computes it: it knows no regular keys and
+    /// no rule set above 8, and marks the view it writes with this.
+    fn digest_of_0_1_7(s: &TrustSnapshot) -> String {
+        let mut h = Sha256::new();
+        let mut feed = |tag: &str, mut items: Vec<String>| {
+            items.sort();
+            h.update(tag.as_bytes());
+            h.update((items.len() as u64).to_le_bytes());
+            for it in items {
+                h.update((it.len() as u32).to_le_bytes());
+                h.update(it.as_bytes());
+            }
+        };
+        feed("anchors", s.anchors.iter().cloned().collect());
+        feed("units", s.unit_of.iter().map(|(k, a)| format!("{}\u{0}{}", k, a)).collect());
+        feed("banned", s.banned_pubkeys.iter().cloned().collect());
+        feed("legacy", s.banned_legacy_users.iter().cloned().collect());
+        feed("hidden", s.hidden_segments.iter().cloned().collect());
+        feed(
+            "locks",
+            s.locked_video_categories
+                .iter()
+                .filter(|(_, on)| **on)
+                .map(|((svc, v, c), _)| format!("{}\u{0}{}\u{0}{}", svc, v, c))
+                .collect(),
+        );
+        if s.active_rules_version > crate::network::RULES_VERSION {
+            feed("rules_version", vec![s.active_rules_version.to_string()]);
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// A node that still ran 0.1.7 when rule set 9 came into force kept writing its view, counted
+    /// the old way. After its upgrade that view must not pass for current.
+    #[test]
+    fn a_view_counted_by_a_program_older_than_the_rules_in_force_is_counted_again() {
+        use TrustAction::Ban;
+        let r = rules(&['a', 'b', 'c']);
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Pubkey, &key('1'), Ban);
+        log.add(&key('b'), 1, Pubkey, &key('1'), Ban);
+
+        // Rule set 8: both programs mark the view alike, so an upgrade recounts nothing.
+        let eight = log.compile(&r);
+        assert!(!eight.rules9());
+        assert_eq!(eight.digest(), digest_of_0_1_7(&eight));
+
+        // Rule set 9: the old program's mark differs from the new program's.
+        let nine = log.with_rules9(&['a', 'b', 'c']).compile(&r);
+        assert!(nine.rules9() && nine.regular_pubkeys.is_empty());
+        assert_ne!(nine.digest(), digest_of_0_1_7(&nine));
+    }
+
+    #[test]
+    fn regular_keys_take_more_than_half_and_rule_set_9() {
+        use TrustAction::Regular;
+        let r = rules(&['a', 'b', 'c']);
+        let (x, y, z) = (key('1'), key('2'), key('3'));
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Pubkey, &x, Regular);
+        log.add(&key('b'), 1, Pubkey, &x, Regular);
+        // One record about two keys, signed by two anchor nodes.
+        log.add_many(&key('a'), 2, &[y.clone(), z.clone()], Regular);
+        log.add_many(&key('c'), 2, &[y.clone(), z.clone()], Regular);
+
+        // Under rule set 8 these statements do not exist.
+        let old = log.compile(&r);
+        assert_eq!(old.active_rules_version, crate::network::RULES_VERSION);
+        assert!(old.regular_pubkeys.is_empty() && !old.rules9());
+
+        let log9 = log.clone().with_rules9(&['a', 'b', 'c']);
+        let snap = log9.compile(&r);
+        assert!(snap.rules9());
+        assert!(snap.is_regular(&x) && snap.is_regular(&y) && snap.is_regular(&z));
+        assert_eq!(snap.standing(&x), AuthorStanding::Neutral, "regular is not authority");
+        assert_ne!(snap.digest(), Log::default().with_rules9(&['a', 'b', 'c']).compile(&r).digest());
+
+        // One of three is not enough.
+        let mut one = Log::default().with_rules9(&['a', 'b', 'c']);
+        one.add(&key('a'), 1, Pubkey, &x, Regular);
+        assert!(!one.compile(&r).is_regular(&x));
+
+        // An anchor node takes its statement back, for one key of a record about two.
+        let mut back = log9.clone();
+        back.add(&key('c'), 3, Pubkey, &y, Revoke);
+        let snap2 = back.compile(&r);
+        assert!(!snap2.is_regular(&y) && snap2.is_regular(&z) && snap2.is_regular(&x));
+        let d = snap.diff_affected(&snap2);
+        assert!(d.changed_pubkeys.contains(&y) && !d.changed_pubkeys.contains(&z));
+
+        // A banned key is not regular; the ban is each anchor node's newest word about the key.
+        let mut banned = log9.clone();
+        banned.add(&key('a'), 5, Pubkey, &x, Ban);
+        banned.add(&key('b'), 5, Pubkey, &x, Ban);
+        let snap3 = banned.compile(&r);
+        assert!(snap3.is_banned(&x) && !snap3.is_regular(&x));
+
+        // A key of a unit carries authority; it is not counted as regular on top.
+        let p = key('7');
+        let mut unit = Log::default().with_rules9(&['a', 'b', 'c']);
+        unit.add(&key('a'), 1, Pubkey, &p, Trust);
+        unit.add(&p, 1, Pubkey, &key('a'), Trust);
+        unit.add(&key('b'), 2, Pubkey, &p, Regular);
+        unit.add(&key('c'), 2, Pubkey, &p, Regular);
+        let snap4 = unit.compile(&r);
+        assert!(snap4.is_trusted(&p) && !snap4.is_regular(&p));
+    }
+
+    /// While rule set 8 is in force, a `regular` statement must not stand in the place of an
+    /// older statement of the same anchor node: nodes whose binary predates it never stored it.
+    #[test]
+    fn under_rule_set_8_a_regular_statement_displaces_nothing() {
+        use TrustAction::Regular;
+        let r = rules(&['a', 'b', 'c']);
+        let x = key('1');
+        let mut log = Log::default();
+        log.add(&key('a'), 1, Pubkey, &x, Ban);
+        log.add(&key('b'), 1, Pubkey, &x, Ban);
+        log.add(&key('a'), 2, Pubkey, &x, Regular);
+        assert!(log.compile(&r).is_banned(&x), "as on a node that declined the record");
+        // Under rule set 9 it is that anchor node's newest word, and the ban has one voice left.
+        let snap = log.with_rules9(&['a', 'b', 'c']).compile(&r);
+        assert!(!snap.is_banned(&x) && !snap.is_regular(&x));
+    }
+
+    #[test]
+    fn a_statement_about_several_keys_is_checked() {
+        use TrustAction::Regular;
+        let ids: Vec<String> = (1..=crate::protocol::MAX_ATTEST_SUBJECT_IDS as u64 + 2)
+            .map(|n| format!("{n:064x}"))
+            .collect();
+        let mk = |subject: &str, more: &[String], action, st| TrustAttestPayload {
+            subject_type: st,
+            subject_id: subject.to_string(),
+            action,
+            category: None,
+            service: None,
+            reason: String::new(),
+            expires_at: None,
+            subject_ids: more.to_vec(),
+        };
+        let max = crate::protocol::MAX_ATTEST_SUBJECT_IDS;
+        assert!(mk(&ids[0], &ids[1..=max], Regular, Pubkey).validate("t").is_ok());
+        assert!(mk(&ids[0], &ids[1..=max], Revoke, Pubkey).validate("t").is_ok());
+        assert!(mk(&ids[0], &ids[1..=max + 1], Regular, Pubkey).validate("t").is_err(), "too many");
+        assert!(mk(&ids[0], &[ids[2].clone(), ids[1].clone()], Regular, Pubkey).validate("t").is_err(), "not ascending");
+        assert!(mk(&ids[0], &[ids[1].clone(), ids[1].clone()], Regular, Pubkey).validate("t").is_err(), "twice");
+        assert!(mk(&ids[1], &[ids[1].clone()], Regular, Pubkey).validate("t").is_err(), "repeats subject_id");
+        assert!(mk(&ids[0], &["XYZ".to_string()], Regular, Pubkey).validate("t").is_err(), "not a key id");
+        assert!(mk(&ids[0], &ids[1..3], Ban, Pubkey).validate("t").is_err(), "only regular and revoke");
+        assert!(mk(&ids[0], &ids[1..3], Revoke, LegacyUser).validate("t").is_err(), "pubkeys only");
+        assert!(mk("seg", &[], Regular, Segment).validate("t").is_err(), "regular is about a key");
     }
 }

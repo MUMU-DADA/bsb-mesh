@@ -594,6 +594,10 @@ async fn only_addresses_that_answer_are_handed_out() {
 
     discovery::refresh(&b).await.unwrap();
     let list = get(format!("{url_b}/mesh/v1/nodes")).await["nodes"].as_array().unwrap().clone();
+    // The same list under the address other old-interface clients ask for.
+    let mirror = get(format!("{url_b}/api/mirror/nodes")).await["nodes"].as_array().unwrap().clone();
+    assert_eq!(mirror, list);
+    assert!(mirror.iter().all(|n| n["url"].is_string()));
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(list[0]["url"], url_a.as_str());
     assert_eq!(list[0]["by_anchor"], true);

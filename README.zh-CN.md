@@ -99,7 +99,8 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | --- | --- |
 | [docs/GOVERNANCE.zh-CN.md](docs/GOVERNANCE.zh-CN.md) | 锚点节点、议会决议与创世证书图文指南 |
 | [docs/DEPLOYMENT.zh-CN.md](docs/DEPLOYMENT.zh-CN.md) | 生产部署：TUI、`systemd`、Docker、Nginx/Cloudflare、1C1G、PostgreSQL 18、IPv6 |
-| [docs/ANCHORS.zh-CN.md](docs/ANCHORS.zh-CN.md) | 锚点权威、Rule Set 8 议会机制与票重封顶完整规范 |
+| [docs/ANCHORS.zh-CN.md](docs/ANCHORS.zh-CN.md) | 锚点权威、议会机制、票重封顶与社区投票的完整规范（规则集 8 与 9） |
+| [formal/](formal/README.zh-CN.md) | 由机器核对的规则模型（Lean 4），以及用来与节点程序逐条比对的用例 |
 | [docs/PROTOCOL.zh-CN.md](docs/PROTOCOL.zh-CN.md) | 联邦线协议（`bsb-mesh/v1`）、JCS 信封、同步、DFS 对账与 CRDT 统计 |
 | [docs/SIGNATURES.zh-CN.md](docs/SIGNATURES.zh-CN.md) | 抗量子混合签名（`Ed25519 + ML-DSA-44/87`）与 5 层防 DoS 验签漏斗 |
 | [config.example.zh-CN.toml](config.example.zh-CN.toml) | 带中文注释的完整配置模板 |

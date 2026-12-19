@@ -181,6 +181,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(local_node_needs_list)
         .route("/api/node/profile", post(bsb::post_node_profile))
         .route("/api/node/statement", post(statements::post_node_statement))
+        .route("/api/node/settle", post(crate::settlement::post_node_settle))
         .with_state(state.clone());
 
     let traffic_state = state.clone();
@@ -248,6 +249,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mesh/v1/avatars", get(statements::get_mesh_avatars))
         .route("/mesh/v1/announcements", get(statements::get_mesh_announcements))
         .route("/mesh/v1/nodes", get(statements::get_mesh_nodes))
+        // The same list under the address other clients of the old interface ask for when a user
+        // gives them one server and wants the rest found (their "mirror list"): the answer's
+        // `nodes[].url` is what they read.
+        .route("/api/mirror/nodes", get(statements::get_mesh_nodes))
         // Decentralized Federation Sync & Telemetry API (/fed/v1/*)
         .route("/fed/v1/info", get(fed::get_fed_info))
         .route("/fed/v1/network", get(telemetry::get_fed_network))

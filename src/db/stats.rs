@@ -5480,6 +5480,7 @@ mod tests {
                         service: None,
                         reason: "unit".into(),
                         expires_at: None,
+                        subject_ids: Vec::new(),
                     })
                     .unwrap(),
                     now_ms.saturating_sub(5_000),
@@ -5639,6 +5640,7 @@ mod tests {
                     service: None,
                     reason: "hide test".into(),
                     expires_at: None,
+                    subject_ids: Vec::new(),
                 })
                 .unwrap(),
                 now_ms.saturating_sub(2_200),
@@ -5660,6 +5662,7 @@ mod tests {
                     service: None,
                     reason: "temp hide".into(),
                     expires_at: None,
+                    subject_ids: Vec::new(),
                 })
                 .unwrap(),
                 now_ms.saturating_sub(2_100),
@@ -5680,6 +5683,7 @@ mod tests {
                     service: None,
                     reason: "unhide".into(),
                     expires_at: None,
+                    subject_ids: Vec::new(),
                 })
                 .unwrap(),
                 now_ms.saturating_sub(2_000),
@@ -5701,6 +5705,7 @@ mod tests {
                     service: None,
                     reason: "ban u3".into(),
                     expires_at: None,
+                    subject_ids: Vec::new(),
                 })
                 .unwrap(),
                 now_ms.saturating_sub(1_900),
@@ -5987,6 +5992,7 @@ mod tests {
                 service: None,
                 reason: "hide".into(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })
             .unwrap(),
             now_ms.saturating_sub(1_500),

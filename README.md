@@ -99,7 +99,8 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | --- | --- |
 | [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | Illustrated guide to anchor nodes, council resolutions, and genesis certificates |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Production deployment: TUI, `systemd`, Docker, Nginx/Cloudflare, 1C1G, PostgreSQL 18, IPv6 |
-| [docs/ANCHORS.md](docs/ANCHORS.md) | Formal specification of anchor authority, Rule Set 8 council, and vote caps |
+| [docs/ANCHORS.md](docs/ANCHORS.md) | Formal specification of anchor authority, the council, vote caps and community votes (Rule Sets 8 and 9) |
+| [formal/](formal/README.md) | The rules as a machine-checked model (Lean 4), and the cases the node is tested against |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire protocol (`bsb-mesh/v1`), JCS envelopes, sync, DFS reconciliation, CRDT stats |
 | [docs/SIGNATURES.md](docs/SIGNATURES.md) | Post-quantum hybrid signatures (`Ed25519 + ML-DSA-44/87`) & 5-stage anti-DoS funnel |
 | [config.example.toml](config.example.toml) | Annotated configuration template |

@@ -104,6 +104,7 @@ impl Maker {
                 service: (st == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
                 reason: String::new(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })
             .unwrap(),
             t,

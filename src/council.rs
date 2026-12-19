@@ -638,6 +638,12 @@ struct ResolutionIndex<'a> {
     props: BTreeMap<&'a str, PropRef<'a>>,
     by_epoch: HashMap<(u64, u64), Vec<&'a str>>,
     votes: HashMap<(&'a str, &'a str), Vec<VoteRef<'a>>>,
+    /// The ballots as rule set 9 counts them: an approval dated after the deadline is dropped
+    /// before the rest is put in order, so it displaces nothing.
+    votes9: HashMap<(&'a str, &'a str), Vec<VoteRef<'a>>>,
+    /// `(resolution, voter)`: the voter signed an approval of the resolution dated up to its
+    /// deadline, whatever else they signed.
+    approved_in_time: BTreeSet<(&'a str, &'a str)>,
 }
 
 impl<'a> ResolutionIndex<'a> {
@@ -713,48 +719,76 @@ impl<'a> ResolutionIndex<'a> {
                 }
             }
         }
+        // What rule set 9 and the test of a reported step look at, taken before the ballots are
+        // put in order: an approval dated after the deadline counts for nothing.
+        let mut approved_in_time: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
+        let mut votes9: HashMap<(&'a str, &'a str), Vec<VoteRef<'a>>> = HashMap::new();
+        for ((res_id, voter), vs) in votes.iter() {
+            let deadline = props.get(res_id).map(|p| p.deadline_ms());
+            let timely = |v: &VoteRef<'a>| {
+                v.choice != CouncilVoteChoice::Approve || deadline.is_none_or(|d| v.created_at <= d)
+            };
+            if deadline.is_some()
+                && vs.iter().any(|v| v.choice == CouncilVoteChoice::Approve && timely(v))
+            {
+                approved_in_time.insert((*res_id, *voter));
+            }
+            votes9.insert((*res_id, *voter), vs.iter().copied().filter(|v| timely(v)).collect());
+        }
         // Normalize per-(resolution, voter) ballots into a strictly monotonic `rev` sequence with
         // non-decreasing `created_at` so a voter cannot backdate a higher-rev Reject earlier than
         // their own prior Approve (or earlier than their own proposal if proposer).
-        for ((res_id, voter), vs) in votes.iter_mut() {
-            vs.sort_by(|a, b| {
-                (a.rev, a.created_at, a.event_id).cmp(&(b.rev, b.created_at, b.event_id))
-            });
-            let mut deduped: Vec<VoteRef<'a>> = Vec::with_capacity(vs.len());
-            for v in vs.drain(..) {
-                if let Some(last) = deduped.last_mut() {
-                    if last.rev == v.rev {
-                        *last = v;
-                        continue;
+        for map in [&mut votes, &mut votes9] {
+            for ((res_id, voter), vs) in map.iter_mut() {
+                vs.sort_by(|a, b| {
+                    (a.rev, a.created_at, a.event_id).cmp(&(b.rev, b.created_at, b.event_id))
+                });
+                let mut deduped: Vec<VoteRef<'a>> = Vec::with_capacity(vs.len());
+                for v in vs.drain(..) {
+                    if let Some(last) = deduped.last_mut() {
+                        if last.rev == v.rev {
+                            *last = v;
+                            continue;
+                        }
                     }
+                    deduped.push(v);
                 }
-                deduped.push(v);
+                let min_proposer_ts = props
+                    .get(res_id)
+                    .filter(|p| p.proposer == *voter)
+                    .map(|p| p.created_at);
+                let mut monotonic: Vec<VoteRef<'a>> = Vec::with_capacity(deduped.len());
+                for v in deduped {
+                    if let Some(min_ts) = min_proposer_ts {
+                        if v.created_at < min_ts {
+                            continue;
+                        }
+                    }
+                    if let Some(prev) = monotonic.last() {
+                        if v.created_at < prev.created_at {
+                            continue;
+                        }
+                    }
+                    monotonic.push(v);
+                }
+                *vs = monotonic;
             }
-            let min_proposer_ts = props
-                .get(res_id)
-                .filter(|p| p.proposer == *voter)
-                .map(|p| p.created_at);
-            let mut monotonic: Vec<VoteRef<'a>> = Vec::with_capacity(deduped.len());
-            for v in deduped {
-                if let Some(min_ts) = min_proposer_ts {
-                    if v.created_at < min_ts {
-                        continue;
-                    }
-                }
-                if let Some(prev) = monotonic.last() {
-                    if v.created_at < prev.created_at {
-                        continue;
-                    }
-                }
-                monotonic.push(v);
-            }
-            *vs = monotonic;
         }
         // Keep deterministic canonical order `(created_at, resolution_id)` inside every epoch.
         for ids in by_epoch.values_mut() {
             ids.sort_by(|a, b| props[a].canonical_key().cmp(&props[b].canonical_key()));
         }
-        ResolutionIndex { props, by_epoch, votes }
+        ResolutionIndex { props, by_epoch, votes, votes9, approved_in_time }
+    }
+
+    /// Every voter's ballots on every resolution, in order, as the rules version in force counts
+    /// them (formal/BsbMeshRules/Council.lean: `normalized`, `normalized9`).
+    fn ballots(&self, rules_v: u32) -> &HashMap<(&'a str, &'a str), Vec<VoteRef<'a>>> {
+        if rules_v >= crate::network::RULES_V9 {
+            &self.votes9
+        } else {
+            &self.votes
+        }
     }
 
     fn get(&self, resolution_id: &str) -> Option<PropRef<'a>> {
@@ -773,9 +807,9 @@ impl<'a> ResolutionIndex<'a> {
     /// - `Reject` and `Abstain` ballots count at any time (so an anchor can retract approval even
     ///   when a 3-day notice period extends past `deadline_ms`);
     /// - If `voter` cast no explicit vote and is `prop.proposer`, yields implicit `(Approve, rev=0)`.
-    fn live_ballot(&self, prop: PropRef<'a>, voter: &str) -> Option<LiveBallot<'a>> {
+    fn live_ballot(&self, prop: PropRef<'a>, voter: &str, rules_v: u32) -> Option<LiveBallot<'a>> {
         let deadline = prop.deadline_ms();
-        let best_vote = self.votes.get(&(prop.resolution_id, voter)).and_then(|vs| {
+        let best_vote = self.ballots(rules_v).get(&(prop.resolution_id, voter)).and_then(|vs| {
             vs.iter()
                 .filter(|v| v.choice != CouncilVoteChoice::Approve || v.created_at <= deadline)
                 .max_by(|a, b| {
@@ -835,7 +869,7 @@ impl<'a> ResolutionIndex<'a> {
                 return None;
             }
             let self_approved = matches!(
-                self.live_ballot(prop, prop.proposer),
+                self.live_ballot(prop, prop.proposer, current_rules_v),
                 Some(b) if b.choice == CouncilVoteChoice::Approve
             );
             return self_approved.then_some((prop, next, next_rv));
@@ -844,7 +878,7 @@ impl<'a> ResolutionIndex<'a> {
             .iter()
             .filter(|m| {
                 matches!(
-                    self.live_ballot(prop, m.as_str()),
+                    self.live_ballot(prop, m.as_str(), current_rules_v),
                     Some(b) if b.choice == CouncilVoteChoice::Approve
                 )
             })
@@ -852,11 +886,23 @@ impl<'a> ResolutionIndex<'a> {
         (approves >= need(list.len())).then_some((prop, next, next_rv))
     }
 
-    /// Simultaneous historical quorum check against `(list, current_rules_v)`:
-    /// verifies that there existed at least one timestamp `t <= prop.deadline_ms()` at which
-    /// `>= need(list.len())` distinct members of `list` *simultaneously* held `Approve` as their
-    /// highest-`rev` monotonic ballot with `created_at <= t` (or, for unilateral self-resignation,
-    /// that `prop.proposer` was on `list` and held `Approve` at some `t <= deadline_ms`).
+    /// Do the records bear out a step somebody else reports as decided (pinned peers, a chain
+    /// kept in the database, another node the operator names)? They do when at least
+    /// `need(list.len())` members of `list` backed the resolution: proposed it, or signed an
+    /// approval of it dated up to its deadline, whatever they signed afterwards. (A
+    /// self-resignation: its proposer is on `list`.)
+    ///
+    /// The ballots are deliberately not replayed here. A ballot carries the date its signer
+    /// wrote, so a member whose approval was needed could, long after a step was final, sign
+    /// one more ballot dated back, and a replay no longer found the quorum: a node that joined
+    /// later could not take the step from anybody. No replay repairs that, because the records
+    /// of a step that passed, plus such a ballot, are exactly the records of a resolution that
+    /// never had its quorum (formal/BsbMeshRules/Council.lean, `no_check_keeps_both_promises`).
+    /// Whether the quorum held at one moment and through the notice period was judged by the
+    /// nodes that were there. What the records still show is that enough members signed, and no
+    /// record that arrives later takes that away (`later_records_cannot_unbear`). It holds for
+    /// every step that was decided under either rule set
+    /// (`what_was_complete_under_rules8_is_borne_out`), so it is the same for all of them.
     fn is_borne_out_historical(
         &self,
         epoch_pair: (u64, u64),
@@ -874,7 +920,46 @@ impl<'a> ResolutionIndex<'a> {
         }
         let (next, next_rv) =
             apply_transition(list, current_rules_v, prop.add, prop.remove, prop.rules_version)?;
+        if is_self_resignation(prop.proposer, prop.add, prop.remove, prop.rules_version) {
+            return list.iter().any(|m| m == prop.proposer).then_some((prop, next, next_rv));
+        }
+        let backers = list
+            .iter()
+            .filter(|m| {
+                m.as_str() == prop.proposer
+                    || self.approved_in_time.contains(&(prop.resolution_id, m.as_str()))
+            })
+            .count();
+        (backers >= need(list.len())).then_some((prop, next, next_rv))
+    }
+
+    /// Simultaneous historical quorum check against `(list, current_rules_v)`:
+    /// verifies that there existed at least one timestamp `t <= prop.deadline_ms()` at which
+    /// `>= need(list.len())` distinct members of `list` *simultaneously* held `Approve` as their
+    /// highest-`rev` monotonic ballot with `created_at <= t` (or, for unilateral self-resignation,
+    /// that `prop.proposer` was on `list` and held `Approve` at some `t <= deadline_ms`).
+    ///
+    /// Used for alarms only. It is NOT the test of a reported step: one ballot signed later and
+    /// dated back changes its answer (see `is_borne_out_historical`).
+    fn held_quorum_simultaneously(
+        &self,
+        epoch_pair: (u64, u64),
+        list: &[String],
+        current_rules_v: u32,
+        allowed_proposers: &BTreeSet<String>,
+        resolution_id: &str,
+    ) -> Option<(PropRef<'a>, Vec<String>, u32)> {
+        if list.is_empty() {
+            return None;
+        }
+        let prop = self.get(resolution_id)?;
+        if (prop.epoch, prop.sub_epoch) != epoch_pair || !allowed_proposers.contains(prop.proposer) {
+            return None;
+        }
+        let (next, next_rv) =
+            apply_transition(list, current_rules_v, prop.add, prop.remove, prop.rules_version)?;
         let deadline = prop.deadline_ms();
+        let ballots = self.ballots(current_rules_v);
         let is_self_resign =
             is_self_resignation(prop.proposer, prop.add, prop.remove, prop.rules_version);
         if is_self_resign && !list.iter().any(|m| m == prop.proposer) {
@@ -887,7 +972,7 @@ impl<'a> ResolutionIndex<'a> {
             candidate_ts.insert(prop.created_at);
         }
         if is_self_resign {
-            if let Some(vs) = self.votes.get(&(prop.resolution_id, prop.proposer)) {
+            if let Some(vs) = ballots.get(&(prop.resolution_id, prop.proposer)) {
                 for v in vs {
                     if v.choice == CouncilVoteChoice::Approve && v.created_at <= deadline {
                         candidate_ts.insert(v.created_at);
@@ -896,7 +981,7 @@ impl<'a> ResolutionIndex<'a> {
             }
         } else {
             for m in list {
-                if let Some(vs) = self.votes.get(&(prop.resolution_id, m.as_str())) {
+                if let Some(vs) = ballots.get(&(prop.resolution_id, m.as_str())) {
                     for v in vs {
                         if v.choice == CouncilVoteChoice::Approve && v.created_at <= deadline {
                             candidate_ts.insert(v.created_at);
@@ -908,8 +993,8 @@ impl<'a> ResolutionIndex<'a> {
 
         let held_quorum_simultaneously = candidate_ts.into_iter().any(|t| {
             if is_self_resign {
-                let latest = self
-                    .votes
+                let latest = ballots
+                    
                     .get(&(prop.resolution_id, prop.proposer))
                     .and_then(|vs| vs.iter().rfind(|v| v.created_at <= t));
                 return match latest {
@@ -920,7 +1005,7 @@ impl<'a> ResolutionIndex<'a> {
             let approves_at_t = list
                 .iter()
                 .filter(|m| {
-                    let latest = self.votes.get(&(prop.resolution_id, m.as_str())).and_then(|vs| {
+                    let latest = ballots.get(&(prop.resolution_id, m.as_str())).and_then(|vs| {
                         vs.iter().rfind(|v| v.created_at <= t)
                     });
                     match latest {
@@ -1000,7 +1085,7 @@ pub struct Alarm {
     pub sub_epoch: u64,
     pub seq: u64,
     pub resolution_id: String,
-    /// `"expired_backdated_quorum"` or `"former_roster_quorum"`.
+    /// `"expired_backdated_quorum"`, `"former_roster_quorum"` or `"unsupported_rules_upgrade"`.
     pub kind: String,
     pub seen_at_ms: u64,
 }
@@ -1745,10 +1830,21 @@ impl ChainState {
 
         // 1. Emergency genesis appointments (parent root or authorized child delegate): immediate epoch reset.
         let start = epoch_start(rules, events);
+        // Two complete appointments with the same number: the records name the one with the
+        // smaller content (`epoch_start` compares the list, then the rules version, then the child
+        // keys and their threshold), and so does this node, whichever of the two it received
+        // first. (Comparing the list alone left a node on the appointment it saw first when the
+        // two named the same list: formal/BsbMeshRules/Epochs.lean.)
         let newer = (start.epoch, start.sub_epoch) > (self.epoch, self.sub_epoch)
             || ((start.epoch, start.sub_epoch) == (self.epoch, self.sub_epoch)
                 && start.id != self.epoch_start
-                && start.list < self.base);
+                && (&start.list, start.rules_version, &start.delegate_keys, start.delegates_required)
+                    < (
+                        &self.base,
+                        self.base_rules_version.max(crate::network::RULES_VERSION),
+                        &self.delegate_keys,
+                        self.delegates_required,
+                    ));
         if newer {
             self.epoch = start.epoch;
             self.sub_epoch = start.sub_epoch;
@@ -1798,6 +1894,10 @@ impl ChainState {
                 "unsupported_rules_upgrade",
                 now_ms,
             );
+        } else {
+            // This alarm speaks of the program, not of the records: a program that knows the
+            // rule set in force (the operator upgraded it) no longer has anything to warn about.
+            self.alarms.retain(|a| a.kind != "unsupported_rules_upgrade");
         }
         Advance { changed: before != self.council(), waiting }
     }
@@ -2210,7 +2310,7 @@ impl ChainState {
                     continue;
                 }
                 if idx
-                    .is_borne_out_historical(
+                    .held_quorum_simultaneously(
                         ep,
                         &old_list,
                         old_rv,
@@ -2543,6 +2643,7 @@ pub fn inspect_governance(
     let idx = ResolutionIndex::new(rules, events);
     let allowed = chain.member_keys();
     let tip = chain.tip_list();
+    let tip_rv = chain.tip_rules_version();
     let applied = chain.applied_list();
     let active_set: BTreeSet<&str> = applied.iter().map(String::as_str).collect();
     let decided_by_id: HashMap<&str, (usize, &DecidedStep)> = chain
@@ -2622,7 +2723,7 @@ pub fn inspect_governance(
                 // Closed past deadline without entering notice / settling: distinguish Rejected vs Expired.
                 let st = if is_self_resign {
                     let self_rejected = matches!(
-                        idx.live_ballot(prop, prop.proposer),
+                        idx.live_ballot(prop, prop.proposer, tip_rv),
                         Some(b) if b.choice == CouncilVoteChoice::Reject
                     );
                     if self_rejected {
@@ -2635,7 +2736,7 @@ pub fn inspect_governance(
                         .iter()
                         .filter(|m| {
                             matches!(
-                                idx.live_ballot(prop, m.as_str()),
+                                idx.live_ballot(prop, m.as_str(), tip_rv),
                                 Some(b) if b.choice == CouncilVoteChoice::Reject
                             )
                         })
@@ -2650,7 +2751,7 @@ pub fn inspect_governance(
             };
 
         if let Some(vkey) = voter {
-            if let Some(b) = idx.live_ballot(prop, vkey) {
+            if let Some(b) = idx.live_ballot(prop, vkey, tip_rv) {
                 voter_ballots.insert(
                     prop.resolution_id.to_string(),
                     VoterBallotInfo {
@@ -2678,7 +2779,7 @@ pub fn inspect_governance(
         let mut ballots = Vec::with_capacity(ballot_members.len());
 
         for m in ballot_members {
-            let live = idx.live_ballot(prop, m.as_str());
+            let live = idx.live_ballot(prop, m.as_str(), tip_rv);
             let (b_status, rev, voted_at_ms, is_proposer, reason) = match live {
                 Some(b) => {
                     let bs = match b.choice {
@@ -4046,5 +4147,211 @@ mod tests {
         assert_eq!(c20.anchors, keys("abc").into_iter().collect());
         assert!(c20.delegate_keys.is_empty());
         assert_eq!(c20.delegates_required, 0);
+    }
+
+    /// One member whose approval was needed signs one more ballot after the step is final, dated
+    /// back. The nodes that were there keep the step; a node that joins afterwards, and a node
+    /// that restarts from the chain kept in its database, still take it.
+    /// (formal/BsbMeshRules/Council.lean: `one_late_ballot_unbears_a_final_step`,
+    /// `later_records_cannot_unbear`.)
+    #[test]
+    fn a_ballot_dated_back_after_a_step_is_final_keeps_no_node_out() {
+        let t0 = 1_000_000_000_000u64;
+        let late_ballots = [
+            // the last approver rejects with the next revision, dated the instant it approved
+            vote_ev("r1", 'c', t0 + 2000, CouncilVoteChoice::Reject, 2),
+            // ... with the SAME revision, dated one millisecond after its approval
+            vote_ev("r1", 'c', t0 + 2001, CouncilVoteChoice::Reject, 1),
+            // an earlier approver rejects, dated between its approval and the quorum
+            vote_ev("r1", 'b', t0 + 1500, CouncilVoteChoice::Reject, 2),
+            // the proposer rejects, dated the instant of the proposal
+            vote_ev("r1", 'a', t0, CouncilVoteChoice::Reject, 1),
+        ];
+        for late in late_ballots {
+            let r = rules("9", "abcd", 3 * 86_400);
+            let mut evs = vec![
+                prop_ev("r1", 'a', t0, 0, "e", "", 7 * 86_400),
+                vote_ev("r1", 'b', t0 + 1000, CouncilVoteChoice::Approve, 1),
+                vote_ev("r1", 'c', t0 + 2000, CouncilVoteChoice::Approve, 1),
+            ];
+            let mut nodes = vec![
+                ChainState::new(&r, true, t0),
+                ChainState::new(&r, true, t0),
+                ChainState::new(&r, true, t0),
+            ];
+            let mut now = settle_clique(&r, &mut nodes, &evs, t0 + 5000, 2, 1000);
+            now = settle_clique(&r, &mut nodes, &evs, now + 3 * DAY_MS + 5000, 12, 10 * 60_000);
+            assert_eq!(nodes[0].applied_list(), keys("abcde"));
+            assert_eq!(nodes[0].final_steps(), 1);
+
+            evs.push(late.clone());
+            let later = settle_clique(&r, &mut nodes, &evs, now + 14 * DAY_MS, 6, 10 * 60_000);
+            for n in &nodes {
+                assert_eq!(n.applied_list(), keys("abcde"), "{late:?}");
+                assert_eq!(n.final_steps(), 1);
+            }
+
+            let mut newcomer = ChainState::new(&r, false, later);
+            let refs: Vec<&ChainState> = nodes.iter().collect();
+            let pv = peer_view(&r, &refs, 3, later);
+            let adv = newcomer.advance(&r, &evs, later, &pv);
+            assert!(newcomer.established, "{late:?}: {:?}", adv.waiting);
+            assert_eq!(newcomer.applied_list(), keys("abcde"), "{late:?}");
+            assert_eq!(newcomer.digest(), nodes[0].digest());
+            assert!(nodes[0].verify_mirrored_chain(&r, &evs), "{late:?}");
+        }
+    }
+
+    /// What pinned peers report still has to be signed for: a step that fewer members of the
+    /// list ever backed than the quorum is taken from nobody.
+    #[test]
+    fn a_step_too_few_members_backed_is_taken_from_nobody() {
+        let r = rules("9", "abcd", 3 * 86_400);
+        let t0 = 1_000_000_000_000u64;
+        // Two of four: the proposer and b. Three are needed.
+        let evs = vec![
+            prop_ev("r1", 'a', t0, 0, "e", "", 7 * 86_400),
+            vote_ev("r1", 'b', t0 + 1000, CouncilVoteChoice::Approve, 1),
+            // c's approval is dated after the deadline: it counts for nothing.
+            vote_ev("r1", 'c', t0 + 8 * DAY_MS, CouncilVoteChoice::Approve, 1),
+        ];
+        // Three pinned peers that all claim the step is final.
+        let mut liar = ChainState::new(&r, true, t0);
+        liar.decided.push(DecidedStep {
+            seq: 1,
+            resolution_id: rid("r1"),
+            add: keys("e"),
+            remove: Vec::new(),
+            rules_version: None,
+            anchors: keys("abcde"),
+            decided_at_ms: t0 + 4 * DAY_MS,
+            is_final: true,
+        });
+        let later = t0 + 20 * DAY_MS;
+        let peers = [&liar, &liar, &liar];
+        let mut newcomer = ChainState::new(&r, false, later);
+        let adv = newcomer.advance(&r, &evs, later, &peer_view(&r, &peers, 3, later));
+        assert!(!newcomer.established);
+        assert!(newcomer.decided.is_empty());
+        assert!(adv.waiting.unwrap().contains("the records are still on their way"));
+        assert!(!liar.verify_mirrored_chain(&r, &evs));
+    }
+
+    /// From rule set 9 on, an approval dated after the deadline displaces nothing: a member who
+    /// took its approval back after the deadline cannot bring it back by signing a late approval
+    /// with the same revision. (formal/BsbMeshRules/Council.lean:
+    /// `an_approval_comes_back_after_the_deadline`, `late_approval_changes_nothing`.)
+    #[test]
+    fn from_rule_set_9_on_a_late_approval_displaces_nothing() {
+        let r = rules("9", "abcd", 3 * 86_400);
+        let t0 = 1_000_000_000_000u64;
+        let evs = vec![
+            prop_ev("r1", 'a', t0, 0, "e", "", 3 * 86_400),
+            vote_ev("r1", 'b', t0 + 2 * DAY_MS, CouncilVoteChoice::Approve, 1),
+            vote_ev("r1", 'c', t0 + 2 * DAY_MS + 1000, CouncilVoteChoice::Approve, 1),
+            // Day 4, after the deadline of day 3: c takes its approval back ...
+            vote_ev("r1", 'c', t0 + 4 * DAY_MS, CouncilVoteChoice::Reject, 2),
+            // ... and an hour later signs an approval with the same revision.
+            vote_ev("r1", 'c', t0 + 4 * DAY_MS + HOUR_MS, CouncilVoteChoice::Approve, 2),
+        ];
+        let idx = ResolutionIndex::new(&r, &evs);
+        let prop = idx.get(&rid("r1")).unwrap();
+        let list = keys("abcd");
+        let allowed: BTreeSet<String> = list.iter().cloned().collect();
+        let v9 = crate::network::RULES_V9;
+
+        // Rule set 8: the late approval does not count, but it has displaced the rejection.
+        assert_eq!(idx.live_ballot(prop, &key('c'), 8).unwrap().choice, CouncilVoteChoice::Approve);
+        assert!(idx.is_complete_now((0, 0), &list, 8, &allowed, &rid("r1")).is_some());
+        // Rule set 9: the rejection stands.
+        assert_eq!(idx.live_ballot(prop, &key('c'), v9).unwrap().choice, CouncilVoteChoice::Reject);
+        assert!(idx.is_complete_now((0, 0), &list, v9, &allowed, &rid("r1")).is_none());
+        // A late approval never counts as backing, under either.
+        assert!(idx.is_borne_out_historical((0, 0), &list, 8, &allowed, &rid("r1")).is_some());
+        let only_late = vec![
+            prop_ev("r2", 'a', t0, 0, "e", "", 3 * 86_400),
+            vote_ev("r2", 'b', t0 + 4 * DAY_MS, CouncilVoteChoice::Approve, 1),
+            vote_ev("r2", 'c', t0 + 4 * DAY_MS, CouncilVoteChoice::Approve, 1),
+        ];
+        let idx2 = ResolutionIndex::new(&r, &only_late);
+        for rv in [8, v9] {
+            assert!(idx2.is_borne_out_historical((0, 0), &list, rv, &allowed, &rid("r2")).is_none());
+            assert!(idx2.is_complete_now((0, 0), &list, rv, &allowed, &rid("r2")).is_none());
+        }
+    }
+
+    /// Two complete appointments with the same epoch number: every node ends with the one the
+    /// records name, whichever it received first, also when the two name the same list.
+    /// (formal/BsbMeshRules/Epochs.lean: `same_number_twice_depends_on_arrival`,
+    /// `follow9_ends_with_what_the_records_name`.)
+    /// The alarm "this program does not know the rules in force" is written into the chain file
+    /// by the old program. The upgraded program reads that file and must drop the alarm.
+    #[test]
+    fn the_alarm_about_an_outdated_program_goes_away_with_the_upgrade() {
+        let r = rules("9", "abc", 0);
+        let t0 = 1_000_000_000_000u64;
+        let pv = PeerView::alone(t0);
+        let mut chain = ChainState::new(&r, true, t0);
+        chain.alarms.push(Alarm {
+            epoch: 0,
+            sub_epoch: 0,
+            seq: 1,
+            resolution_id: rid("up9"),
+            kind: "unsupported_rules_upgrade".into(),
+            seen_at_ms: t0,
+        });
+        chain.alarms.push(Alarm {
+            epoch: 0,
+            sub_epoch: 0,
+            seq: 1,
+            resolution_id: rid("other"),
+            kind: "expired_backdated_quorum".into(),
+            seen_at_ms: t0,
+        });
+        chain.advance(&r, &[], t0 + 1000, &pv);
+        let kinds: Vec<&str> = chain.alarms.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["expired_backdated_quorum"], "only the outdated-program alarm is dropped");
+    }
+
+    #[test]
+    fn the_same_epoch_number_signed_twice_ends_the_same_in_every_order() {
+        let app = |tag: &str, anchors: &str, rv: Option<u32>, del: &str| CouncilEvent::Appoint {
+            event_id: rid(&format!("twice:{tag}")),
+            author: key('9'),
+            network: NET.into(),
+            epoch: 1,
+            sub_epoch: 0,
+            anchors: keys(anchors),
+            rules_version: rv,
+            delegate_keys: keys(del),
+            delegates_required: if del.is_empty() { 0 } else { 1 },
+        };
+        let pairs = [
+            (app("a", "ef", None, ""), app("b", "eg", None, "")),
+            (app("a", "ef", None, "d"), app("b", "ef", None, "")),
+            (app("a", "ef", Some(9), ""), app("b", "ef", None, "")),
+            (app("a", "ef", Some(9), "d"), app("b", "ef", Some(9), "c")),
+        ];
+        for (a, b) in pairs {
+            let r = rules("9", "abc", 3 * 86_400);
+            let t0 = 1_000_000_000_000u64;
+            let pv = PeerView::alone(t0);
+            let named = epoch_start(&r, &[a.clone(), b.clone()]);
+            let mut first_a = ChainState::new(&r, true, t0);
+            first_a.advance(&r, std::slice::from_ref(&a), t0, &pv);
+            first_a.advance(&r, &[a.clone(), b.clone()], t0 + 1000, &pv);
+            let mut first_b = ChainState::new(&r, true, t0);
+            first_b.advance(&r, std::slice::from_ref(&b), t0, &pv);
+            first_b.advance(&r, &[b.clone(), a.clone()], t0 + 1000, &pv);
+            let mut together = ChainState::new(&r, true, t0);
+            together.advance(&r, &[a.clone(), b.clone()], t0 + 1000, &pv);
+            for c in [&first_a, &first_b, &together] {
+                assert_eq!(c.epoch_start, named.id);
+                assert_eq!(c.base, named.list);
+                assert_eq!(c.base_rules_version, named.rules_version);
+                assert_eq!(c.delegate_keys, named.delegate_keys);
+                assert_eq!(c.delegates_required, named.delegates_required);
+            }
+        }
     }
 }

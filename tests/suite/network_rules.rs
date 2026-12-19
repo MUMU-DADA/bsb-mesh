@@ -145,6 +145,7 @@ fn attest_at(
             service: (subject_type == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: String::new(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         created_at,
@@ -1277,6 +1278,7 @@ async fn expired_rules_are_swept() {
             service: None,
             reason: "for a moment".into(),
             expires_at: Some(now + 1_200),
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         now,

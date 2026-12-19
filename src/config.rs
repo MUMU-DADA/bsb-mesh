@@ -25,6 +25,8 @@ pub struct Config {
     pub stats: StatsConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    #[serde(default)]
+    pub settlement: SettlementConfig,
     /// Simulated wall-clock offset in milliseconds (0 in production; shared across nodes/restarts in tests).
     #[serde(skip, default)]
     pub clock_offset_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -45,6 +47,7 @@ impl Default for Config {
             federation: FederationConfig::default(),
             stats: StatsConfig::default(),
             logging: LoggingConfig::default(),
+            settlement: SettlementConfig::default(),
             clock_offset_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             skip_preflight: false,
         }
@@ -253,6 +256,17 @@ pub struct LegacyBridgeConfig {
     /// submission in the same category, and only one user per client IP may vote on a segment.
     #[serde(default = "default_true")]
     pub enforce_mainline_vote_rules: bool,
+    /// Where this node's bridge belongs to an anchor node's unit, its users' votes count in
+    /// full, so its door is careful with them:
+    /// - a vote against a segment (a downvote, a vote for another category) is taken only from a
+    ///   regular contributor: a user with at least 5 segments in service that are each at least
+    ///   7 days old (VIPs and the segment's own submitter aside), at most 20 such votes a day
+    ///   per user and 3 a day against the segments of one author;
+    /// - while rule set 8 is in force, no vote is taken from a user who already has one on the
+    ///   same segment through another anchor node's bridge: one person would stand behind two
+    ///   units (rule set 9 counts a legacy user once in all).
+    #[serde(default = "default_true")]
+    pub guard_votes: bool,
 }
 
 impl Default for LegacyBridgeConfig {
@@ -264,6 +278,7 @@ impl Default for LegacyBridgeConfig {
             max_pow_concurrency: default_bridge_pow_concurrency(),
             pow_wait_timeout_secs: default_bridge_pow_wait(),
             enforce_mainline_vote_rules: true,
+            guard_votes: true,
         }
     }
 }
@@ -333,6 +348,73 @@ impl Default for FederationConfig {
             peer_round_timeout_secs: default_peer_round_timeout(),
         }
     }
+}
+
+/// An anchor node's daily settlement (rule set 9): for which keys it signs that they are
+/// regular contributors (`src/settlement.rs`). Used by anchor nodes only. Each anchor node
+/// judges by its own settings; more than half of them decide.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettlementConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The hour of the day (Asia/Shanghai) after which the settlement runs.
+    #[serde(default = "default_settlement_hour")]
+    pub hour_cst: u32,
+    /// Segments of its own a key needs in service ...
+    #[serde(default = "default_settlement_min_segments")]
+    pub min_segments: u32,
+    /// ... that this node received at least this many days ago.
+    #[serde(default = "default_settlement_min_age_days")]
+    pub min_age_days: u32,
+    /// A key is held back when on one day this node received more votes signed by it than this,
+    #[serde(default = "default_settlement_max_votes")]
+    pub max_votes_per_day: u32,
+    /// or more votes against segments (downvotes, votes for another category) than this,
+    #[serde(default = "default_settlement_max_against")]
+    pub max_against_per_day: u32,
+    /// within this many days.
+    #[serde(default = "default_settlement_hold_days")]
+    pub hold_days: u32,
+    /// A node that just started settles only after this long, so that it has caught up first.
+    #[serde(default = "default_settlement_min_uptime")]
+    pub min_uptime_secs: u64,
+}
+
+impl Default for SettlementConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hour_cst: default_settlement_hour(),
+            min_segments: default_settlement_min_segments(),
+            min_age_days: default_settlement_min_age_days(),
+            max_votes_per_day: default_settlement_max_votes(),
+            max_against_per_day: default_settlement_max_against(),
+            hold_days: default_settlement_hold_days(),
+            min_uptime_secs: default_settlement_min_uptime(),
+        }
+    }
+}
+
+fn default_settlement_hour() -> u32 {
+    5
+}
+fn default_settlement_min_segments() -> u32 {
+    5
+}
+fn default_settlement_min_age_days() -> u32 {
+    7
+}
+fn default_settlement_max_votes() -> u32 {
+    100
+}
+fn default_settlement_max_against() -> u32 {
+    20
+}
+fn default_settlement_hold_days() -> u32 {
+    30
+}
+fn default_settlement_min_uptime() -> u64 {
+    1800
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

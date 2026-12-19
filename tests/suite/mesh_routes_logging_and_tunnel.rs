@@ -194,6 +194,7 @@ async fn mesh_v1_all_eight_endpoints_cache_sharing_and_three_tier_traffic_isolat
             service: Some("Bilibili".to_string()),
             reason: "anchor runtime lock".to_string(),
             expires_at: None,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         monotonic_now_ms(),

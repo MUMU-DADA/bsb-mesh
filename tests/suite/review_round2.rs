@@ -111,6 +111,7 @@ fn attest_full(
             service: (subject_type == TrustSubjectType::VideoCategory).then(|| "Bilibili".to_string()),
             reason: String::new(),
             expires_at,
+            subject_ids: Vec::new(),
         })
         .unwrap(),
         created_at,

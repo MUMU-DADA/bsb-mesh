@@ -892,6 +892,9 @@ pub fn spawn_background_loops(state: AppState) {
         });
     }
 
+    // 2b. An anchor node's daily settlement (rule set 9): which keys are regular contributors.
+    crate::settlement::spawn(state.clone());
+
     if !state.config.federation.enabled {
         return;
     }
@@ -1017,6 +1020,7 @@ pub async fn vouch_for_own_bridge(state: &AppState) -> anyhow::Result<bool> {
                 service: None,
                 reason: why.to_string(),
                 expires_at: None,
+                subject_ids: Vec::new(),
             })?;
             Ok::<_, anyhow::Error>(SignedEvent::build_and_sign(
                 &signer,
