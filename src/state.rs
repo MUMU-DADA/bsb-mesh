@@ -1357,6 +1357,10 @@ pub struct BatchVerifyStats {
     pub bad_sigs: usize,
     pub new_event_ids: Vec<String>,
     pub errors: Vec<String>,
+    /// Of `declined`: what this node's door (`[risk]`) refused for the time being, and how many
+    /// seconds from now the same will be taken again (the longest of them).
+    pub rate_limited: usize,
+    pub retry_after_secs: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -1370,6 +1374,18 @@ pub struct StatementIngest {
     /// Wrong hash or signature.
     pub invalid: usize,
     pub errors: Vec<String>,
+    /// Of `declined`: what this node's door (`[risk]`) refused for the time being.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub rate_limited: usize,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retry_after_secs: u64,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 impl BatchVerifyStats {
@@ -1384,6 +1400,8 @@ impl BatchVerifyStats {
         self.bad_sigs += other.bad_sigs;
         self.new_event_ids.extend(other.new_event_ids);
         self.errors.extend(other.errors);
+        self.rate_limited += other.rate_limited;
+        self.retry_after_secs = self.retry_after_secs.max(other.retry_after_secs);
     }
 }
 
@@ -1631,6 +1649,10 @@ pub struct AppState {
     pub legacy_regular_cache: Arc<DashMap<String, (bool, Instant)>>,
     /// legacy user -> the votes against segments taken from them today at this node's door.
     pub legacy_against_budget: Arc<DashMap<String, LegacyAgainstBudget>>,
+    /// This node's door policy (`[risk]`): who may put how much through it.
+    pub risk: Arc<crate::risk::Risk>,
+    /// identity -> what the door takes it for, kept for a while.
+    pub risk_tiers: Arc<crate::risk::TierCache>,
     /// Random 32-byte per-boot HMAC secret for stateless 60s NAT heartbeat challenges.
     pub challenge_secret: [u8; 32],
     /// Bilateral binding signature signed once at boot by `bridge_kp` proving `bridge_pubkey -> node_pubkey`.
@@ -1746,6 +1768,7 @@ impl AppState {
         let effective_local_api_token = resolve_or_create_local_api_token(&cfg);
         let genesis_egress_permits = (cfg.node.read_pool_size / 3).clamp(1, 2);
 
+        let risk_cfg = cfg.risk.clone();
         Ok(Self {
             config: Arc::new(cfg),
             node_kp,
@@ -1781,6 +1804,8 @@ impl AppState {
             vote_ip_guard: Arc::new(DashMap::new()),
             legacy_regular_cache: Arc::new(DashMap::new()),
             legacy_against_budget: Arc::new(DashMap::new()),
+            risk: Arc::new(crate::risk::Risk::new(risk_cfg)),
+            risk_tiers: Arc::new(crate::risk::TierCache::default()),
             challenge_secret,
             own_bridge_bind_sig,
             fed_challenge_limiter: Arc::new(RateLimiter::new()),
@@ -2041,6 +2066,17 @@ impl AppState {
         &self,
         events: Vec<SignedEvent>,
         source: IngestSource,
+    ) -> Result<BatchVerifyStats> {
+        self.verify_and_ingest_batch_from(events, source, None).await
+    }
+
+    /// `verify_and_ingest_batch` for a door that knows the address the records came from
+    /// (`client_ip_key`): this node's door policy counts newcomers by address, too (`[risk]`).
+    pub async fn verify_and_ingest_batch_from(
+        &self,
+        events: Vec<SignedEvent>,
+        source: IngestSource,
+        addr: Option<&str>,
     ) -> Result<BatchVerifyStats> {
         let mut stats = BatchVerifyStats::default();
         if events.is_empty() {
@@ -2453,8 +2489,24 @@ impl AppState {
 
         let prev_services = self.effective_enabled_services();
 
+        // This node's own door (`[risk]`). Asked after the signatures were checked, so that
+        // nobody can use up somebody else's day with records they did not sign; and of direct
+        // posts only: what a peer stored is taken from it as it is.
+        let (valid_events, quota_exempt) = if source == IngestSource::DirectPost {
+            self.native_door(valid_events, addr, now_ms, &mut stats).await?
+        } else {
+            (valid_events, Vec::new())
+        };
+        if valid_events.is_empty() {
+            stats.rejected = stats.invalid + stats.declined;
+            return Ok(stats);
+        }
+
         // Step 9: Quota + atomic storage of records and any new author public keys.
-        let outcome = self.db.ingest_events(valid_events, source).await?;
+        let outcome = self
+            .db
+            .ingest_events_exempting(valid_events, source, quota_exempt)
+            .await?;
         if outcome.inserted > 0 {
             let after_trust = self.db.current_trust();
             let after_services = self.effective_enabled_services();
@@ -2526,6 +2578,134 @@ impl AppState {
         Ok(stats)
     }
 
+    /// The door for segments and votes signed elsewhere (`[risk]`): what stays, and the authors
+    /// the fixed daily quota is not asked of (regular contributors, where this door enforces
+    /// its own, larger day for them).
+    async fn native_door(
+        &self,
+        valid: Vec<(SignedEvent, u8, Vec<u8>)>,
+        addr: Option<&str>,
+        now_ms: u64,
+        stats: &mut BatchVerifyStats,
+    ) -> Result<(Vec<(SignedEvent, u8, Vec<u8>)>, Vec<String>)> {
+        use crate::protocol::ParsedPayload;
+        use crate::risk::{Action, Request, RiskMode, Rule, Tier};
+        if self.risk.mode() == RiskMode::Off {
+            return Ok((valid, Vec::new()));
+        }
+        let max_past_ms = self.risk.config().max_past_skew_secs.saturating_mul(1000);
+        let mut kept = Vec::with_capacity(valid.len());
+        let mut exempt: Vec<String> = Vec::new();
+        for item in valid {
+            let ev = &item.0;
+            let parsed = match ev.parse_and_validate_payload() {
+                Ok(p @ (ParsedPayload::SegmentSubmit(_) | ParsedPayload::SegmentVote(_))) => p,
+                // Everything else (statements of anchor nodes, the list, cid migrations) is
+                // outside this policy.
+                _ => {
+                    kept.push(item);
+                    continue;
+                }
+            };
+            let tier = self.risk_tier_of_key(&ev.author).await?;
+            let mut refused: Option<(Rule, u64)> = None;
+
+            // The date in a record is written by its author.
+            if tier != Tier::Exempt
+                && max_past_ms > 0
+                && ev.created_at.saturating_add(max_past_ms) < now_ms
+                && self.risk.refuses(Rule::StaleDate, &ev.author)
+            {
+                refused = Some((Rule::StaleDate, 0));
+            }
+            if refused.is_none() {
+                let verdict = match &parsed {
+                    ParsedPayload::SegmentSubmit(p) => {
+                        // The same segment twice by the same key is one segment.
+                        let again = if tier == Tier::Exempt {
+                            false
+                        } else {
+                            let (p, author) = (p.clone(), ev.author.clone());
+                            self.db
+                                .reader
+                                .with_db(move |conn| crate::db::repo::own_duplicate_segment(conn, &author, &p))
+                                .await?
+                        };
+                        if again && self.risk.refuses(Rule::Duplicate, &ev.author) {
+                            Some(crate::risk::Refusal { rule: Rule::Duplicate, retry_after_secs: 0 })
+                        } else {
+                            let video = format!("{}:{}", p.service, p.video_id);
+                            self.risk.check(
+                                &Request {
+                                    ident: &ev.author,
+                                    tier,
+                                    addr,
+                                    action: Action::Submit { video: &video },
+                                    n: 1,
+                                },
+                                now_ms,
+                            )
+                        }
+                    }
+                    ParsedPayload::SegmentVote(p) => {
+                        let against = matches!(
+                            p.vote_type,
+                            crate::protocol::VoteType::Down | crate::protocol::VoteType::Category
+                        );
+                        // Whose segment it is matters for a regular contributor's votes against
+                        // segments only.
+                        let author = if against && tier == Tier::Regular {
+                            let target = p.target_uuid.clone();
+                            self.db
+                                .reader
+                                .with_db(move |conn| crate::db::repo::segment_contributor(conn, &target))
+                                .await?
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        self.risk.check(
+                            &Request {
+                                ident: &ev.author,
+                                tier,
+                                addr,
+                                action: Action::Vote { against, author: &author },
+                                n: 1,
+                            },
+                            now_ms,
+                        )
+                    }
+                    _ => None,
+                };
+                refused = verdict.map(|v| (v.rule, v.retry_after_secs));
+            }
+            match refused {
+                Some((rule, retry)) => {
+                    stats.declined += 1;
+                    // (A date too far back and a segment sent twice are not a matter of
+                    // waiting: they are declined like anything else this node does not take.)
+                    if !matches!(rule, Rule::StaleDate | Rule::Duplicate) {
+                        stats.rate_limited += 1;
+                        stats.retry_after_secs = stats.retry_after_secs.max(retry);
+                    }
+                    stats.errors.push(format!("{}: {} ({})", ev.event_id, rule.message(), rule.name()));
+                    self.metrics.ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.rejected_quota.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {
+                    if tier == Tier::Regular
+                        && self.risk.mode() == RiskMode::Enforce
+                        && !exempt.contains(&ev.author)
+                    {
+                        exempt.push(ev.author.clone());
+                    }
+                    kept.push(item);
+                }
+            }
+        }
+        Ok((kept, exempt))
+    }
+
     /// Effective mandatory Bearer token guarding `/api/node/*`.
     pub fn effective_local_api_token(&self) -> &str {
         self.effective_local_api_token.as_str()
@@ -2555,6 +2735,65 @@ impl AppState {
                 .insert(legacy_user_hash.to_string(), (regular, Instant::now()));
         }
         Ok(regular)
+    }
+
+    /// What this node's door takes a key for (`[risk]`). A key of a unit, an anchor node's key
+    /// and this node's own are exempt; everybody else is what their segments make them, and a
+    /// key the anchor nodes name regular (rule set 9) is one here, too.
+    pub async fn risk_tier_of_key(&self, key: &str) -> Result<crate::risk::Tier> {
+        use crate::risk::Tier;
+        let trust = self.db.current_trust();
+        if trust.is_trusted(key)
+            || trust.is_anchor(key)
+            || key == self.node_kp.pubkey_hex()
+            || key == self.bridge_kp.pubkey_hex()
+        {
+            return Ok(Tier::Exempt);
+        }
+        let tier = self.risk_tier_lookup(key.to_string(), vec![key.to_string()], false).await?;
+        Ok(if tier == Tier::Newcomer && trust.is_regular(key) { Tier::Regular } else { tier })
+    }
+
+    /// What this node's door takes a legacy user for: a VIP of the genesis data, or what the
+    /// segments under the ids this bridge knows them by make them.
+    pub async fn risk_tier_of_legacy(&self, legacy_user_hash: &str) -> Result<crate::risk::Tier> {
+        let own = crate::db::repo::bridge_namespaced_id(&self.bridge_kp.pubkey_hex(), legacy_user_hash);
+        self.risk_tier_lookup(
+            crate::risk::legacy_ident(legacy_user_hash),
+            vec![legacy_user_hash.to_string(), own],
+            true,
+        )
+        .await
+    }
+
+    async fn risk_tier_lookup(
+        &self,
+        ident: String,
+        contributor_ids: Vec<String>,
+        legacy: bool,
+    ) -> Result<crate::risk::Tier> {
+        if let Some(tier) = self.risk_tiers.get(&ident) {
+            return Ok(tier);
+        }
+        let now_ms = self.now_ms();
+        let genesis_rows = if self.config.storage.hdd_covering_index {
+            crate::db::repo::STANDING_GENESIS_ROWS_HDD
+        } else {
+            crate::db::repo::STANDING_GENESIS_ROWS
+        };
+        let tier = self
+            .db
+            .reader
+            .with_db(move |conn| {
+                if legacy && crate::db::stats::is_genesis_vip(conn, &contributor_ids[0])? {
+                    return Ok(crate::risk::Tier::Vip);
+                }
+                let ids: Vec<&str> = contributor_ids.iter().map(String::as_str).collect();
+                Ok(crate::db::repo::contributor_standing(conn, &ids, now_ms, genesis_rows)?.tier())
+            })
+            .await?;
+        self.risk_tiers.put(&ident, tier);
+        Ok(tier)
     }
 
     /// Count one vote against a segment of `author` for this legacy user today. `false`: the
@@ -2917,6 +3156,8 @@ impl AppState {
             let today = crate::protocol::unix_ms_to_cst_date(self.now_ms());
             self.legacy_against_budget.retain(|_, b| b.day == today);
         }
+        self.risk.prune(self.now_ms());
+        self.risk_tiers.prune();
 
         // Prune stale dedup entries periodically
         let dedup_secs = self.config.stats.view_dedup_window_secs;
@@ -4269,6 +4510,16 @@ impl AppState {
         &self,
         items: Vec<serde_json::Value>,
     ) -> Result<StatementIngest> {
+        self.verify_and_merge_statements_from(items, false).await
+    }
+
+    /// `at_door`: the statements were posted by a client (not handed on by a peer), so this
+    /// node's door policy is asked how many a newcomer may make in a day (`[risk]`).
+    pub async fn verify_and_merge_statements_from(
+        &self,
+        items: Vec<serde_json::Value>,
+        at_door: bool,
+    ) -> Result<StatementIngest> {
         let mut out = StatementIngest::default();
         let now_ms = self.now_ms();
         let pow_bits = self.statement_pow_bits();
@@ -4343,6 +4594,36 @@ impl AppState {
         .map_err(|e| anyhow::anyhow!("statement verification task failed: {e}"))?;
         out.invalid += broken.len();
         out.errors.extend(broken);
+        let good = if at_door && self.risk.mode() != crate::risk::RiskMode::Off {
+            let mut kept = Vec::with_capacity(good.len());
+            for st in good {
+                let tier = self.risk_tier_of_key(&st.signer).await?;
+                let req = crate::risk::Request {
+                    ident: &st.signer,
+                    tier,
+                    addr: None,
+                    action: crate::risk::Action::Statement,
+                    n: 1,
+                };
+                match self.risk.check(&req, now_ms) {
+                    Some(refusal) => {
+                        out.declined += 1;
+                        out.rate_limited += 1;
+                        out.retry_after_secs = out.retry_after_secs.max(refusal.retry_after_secs);
+                        out.errors.push(format!(
+                            "{}: {} ({})",
+                            st.hash,
+                            refusal.rule.message(),
+                            refusal.rule.name()
+                        ));
+                    }
+                    None => kept.push(st),
+                }
+            }
+            kept
+        } else {
+            good
+        };
         if !good.is_empty() {
             let merged = self.db.merge_statements(good).await?;
             out.accepted += merged.accepted;

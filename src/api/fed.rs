@@ -406,7 +406,7 @@ pub async fn post_fed_events(
     }
 
     match state
-        .verify_and_ingest_batch(events, IngestSource::DirectPost)
+        .verify_and_ingest_batch_from(events, IngestSource::DirectPost, Some(&ip_key))
         .await
     {
         Ok(stats) => {
@@ -417,21 +417,23 @@ pub async fn post_fed_events(
                     MAX_BAD_SIGS_PER_IP_PER_MIN,
                 );
             }
-            let status = if stats.accepted > 0 || stats.duplicates > 0 {
-                StatusCode::OK
+            // Nothing taken, and this node's door (`[risk]`) is why: `429`, come back later.
+            let held = stats.accepted == 0 && stats.duplicates == 0 && stats.rate_limited > 0;
+            let retry = stats.retry_after_secs;
+            let body = Json(FedIngestResponse {
+                accepted: stats.accepted,
+                duplicates: stats.duplicates,
+                rejected: stats.rejected,
+                errors: stats.errors,
+                retry_after_secs: if held { retry } else { 0 },
+            });
+            if held {
+                crate::api::bsb::too_many(body, retry)
+            } else if stats.accepted > 0 || stats.duplicates > 0 {
+                (StatusCode::OK, body).into_response()
             } else {
-                StatusCode::BAD_REQUEST
-            };
-            (
-                status,
-                Json(FedIngestResponse {
-                    accepted: stats.accepted,
-                    duplicates: stats.duplicates,
-                    rejected: stats.rejected,
-                    errors: stats.errors,
-                }),
-            )
-                .into_response()
+                (StatusCode::BAD_REQUEST, body).into_response()
+            }
         }
         Err(e) => {
             error!("post_fed_events error: {e}");
@@ -1700,6 +1702,7 @@ pub async fn post_fed_profiles(
                     duplicates: stats.duplicates,
                     rejected: total_rejected,
                     errors: pre_errors,
+                    retry_after_secs: 0,
                 }),
             )
                 .into_response()

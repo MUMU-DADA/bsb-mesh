@@ -752,6 +752,45 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
             );
         }
     }
+    // This node's own door (`[risk]`): per limit, what it refused, and what it would have
+    // refused while it only observes.
+    let door = state.risk.status(state.now_ms());
+    body.push_str(
+        "# HELP bsb_mesh_door_refused_total Requests this node's door refused, by limit\n\
+         # TYPE bsb_mesh_door_refused_total counter\n",
+    );
+    for r in &door.rules {
+        body += &format!("bsb_mesh_door_refused_total{{rule=\"{}\"}} {}\n", r.rule, r.refused);
+    }
+    body.push_str(
+        "# HELP bsb_mesh_door_would_refuse_total Requests over a limit that were let through because the door only observes\n\
+         # TYPE bsb_mesh_door_would_refuse_total counter\n",
+    );
+    for r in &door.rules {
+        body += &format!("bsb_mesh_door_would_refuse_total{{rule=\"{}\"}} {}\n", r.rule, r.would_refuse);
+    }
+    body += &format!(
+        "# HELP bsb_mesh_door_mode The door's mode: 0 off, 1 observe, 2 enforce\n\
+         # TYPE bsb_mesh_door_mode gauge\n\
+         bsb_mesh_door_mode {}\n\
+         # HELP bsb_mesh_door_newcomer_line Segments by newcomers this node lets through in 10 minutes\n\
+         # TYPE bsb_mesh_door_newcomer_line gauge\n\
+         bsb_mesh_door_newcomer_line {}\n\
+         # HELP bsb_mesh_door_newcomer_now Segments by newcomers in the current 10 minutes\n\
+         # TYPE bsb_mesh_door_newcomer_now gauge\n\
+         bsb_mesh_door_newcomer_now {}\n\
+         # HELP bsb_mesh_door_addresses_watched Addresses whose newcomers have half the limits for now\n\
+         # TYPE bsb_mesh_door_addresses_watched gauge\n\
+         bsb_mesh_door_addresses_watched {}\n",
+        match door.mode {
+            crate::risk::RiskMode::Off => 0,
+            crate::risk::RiskMode::Observe => 1,
+            crate::risk::RiskMode::Enforce => 2,
+        },
+        door.surge_line_per_10min,
+        door.surge_now,
+        door.addresses_watched,
+    );
     (
         StatusCode::OK,
         [(

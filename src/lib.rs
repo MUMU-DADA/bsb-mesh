@@ -20,6 +20,7 @@ pub mod i18n;
 #[forbid(unsafe_code)]
 pub mod logging;
 #[forbid(unsafe_code)]
+pub mod moderation;
 pub mod network;
 #[forbid(unsafe_code)]
 pub mod onboarding;
@@ -27,6 +28,7 @@ pub mod preflight;
 #[forbid(unsafe_code)]
 pub mod protocol;
 #[forbid(unsafe_code)]
+pub mod risk;
 pub mod settlement;
 #[forbid(unsafe_code)]
 pub mod sites;

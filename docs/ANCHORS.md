@@ -931,6 +931,22 @@ bsb-mesh node settle --dry-run               # what this anchor node's settlemen
 bsb-mesh node settle                         # run it now
 ```
 
+**Many statements at once.** A statement is one record per subject (4.1); these commands sign a
+whole table of them, and second what other anchor nodes signed
+([DEPLOYMENT.md](DEPLOYMENT.md) section 8):
+
+```bash
+bsb-mesh node suspicious --csv > list.csv    # contributors most of whose newest segments were
+                                             # voted out, as a table to look through and cut down
+bsb-mesh node ban-list --file list.csv [--dry-run]
+                                             # sign `ban` / `hide` / `revoke` for every row
+bsb-mesh node cosign [--dry-run]             # sign the bans and hidings of other anchor nodes
+                                             # that are not in force yet
+```
+
+Nothing about them is a rule of its own: each row becomes an ordinary `trust.attest` record of
+this anchor node, and counts when more than half of the anchor nodes say the same.
+
 ## 7. Changing the network definition
 
 Consensus event and rollup records are not bound to a network; council governance records

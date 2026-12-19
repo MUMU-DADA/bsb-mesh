@@ -27,6 +27,8 @@ pub struct Config {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub settlement: SettlementConfig,
+    #[serde(default)]
+    pub risk: RiskConfig,
     /// Simulated wall-clock offset in milliseconds (0 in production; shared across nodes/restarts in tests).
     #[serde(skip, default)]
     pub clock_offset_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -48,6 +50,7 @@ impl Default for Config {
             stats: StatsConfig::default(),
             logging: LoggingConfig::default(),
             settlement: SettlementConfig::default(),
+            risk: RiskConfig::default(),
             clock_offset_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             skip_preflight: false,
         }
@@ -391,6 +394,84 @@ impl Default for SettlementConfig {
             max_against_per_day: default_settlement_max_against(),
             hold_days: default_settlement_hold_days(),
             min_uptime_secs: default_settlement_min_uptime(),
+        }
+    }
+}
+
+/// How this node's door treats those who come through it (`src/risk.rs`). A node's own
+/// policy, not a rule of the network: records another node stored are taken from it whatever is
+/// set here. Everything is counted in memory, by this node's clock; a limit of 0 switches that
+/// limit off. A newcomer is anybody who is not a regular contributor (5 segments in service,
+/// each at least 7 days old), not a VIP of the genesis data and not a key of a unit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RiskConfig {
+    /// `off`: nothing is counted. `observe`: everything is counted and what would be refused is
+    /// logged and shown under `/metrics`, but nothing is refused. `enforce`: it is refused
+    /// (`429` with `Retry-After`).
+    pub mode: crate::risk::RiskMode,
+    /// A newcomer's segments in 10 minutes, and in a day (Asia/Shanghai).
+    pub new_submits_per_10min: u32,
+    pub new_submits_per_day: u32,
+    /// A newcomer's votes in a day.
+    pub new_votes_per_day: u32,
+    /// A newcomer's name, introduction and picture changes in a day.
+    pub new_statements_per_day: u32,
+    /// A regular contributor's segments in a day,
+    pub regular_submits_per_day: u32,
+    /// votes in a day,
+    pub regular_votes_per_day: u32,
+    /// of those, votes against segments (downvotes, votes for another category),
+    pub regular_against_per_day: u32,
+    /// and of those, against the segments of one author.
+    pub regular_against_per_author_per_day: u32,
+    /// A key of a unit (an anchor node, a bot it answers for) is not limited. This is the stop
+    /// for a key that was stolen: segments in a day, far above what any of them submits.
+    pub trusted_submits_per_day: u32,
+    /// All newcomers behind one address together: segments in 10 minutes, and in a day,
+    pub addr_new_submits_per_10min: u32,
+    pub addr_new_submits_per_day: u32,
+    /// and how many different newcomers one address may bring in a day.
+    pub addr_new_identities_per_day: u32,
+    /// An address refused this often in 10 minutes is watched for `addr_watch_secs`: the limits
+    /// of newcomers behind it are halved. (Addresses are kept in memory only, never stored or
+    /// passed on; IPv6 by /64.)
+    pub addr_watch_refusals: u32,
+    pub addr_watch_secs: u64,
+    /// Segments by newcomers one video takes in a day.
+    pub video_new_submits_per_day: u32,
+    /// All newcomers of this node together in 10 minutes: never fewer than this are let through,
+    pub surge_floor_per_10min: u32,
+    /// and otherwise this many times what the busiest 10 minutes of the last 7 days were like
+    /// (their 99th percentile).
+    pub surge_multiple: u32,
+    /// A segment or vote posted directly with a date further back than this is refused: the
+    /// date is written by the author.
+    pub max_past_skew_secs: u64,
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        Self {
+            mode: crate::risk::RiskMode::Observe,
+            new_submits_per_10min: 10,
+            new_submits_per_day: 50,
+            new_votes_per_day: 30,
+            new_statements_per_day: 5,
+            regular_submits_per_day: 300,
+            regular_votes_per_day: 100,
+            regular_against_per_day: 20,
+            regular_against_per_author_per_day: 3,
+            trusted_submits_per_day: 50_000,
+            addr_new_submits_per_10min: 20,
+            addr_new_submits_per_day: 150,
+            addr_new_identities_per_day: 10,
+            addr_watch_refusals: 20,
+            addr_watch_secs: 3600,
+            video_new_submits_per_day: 10,
+            surge_floor_per_10min: 100,
+            surge_multiple: 3,
+            max_past_skew_secs: 1800,
         }
     }
 }

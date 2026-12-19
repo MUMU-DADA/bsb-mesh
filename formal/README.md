@@ -262,7 +262,7 @@ These are not defects; they follow from the rules, and the model states them exa
   peers; it does not model time.
 - Encodings, hashes and the signature schemes themselves (`docs/SIGNATURES.md` §1 to §4): the
   model takes "the signature verifies" as a fact about a record.
-- What a node does at its own door for its own protection (rate limits, quotas, surge): these
+- What a node does at its own door for its own protection (rate limits, quotas, surge, `[risk]`): these
   are not rules of the network, and the model shows they cannot change what nodes agree on.
 - The Rust code as such. The model is written by hand, following the code step by step, and the
   two are kept in step by reading them side by side and by the comparison described above. A

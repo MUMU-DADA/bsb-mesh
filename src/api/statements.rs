@@ -146,7 +146,8 @@ async fn take_statements(
         return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
     }
     let copy = if pass_on { items.clone() } else { Vec::new() };
-    match state.verify_and_merge_statements(items).await {
+    // (`pass_on`: posted by a client, so this node's door policy is asked; `[risk]`.)
+    match state.verify_and_merge_statements_from(items, pass_on).await {
         Ok(res) => {
             if res.invalid > 0 {
                 state.bad_sig_ip_limiter.charge_n(
@@ -158,12 +159,14 @@ async fn take_statements(
             if res.accepted > 0 {
                 broadcast_statements(&state, copy);
             }
-            let status = if res.accepted + res.duplicates > 0 {
-                StatusCode::OK
+            if res.accepted + res.duplicates > 0 {
+                (StatusCode::OK, Json(res)).into_response()
+            } else if res.rate_limited > 0 {
+                let retry = res.retry_after_secs;
+                crate::api::bsb::too_many(Json(res), retry)
             } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, Json(res)).into_response()
+                (StatusCode::BAD_REQUEST, Json(res)).into_response()
+            }
         }
         Err(e) => internal_error("take_statements", e),
     }

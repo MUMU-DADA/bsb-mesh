@@ -63,6 +63,8 @@ mod review_round4_orders;
 mod review_round5;
 #[path = "suite/review_round5_orders.rs"]
 mod review_round5_orders;
+#[path = "suite/risk_door.rs"]
+mod risk_door;
 #[path = "suite/settlement.rs"]
 mod settlement;
 #[path = "suite/statements_and_discovery.rs"]

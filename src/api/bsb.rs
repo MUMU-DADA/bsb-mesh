@@ -1328,6 +1328,53 @@ async fn acquire_pow_slot(state: &AppState) -> Option<tokio::sync::OwnedSemaphor
 ///   via isolated `bridge_keypair` with IP Token Bucket rate limiting.
 ///
 /// Everything about a legacy submission is validated BEFORE any proof-of-work is mined.
+/// The answer of a door that refuses for the time being (`[risk]`): `429`, and after how many
+/// seconds the same will be taken again.
+pub fn risk_refused(refusal: crate::risk::Refusal) -> Response {
+    too_many(refusal.rule.message().to_string(), refusal.retry_after_secs)
+}
+
+/// `429` with `Retry-After` (left out when there is nothing to wait for).
+pub fn too_many<T: IntoResponse>(body: T, retry_after_secs: u64) -> Response {
+    let mut resp = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
+    if retry_after_secs > 0 {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string()) {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+        }
+    }
+    resp
+}
+
+/// What a legacy user may put through this node's door now (`[risk]`). `Err`: the answer to
+/// give instead of going on.
+async fn legacy_door(
+    state: &AppState,
+    legacy_user_hash: &str,
+    addr: &str,
+    action: crate::risk::Action<'_>,
+    n: u32,
+) -> Result<(), Response> {
+    if state.risk.mode() == crate::risk::RiskMode::Off || n == 0 {
+        return Ok(());
+    }
+    let tier = match state.risk_tier_of_legacy(legacy_user_hash).await {
+        Ok(t) => t,
+        Err(e) => {
+            error!("door: looking up a contributor failed: {e}");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response());
+        }
+    };
+    let ident = crate::risk::legacy_ident(legacy_user_hash);
+    let req = crate::risk::Request { ident: &ident, tier, addr: Some(addr), action, n };
+    match state.risk.check(&req, state.now_ms()) {
+        Some(refusal) => {
+            state.metrics.bridge_rate_limited.fetch_add(1, Ordering::Relaxed);
+            Err(risk_refused(refusal))
+        }
+        None => Ok(()),
+    }
+}
+
 pub async fn post_skip_segments(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1384,7 +1431,7 @@ pub async fn post_skip_segments(
                 .into_response();
         }
         return match state
-            .verify_and_ingest_batch(vec![ev.clone()], IngestSource::DirectPost)
+            .verify_and_ingest_batch_from(vec![ev.clone()], IngestSource::DirectPost, Some(&ip_key))
             .await
         {
             Ok(stats) => {
@@ -1397,6 +1444,8 @@ pub async fn post_skip_segments(
                 }
                 if stats.accepted > 0 || stats.duplicates > 0 {
                     Json(vec![json!({ "UUID": ev.event_id })]).into_response()
+                } else if stats.rate_limited > 0 {
+                    too_many(stats.errors.join("; "), stats.retry_after_secs)
                 } else {
                     (StatusCode::BAD_REQUEST, stats.errors.join("; ")).into_response()
                 }
@@ -1636,6 +1685,20 @@ pub async fn post_skip_segments(
         if trust.is_legacy_user_banned(&legacy_user_hash) || trust.is_legacy_user_banned(&namespaced) {
             return (StatusCode::FORBIDDEN, "user is banned").into_response();
         }
+    }
+    // This node's own door (`[risk]`), before any work is done for the user.
+    let fresh = checks.iter().filter(|c| !matches!(c, SubmitCheck::Duplicate(_))).count() as u32;
+    let video_key = format!("{service}:{video_id}");
+    if let Err(resp) = legacy_door(
+        &state,
+        &legacy_user_hash,
+        &ip_key,
+        crate::risk::Action::Submit { video: &video_key },
+        fresh,
+    )
+    .await
+    {
+        return resp;
     }
     let pow_bits = state.bridge_pow_bits(EventKind::SegmentSubmit);
     let now = state.now_ms();
@@ -1978,6 +2041,20 @@ pub async fn post_vote_on_sponsor_time(
             "too many votes against segments today; try again tomorrow",
         )
             .into_response();
+    }
+
+    // This node's own door (`[risk]`). (Taking one's own segment out is no vote against
+    // anybody.)
+    if let Err(resp) = legacy_door(
+        &state,
+        &legacy_user_hash,
+        &ip_key,
+        crate::risk::Action::Vote { against: against && !ctx.is_own_segment, author: &ctx.author },
+        1,
+    )
+    .await
+    {
+        return resp;
     }
 
     let payload = SegmentVotePayload {

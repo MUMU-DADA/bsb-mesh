@@ -257,6 +257,14 @@ pub struct FedIngestResponse {
     pub rejected: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// With `429`: after how many seconds the same will be taken again. Also in the body
+    /// because a script in a browser does not get to see `Retry-After` of another site.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retry_after_secs: u64,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

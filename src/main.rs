@@ -2,7 +2,7 @@
 
 mod council_cli;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bsb_mesh::i18n::{self, Locale};
 use bsb_mesh::{api, config, crypto, db, federation, onboarding, preflight, protocol, state, tui};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -606,6 +606,44 @@ enum NodeCliCommand {
         #[command(flatten)]
         node: LocalNodeArgs,
         /// Only say what would change; sign nothing
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Show what this node's door counted and refused, or would have refused while it only
+    /// observes (`[risk]`)
+    Risk {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+    },
+    /// List the contributors most of whose newest segments were voted out, by this node's records
+    Suspicious {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// Print a table that `ban-list --file` reads (look it through and cut it down first)
+        #[arg(long, default_value_t = false)]
+        csv: bool,
+    },
+    /// Sign a whole list of statements as this anchor node: a table with the columns
+    /// subject_type (pubkey, legacy_user, segment), subject_id and optionally action (ban, hide,
+    /// revoke), reason, expires_days
+    BanList {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// The table (CSV with a header line)
+        #[arg(long)]
+        file: PathBuf,
+        /// Only say what the list comes to; sign nothing
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Also sign for subjects this node has no record of
+        #[arg(long, default_value_t = false)]
+        include_unknown: bool,
+    },
+    /// Second the bans and hidings other anchor nodes signed that are not in force yet
+    Cosign {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// Only list them; sign nothing
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
@@ -2526,8 +2564,187 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
             }
             println!("{text}");
         }
+        NodeCliCommand::Risk { node } => {
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            let v = node_api(&client, reqwest::Method::GET, &base, &tok, "/api/node/risk", None).await?;
+            let st = &v["status"];
+            println!("mode: {}", st["mode"].as_str().unwrap_or("?"));
+            println!(
+                "newcomers in this 10 minutes: {} of {} (ordinary windows known: {})",
+                st["surge_now"], st["surge_line_per_10min"], st["surge_windows_known"]
+            );
+            println!(
+                "identities counted today: {}   addresses watched: {}",
+                st["identities_counted"], st["addresses_watched"]
+            );
+            println!("{:<26} {:>10} {:>14}", "limit", "refused", "would refuse");
+            for r in st["rules"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<26} {:>10} {:>14}",
+                    r["rule"].as_str().unwrap_or("?"),
+                    r["refused"].as_u64().unwrap_or(0),
+                    r["would_refuse"].as_u64().unwrap_or(0)
+                );
+            }
+        }
+        NodeCliCommand::Suspicious { node, csv } => {
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            if csv {
+                let mut req = client.get(format!("{base}/api/node/suspicious?format=csv"));
+                if !tok.is_empty() {
+                    req = req.bearer_auth(tok);
+                }
+                let resp = req.send().await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                if !status.is_success() {
+                    anyhow::bail!("GET /api/node/suspicious failed ({status}): {text}");
+                }
+                print!("{text}");
+            } else {
+                let v = node_api(&client, reqwest::Method::GET, &base, &tok, "/api/node/suspicious", None)
+                    .await?;
+                let list = v["suspicious"].as_array().cloned().unwrap_or_default();
+                println!("{} suspicious contributor(s) by this node's records", list.len());
+                for s in list {
+                    println!(
+                        "  {:<11} {}  {} of the newest {} voted out, {} standing{}",
+                        s["subject_type"].as_str().unwrap_or("?"),
+                        s["subject_id"].as_str().unwrap_or("?"),
+                        s["recent_bad"],
+                        s["recent"],
+                        s["standing"],
+                        if s["banned"].as_bool() == Some(true) { "  (banned)" } else { "" }
+                    );
+                }
+            }
+        }
+        NodeCliCommand::BanList { node, file, dry_run, include_unknown } => {
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let mut lines = text.lines();
+            let header = lines.next().unwrap_or_default().to_string();
+            let rows: Vec<&str> = lines.filter(|l| !l.trim().is_empty()).collect();
+            if rows.is_empty() {
+                anyhow::bail!("{} has no rows under its header line", file.display());
+            }
+            let (mut new, mut already, mut effect, mut signed) = (0u64, 0u64, 0u64, 0u64);
+            let (mut unknown, mut invalid): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+            // A long list goes in parts; a part is posted again until nothing of it is left
+            // (each call signs a few: every statement costs a proof-of-work).
+            for (n, part) in rows.chunks(500).enumerate() {
+                let csv = format!("{header}\n{}\n", part.join("\n"));
+                let mut first = true;
+                loop {
+                    let body = serde_json::json!({
+                        "csv": csv, "dry_run": dry_run, "include_unknown": include_unknown
+                    });
+                    let v = node_api(&client, reqwest::Method::POST, &base, &tok, "/api/node/ban-list", Some(body))
+                        .await?;
+                    if first {
+                        first = false;
+                        new += v["list"]["new"].as_u64().unwrap_or(0);
+                        already += v["list"]["already_said"].as_u64().unwrap_or(0);
+                        effect += v["list"]["would_take_effect"].as_u64().unwrap_or(0);
+                        for (to, key) in [(&mut unknown, "unknown"), (&mut invalid, "invalid")] {
+                            for x in v["list"][key].as_array().into_iter().flatten() {
+                                // (Line numbers count within a part of 500 rows.)
+                                let s = x.as_str().unwrap_or_default();
+                                to.push(if n == 0 { s.to_string() } else { format!("part {}: {s}", n + 1) });
+                            }
+                        }
+                    }
+                    signed += v["signed"].as_u64().unwrap_or(0);
+                    let left = v["left"].as_u64().unwrap_or(0);
+                    if dry_run || left == 0 {
+                        break;
+                    }
+                    eprintln!("signed {signed}, {left} left in this part ...");
+                }
+            }
+            println!("rows: {}", rows.len());
+            println!("  to sign: {new}  (with them, {effect} take effect: more than half of the anchor nodes say so)");
+            println!("  already said by this node: {already}");
+            println!("  unknown to this node, left out: {}", unknown.len());
+            println!("  cannot be read: {}", invalid.len());
+            for x in unknown.iter().take(20) {
+                println!("    unknown: {x}");
+            }
+            for x in invalid.iter().take(20) {
+                println!("    {x}");
+            }
+            if dry_run {
+                println!("Nothing was signed (--dry-run).");
+            } else {
+                println!("Signed {signed} statement(s).");
+            }
+        }
+        NodeCliCommand::Cosign { node, dry_run } => {
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            let mut signed = 0u64;
+            let mut first = true;
+            loop {
+                let body = serde_json::json!({ "dry_run": dry_run });
+                let v = node_api(&client, reqwest::Method::POST, &base, &tok, "/api/node/cosign", Some(body))
+                    .await?;
+                if first {
+                    first = false;
+                    println!(
+                        "{} statement(s) of other anchor nodes are not in force yet and wait for this node to second them",
+                        v["pending"]
+                    );
+                    for x in v["shown"].as_array().into_iter().flatten() {
+                        let s = &x["statement"];
+                        println!(
+                            "  {} {} {}  (asked by {} anchor node(s)){}",
+                            s["action"].as_str().unwrap_or("?"),
+                            s["subject_type"].as_str().unwrap_or("?"),
+                            s["subject_id"].as_str().unwrap_or("?"),
+                            x["anchor_nodes_asking"],
+                            s["reason"].as_str().filter(|r| !r.is_empty()).map(|r| format!("  {r}")).unwrap_or_default()
+                        );
+                    }
+                }
+                signed += v["signed"].as_u64().unwrap_or(0);
+                if dry_run || v["left"].as_u64().unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            if dry_run {
+                println!("Nothing was signed (--dry-run).");
+            } else {
+                println!("Signed {signed} statement(s).");
+            }
+        }
     }
     Ok(())
+}
+
+/// One call of this node's local API (`/api/node/...`), answered in JSON.
+async fn node_api(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    base: &str,
+    token: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let mut req = client.request(method.clone(), format!("{base}{path}"));
+    if let Some(b) = &body {
+        req = req.json(b);
+    }
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    // Signing a part of a list takes a while.
+    let resp = req.timeout(std::time::Duration::from_secs(600)).send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        anyhow::bail!("{method} {path} failed ({status}): {text}");
+    }
+    serde_json::from_str(&text).with_context(|| format!("{method} {path}: the answer is not JSON"))
 }
 
 async fn post_node_statement(
@@ -3541,9 +3758,26 @@ fn localize_clap_command(cmd: clap::Command, locale: Locale) -> clap::Command {
             let c = set_arg_help(c, "key", "用户或节点的密钥编号");
             set_arg_help(c, "undo", "恢复显示")
         });
-        localize_sub(s, "settle", |c| {
+        let s = localize_sub(s, "settle", |c| {
             let c = c.about("立即执行本锚点节点的结算：为符合条件的密钥签发老用户身份，对不再符合的撤回（规则集 9）");
             set_arg_help(c, "dry_run", "只列出会有哪些变化，不签发任何记录")
+        });
+        let s = localize_sub(s, "risk", |c| {
+            c.about("查看本节点入口风控的计数：各项限额拦截了多少次，观察模式下本会拦截多少次（[risk]）")
+        });
+        let s = localize_sub(s, "suspicious", |c| {
+            let c = c.about("按本节点的记录，列出最近提交的片段多数被踩下线的可疑贡献者");
+            set_arg_help(c, "csv", "输出成 ban-list --file 可以直接读取的表格（请先过目并删减）")
+        });
+        let s = localize_sub(s, "ban-list", |c| {
+            let c = c.about("以本锚点节点的名义批量签发裁定：表格的列为 subject_type（pubkey、legacy_user、segment）、subject_id，可选 action（ban、hide、revoke）、reason、expires_days");
+            let c = set_arg_help(c, "file", "表格文件（CSV，第一行为列名）");
+            let c = set_arg_help(c, "dry_run", "只预览这份清单的结果，不签发任何记录");
+            set_arg_help(c, "include_unknown", "本节点没有任何记录的对象也一并签发")
+        });
+        localize_sub(s, "cosign", |c| {
+            let c = c.about("附议其他锚点节点已签发、但尚未过半生效的封禁和隐藏");
+            set_arg_help(c, "dry_run", "只列出待附议的裁定，不签发任何记录")
         })
     });
 

@@ -617,6 +617,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
     mat: &MaterializeParams,
     max_daily_submits: u32,
     max_daily_votes: u32,
+    quota_exempt: &[String],
     now_ms: u64,
     prefix_bitmaps: Option<&crate::db::ServicePrefixBitmaps>,
 ) -> Result<IngestOutcome> {
@@ -682,6 +683,7 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             let quota_key = if source == IngestSource::DirectPost
                 && !trust_snap.is_trusted(&ev.author)
                 && ev.author != node_pubkey
+                && !quota_exempt.contains(&ev.author)
                 && !matches!(
                     ev.kind,
                     EventKind::CouncilAppoint | EventKind::CouncilPropose | EventKind::CouncilVote
@@ -2986,6 +2988,74 @@ pub fn legacy_user_is_regular<C: DbConn + ?Sized>(
     Ok(false)
 }
 
+/// How many of a contributor's segments since the genesis data the standing scan reads (newest
+/// first), and of how many of those it asks whether they were voted out.
+const STANDING_FED_ROWS: i64 = 200;
+const STANDING_RECENT_ROWS: u32 = 50;
+/// How many rows it reads to find segments of the genesis data.
+pub const STANDING_GENESIS_ROWS: i64 = 200;
+/// The same on a node whose database is on a spinning disk, where every row is a seek.
+pub const STANDING_GENESIS_ROWS_HDD: i64 = 50;
+
+/// What the records say about a contributor (a key id, or the ids a legacy user is known by),
+/// for the door of this node (`crate::risk`): how many segments stand, and how many of the
+/// newest were voted out. Both reads are bounded, whatever the contributor has.
+///
+/// "This node has had it for 7 days" asks the day a record ARRIVED where there is one: the date
+/// in a record is written by its author. (Segments of the genesis data have their own date only.)
+pub fn contributor_standing<C: DbConn + ?Sized>(
+    conn: &C,
+    contributor_ids: &[&str],
+    now_ms: u64,
+    genesis_rows: i64,
+) -> Result<crate::risk::Standing> {
+    let before = now_ms.saturating_sub(LEGACY_REGULAR_MIN_AGE_MS) as i64;
+    let in_service = |hidden: i64, votes: i64| hidden == 0 && votes > -2;
+    let mut out = crate::risk::Standing::default();
+    for id in contributor_ids {
+        conn.query_each(
+            "SELECT s.hidden, s.votes, COALESCE(e.received_at, s.time_submitted_ms)
+             FROM segments_view s LEFT JOIN events e ON e.event_id = s.segment_id
+             WHERE s.contributor_id = ?1 AND s.origin != 'genesis'
+             ORDER BY s.time_submitted_ms DESC, s.segment_id ASC LIMIT ?2",
+            sql_params![*id, STANDING_FED_ROWS],
+            |r| {
+                let (hidden, votes, at): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                if out.recent < STANDING_RECENT_ROWS {
+                    out.recent += 1;
+                    if hidden != 0 || votes < 0 {
+                        out.recent_bad += 1;
+                    }
+                }
+                if in_service(hidden, votes) && at <= before {
+                    out.standing += 1;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    if (out.standing as usize) < LEGACY_REGULAR_MIN_SEGMENTS {
+        for id in contributor_ids {
+            // (No `origin = 'genesis'` in the query: with it, a contributor with very many
+            // newer segments and none in the genesis data would be read to the end.)
+            conn.query_each(
+                "SELECT hidden, votes, time_submitted_ms, origin FROM segments_view
+                 WHERE contributor_id = ?1 LIMIT ?2",
+                sql_params![*id, genesis_rows.max(1)],
+                |r| {
+                    let (hidden, votes, at): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                    let origin: String = r.get(3)?;
+                    if origin == "genesis" && in_service(hidden, votes) && at <= before {
+                        out.standing += 1;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    Ok(out)
+}
+
 /// The other bridges through which this legacy user has a vote in force on `target_uuid`
 /// (their newest there is not "undo").
 pub fn other_bridges_voted_through<C: DbConn + ?Sized>(
@@ -3042,6 +3112,42 @@ pub fn find_duplicate_segment<C: DbConn + ?Sized>(
             category,
             action_type
         ],
+        |r| r.get(0),
+    )
+}
+
+/// Did this key already submit exactly this segment (whatever became of it)?
+pub fn own_duplicate_segment<C: DbConn + ?Sized>(
+    conn: &C,
+    author: &str,
+    p: &SegmentSubmitPayload,
+) -> Result<bool> {
+    Ok(conn
+        .query_opt(
+            "SELECT 1 FROM segments_view
+             WHERE service = ?1 AND video_id = ?2 AND cid = ?3 AND start_ms = ?4 AND end_ms = ?5
+               AND category = ?6 AND action_type = ?7 AND author = ?8
+             LIMIT 1",
+            sql_params![
+                p.service.as_str(),
+                p.video_id.as_str(),
+                p.cid.as_str(),
+                p.start_ms as i64,
+                p.end_ms as i64,
+                p.category.as_str(),
+                p.action_type.as_str(),
+                author
+            ],
+            |_| Ok(true),
+        )?
+        .unwrap_or(false))
+}
+
+/// Whose segment this is, as the contributor lists know them (a key id, a legacy user's id).
+pub fn segment_contributor<C: DbConn + ?Sized>(conn: &C, segment_id: &str) -> Result<Option<String>> {
+    conn.query_opt(
+        "SELECT contributor_id FROM segments_view WHERE segment_id = ?1",
+        sql_params![segment_id],
         |r| r.get(0),
     )
 }

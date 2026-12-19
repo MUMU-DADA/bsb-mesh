@@ -510,3 +510,43 @@ Rule set 9 (regular contributors, one legacy user one vote; [ANCHORS.md](ANCHORS
 4. Until then nothing changes for users, with one exception: the door of an anchor node's bridge is careful with votes against segments from the moment the new binary runs (`[legacy_bridge] guard_votes`).
 
 An emergency appointment made afterwards has to name the rules version (`bsb-mesh appoint --rules-version 9 ...`); the command refuses to leave it out.
+
+## 8. The Node's Own Door (`[risk]`)
+
+Every node decides for itself how much one contributor, one address and one video may put through it. This is a node's own policy, not a rule of the network: records another node stored are taken from it whatever is set here, so two nodes may be set differently without ever disagreeing about a record. What protects the network is in the rules (the votes of unknown keys are capped together; regular keys are named by more than half of the anchor nodes). The door protects the node: its disk, its CPU, and what its bridge signs for.
+
+| Who | Segments | Votes | Else |
+|---|---|---|---|
+| A key of a unit (anchor node, a bot it answers for), the node itself | not limited; stopped at 50,000 a day (a stolen key) | not limited | |
+| VIP of the genesis data | 300 a day | not limited | |
+| Regular contributor (5 segments in service, each at least 7 days old; or a key the anchor nodes name regular) | 300 a day | 100 a day, of those 20 against segments, of those 3 against one author | |
+| Newcomer (everybody else) | 10 in 10 minutes, 50 a day | 30 a day | 5 changes of name, introduction or picture a day |
+| Suspicious (at least 10 of the newest 50 segments voted out or hidden, and at least half) | half a newcomer's | 30 a day | |
+
+Newcomers are also counted together: per address (20 segments in 10 minutes, 150 a day, 10 different newcomers a day; an address refused 20 times in 10 minutes has half of that for an hour), per video (10 segments a day), and at the node as a whole (in any 10 minutes never fewer than 100 segments are let through, and otherwise 3 times what the busiest 10 minutes of the last 7 days were like). A segment or vote posted directly with a date more than 30 minutes back is not taken, and neither is the same segment a second time by the same key.
+
+All numbers are settings (`[risk]` in `config.toml`; 0 switches a limit off). Counting is in memory, by the node's clock, in 10-minute windows and days of the Asia/Shanghai calendar; a restart starts the counts again. Addresses are never stored or passed on.
+
+**Observe first.** `mode = "observe"` is the default, also for a node that is upgraded: everything is counted, nothing is refused. Look at what would have been refused for a week or so:
+
+```bash
+bsb-mesh node risk            # per limit: refused, and "would refuse" while observing
+curl -s localhost:9876/metrics | grep bsb_mesh_door
+```
+
+Then set `mode = "enforce"` and restart. A request over a limit is answered `429` with `Retry-After` (seconds until the window or the day ends). `mode = "off"` counts nothing. Under `enforce` the fixed daily quota of `[pow]` (`max_daily_submits_per_untrusted`) is no longer asked of regular contributors, whose day is larger than it.
+
+Independent of `[risk]` and always on: the door of an anchor node's bridge is careful with votes against segments (`[legacy_bridge] guard_votes`, section 7).
+
+**Those who misbehave** (anchor nodes):
+
+```bash
+bsb-mesh node suspicious                  # who looks suspicious by this node's records
+bsb-mesh node suspicious --csv > list.csv # the same as a table; look it through, delete rows
+bsb-mesh node ban-list --file list.csv --dry-run   # what the list comes to
+bsb-mesh node ban-list --file list.csv             # sign it: one statement per row
+bsb-mesh node cosign --dry-run            # bans of other anchor nodes that wait for a second
+bsb-mesh node cosign                      # sign them
+```
+
+The table has a header line and the columns `subject_type` (`pubkey`, `legacy_user`, `segment`), `subject_id`, and optionally `action` (`ban`, `hide`, `revoke`), `reason`, `expires_days`; other columns are ignored. A statement counts when more than half of the anchor nodes say the same ([ANCHORS.md](ANCHORS.md) section 4.1), so a list signed by one anchor node of three changes nothing until a second one signs it or seconds it with `cosign`. Subjects the node has no record of are left out unless `--include-unknown` is given. Publish a contact for appeals where the node's users will find it (an announcement, the page that explains how to connect).

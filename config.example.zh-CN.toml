@@ -210,6 +210,50 @@ hold_days = 30
 # 刚启动的节点等这么久之后才结算，以便先追上记录
 min_uptime_secs = 1800
 
+[risk]
+# 本节点自己的入口风控：一个贡献者、一个地址、一个视频各能经本节点提交多少
+# （docs/DEPLOYMENT.zh-CN.md 第 8 节）。这是节点自己的策略，不是网络规则：
+# 别的节点已经存下的记录，不论这里怎么设置都照常接收。计数只在内存里，按本节点的时钟
+# （10 分钟窗口、Asia/Shanghai 的自然日）；限额填 0 表示关闭该项限额。
+#   "off"：    不做任何计数
+#   "observe"：照常计数，把本会拦截的情况写进日志，并在 /metrics 和 `bsb-mesh node risk`
+#              里显示，但不拦截任何请求（默认）
+#   "enforce"：拦截，返回 429 并带 Retry-After
+mode = "observe"
+# 新人：既不是常规贡献者（5 个在服务中且各满 7 天的片段），也不是创世数据里的 VIP，
+# 也不是单元内密钥的任何人。
+# 新人 10 分钟内、一天内可提交的片段数
+new_submits_per_10min = 10
+new_submits_per_day = 50
+# 新人一天内的投票数；一天内修改昵称、简介、头像的次数
+new_votes_per_day = 30
+new_statements_per_day = 5
+# 常规贡献者一天内的片段数；一天内的投票数；其中反对片段的票（反对票与改分类票）；
+# 以及其中针对同一作者片段的票
+regular_submits_per_day = 300
+regular_votes_per_day = 100
+regular_against_per_day = 20
+regular_against_per_author_per_day = 3
+# 单元内的密钥（锚点节点、它担保的机器人）不受限。这一项是密钥被盗那天的保险：
+# 一天内的片段数，远高于它们平时的提交量
+trusted_submits_per_day = 50000
+# 同一地址下所有新人合计：10 分钟内和一天内的片段数，以及该地址一天内最多带来几个不同的新人
+addr_new_submits_per_10min = 20
+addr_new_submits_per_day = 150
+addr_new_identities_per_day = 10
+# 一个地址 10 分钟内被拦这么多次，就进入观察名单 addr_watch_secs 秒：
+# 期间该地址下新人的限额减半。（地址只保存在内存里；IPv6 按 /64 归并。）
+addr_watch_refusals = 20
+addr_watch_secs = 3600
+# 一个视频一天内接受的新人片段数
+video_new_submits_per_day = 10
+# 本节点所有新人合计 10 分钟内的片段数：保底值以内一律放行，
+# 超出保底值时按过去 7 天最忙的 10 分钟的 surge_multiple 倍放行
+surge_floor_per_10min = 100
+surge_multiple = 3
+# 直接提交的片段或投票，自带日期早于当前这么多秒的不接收（记录里的日期是作者自己写的）
+max_past_skew_secs = 1800
+
 [logging]
 # 零敏感审计与慢请求 stdout 输出格式："text"（默认）或 "json"
 format = "text"

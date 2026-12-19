@@ -226,6 +226,52 @@ hold_days = 30
 # A node that just started waits this long before it settles, so that it has caught up first
 min_uptime_secs = 1800
 
+[risk]
+# This node's own door: how much one contributor, one address, one video may put through it
+# (docs/DEPLOYMENT.md section 8). A node's own policy, not a rule of the network: records another
+# node stored are taken from it whatever is set here. Counted in memory, by this node's clock
+# (10-minute windows, days of the Asia/Shanghai calendar); a limit of 0 switches that limit off.
+#   "off":     nothing is counted
+#   "observe": everything is counted, and what would be refused is logged and shown under
+#              /metrics and by `bsb-mesh node risk`, but nothing is refused (default)
+#   "enforce": it is refused: 429 with Retry-After
+mode = "observe"
+# A newcomer is anybody who is not a regular contributor (5 segments in service, each at least
+# 7 days old), not a VIP of the genesis data and not a key of a unit.
+# A newcomer's segments in 10 minutes, and in a day
+new_submits_per_10min = 10
+new_submits_per_day = 50
+# A newcomer's votes in a day; changes of name, introduction and picture in a day
+new_votes_per_day = 30
+new_statements_per_day = 5
+# A regular contributor's segments in a day; votes in a day; of those, votes against segments
+# (downvotes, votes for another category); and of those, against the segments of one author
+regular_submits_per_day = 300
+regular_votes_per_day = 100
+regular_against_per_day = 20
+regular_against_per_author_per_day = 3
+# A key of a unit (an anchor node, a bot it answers for) is not limited. This is the stop for
+# the day such a key is stolen: segments in a day, far above what any of them submits
+trusted_submits_per_day = 50000
+# All newcomers behind one address together: segments in 10 minutes and in a day, and how many
+# different newcomers the address may bring in a day
+addr_new_submits_per_10min = 20
+addr_new_submits_per_day = 150
+addr_new_identities_per_day = 10
+# An address refused this often in 10 minutes is watched for addr_watch_secs: the limits of
+# newcomers behind it are halved. (Addresses are kept in memory only; IPv6 by /64.)
+addr_watch_refusals = 20
+addr_watch_secs = 3600
+# Segments by newcomers one video takes in a day
+video_new_submits_per_day = 10
+# All newcomers of this node together in 10 minutes: never fewer than the floor are let through,
+# and otherwise surge_multiple times what the busiest 10 minutes of the last 7 days were like
+surge_floor_per_10min = 100
+surge_multiple = 3
+# A segment or vote posted directly whose date lies further back than this is not taken
+# (the date in a record is written by its author)
+max_past_skew_secs = 1800
+
 [logging]
 # Structured zero-PII audit & slow-request log line format on stdout: "text" (default) or "json"
 format = "text"

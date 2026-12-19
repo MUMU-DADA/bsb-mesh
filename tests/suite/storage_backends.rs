@@ -2033,6 +2033,12 @@ struct Rules9Snapshot {
     settlement: bsb_mesh::settlement::Plan,
     door_regular: (bool, bool),
     other_bridges: Vec<String>,
+    /// The reads of a node's own door (`[risk]`): what the records say about the two legacy
+    /// users,
+    standing: (bsb_mesh::risk::Standing, bsb_mesh::risk::Standing),
+    /// and of its operator's tools: who looks suspicious, what a list comes to (new, already
+    /// said, unknown), and how many statements of the other anchor node wait to be seconded.
+    operator: (Vec<String>, (usize, usize, usize), usize),
 }
 
 /// The keys of the scenario, the same for both backends.
@@ -2230,7 +2236,8 @@ async fn rules9_snapshot(state: &AppState, events: &[SignedEvent], keys: &Rules9
     let (user, newcomer) = (keys.user.clone(), keys.newcomer.clone());
     let own_bridge = keys.bridge.pubkey_hex();
     let now_ms = state.now_ms();
-    let (view, door_regular, other_bridges) = state
+    let (trust_q, me) = (state.db.current_trust(), state.node_kp.pubkey_hex());
+    let (view, door_regular, other_bridges, standing, operator) = state
         .db
         .reader
         .with_db(move |conn| {
@@ -2249,7 +2256,22 @@ async fn rules9_snapshot(state: &AppState, events: &[SignedEvent], keys: &Rules9
                 bsb_mesh::db::repo::legacy_user_is_regular(conn, &[newcomer.as_str()], now_ms)?,
             );
             let others = bsb_mesh::db::repo::other_bridges_voted_through(conn, "g-4", &user, &own_bridge)?;
-            Ok((view, door, others))
+            let standing = (
+                bsb_mesh::db::repo::contributor_standing(conn, &[user.as_str()], now_ms, 200)?,
+                bsb_mesh::db::repo::contributor_standing(conn, &[newcomer.as_str()], now_ms, 200)?,
+            );
+            let suspects: Vec<String> = bsb_mesh::moderation::suspects(conn, &trust_q, now_ms)?
+                .into_iter()
+                .map(|s| s.subject_id)
+                .collect();
+            let (rows, invalid) = bsb_mesh::moderation::parse_list(
+                &format!("subject_type,subject_id\nlegacy_user,{user}\npubkey,{}\n", "ab".repeat(32)),
+                now_ms,
+            );
+            let plan = bsb_mesh::moderation::plan_list(conn, &trust_q, &me, rows, invalid, false, now_ms)?;
+            let pending = bsb_mesh::moderation::pending_cosign(conn, &trust_q, &me, now_ms)?.len();
+            let operator = (suspects, (plan.new, plan.already_said, plan.unknown.len()), pending);
+            Ok((view, door, others, standing, operator))
         })
         .await
         .unwrap();
@@ -2259,6 +2281,8 @@ async fn rules9_snapshot(state: &AppState, events: &[SignedEvent], keys: &Rules9
         settlement: bsb_mesh::settlement::run(state, true).await.unwrap(),
         door_regular,
         other_bridges,
+        standing,
+        operator,
     }
 }
 
@@ -2307,6 +2331,9 @@ async fn rule_set_9_gives_the_same_on_both_backends() {
     // This node's own statements are in the records already: all three qualify, nothing to sign.
     assert_eq!((sq.settlement.qualify, sq.settlement.grant.len(), sq.settlement.revoke.len()), (3, 0, 0));
     assert_eq!(sq.door_regular, (true, false));
+    assert!(sq.standing.0.regular() && !sq.standing.1.regular(), "{:?}", sq.standing);
+    // The legacy user is known to this node, the key in the list is not.
+    assert_eq!(sq.operator.1, (1, 0, 1));
     assert_eq!(sq.other_bridges, vec![keys.bridge_b.pubkey_hex()]);
 
     #[cfg(feature = "postgres")]

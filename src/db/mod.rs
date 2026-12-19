@@ -1789,6 +1789,8 @@ pub enum WriteCommand {
     IngestEvents {
         events: Vec<(SignedEvent, u8, Vec<u8>)>,
         source: IngestSource,
+        /// Authors the fixed daily quota is not asked of (see `Database::ingest_events_exempting`).
+        quota_exempt: Vec<String>,
         reply: oneshot::Sender<Result<IngestOutcome>>,
     },
     RefreshTrustExpiry {
@@ -3763,11 +3765,24 @@ impl DbHandle {
         events: Vec<(SignedEvent, u8, Vec<u8>)>,
         source: IngestSource,
     ) -> Result<IngestOutcome> {
+        self.ingest_events_exempting(events, source, Vec::new()).await
+    }
+
+    /// Like `ingest_events`, without the fixed daily quota of `[pow]` for `quota_exempt`: the
+    /// regular contributors of a door that enforces its own limits (`[risk]`), which give them
+    /// a larger day than the fixed quota has for everybody.
+    pub async fn ingest_events_exempting(
+        &self,
+        events: Vec<(SignedEvent, u8, Vec<u8>)>,
+        source: IngestSource,
+        quota_exempt: Vec<String>,
+    ) -> Result<IngestOutcome> {
         let (tx, rx) = oneshot::channel();
         self.writer_tx()
             .send(WriteCommand::IngestEvents {
                 events,
                 source,
+                quota_exempt,
                 reply: tx,
             })
             .await
@@ -4322,6 +4337,7 @@ fn writer_loop(
             WriteCommand::IngestEvents {
                 events,
                 source,
+                quota_exempt,
                 reply,
             } => {
                 // The chain may advance on records of this batch; if the batch is not stored
@@ -4342,6 +4358,7 @@ fn writer_loop(
                     &mat,
                     max_daily_submits,
                     max_daily_votes,
+                    &quota_exempt,
                     clock_now(),
                     Some(prefix_bitmaps.as_ref()),
                 );

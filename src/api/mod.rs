@@ -115,7 +115,9 @@ pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        // (A script of another site sees only a few response headers unless they are named.)
+        .expose_headers([axum::http::header::RETRY_AFTER]);
 
     // What depends on the anchor list is not served by a node that does not know the list yet.
     let needs_the_list = Router::new()
@@ -182,6 +184,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/node/profile", post(bsb::post_node_profile))
         .route("/api/node/statement", post(statements::post_node_statement))
         .route("/api/node/settle", post(crate::settlement::post_node_settle))
+        .route("/api/node/risk", get(crate::moderation::get_node_risk))
+        .route("/api/node/suspicious", get(crate::moderation::get_node_suspicious))
+        .route("/api/node/ban-list", post(crate::moderation::post_node_ban_list))
+        .route("/api/node/cosign", post(crate::moderation::post_node_cosign))
         .with_state(state.clone());
 
     let traffic_state = state.clone();

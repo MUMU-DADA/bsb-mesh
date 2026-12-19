@@ -464,6 +464,18 @@ bsb-mesh node settle --dry-run               # 查看本锚点节点的结算会
 bsb-mesh node settle                         # 立即执行一次
 ```
 
+**批量签发声明。** 一条声明对应一个对象、一条记录（第 4.1 节）；下面的命令可以一次签发整张表格，也可以附议其他锚点节点已经签发的声明（[DEPLOYMENT.zh-CN.md](DEPLOYMENT.zh-CN.md) 第 8 节）：
+
+```bash
+bsb-mesh node suspicious --csv > list.csv    # 最近提交的片段多数被踩下线的贡献者，
+                                             # 输出成表格，供过目和删减
+bsb-mesh node ban-list --file list.csv [--dry-run]
+                                             # 为每一行签发 `ban` / `hide` / `revoke`
+bsb-mesh node cosign [--dry-run]             # 附议其他锚点节点已签发、尚未生效的封禁和隐藏
+```
+
+这些命令不带来任何新规则：每一行都成为本锚点节点的一条普通 `trust.attest` 记录，有超过半数的锚点节点作出同样表态时才生效。
+
 ## 7. 更改网络定义
 
 共识事件与统计汇总记录不绑定网络；议会治理记录（`council.appoint`、`council.propose` 与 `council.vote`）以及仅影响展示的签名声明（见 `PROTOCOL.zh-CN.md` 第 8 节）则绑定网络。将一个网络迁移至新的网络定义（新规则集、创世母证书被盗或换人后更换创世密钥、调整网络参数）的做法是：达成一致的运营者将新的 `[network]` 配置节部署到位。他们保留原有数据库；新定义中的 `seed_keys` 写明要延续的锚点节点名单，此前在旧网络 ID 下签发的所有任命与名单变更全部失效。不愿跟随的节点则留在旧网络中，不再与新网络同步。
