@@ -264,6 +264,8 @@ impl AuditRouteTemplate {
                 | "/council/"
                 | "/monitor"
                 | "/monitor/"
+                | "/install"
+                | "/install/"
                 | "/metrics"
         ) {
             return Self::UiOrMetrics;

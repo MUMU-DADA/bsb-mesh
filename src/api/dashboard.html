@@ -363,7 +363,75 @@
   .foot .api { display: flex; gap: 4px 14px; flex-wrap: wrap; }
   .foot a { color: var(--ink2); text-decoration: none; font: 12px var(--mono); }
   .foot a:hover { color: var(--accent-ink); }
+  .foot .src { flex-basis: 100%; display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; }
+  .foot .src svg { flex: none; }
 
+  /* ---- get a client (/install) ---- */
+  .nav a.get { color: var(--accent-ink); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+  .nav a.get svg { flex: none; }
+  .nav a.get[hidden] { display: none; }
+  /* Seven entries in the top bar: the line under the name gives way sooner, the entries stand a
+     little closer, and the node's state is cut short instead of breaking into two lines. */
+  @media (max-width: 1560px) { .brand small { display: none; } }
+  @media (max-width: 1560px) and (min-width: 1121px) { .nav a { padding-left: 9px; padding-right: 9px; } .nav a[aria-current="page"]::after { left: 9px; right: 9px; } }
+  @media (max-width: 1120px) { .nav a.get svg { display: none; } }
+  @media (max-width: 1120px) and (min-width: 961px) { .nav { flex: none; } }
+  .live .hs { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  a.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; text-decoration: none; }
+  .btn.pri { background: var(--accent); border-color: transparent; color: #fff; font-weight: 650; }
+  .btn.pri:hover:not(:disabled) { border-color: transparent; filter: brightness(1.08); }
+  .btn.lg { font-size: 14.5px; padding: 10px 18px; border-radius: 11px; }
+  .btn.wide { width: 100%; padding: 8px 12px; font-size: 13.5px; }
+  .get-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; padding: 11px 16px; border-radius: 12px; background: var(--accent-wash); font-size: 14px; margin-bottom: 16px; }
+  .get-strip .btn { flex: none; }
+  .in-hero { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); gap: 28px 44px; align-items: center; padding: 32px 34px; }
+  .in-hero h2 { font-size: 30px; line-height: 1.22; font-weight: 720; letter-spacing: -.015em; margin-top: 12px; }
+  .in-hero .lead { margin: 12px 0 0; font-size: 15px; max-width: 52ch; }
+  .in-cta { display: flex; align-items: center; gap: 12px 18px; flex-wrap: wrap; margin-top: 24px; }
+  .in-cta .why { color: var(--ink3); font-size: 12.5px; flex-basis: 100%; max-width: 56ch; }
+  /* A player, drawn: always dark, like the picture it stands for. */
+  .in-pl { position: relative; aspect-ratio: 16 / 9; border-radius: 14px; overflow: hidden; background: radial-gradient(120% 90% at 22% 18%, #2b3340 0%, #171a20 46%, #0c0d10 100%); color: #fff; box-shadow: 0 12px 34px rgba(15, 18, 25, .20); }
+  .in-pl .glow { position: absolute; left: 50%; top: 44%; width: 58px; height: 58px; margin: -29px 0 0 -29px; border-radius: 50%; background: rgba(255, 255, 255, .10); display: grid; place-items: center; }
+  .in-pl .glow::after { content: ""; border-left: 17px solid rgba(255, 255, 255, .82); border-top: 11px solid transparent; border-bottom: 11px solid transparent; margin-left: 5px; }
+  .in-toast { position: absolute; right: 5%; bottom: 23%; display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px 6px 10px; border-radius: 999px; background: rgba(22, 23, 26, .86); border: 1px solid rgba(255, 255, 255, .16); font-size: 12.5px; font-weight: 600; white-space: nowrap; max-width: 86%; overflow: hidden; text-overflow: ellipsis; }
+  .in-toast i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--s3); }
+  .in-bar { position: absolute; left: 5%; right: 5%; bottom: 11%; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, .22); }
+  .in-bar span { position: absolute; top: 0; height: 100%; }
+  .in-bar .played { left: 0; border-radius: 3px; background: rgba(255, 255, 255, .78); }
+  .in-bar .sg { border-radius: 2px; }
+  .in-bar .sg.a { background: var(--s3); } .in-bar .sg.b { background: var(--s2); } .in-bar .sg.c { background: var(--s1); }
+  .in-bar .head { top: 50%; width: 13px; height: 13px; margin: -6.5px 0 0 -6.5px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .5); }
+  /* The jump over the marked part: half an ellipse that comes down on the play head. */
+  .in-arc { position: absolute; bottom: 18px; height: 17px; box-sizing: border-box; color: var(--s3); border: 2.2px solid; border-bottom: 0; border-radius: 50% 50% 0 0 / 100% 100% 0 0; }
+  .in-arc::after { content: ""; position: absolute; right: -5.6px; bottom: -7px; border-left: 4.5px solid transparent; border-right: 4.5px solid transparent; border-top: 7px solid currentColor; }
+  .in-time { position: absolute; left: 5%; bottom: 3.5%; font: 11px/1 var(--mono); color: rgba(255, 255, 255, .62); }
+  .in-b { display: flex; flex-direction: column; gap: 14px; }
+  .in-b.mine { border-color: var(--accent); }
+  .in-bh { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .in-ico { flex: none; width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; background: var(--card2); border: 1px solid var(--line); color: var(--ink2); font-weight: 720; font-size: 18px; }
+  .in-b.mine .in-ico { background: var(--accent-wash); border-color: transparent; color: var(--accent-ink); }
+  .in-bh h3 { font-size: 15.5px; font-weight: 660; line-height: 1.3; }
+  .in-bh .badges { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+  .in-d { color: var(--ink2); font-size: 13.5px; flex: 1; }
+  .in-pkg { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px 28px; align-items: center; }
+  .in-pkg .lead { margin: 6px 0 0; }
+  .in-pkg h2 { font-size: 15.5px; font-weight: 660; }
+  .in-pkg .acts { display: flex; gap: 10px; flex-wrap: wrap; }
+  .in-pkg .how { grid-column: 1 / -1; margin-top: 0; }
+  .in-pkg .how ul { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 6px; }
+  .in-pkg .how code { font: 12px/1.5 var(--mono); background: var(--card2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; overflow-wrap: anywhere; }
+  .in-f h3 { font-size: 15px; font-weight: 660; display: flex; align-items: center; gap: 9px; }
+  .in-f h3 .ic { margin-top: 0; width: 24px; height: 24px; background: var(--accent-wash); color: var(--accent-ink); }
+  .in-f p { color: var(--ink2); font-size: 13.5px; margin-top: 8px; }
+  @media (max-width: 960px) {
+    .in-hero { grid-template-columns: minmax(0, 1fr); padding: 26px 24px; }
+    .in-pl { max-width: 520px; }
+    .in-pkg { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 560px) {
+    .in-hero { padding: 20px 16px; } .in-hero h2 { font-size: 24px; }
+    .in-cta .btn.lg { width: 100%; }
+  }
   @media (max-width: 960px) {
     .g2, .g3, .g32, .nh, .hero, .fps { grid-template-columns: minmax(0, 1fr); }
     .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -405,6 +473,7 @@
       <a href="/stats/nodes" data-nav="nodes" data-i18n="nav.nodes">Nodes</a>
       <a href="/council" data-nav="council" data-i18n="nav.council">Governance</a>
       <a href="/monitor" data-nav="monitor" data-i18n="nav.monitor">Local Traffic</a>
+      <a class="get" href="/install" data-nav="install" data-get><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2.4v7.8M4.7 7.2 8 10.5l3.3-3.3M3 13.4h10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="nav.install">Extension</span></a>
     </nav>
     <div class="top-r">
       <span class="live" id="live"><span class="dot"></span><b data-i18n="live.connecting">Connecting</b></span>
@@ -442,6 +511,7 @@
   <!-- 2. network-wide overview (/stats/overview) -->
   <section id="view-overview" class="view" aria-labelledby="h-overview">
     <div class="ph"><div><h1 id="h-overview" data-i18n="ov.h1">Network Overview</h1><p data-i18n="ov.sub">Data maintained collectively by the network. Every node computes the same result under the same rules.</p></div><div class="seg" id="ov-sites" role="group" data-i18n-aria="filter.site" aria-label="Site"></div></div>
+    <div id="ov-get"></div>
     <div class="card" id="ov-hero"></div>
     <div class="card">
       <div class="card-h">
@@ -467,6 +537,7 @@
   <!-- 3. community (/stats) -->
   <section id="view-community" class="view" aria-labelledby="h-community">
     <div class="ph"><div><h1 id="h-community" data-i18n="cm.h1">Community</h1><p data-i18n="cm.sub">Who is contributing today, and the all-time leaderboard since genesis.</p></div><div class="seg" id="cm-sites" role="group" data-i18n-aria="filter.site" aria-label="Site"></div></div>
+    <div id="cm-get"></div>
     <div class="g g3" id="cm-tiles"></div>
     <div id="cm-today"></div>
     <div class="card">
@@ -559,6 +630,12 @@
       <div id="mon-events"></div>
     </div>
   </section>
+
+  <!-- 7. where to get a client of the network (/install); the data comes from the operator's [clients] -->
+  <section id="view-install" class="view" aria-labelledby="h-install">
+    <div class="ph"><div><h1 id="h-install" data-i18n="in.h1">Get the Browser Extension</h1><p data-i18n="in.sub">What this network keeps is put to use by a client. With the extension installed, the segments others have marked are skipped for you while you watch.</p></div></div>
+    <div id="in-body"></div>
+  </section>
 </main>
 
 <footer class="foot wrap">
@@ -573,6 +650,12 @@
     <a href="/fed/v1/network" target="_blank" rel="noopener">/fed/v1/network</a>
     <a href="/fed/v1/council?detail=1" target="_blank" rel="noopener">/fed/v1/council</a>
     <a href="/metrics" target="_blank" rel="noopener">/metrics</a>
+  </span>
+  <span class="src">
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M5.6 4.4 2.2 8l3.4 3.6M10.4 4.4 13.8 8l-3.4 3.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span data-i18n="footer.src">Open source (BSD-3-Clause):</span>
+    <span><span data-i18n="footer.src.node">node</span> <a href="https://github.com/MUMU-DADA/bsb-mesh" target="_blank" rel="noopener noreferrer">github.com/MUMU-DADA/bsb-mesh</a></span>
+    <span><span data-i18n="footer.src.ext">browser extension</span> <a href="https://github.com/MUMU-DADA/bsb-mesh-extension" target="_blank" rel="noopener noreferrer">github.com/MUMU-DADA/bsb-mesh-extension</a></span>
   </span>
 </footer>
 
@@ -602,6 +685,51 @@ const I18N = {
     'nav.nodes': 'Nodes',
     'nav.council': 'Governance',
     'nav.monitor': 'Local Traffic',
+    'nav.install': 'Extension',
+    'in.strip.btn': 'Get the Extension',
+    'in.h1': 'Get the Browser Extension',
+    'in.sub': 'What this network keeps is put to use by a client. With the extension installed, the segments others have marked are skipped for you while you watch.',
+    'in.off': 'This node does not offer this page.',
+    'in.strip.b': 'No extension yet?',
+    'in.strip.d': 'With it installed, these segments are skipped for you while you watch.',
+    'in.eyebrow': 'Browser extension · free · open source',
+    'in.hero.h': 'Skip the sponsor reads while you watch',
+    'in.hero.lead': 'For Bilibili and YouTube. The segments are marked by the community and kept on every node of this network: no single server is in charge of them.',
+    'in.hero.more': 'Other browsers, and installing by hand',
+    'in.hero.see': 'See how to install',
+    'in.why.edge': 'The listing at Edge Add-ons is still in review. Until then the Chrome Web Store serves Edge as well; it is the same extension.',
+    'in.why.firefox': 'The listing at Firefox Add-ons is still in review. Until then the package can only be loaded temporarily.',
+    'in.why.other': 'For Chrome, Edge, Firefox and other browsers built on Chromium.',
+    'in.why.mobile': 'This is an extension for browsers on a computer. Open this page there, in Chrome, Edge or Firefox.',
+    'in.toast': 'Skipped: sponsor · 32 s',
+    'in.cta.chrome': 'Add to Chrome',
+    'in.cta.edge': 'Get it for Edge',
+    'in.cta.firefox': 'Add to Firefox',
+    'in.cta.cws': 'Install from the Chrome Web Store',
+    'in.cta.pkg': 'Download the package',
+    'in.b.yours': 'Your browser',
+    'in.b.live': 'In the store',
+    'in.b.review': 'In review',
+    'in.chrome.live': 'From the Chrome Web Store, with automatic updates.',
+    'in.chrome.wait': 'Not in the Chrome Web Store yet. The package can be loaded by hand.',
+    'in.edge.live': 'From Edge Add-ons, with automatic updates.',
+    'in.edge.cws': 'Still in review at Edge Add-ons. Edge can also install it from the Chrome Web Store.',
+    'in.edge.wait': 'Still in review at Edge Add-ons. The package can be loaded by hand.',
+    'in.firefox.live': 'From Firefox Add-ons, with automatic updates.',
+    'in.firefox.wait': 'Still in review at Firefox Add-ons. Until then the package can only be loaded temporarily, and has to be loaded again each time Firefox starts.',
+    'in.pkg.h': 'Installing by hand',
+    'in.pkg.lead': 'When a store cannot be reached, download the package and load it yourself. It is the same build as in the stores, but it does not update by itself.',
+    'in.pkg.btn': 'Newest release on GitHub',
+    'in.pkg.guide': 'Step-by-step guide',
+    'in.pkg.how': 'How to load it',
+    'in.pkg.how.c': 'Chrome and Edge: download {file} and unpack it, open the extensions page, switch on Developer mode, and load the unpacked folder.',
+    'in.pkg.how.f': 'Firefox: download {file} and load it as a temporary add-on on the page {page}.',
+    'in.f1.h': 'Skips by itself',
+    'in.f1.d': 'Sponsor reads, self-promotion, intros and outros: when playback reaches a segment somebody has marked, it is skipped.',
+    'in.f2.h': 'Know before you click',
+    'in.f2.d': 'A video that is promotion from start to end carries a mark on its cover in lists, and next to its title.',
+    'in.f3.h': 'Your identity stays with you',
+    'in.f3.d': 'What you submit and vote is signed with a key kept in your browser. No account, and if one node is down the next one is used.',
     'av.mine': 'Make an avatar for yourself',
     'in.none': 'No introduction yet',
     'in.how': 'How to set an introduction and avatar',
@@ -622,6 +750,9 @@ const I18N = {
     'live.tip': '{title}: {text}\nUpdated at {clock}',
     'theme.toggle': 'Toggle theme',
     'footer.api': 'Open API',
+    'footer.src': 'Open source (BSD-3-Clause):',
+    'footer.src.node': 'node',
+    'footer.src.ext': 'browser extension',
     'footer.meta': 'BSB-Mesh v{ver} · Ruleset {rules} · Network {net} · Auto-refresh every 5s · Updated at {clock}',
     'drawer.aria': 'Details',
     'btn.close': 'Close',
@@ -1155,6 +1286,51 @@ const I18N = {
     'nav.nodes': '节点',
     'nav.council': '治理',
     'nav.monitor': '本机流量',
+    'nav.install': '获取扩展',
+    'in.strip.btn': '获取扩展',
+    'in.h1': '获取浏览器扩展',
+    'in.sub': '这个网络里的数据，要靠客户端才用得上。装上扩展，看视频时它会替你跳过别人标注好的片段。',
+    'in.off': '这个节点没有开启这个页面。',
+    'in.strip.b': '还没装扩展？',
+    'in.strip.d': '装上之后，看视频时会自动跳过这些片段。',
+    'in.eyebrow': '浏览器扩展 · 免费 · 开源',
+    'in.hero.h': '看视频时，自动跳过赞助广告',
+    'in.hero.lead': '支持哔哩哔哩和 YouTube。片段由社区标注，保存在这个网络的每个节点上，没有哪一台服务器说了算。',
+    'in.hero.more': '其他浏览器和离线安装',
+    'in.hero.see': '查看安装方式',
+    'in.why.edge': 'Edge 加载项商店还在审核。过审之前，Edge 也可以用 Chrome 应用商店安装，是同一个扩展。',
+    'in.why.firefox': 'Firefox 附加组件商店还在审核。过审之前只能临时载入安装包。',
+    'in.why.other': '适用于 Chrome、Edge、Firefox，以及其他基于 Chromium 的浏览器。',
+    'in.why.mobile': '这个扩展是给电脑上的浏览器用的。请在电脑上用 Chrome、Edge 或 Firefox 打开本页。',
+    'in.toast': '已跳过 赞助广告 · 32 秒',
+    'in.cta.chrome': '添加到 Chrome',
+    'in.cta.edge': '从 Edge 加载项安装',
+    'in.cta.firefox': '添加到 Firefox',
+    'in.cta.cws': '从 Chrome 应用商店安装',
+    'in.cta.pkg': '下载离线安装包',
+    'in.b.yours': '你的浏览器',
+    'in.b.live': '已上架',
+    'in.b.review': '审核中',
+    'in.chrome.live': '从 Chrome 应用商店安装，之后自动更新。',
+    'in.chrome.wait': '还没有在 Chrome 应用商店上架。可以先自己加载安装包。',
+    'in.edge.live': '从 Edge 加载项商店安装，之后自动更新。',
+    'in.edge.cws': 'Edge 加载项商店还在审核。Edge 也可以从 Chrome 应用商店安装。',
+    'in.edge.wait': 'Edge 加载项商店还在审核。可以先自己加载安装包。',
+    'in.firefox.live': '从 Firefox 附加组件商店安装，之后自动更新。',
+    'in.firefox.wait': 'Firefox 附加组件商店还在审核。过审之前只能临时载入安装包，每次启动 Firefox 后要重新载入。',
+    'in.pkg.h': '离线安装',
+    'in.pkg.lead': '打不开商店时，可以下载安装包自己加载。安装包和商店里的是同一份，但不会自动更新。',
+    'in.pkg.btn': '到 GitHub 下载最新版',
+    'in.pkg.guide': '图文安装步骤',
+    'in.pkg.how': '怎么加载',
+    'in.pkg.how.c': 'Chrome 和 Edge：下载 {file} 并解压，打开扩展管理页，开启“开发者模式”，加载解压出的文件夹。',
+    'in.pkg.how.f': 'Firefox：下载 {file}，在 {page} 页面里临时载入。',
+    'in.f1.h': '自动跳过',
+    'in.f1.d': '赞助广告、自我推广、片头片尾：播放到别人标注好的片段时，自动跳过。',
+    'in.f2.h': '点开之前就知道',
+    'in.f2.d': '从头到尾都是推广的视频，在列表的封面上和标题旁都有标记。',
+    'in.f3.h': '身份在你自己手里',
+    'in.f3.d': '提交和投票用保存在你浏览器里的密钥签名，不用注册账号；一个节点不通，自动换下一个。',
     'av.mine': '我也做一个头像',
     'in.none': '还没有写简介',
     'in.how': '怎样设置简介和头像',
@@ -1175,6 +1351,9 @@ const I18N = {
     'live.tip': '{title}：{text}\n更新于 {clock}',
     'theme.toggle': '切换配色',
     'footer.api': '开放接口',
+    'footer.src': '开源代码（BSD-3-Clause）：',
+    'footer.src.node': '节点',
+    'footer.src.ext': '浏览器扩展',
     'footer.meta': 'BSB-Mesh v{ver} · 规则集 {rules} · 网络 {net} · 每 5 秒自动刷新 · 更新于 {clock}',
     'drawer.aria': '详情',
     'btn.close': '关闭',
@@ -1700,14 +1879,14 @@ const I18N = {
 
 // ---------------------------------------------------------------- basics
 const $ = id => document.getElementById(id);
-const ROUTES = { network: '/dashboard', overview: '/stats/overview', community: '/stats', nodes: '/stats/nodes', council: '/council', monitor: '/monitor' };
-const PATHS = { '/': 'network', '/dashboard': 'network', '/stats/overview': 'overview', '/stats': 'community', '/stats/nodes': 'nodes', '/nodes': 'nodes', '/council': 'council', '/monitor': 'monitor' };
+const ROUTES = { network: '/dashboard', overview: '/stats/overview', community: '/stats', nodes: '/stats/nodes', council: '/council', monitor: '/monitor', install: '/install' };
+const PATHS = { '/': 'network', '/dashboard': 'network', '/stats/overview': 'overview', '/stats': 'community', '/stats/nodes': 'nodes', '/nodes': 'nodes', '/council': 'council', '/monitor': 'monitor', '/install': 'install' };
 const EMPTY_SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 const S = {
   lang: SUPPORTED_LANGS.includes(window.__BSB_LANG) ? window.__BSB_LANG : 'en',
   tab: 'network', site: 'all', sites: [],
-  net: null, ov: null, cm: null, lb: null, nd: null, cn: null, mon: null, rate: null, prevMon: null,
+  net: null, ov: null, cm: null, lb: null, nd: null, cn: null, mon: null, rate: null, prevMon: null, cl: null,
   ovMetric: 'submissions', lbSort: 'submissions', lbFilter: 'all', lbPage: 1, ndSort: 'skips', ndPage: 1,
   tables: {}, open: {}, busy: false, again: false, drawer: null,
   onlineState: null, lastClock: '', tabErr: null,
@@ -1865,6 +2044,10 @@ const I = {
   done: svg('M3.2 8.6l3.1 3 6.4-7.2', 15),
   box: '<svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><path d="M5 12.5 16 7l11 5.5v9L16 27 5 21.5zM5 12.5 16 18l11-5.5M16 18v9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
   sun: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  out: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.2 3.6h6.2v6.2M12 4 4 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  skip: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M3 4.2v7.6l5.2-3.8zM8.6 4.2v7.6l5.2-3.8z" fill="currentColor"/></svg>',
+  tag: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.6 2.6h5l5.8 5.8-5 5-5.8-5.8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="5.4" cy="5.4" r="1" fill="currentColor"/></svg>',
+  keyi: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="5.4" cy="10.6" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M7.3 8.7l5.6-5.6M10.6 5.4l1.7 1.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
   moon: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
 };
 const badge = (cls, text, icon) => `<span class="b ${cls}">${icon ? I[icon] : ''}${esc(text)}</span>`;
@@ -2170,6 +2353,7 @@ function paintMemoForTab(tab) {
   }
   else if (tab === 'nodes') { const m = memoGet(ndUrl(), 180000); if (m) { S.nd = m; renderNodes(); } }
   else if (tab === 'council') { const m = memoGet(cnUrl(), 180000); if (m && S.net) { S.cn = m; renderCouncil(); } }
+  else if (tab === 'install') { const m = memoGet('/api/clients', 180000); if (m) { S.cl = m; renderInstall(); } }
 }
 
 const LOAD = {
@@ -2195,6 +2379,8 @@ const LOAD = {
     S.prevMon = { now_ms: d.now_ms, req: num(tr.total_requests), out: num(tr.total_bytes_out) };
     S.mon = d; renderMonitor();
   },
+  // Asked again with every refresh: the operator may change these addresses while the node runs.
+  async install(sig) { S.cl = await api('/api/clients', sig); renderInstall(); },
 };
 
 // Announcements of the anchor nodes: above every page, fetched every few minutes.
@@ -2983,6 +3169,89 @@ function nodeDrawer(d, dr) {
     ${segs.length ? segList(segs, true, dr.paging) + pager : empty(t('dr.n.recentEmpty'))}`;
 }
 
+// ---------------------------------------------------------------- 7. get a client
+// Which browser the visitor uses, as far as it matters here: which store serves it.
+function myBrowser() {
+  const ua = navigator.userAgent || '';
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return 'mobile';
+  if (/\bEdg(e|A|iOS)?\//.test(ua)) return 'edge';
+  if (/\bFirefox\//.test(ua)) return 'firefox';
+  if (/\b(Chrome|Chromium)\//.test(ua)) return 'chrome';
+  return 'other';
+}
+// The addresses come from the node's operator. Only a plain https address becomes a link.
+const httpsLink = u => (typeof u === 'string' && u.length <= 300 && /^https:\/\/[^\s"'<>\\`]+$/.test(u)) ? u : '';
+const outLink = (cls, href, label) => `<a class="${cls}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}${I.out}</a>`;
+function renderInstall() {
+  const d = S.cl; if (!d) return;
+  const x = d.extension || {}, off = d.show === false;
+  const L = { chrome: httpsLink(x.chromeStore), edge: httpsLink(x.edgeStore), firefox: httpsLink(x.firefoxStore), releases: httpsLink(x.releases), guide: httpsLink(x.guide) };
+  // The ways to this page from elsewhere in the console.
+  document.querySelectorAll('[data-get]').forEach(el => { el.hidden = off; });
+  const strip = off ? '' : `<div class="get-strip"><div><b>${esc(t('in.strip.b'))}</b> ${esc(t('in.strip.d'))}</div><a class="btn pri" href="/install" data-nav="install">${esc(t('in.strip.btn'))}</a></div>`;
+  put('ov-get', strip); put('cm-get', strip);
+  if (off) { put('in-body', `<div class="card">${empty(t('in.off'))}</div>`); return; }
+
+  // What each browser is offered: [address, label, text under its name, listed in its own store].
+  const pkg = L.releases ? [L.releases, 'in.cta.pkg'] : null;
+  const offer = {
+    chrome: L.chrome ? [L.chrome, 'in.cta.chrome', 'in.chrome.live', true] : pkg ? [...pkg, 'in.chrome.wait', false] : null,
+    edge: L.edge ? [L.edge, 'in.cta.edge', 'in.edge.live', true] : L.chrome ? [L.chrome, 'in.cta.cws', 'in.edge.cws', false] : pkg ? [...pkg, 'in.edge.wait', false] : null,
+    firefox: L.firefox ? [L.firefox, 'in.cta.firefox', 'in.firefox.live', true] : pkg ? [...pkg, 'in.firefox.wait', false] : null,
+  };
+  const NAME = { chrome: 'Chrome', edge: 'Microsoft Edge', firefox: 'Firefox' };
+  const me = myBrowser(), mine = offer[me];
+  const order = ['chrome', 'edge', 'firefox'].sort((a, b) => (b === me) - (a === me));
+
+  let cta;
+  if (mine) {
+    const why = mine[3] ? '' : me === 'edge' && L.chrome ? t('in.why.edge') : me === 'firefox' ? t('in.why.firefox') : '';
+    cta = outLink('btn pri lg', mine[0], t(mine[1])) + `<button class="btn lg" type="button" data-act="inMore">${esc(t('in.hero.more'))}</button>` + (why ? `<span class="why">${esc(why)}</span>` : '');
+  } else {
+    cta = `<button class="btn pri lg" type="button" data-act="inMore">${esc(t('in.hero.see'))}</button><span class="why">${esc(t(me === 'mobile' ? 'in.why.mobile' : 'in.why.other'))}</span>`;
+  }
+  const hero = `<div class="card in-hero">
+    <div>
+      <span class="b acc">${esc(t('in.eyebrow'))}</span>
+      <h2>${esc(t('in.hero.h'))}</h2>
+      <p class="lead">${esc(t('in.hero.lead'))}</p>
+      <div class="in-cta">${cta}</div>
+    </div>
+    <div class="in-pl" aria-hidden="true">
+      <div class="glow"></div>
+      <div class="in-toast"><i></i><span>${esc(t('in.toast'))}</span></div>
+      <div class="in-bar"><div class="in-arc" style="left:27%;width:15%"></div><span class="played" style="width:42%"></span><span class="sg a" style="left:27%;width:15%"></span><span class="sg b" style="left:61%;width:5%"></span><span class="sg c" style="left:91%;width:9%"></span><span class="head" style="left:42%"></span></div>
+      <div class="in-time">4:39 / 11:05</div>
+    </div>
+  </div>`;
+
+  const cards = order.map(k => {
+    const o = offer[k], isMine = k === me;
+    const badges = (isMine ? badge('acc', t('in.b.yours')) : '') + (o && o[3] ? badge('good', t('in.b.live'), 'ok') : badge('warn', t('in.b.review'), 'wait'));
+    return `<div class="card in-b${isMine ? ' mine' : ''}">
+      <div class="in-bh"><span class="in-ico" aria-hidden="true">${esc(NAME[k][0] === 'M' ? 'E' : NAME[k][0])}</span><div><h3>${esc(NAME[k])}</h3><div class="badges">${badges}</div></div></div>
+      <p class="in-d">${esc(t(o ? o[2] : `in.${k}.wait`))}</p>
+      ${o ? outLink('btn wide' + (isMine ? ' pri' : ''), o[0], t(o[1])) : ''}
+    </div>`;
+  }).join('');
+
+  const file = kind => `<code>bsb-mesh-extension-…-${kind}.zip</code>`;
+  const how = `<details class="how" data-keep="in-how"${S.open['in-how'] ? ' open' : ''}><summary>${esc(t('in.pkg.how'))}</summary><ul>
+      <li>${esc(t('in.pkg.how.c', { file: '\u0001' })).replace('\u0001', file('chrome'))}</li>
+      <li>${esc(t('in.pkg.how.f', { file: '\u0001', page: '\u0002' })).replace('\u0001', file('firefox')).replace('\u0002', '<code>about:debugging</code>')}</li>
+    </ul></details>`;
+  const pkgCard = (L.releases || L.guide) ? `<div class="card in-pkg">
+    <div><h2>${esc(t('in.pkg.h'))}</h2><p class="lead">${esc(t('in.pkg.lead'))}</p></div>
+    <div class="acts">${L.releases ? outLink('btn', L.releases, t('in.pkg.btn')) : ''}${L.guide ? outLink('btn', L.guide, t('in.pkg.guide')) : ''}</div>
+    ${L.releases ? how : ''}
+  </div>` : '';
+
+  const feats = [['in.f1.h', 'in.f1.d', I.skip], ['in.f2.h', 'in.f2.d', I.tag], ['in.f3.h', 'in.f3.d', I.keyi]].map(f =>
+    `<div class="card in-f"><h3><span class="ic">${f[2]}</span>${esc(t(f[0]))}</h3><p>${esc(t(f[1]))}</p></div>`).join('');
+
+  put('in-body', `${hero}<div class="g g3" id="in-browsers" style="scroll-margin-top:76px">${cards}</div>${pkgCard}<div class="g g3">${feats}</div>`);
+}
+
 // ---------------------------------------------------------------- actions, routing, boot
 function setTab(tab, push) {
   S.tab = tab; S.tabErr = null; hideTip(); renderTabErr();
@@ -3053,6 +3322,7 @@ const ACT = {
     if (S.nd) renderNodes();
     if (S.net && S.cn) renderCouncil();
     if (S.mon) renderMonitor();
+    if (S.cl) renderInstall();
     if (S.onlineState != null) online(S.onlineState, true);
     renderTabErr();
     if (S.drawer) renderDrawer();
@@ -3064,6 +3334,7 @@ const ACT = {
     syncControls();
   },
   closeDrawer() { closeDrawer(); },
+  inMore() { const el = $('in-browsers'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
 };
 async function copyText(text, btn) {
   let ok = false;
@@ -3100,6 +3371,8 @@ if (window.matchMedia) {
 }
 applyStaticI18n();
 setTab(tabFromLocation(), false);
+// (For the ways to it on the other pages; on its own page it is asked for with every refresh.)
+if (S.tab !== 'install') api('/api/clients').then(d => { S.cl = d; renderInstall(); }, () => {});
 setInterval(() => {
   if (document.hidden) return;
   const minGap = S.tab === 'monitor' ? 4800 : 14500;

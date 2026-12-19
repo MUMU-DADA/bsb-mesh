@@ -263,6 +263,22 @@ sync_mode = "observe"
 sync_new_records_per_peer_per_day = 300
 sync_new_records_per_day = 2000
 
+[clients]
+# 本节点 Web 控制台里“获取扩展”那一页的数据：告诉访客去哪里安装本网络的客户端（浏览器扩展）。
+# 页面 /install，数据接口 GET /api/clients（见 docs/DEPLOYMENT.zh-CN.md 第 5.3 节）。
+# 这一段在节点运行期间会被重新读取：填好地址、保存文件，几秒后页面就会显示，不用重启。
+# （其余各段都不会重新读取。）
+# 留空 = 使用程序内置的地址；填 "none" = 这一处什么都不提供。只接受普通的 https:// 地址。
+show = true
+# 扩展在 Chrome 应用商店、Microsoft Edge 加载项、Firefox 附加组件商店里的页面地址。
+# 没有地址的商店在页面上显示为“审核中”。
+chrome_store = ""
+edge_store = ""
+firefox_store = ""
+# 离线安装包在哪里下载，以及讲解怎么安装的页面
+releases = ""
+guide = ""
+
 [logging]
 # 零敏感审计与慢请求 stdout 输出格式："text"（默认）或 "json"
 format = "text"

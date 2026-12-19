@@ -440,6 +440,28 @@ Display names and statements are purely human-readable presentation metadata —
     }'
   ```
 
+### 5.3 The console's page "Get the Extension" (`[clients]`, changed without a restart)
+
+The console has a page `/install` ("Extension" in the navigation, and a line leading to it at the top of "Overview" and "Community") that tells visitors where to install the browser extension of this network: it recognises the visitor's browser and puts that store's button first; a store where the extension is not listed yet is shown as "in review", with what can be done meanwhile; and one part is for people who install by hand, leading to the newest packages.
+
+The addresses come from `[clients]` in the configuration file:
+
+```toml
+[clients]
+show = true            # false: this node has no such page, and no way to it
+chrome_store = ""      # empty = the address built into the program; "none" = nothing here
+edge_store = ""        # the listing's address, once it is live
+firefox_store = ""
+releases = ""          # where the packages for installing by hand are
+guide = ""             # a page that shows how to install them
+```
+
+- **This section is read again while the node runs** (the file is looked at every 5 seconds at most): on the day a store listing goes live, write its address in and save; a few seconds later the page shows an install button. No restart, and pages that visitors have open follow at their next refresh. No other section is read again.
+- Only plain `https://` addresses are taken (no blanks, quotes or angle brackets); one that is not is left out, with one line in the log. While the file is half-written or cannot be read, the page stays as it was.
+- An address left empty is the one built into the program, and follows when a later version changes it; so normally this section is not needed at all, only between "the listing went live" and "the next version is out".
+- With Docker the configuration file is in the data volume (`/data/config.toml`): edit that file on the host.
+- To check: `curl -s http://127.0.0.1:8080/api/clients`.
+
 ---
 
 ## 6. Container Deployment (Docker / Compose) & Multi-Arch Prebuilt Releases

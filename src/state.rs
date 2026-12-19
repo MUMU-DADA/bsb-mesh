@@ -1657,6 +1657,9 @@ pub struct AppState {
     pub legacy_against_budget: Arc<DashMap<String, LegacyAgainstBudget>>,
     /// This node's door policy (`[risk]`): who may put how much through it.
     pub risk: Arc<crate::risk::Risk>,
+    /// Where to get a client of the network: what the console's page `/install` shows
+    /// (`[clients]`, kept up with the configuration file while the node runs).
+    pub clients: Arc<crate::clients::LiveClients>,
     /// identity -> what the door takes it for, kept for a while.
     pub risk_tiers: Arc<crate::risk::TierCache>,
     /// Random 32-byte per-boot HMAC secret for stateless 60s NAT heartbeat challenges.
@@ -1775,6 +1778,7 @@ impl AppState {
         let genesis_egress_permits = (cfg.node.read_pool_size / 3).clamp(1, 2);
 
         let risk_cfg = cfg.risk.clone();
+        let clients = Arc::new(crate::clients::LiveClients::new(&cfg.clients, cfg.config_path.clone()));
         Ok(Self {
             config: Arc::new(cfg),
             node_kp,
@@ -1811,6 +1815,7 @@ impl AppState {
             legacy_regular_cache: Arc::new(DashMap::new()),
             legacy_against_budget: Arc::new(DashMap::new()),
             risk: Arc::new(crate::risk::Risk::new(risk_cfg)),
+            clients,
             risk_tiers: Arc::new(crate::risk::TierCache::default()),
             challenge_secret,
             own_bridge_bind_sig,

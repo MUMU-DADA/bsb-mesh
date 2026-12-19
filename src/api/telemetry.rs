@@ -824,6 +824,19 @@ pub async fn get_dashboard() -> Response {
         .into_response()
 }
 
+/// `GET /api/clients`: where to get a client of the network (the browser extension): what the
+/// console's page `/install` is drawn from. The node's operator sets it under `[clients]`, and
+/// may change it while the node runs (`src/clients.rs`). An empty address means "not offered".
+/// Kept by no browser and no proxy: a change is to show at once, and the answer is a few hundred
+/// bytes read from memory.
+pub async fn get_clients(State(state): State<AppState>) -> Response {
+    (
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(state.clients.page()),
+    )
+        .into_response()
+}
+
 /// `GET /avatar`: a page that turns a picture into an avatar code. It works in the browser alone;
 /// the picture is not sent anywhere.
 pub async fn get_avatar_maker() -> Response {

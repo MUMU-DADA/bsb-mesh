@@ -33,6 +33,8 @@ mod multisite_scoping;
 mod network_rules;
 #[path = "suite/node_census.rs"]
 mod node_census;
+#[path = "suite/clients_page.rs"]
+mod clients_page;
 #[path = "suite/node_identity.rs"]
 mod node_identity;
 #[path = "suite/onboarding_cli.rs"]

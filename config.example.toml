@@ -282,6 +282,23 @@ sync_mode = "observe"
 sync_new_records_per_peer_per_day = 300
 sync_new_records_per_day = 2000
 
+[clients]
+# The page of this node's web console that tells visitors where to get a client of the network
+# (the browser extension): /install, fed by GET /api/clients (docs/DEPLOYMENT.md section 5.3).
+# THIS SECTION IS READ AGAIN WHILE THE NODE RUNS: write an address in, save the file, and the
+# page shows it a few seconds later. No restart. (No other section is read again.)
+# An address left empty is the one built into this program; "none" offers nothing in that
+# place. Only plain https:// addresses are taken.
+show = true
+# The extension's listing in the Chrome Web Store, among Microsoft Edge Add-ons, and among the
+# add-ons for Firefox. A store without an address is shown as "in review".
+chrome_store = ""
+edge_store = ""
+firefox_store = ""
+# Where the packages for installing by hand are, and a page that shows how to install them
+releases = ""
+guide = ""
+
 [logging]
 # Structured zero-PII audit & slow-request log line format on stdout: "text" (default) or "json"
 format = "text"
