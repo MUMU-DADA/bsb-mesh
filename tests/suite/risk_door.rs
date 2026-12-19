@@ -347,8 +347,14 @@ async fn a_door_that_enforces_holds_newcomers_and_lets_regular_contributors_thro
         .await
         .unwrap();
     assert_eq!(from_a_page.status(), StatusCode::TOO_MANY_REQUESTS);
-    let exposed = from_a_page.headers().get("access-control-expose-headers").and_then(|v| v.to_str().ok());
-    assert_eq!(exposed.map(str::to_ascii_lowercase).as_deref(), Some("retry-after"));
+    // (Next to the headers that name the node: `tests/suite/node_identity.rs`.)
+    let exposed = from_a_page
+        .headers()
+        .get("access-control-expose-headers")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    assert!(exposed.split(',').any(|name| name.trim() == "retry-after"), "{exposed}");
     // Its votes: two a day, like at the old interface.
     assert_eq!(n.post(&n.vote_ev(&newcomer, "t-1", VoteType::Up)).await.0, StatusCode::OK);
     assert_eq!(n.post(&n.vote_ev(&newcomer, "t-2", VoteType::Down)).await.0, StatusCode::OK);

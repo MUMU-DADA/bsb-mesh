@@ -246,7 +246,7 @@ Record: `{v: 1, kind, network, signer, rev, updated_at, [expires_at], body, pow_
 
 `/mesh/v1/*` is the clean native client surface for clients holding their own hybrid keypairs (`bsb-mesh-extension`), physically isolated from both legacy `/api/*` compatibility shims (excluded from `normalize_legacy_api_path`, never accepts legacy private `userID`, never infers `service` from browser headers) and peer-to-peer `/fed/v1/*` routes:
 
-- `GET /mesh/v1/network` — O(1) zero-DB-I/O node & network capability snapshot (`protocol`, `version`, `network_id`, `genesis_hash`, `node_pubkey`, `node_name`, `bridge_pubkey`, `public_url`, `service_url`, `established`, `rules_version`, `active_rules_version`, `rules_supported`, `supported_services`, `enabled_services`, `pow`, `capabilities`, `anchors`, `peers`); `Cache-Control: no-store`.
+- `GET /mesh/v1/network` — O(1) zero-DB-I/O node & network capability snapshot (`protocol`, `version`, `network_id`, `genesis_hash`, `node_pubkey`, `node_name`, `bridge_pubkey`, `public_url`, `service_url`, `established`, `rules_version`, `active_rules_version`, `max_supported_rules_version`, `rules_supported`, `supported_services`, `enabled_services`, `pow`, `capabilities`, `anchors`, `peers`); `Cache-Control: no-store`. `rules_version` is the rule set the program starts from, `active_rules_version` the one in force on the network, `max_supported_rules_version` the newest one the program can follow, `rules_supported` whether it can follow the one in force.
 - `GET /mesh/v1/segments/{service}/{prefix}` — Path-scoped segment & full-video label lookup (`{service}` from built-in site registry, `4..=32` lowercase hex `{prefix}`, optional `category`/`categories` & `actionType`/`actionTypes`; gated until `established`). Shares the in-process `segment_cache` and 8 KB `full_label` prefix4 bitmap, always answers `200 OK` (`[]` when empty) with `ETag`/`304`, pre-compressed `gzip`, and `Cache-Control: public`.
 - `GET /mesh/v1/locks/{service}/{prefix}` & `GET /mesh/v1/lock-reasons/{service}/{video_id}` — Path-scoped locked category prefix lookup (backed by the 8 KB `genesis_lock` prefix4 bitmap) and per-video lock reasons (gated until `established`; `Cache-Control: public`).
 - `GET /mesh/v1/users/{key_id}` — Native 64-hex hybrid `key_id` contributor profile, stats, authority flags (`is_anchor`, `trusted`, `banned`), and flattened `Introduction` (`bio`, `avatar`, `deactivated`, `hidden_by`); rejects legacy `userID` strings (`400`; gated until `established`; `Cache-Control: no-store`).
@@ -254,3 +254,18 @@ Record: `{v: 1, kind, network, signer, rev, updated_at, [expires_at], body, pow_
 - `GET /mesh/v1/profiles` & `POST /mesh/v1/profiles` — Query (`?since_seq=&limit=`) and publish (`1..=50` records, max `512 KB`) self-signed `SignedDisplayProfile`s.
 - `POST /mesh/v1/views` — Native anonymous skip counter report (`uuid`/`UUID` via JSON, form, or query; shares IP rate limit, `(IP, UUID)` cooldown dedup, and `/24` / `/48` daily subnet caps; returns `{ "ok": true, "recorded": bool }`, `Cache-Control: no-store`).
 - `POST /mesh/v1/statements`, `GET /mesh/v1/statements/{key_id}`, `GET /mesh/v1/avatars`, `GET /mesh/v1/announcements`, `GET /mesh/v1/nodes` — Signed statements and verified client service-address discovery (§8).
+
+### 9.1 Every answer names the node
+
+Every answer of a node, whatever the interface (`/mesh/v1/*`, `/api/*`, `/fed/v1/*`, the node's own pages, errors included), carries three headers:
+
+| Header | Meaning | Example |
+| --- | --- | --- |
+| `X-Bsb-Mesh-Version` | version of the node's program | `0.1.7` |
+| `X-Bsb-Mesh-Rules` | the rule set in force on the network, as this node sees it | `9` |
+| `X-Bsb-Mesh-Rules-Max` | the newest rule set this program can follow | `9` |
+
+- A node with `X-Bsb-Mesh-Rules-Max` below `X-Bsb-Mesh-Rules` cannot follow the rules in force and refuses writes (`503`) until it is updated.
+- The headers are named in `Access-Control-Expose-Headers`, so a script in a web page can read them.
+- An answer handed out by an edge cache carries the headers of the moment the node made it. With the lifetimes a node sets (`max-age` 15 s, `stale-while-revalidate` 60 s by default) that is about a minute at most; ask an answer that is never cached (`GET /mesh/v1/network`, sent with `no-store`) when the minute matters.
+- To look at one node: `curl -sI https://<node>/api/ready`. To look at all of them at once: `GET /mesh/v1/nodes` lists `version` and `max_supported_rules_version` for every address (`0`: the program there does not say, i.e. it is older than these headers).

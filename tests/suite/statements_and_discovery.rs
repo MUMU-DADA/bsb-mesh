@@ -603,6 +603,13 @@ async fn only_addresses_that_answer_are_handed_out() {
     assert_eq!(list[0]["by_anchor"], true);
     assert_eq!(list[0]["nodes"].as_array().unwrap().len(), 2);
     assert_eq!(list[0]["sites"], json!(["Bilibili", "YouTube"]));
+    // Which program answers there, and the newest rule set it can follow: what whoever runs
+    // the network looks at before a new rule set is put in force.
+    assert_eq!(list[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        list[0]["max_supported_rules_version"],
+        bsb_mesh::network::MAX_SUPPORTED_RULES_VERSION
+    );
     assert_eq!(get(format!("{url_b}/mesh/v1/network")).await["service_url"], url_a.as_str());
 
     // Not looked at again for a while: no longer handed out.

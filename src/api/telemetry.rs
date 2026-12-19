@@ -510,7 +510,11 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             banned_legacy_users: trust_snap.banned_legacy_users.len(),
             hidden_segments: trust_snap.hidden_segments.len(),
             locked_categories: trust_snap.locked_video_categories.len(),
-            rules_version: crate::network::RULES_VERSION,
+            // (The one in force: the program's base version is not what results are computed
+            // with once the anchor nodes have raised it.)
+            rules_version: trust_snap
+                .active_rules_version
+                .max(crate::network::RULES_VERSION),
             appointment_seq: trust_snap.council.epoch,
             appointment_sub_seq: trust_snap.council.sub_epoch,
             delegate_keys_count: trust_snap.council.delegate_keys.len(),

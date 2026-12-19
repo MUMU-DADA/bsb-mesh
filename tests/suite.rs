@@ -33,6 +33,8 @@ mod multisite_scoping;
 mod network_rules;
 #[path = "suite/node_census.rs"]
 mod node_census;
+#[path = "suite/node_identity.rs"]
+mod node_identity;
 #[path = "suite/onboarding_cli.rs"]
 mod onboarding_cli;
 #[path = "suite/pq_signatures.rs"]

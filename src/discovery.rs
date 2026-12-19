@@ -42,6 +42,8 @@ struct Seen {
     next_try_ms: u64,
     fails: u32,
     version: String,
+    /// The newest rule set the program at this address can follow; 0: it did not say.
+    rules_max: u32,
     sites: Vec<String>,
 }
 
@@ -59,6 +61,9 @@ struct ProbeAnswer {
     rules_supported: bool,
     #[serde(default)]
     version: String,
+    /// (Programs up to 0.1.7 do not say.)
+    #[serde(default)]
+    max_supported_rules_version: u32,
     #[serde(default)]
     enabled_services: Vec<String>,
 }
@@ -80,6 +85,10 @@ pub struct ServiceAddress {
     pub nodes: Vec<ServiceNode>,
     pub sites: Vec<String>,
     pub version: String,
+    /// The newest rule set the program at this address can follow, as it says itself; `0` when
+    /// it does not say (a program from before this was reported). Before the anchor nodes put
+    /// a new rule set in force, every address should show at least that number here.
+    pub max_supported_rules_version: u32,
     pub last_ok_ms: u64,
 }
 
@@ -189,6 +198,7 @@ pub async fn refresh(state: &AppState) -> Result<()> {
                     s.next_try_ms = 0;
                     s.fails = 0;
                     s.version = a.version.chars().filter(|c| c.is_ascii_graphic()).take(32).collect();
+                    s.rules_max = a.max_supported_rules_version;
                     s.sites = a
                         .enabled_services
                         .iter()
@@ -250,6 +260,7 @@ pub async fn listing(state: &AppState) -> Result<Vec<ServiceAddress>> {
                 .collect(),
             sites: s.sites,
             version: s.version,
+            max_supported_rules_version: s.rules_max,
             last_ok_ms: s.last_ok_ms,
         })
         .filter(|a| !a.nodes.is_empty())

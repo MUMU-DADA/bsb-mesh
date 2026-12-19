@@ -248,7 +248,7 @@ council_notice_secs=<u64>
 
 `/mesh/v1/*` 是面向本地持有混合密钥对的原生客户端（如 `bsb-mesh-extension`）的专用接口层，与旧版 `/api/*` 兼容层（不经过 `normalize_legacy_api_path`、绝不接受私密 `userID`、绝不根据浏览器请求头猜测 `service`）及节点间 `/fed/v1/*` 协议物理隔离：
 
-- `GET /mesh/v1/network` — O(1) 零数据库 I/O 的节点与网络能力快照（`protocol`、`version`、`network_id`、`genesis_hash`、`node_pubkey`、`node_name`、`bridge_pubkey`、`public_url`、`service_url`、`established`、`rules_version`、`active_rules_version`、`rules_supported`、`supported_services`、`enabled_services`、`pow`、`capabilities`、`anchors`、`peers`）；`Cache-Control: no-store`。
+- `GET /mesh/v1/network` — O(1) 零数据库 I/O 的节点与网络能力快照（`protocol`、`version`、`network_id`、`genesis_hash`、`node_pubkey`、`node_name`、`bridge_pubkey`、`public_url`、`service_url`、`established`、`rules_version`、`active_rules_version`、`max_supported_rules_version`、`rules_supported`、`supported_services`、`enabled_services`、`pow`、`capabilities`、`anchors`、`peers`）；`Cache-Control: no-store`。 其中 `rules_version` 是程序自带的基础规则集，`active_rules_version` 是网络上现行的规则集，`max_supported_rules_version` 是这个程序最高能执行到的规则集，`rules_supported` 表示它能否执行现行的规则集。
 - `GET /mesh/v1/segments/{service}/{prefix}` — 路径显式分站的片段与全片标签合并查询（`{service}` 按内置站点表校验，`{prefix}` 为 `4..=32` 位小写十六进制，可选 `category`/`categories` 与 `actionType`/`actionTypes`；受 `established` 门控）。共享进程内 `segment_cache` 与 8 KB `full_label` 前缀位图，始终返回 `200 OK`（空结果返回 `[]`）、`ETag`/`304`、预压缩 `gzip` 与 `Cache-Control: public`。
 - `GET /mesh/v1/locks/{service}/{prefix}` 与 `GET /mesh/v1/lock-reasons/{service}/{video_id}` — 路径显式分站的锁定分类前缀查询（由 8 KB `genesis_lock` 前缀位图加速）与单视频锁定原因查询（受 `established` 门控；`Cache-Control: public`）。
 - `GET /mesh/v1/users/{key_id}` — 原生 64 位十六进制混合公钥 `key_id` 的贡献统计、权威标记（`is_anchor`、`trusted`、`banned`）及扁平化 `Introduction`（`bio`、`avatar`、`deactivated`、`hidden_by`）；拒绝旧版 `userID` 字符串（`400`；受 `established` 门控；`Cache-Control: no-store`）。
@@ -256,3 +256,18 @@ council_notice_secs=<u64>
 - `GET /mesh/v1/profiles` 与 `POST /mesh/v1/profiles` — 查询（`?since_seq=&limit=`）与提交（`1..=50` 条，上限 `512 KB`）自签名 `SignedDisplayProfile` 显示名档案。
 - `POST /mesh/v1/views` — 原生匿名跳过上报（支持 JSON、表单或查询参数传入 `uuid`/`UUID`；共享按 IP 速率限制、`(IP, UUID)` 冷却去重与 `/24` / `/48` 每日子网配额；返回 `{ "ok": true, "recorded": bool }`，`Cache-Control: no-store`）。
 - `POST /mesh/v1/statements`、`GET /mesh/v1/statements/{key_id}`、`GET /mesh/v1/avatars`、`GET /mesh/v1/announcements`、`GET /mesh/v1/nodes` — 签名声明与经核验的客户端服务地址发现（详见第 8 节）。
+
+### 9.1 每个响应都标明节点身份
+
+节点的每一个响应，不论哪个接口（`/mesh/v1/*`、`/api/*`、`/fed/v1/*`、节点自己的页面，包括报错），都带三个响应头：
+
+| 响应头 | 含义 | 例子 |
+| --- | --- | --- |
+| `X-Bsb-Mesh-Version` | 节点程序的版本号 | `0.1.7` |
+| `X-Bsb-Mesh-Rules` | 这个节点看到的、网络上现行的规则集 | `9` |
+| `X-Bsb-Mesh-Rules-Max` | 这个程序最高能执行到的规则集 | `9` |
+
+- `X-Bsb-Mesh-Rules-Max` 小于 `X-Bsb-Mesh-Rules` 的节点跟不上现行规则，在升级之前拒绝写入（`503`）。
+- 这三个头已列入 `Access-Control-Expose-Headers`，网页里的脚本也能读到。
+- 由边缘缓存返回的响应，带的是节点生成它那一刻的头。按节点默认设置的缓存时间（`max-age` 15 秒，`stale-while-revalidate` 60 秒），最多旧一分钟左右；这一分钟要紧时，请查询不会被缓存的接口（`GET /mesh/v1/network`，它带 `no-store`）。
+- 看一个节点：`curl -sI https://<节点>/api/ready`。一次看全部：`GET /mesh/v1/nodes` 给每个地址列出 `version` 和 `max_supported_rules_version`（`0` 表示那里的程序没有报告，也就是比这几个响应头更早的版本）。

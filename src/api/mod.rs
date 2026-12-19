@@ -7,8 +7,10 @@ pub mod telemetry;
 
 use crate::state::AppState;
 use axum::{
-    http::{StatusCode, Uri},
-    response::IntoResponse,
+    extract::{Request, State},
+    http::{HeaderName, HeaderValue, StatusCode, Uri},
+    middleware::Next,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
@@ -111,13 +113,50 @@ fn rebuild_uri_with_path(orig: &Uri, new_path: &str) -> Result<Uri, axum::http::
     }
 }
 
+/// On every answer of a node: the version of its program (`0.1.7`).
+pub const NODE_VERSION_HEADER: HeaderName = HeaderName::from_static("x-bsb-mesh-version");
+/// On every answer of a node: the rule set in force on the network, as this node sees it (`9`).
+pub const RULES_IN_FORCE_HEADER: HeaderName = HeaderName::from_static("x-bsb-mesh-rules");
+/// On every answer of a node: the newest rule set its program can follow (`9`). A node whose
+/// number here is below the rule set in force refuses writes until it is updated.
+pub const RULES_SUPPORTED_HEADER: HeaderName = HeaderName::from_static("x-bsb-mesh-rules-max");
+
+/// Puts the three headers above on an answer, whatever it is: data, an error, the old
+/// interface, the node's own pages. One place to look, for a client and for whoever runs
+/// nodes (`curl -sI https://<node>/api/ready`), without knowing which interface says what.
+///
+/// An answer that an edge cache hands out carries the headers of the moment the node made it;
+/// with the lifetimes this node sets for its answers that is about a minute at most.
+async fn name_the_node(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        NODE_VERSION_HEADER,
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    headers.insert(
+        RULES_IN_FORCE_HEADER,
+        HeaderValue::from(state.db.active_rules_version()),
+    );
+    headers.insert(
+        RULES_SUPPORTED_HEADER,
+        HeaderValue::from(crate::network::MAX_SUPPORTED_RULES_VERSION),
+    );
+    resp
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any)
         // (A script of another site sees only a few response headers unless they are named.)
-        .expose_headers([axum::http::header::RETRY_AFTER]);
+        .expose_headers([
+            axum::http::header::RETRY_AFTER,
+            NODE_VERSION_HEADER,
+            RULES_IN_FORCE_HEADER,
+            RULES_SUPPORTED_HEADER,
+        ]);
 
     // What depends on the anchor list is not served by a node that does not know the list yet.
     let needs_the_list = Router::new()
@@ -193,6 +232,7 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state.clone());
 
     let traffic_state = state.clone();
+    let naming_state = state.clone();
     let public_router = Router::new()
         .merge(needs_the_list)
         // Built-in live decentralized network & BSB statistics console + Prometheus metrics
@@ -320,4 +360,9 @@ pub fn build_router(state: AppState) -> Router {
             telemetry::track_local_http_traffic,
         ))
         .layer(CompressionLayer::new())
+        // Outermost: also on what the layers above answer themselves (a body that is too large).
+        .layer(axum::middleware::from_fn_with_state(
+            naming_state,
+            name_the_node,
+        ))
 }

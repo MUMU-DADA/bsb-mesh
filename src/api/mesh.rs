@@ -80,8 +80,11 @@ pub struct MeshNetworkSnapshotResponse {
     /// Where clients are sent to reach this node (`GET /mesh/v1/nodes` lists the others).
     pub service_url: String,
     pub established: bool,
+    /// The rule set this program starts from, the one in force on the network, the newest one
+    /// this program can follow, and whether it can follow the one in force.
     pub rules_version: u32,
     pub active_rules_version: u32,
+    pub max_supported_rules_version: u32,
     pub rules_supported: bool,
     pub supported_services: Vec<String>,
     pub enabled_services: Vec<String>,
@@ -143,6 +146,7 @@ pub async fn get_mesh_network(State(state): State<AppState>) -> Response {
         established: trust.council.established,
         rules_version: crate::network::RULES_VERSION,
         active_rules_version: trust.active_rules_version,
+        max_supported_rules_version: crate::network::MAX_SUPPORTED_RULES_VERSION,
         rules_supported: state.db.is_rules_version_supported(),
         supported_services: crate::sites::supported_service_names(),
         enabled_services,

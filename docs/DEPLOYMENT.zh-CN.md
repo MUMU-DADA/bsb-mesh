@@ -503,7 +503,7 @@ docker compose up -d
 
 规则集 9（老用户参与表决、一个旧版用户只算一票；见 [ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 4.3、4.6 节）不改变网络 ID。认识它的程序在锚点节点启用规则集 9 之前，仍然按规则集 8 运行：
 
-1. **所有节点先升级。** 程序版本不认识当前生效规则集的节点会停止服务（`503`，告警 `unsupported_rules_upgrade`），直到升级；升级后第一次启动时，它会把所有被投过票的片段重新计算一遍，告警随之消失。在 `GET /mesh/v1/nodes` 里核对各节点版本，并提前发布公告（`bsb-mesh node announce`）。
+1. **所有节点先升级。** 程序版本不认识当前生效规则集的节点会停止服务（`503`，告警 `unsupported_rules_upgrade`），直到升级；升级后第一次启动时，它会把所有被投过票的片段重新计算一遍，告警随之消失。在 `GET /mesh/v1/nodes` 里确认每个地址的 `max_supported_rules_version` 都不小于 9（`0` 表示那里的程序太旧、不报告；同一个数也在节点每个响应的 `X-Bsb-Mesh-Rules-Max` 头里，见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md) 第 9.1 节），并提前发布公告（`bsb-mesh node announce`）。
 2. **一个锚点节点提议，其余同意**：`bsb-mesh council propose --upgrade-rules-to 9 --reason "rule set 9"`，其余锚点节点执行 `bsb-mesh council sign --proposal <id>`。达到法定票数后，经过公示期（主网 3 天）和确认，每个节点自行切换，并把所有被投过票的片段重新计算一遍。
 3. **当天之内，各锚点节点的结算会为老用户密钥签发声明**（`[settlement]`；`bsb-mesh node settle --dry-run` 可查看它将签发什么）。
 4. 在此之前，用户不会感到任何变化，只有一处例外：新程序一运行，锚点节点桥接的入口就开始对反对片段的票更谨慎（`[legacy_bridge] guard_votes`）。
