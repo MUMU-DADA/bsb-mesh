@@ -279,7 +279,7 @@ client_ip_header = "cf-connecting-ip"
 
 ## 4. Cloudflare 边缘缓存规则（Edge Cache Rule）模板
 
-`bsb-mesh` 已为路径显式分站的原生 `/mesh/v1/*` 读接口（`/mesh/v1/segments/*`、`/mesh/v1/locks/*`、`/mesh/v1/lock-reasons/*`、`/mesh/v1/avatars`、`/mesh/v1/announcements`、`/mesh/v1/nodes`）及全部幂等公开 `/api/*` 读接口（`/api/skipSegments*`、`/api/videoLabels*`、`/api/lockCategories*`、`/api/lockReason`、`/api/overview`、`/api/leaderboard`、`/api/communityStats`、`/api/nodeStats`、`/api/nodeContribution` 等）设置短 TTL `Cache-Control: public, max-age=...` 响应头；对于未显式传 `?service=`、依靠请求头（`Origin` / `Referer` / `X-Client-Name` / `User-Agent`）推断站点的旧版 `/api/*` 读请求，源站会自动窄化为 `Cache-Control: private, max-age=...`，防止 `respect_origin` 的 CDN 边缘混串 Bilibili 与 YouTube 缓存。能力探测、实时监控、用户/声明明细与联邦同步接口统一设置 `Cache-Control: no-store`（`/api/ota` 在未配置 `[bsb_api] ota_file` 时返回 `503` + `no-store`，配置后返回 `200` + `public, max-age=300`）。
+`bsb-mesh` 已为路径显式分站的原生 `/mesh/v1/*` 读接口（`/mesh/v1/segments/*`、`/mesh/v1/locks/*`、`/mesh/v1/lock-reasons/*`、`/mesh/v1/avatars`、`/mesh/v1/announcements`、`/mesh/v1/nodes` 及其别名 `/api/mirror/nodes`）及全部幂等公开 `/api/*` 读接口（`/api/skipSegments*`、`/api/videoLabels*`、`/api/lockCategories*`、`/api/lockReason`、`/api/overview`、`/api/leaderboard`、`/api/communityStats`、`/api/nodeStats`、`/api/nodeContribution` 等）设置短 TTL `Cache-Control: public, max-age=...` 响应头；对于未显式传 `?service=`、依靠请求头（`Origin` / `Referer` / `X-Client-Name` / `User-Agent`）推断站点的旧版 `/api/*` 读请求，源站会自动窄化为 `Cache-Control: private, max-age=...`，防止 `respect_origin` 的 CDN 边缘混串 Bilibili 与 YouTube 缓存。能力探测、实时监控、用户/声明明细与联邦同步接口统一设置 `Cache-Control: no-store`（`/api/ota` 在未配置 `[bsb_api] ota_file` 时返回 `503` + `no-store`，配置后返回 `200` + `public, max-age=300`）。
 
 由于 Cloudflare 默认仅缓存静态文件扩展名，不会缓存无后缀的 JSON API，推荐在 Cloudflare **Rules → Cache Rules**（阶段 `http_request_cache_settings`）中配置一条精准白名单规则，只缓存指定域名的幂等 `GET /api/*` 与 `GET /mesh/v1/*` 公开读接口，**严禁缓存 `/fed/v1/*`、`/mesh/v1/network`、`/mesh/v1/users/*`、`/mesh/v1/statements*`、`/mesh/v1/profiles`、`/api/capabilities`、`/api/localMonitor`、`/api/ready`、`/api/status*`、`/metrics` 以及任何 `POST` 写请求**：
 
@@ -300,6 +300,7 @@ client_ip_header = "cf-connecting-ip"
       "/mesh/v1/avatars"
       "/mesh/v1/announcements"
       "/mesh/v1/nodes"
+      "/api/mirror/nodes"
       "/api/lockReason"
       "/api/overview"
       "/api/leaderboard"

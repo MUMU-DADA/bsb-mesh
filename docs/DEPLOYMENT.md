@@ -280,7 +280,7 @@ client_ip_header = "cf-connecting-ip"
 
 ## 4. Cloudflare Edge Cache Rule Template
 
-`bsb-mesh` emits short-TTL `Cache-Control: public, max-age=...` headers on path-scoped native `/mesh/v1/*` reads (`/mesh/v1/segments/*`, `/mesh/v1/locks/*`, `/mesh/v1/lock-reasons/*`, `/mesh/v1/avatars`, `/mesh/v1/announcements`, `/mesh/v1/nodes`) and idempotent `/api/*` public reads (`/api/skipSegments*`, `/api/videoLabels*`, `/api/lockCategories*`, `/api/lockReason`, `/api/overview`, `/api/leaderboard`, `/api/communityStats`, `/api/nodeStats`, `/api/nodeContribution`, etc.). Legacy `/api/*` reads whose site was inferred from request headers (`Origin` / `Referer` / `X-Client-Name` / `User-Agent`) without an explicit `?service=` parameter automatically emit `Cache-Control: private, max-age=...` so `respect_origin` CDN edges never mix Bilibili and YouTube responses. Capability discovery, live monitoring, user/statement state, and federation endpoints emit `Cache-Control: no-store` (`/api/ota` returns `503` + `no-store` unless `[bsb_api] ota_file` is configured, in which case it returns `200` + `public, max-age=300`).
+`bsb-mesh` emits short-TTL `Cache-Control: public, max-age=...` headers on path-scoped native `/mesh/v1/*` reads (`/mesh/v1/segments/*`, `/mesh/v1/locks/*`, `/mesh/v1/lock-reasons/*`, `/mesh/v1/avatars`, `/mesh/v1/announcements`, `/mesh/v1/nodes` and its alias `/api/mirror/nodes`) and idempotent `/api/*` public reads (`/api/skipSegments*`, `/api/videoLabels*`, `/api/lockCategories*`, `/api/lockReason`, `/api/overview`, `/api/leaderboard`, `/api/communityStats`, `/api/nodeStats`, `/api/nodeContribution`, etc.). Legacy `/api/*` reads whose site was inferred from request headers (`Origin` / `Referer` / `X-Client-Name` / `User-Agent`) without an explicit `?service=` parameter automatically emit `Cache-Control: private, max-age=...` so `respect_origin` CDN edges never mix Bilibili and YouTube responses. Capability discovery, live monitoring, user/statement state, and federation endpoints emit `Cache-Control: no-store` (`/api/ota` returns `503` + `no-store` unless `[bsb_api] ota_file` is configured, in which case it returns `200` + `public, max-age=300`).
 
 Because Cloudflare only caches static file extensions by default and skips extensionless JSON APIs, create an explicit allowlist rule under Cloudflare **Rules → Cache Rules** (phase `http_request_cache_settings`) caching only idempotent `GET /api/*` and `GET /mesh/v1/*` read paths for your hostnames. **NEVER cache `/fed/v1/*`, `/mesh/v1/network`, `/mesh/v1/users/*`, `/mesh/v1/statements*`, `/mesh/v1/profiles`, `/api/capabilities`, `/api/localMonitor`, `/api/ready`, `/api/status*`, `/metrics`, or any `POST` write endpoint**:
 
@@ -301,6 +301,7 @@ Because Cloudflare only caches static file extensions by default and skips exten
       "/mesh/v1/avatars"
       "/mesh/v1/announcements"
       "/mesh/v1/nodes"
+      "/api/mirror/nodes"
       "/api/lockReason"
       "/api/overview"
       "/api/leaderboard"
