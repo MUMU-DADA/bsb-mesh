@@ -472,6 +472,11 @@ bsb-mesh node suspicious --csv > list.csv    # 最近提交的片段多数被踩
 bsb-mesh node ban-list --file list.csv [--dry-run]
                                              # 为每一行签发 `ban` / `hide` / `revoke`
 bsb-mesh node cosign [--dry-run]             # 附议其他锚点节点已签发、尚未生效的封禁和隐藏
+bsb-mesh node list-impact --add <节点密钥> --remove <节点密钥>
+                                             # 提议变更名单之前（第 3.7 节）：按变更后的名单，
+                                             # 哪些封禁、隐藏、分类锁定、老用户、单元会失效或开始生效
+bsb-mesh node sources [--peer <地址> [--csv]] # 未置顶的对等节点带来了什么：本节点不认识的作者的记录，
+                                             # 按最先带它进来的节点统计
 ```
 
 这些命令不带来任何新规则：每一行都成为本锚点节点的一条普通 `trust.attest` 记录，有超过半数的锚点节点作出同样表态时才生效。

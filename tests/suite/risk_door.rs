@@ -214,6 +214,17 @@ impl Node {
 /// with a single segment each ("newbie", "watcher"), and segments of somebody else to vote on
 /// (`t-1` ...). `anchors`: the anchor nodes besides this node itself.
 async fn node(name: &str, anchors: &[&NodeKeyPair], tune: impl FnOnce(&mut Config)) -> (Node, NodeKeyPair) {
+    node_in(name, anchors, None, tune).await
+}
+
+/// `network`: the anchor nodes and the genesis key of a network several nodes share (this node
+/// is then none of its anchor nodes); `None`: a network of this node's own.
+async fn node_in(
+    name: &str,
+    anchors: &[&NodeKeyPair],
+    network: Option<(&[String], &str)>,
+    tune: impl FnOnce(&mut Config),
+) -> (Node, NodeKeyPair) {
     let root = crate::common::temp_dir(name);
     let pubid = |tag: &str| bsb_public_user_id(&private_id(tag));
     let old = format!("{:064x}", 1);
@@ -259,6 +270,13 @@ async fn node(name: &str, anchors: &[&NodeKeyPair], tune: impl FnOnce(&mut Confi
     cfg.network.seed_keys =
         std::iter::once(me.pubkey_hex()).chain(anchors.iter().map(|k| k.pubkey_hex())).collect();
     cfg.network.genesis_keys = vec![NodeKeyPair::generate().pubkey_hex()];
+    if let Some((seeds, genesis)) = network {
+        cfg.network.seed_keys = seeds.to_vec();
+        cfg.network.genesis_keys = vec![genesis.to_string()];
+        cfg.federation.enabled = true;
+        cfg.federation.reject_private_peers = false;
+        cfg.federation.pinned_peers = Vec::new();
+    }
     tune(&mut cfg);
     me.save_to_file(&cfg.node.node_key_path).unwrap();
     import_database_zip(&cfg.node.db_path, &zip, None).unwrap();
@@ -555,6 +573,37 @@ async fn a_list_of_bans_is_signed_at_once_and_seconded_by_another_anchor_node() 
     assert_eq!(second(false).await["signed"].as_u64(), Some(1));
     assert!(trust().is_banned(&y.pubkey_hex()) && !trust().is_banned(&q.pubkey_hex()));
 
+    // Before the list of anchor nodes changes: what would change in what counts. `z` and `y`
+    // are banned by both anchor nodes, so with a third one two of three still say so; without
+    // the other anchor node, this node alone decides, and its own ban of the legacy user counts.
+    let third = NodeKeyPair::generate().pubkey_hex();
+    let impact = |body: Value| {
+        let n = &n;
+        async move {
+            let (status, text) = n.local(reqwest::Method::POST, "/api/node/list-impact", Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<Value>(&text).unwrap()["impact"].clone()
+        }
+    };
+    let kind = |i: &Value, name: &str| {
+        let k = i["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == name).unwrap().clone();
+        (k["lost"].as_u64().unwrap(), k["gained"].as_u64().unwrap())
+    };
+    let i = impact(json!({ "add": [third] })).await;
+    assert_eq!((i["anchors_then"].as_u64(), i["needed_now"].as_u64(), i["needed_then"].as_u64()), (Some(3), Some(2), Some(2)));
+    assert_eq!(kind(&i, "banned keys"), (0, 0), "{i}");
+    let i = impact(json!({ "remove": [b.pubkey_hex()] })).await;
+    assert_eq!((i["anchors_then"].as_u64(), i["needed_then"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(kind(&i, "banned legacy users"), (0, 1), "{i}");
+    assert_eq!(kind(&i, "banned keys"), (0, 0), "{i}");
+    // Without this node, only the other anchor node's word is left: it banned `k`, too.
+    let i = impact(json!({ "remove": [n.state.node_kp.pubkey_hex()] })).await;
+    assert_eq!(kind(&i, "banned keys"), (0, 1), "{i}");
+    assert_eq!(i["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == "banned keys").unwrap()["gained_shown"], json!([q.pubkey_hex()]));
+    // Somebody who is no anchor node cannot be removed.
+    let (status, _) = n.local(reqwest::Method::POST, "/api/node/list-impact", Some(json!({ "remove": [z.pubkey_hex()] }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     // Taking a statement back goes through the same list.
     let v = call(false, format!("subject_type,subject_id,action\npubkey,{},revoke\n", k.pubkey_hex())).await;
     assert_eq!(v["signed"].as_u64(), Some(1), "{v}");
@@ -562,6 +611,95 @@ async fn a_list_of_bans_is_signed_at_once_and_seconded_by_another_anchor_node() 
     // ... and with the list a second time there is nothing left to take back.
     let v = call(true, format!("subject_type,subject_id,action\npubkey,{},revoke\n", k.pubkey_hex())).await;
     assert_eq!((v["list"]["new"].as_u64(), v["list"]["already_said"].as_u64()), (Some(0), Some(1)), "{v}");
+}
+
+/// How many records of this author the node stores.
+async fn records_of(n: &Node, author: &str) -> i64 {
+    let author = author.to_string();
+    n.state
+        .db
+        .reader
+        .with_conn(move |conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM events WHERE author = ?1", [author], |r| r.get(0))?)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_unpinned_peer_brings_only_so_much_of_what_unknown_authors_signed() {
+    use bsb_mesh::federation::{handshake_and_add_peer, reconcile_with_peer, sync_one_peer_fast};
+    // One network, its anchor node a key that runs no node here.
+    let anchor = NodeKeyPair::generate();
+    let seeds = vec![anchor.pubkey_hex()];
+    let genesis = NodeKeyPair::generate().pubkey_hex();
+    let net = Some((seeds.as_slice(), genesis.as_str()));
+
+    // The peer everybody pulls from: five segments of a key nobody knows, two of the anchor node.
+    let (source, source_key) = node_in("sync_source", &[], net, |_| {}).await;
+    let stranger = NodeKeyPair::generate();
+    source.put((0..5).map(|i| source.submit_ev(&stranger, &bv(i), 10_000, source.at())).collect()).await;
+    source.put((0..2).map(|i| source.submit_ev(&anchor, &bv(10 + i), 10_000, source.at())).collect()).await;
+    let (x, a) = (stranger.pubkey_hex(), anchor.pubkey_hex());
+
+    // A node that found the peer by itself and enforces: three records of unknown authors a day.
+    let (n, _) = node_in("sync_enforce", &[], net, |cfg| {
+        cfg.risk.sync_mode = RiskMode::Enforce;
+        cfg.risk.sync_new_records_per_peer_per_day = 3;
+    })
+    .await;
+    assert!(handshake_and_add_peer(&n.state, &source.url, &source_key.pubkey_hex()).await);
+    assert!(!n.state.peers.is_pinned(&source.url));
+    sync_one_peer_fast(&n.state, &source.url).await.unwrap();
+    assert_eq!((records_of(&n, &x).await, records_of(&n, &a).await), (3, 2), "the anchor node's are always taken");
+    // Asking again today changes nothing, and is not held against the peer.
+    assert_eq!(reconcile_with_peer(&n.state, &source.url).await.unwrap(), 0);
+    assert_eq!(records_of(&n, &x).await, 3);
+    assert_eq!(n.state.peers.current_bad_score(&source.url), 0);
+    assert_eq!(n.counts("sync_peer_day").await.0, 2);
+    // The node noted where the three came from.
+    let (status, text) = n.local(reqwest::Method::GET, "/api/node/sources", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["peers"].as_array().unwrap().len(), 1, "{text}");
+    assert_eq!(v["peers"][0]["peer_url"], source.url);
+    assert_eq!((v["peers"][0]["records"].as_u64(), v["peers"][0]["authors"].as_u64()), (Some(3), Some(1)));
+    let (_, csv) = n
+        .local(reqwest::Method::GET, &format!("/api/node/sources?peer={}&format=csv", source.url), None)
+        .await;
+    assert!(csv.lines().nth(1).unwrap().starts_with(&format!("pubkey,{x},ban,")), "{csv}");
+    // Tomorrow the rest comes.
+    n.clock.fetch_add(86_400_000, Ordering::SeqCst);
+    reconcile_with_peer(&n.state, &source.url).await.unwrap();
+    assert_eq!(records_of(&n, &x).await, 5);
+
+    // A node whose operator pinned the peer takes everything, and notes nothing.
+    let pinned_url = source.url.clone();
+    let (p, _) = node_in("sync_pinned", &[], net, move |cfg| {
+        cfg.risk.sync_mode = RiskMode::Enforce;
+        cfg.risk.sync_new_records_per_peer_per_day = 3;
+        cfg.federation.pinned_peers = vec![pinned_url];
+    })
+    .await;
+    assert!(p.state.peers.is_pinned(&source.url));
+    sync_one_peer_fast(&p.state, &source.url).await.unwrap();
+    assert_eq!((records_of(&p, &x).await, records_of(&p, &a).await), (5, 2));
+    let (_, text) = p.local(reqwest::Method::GET, "/api/node/sources", None).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["peers"].as_array().unwrap().len(), 0);
+
+    // A node that only observes (the default) takes everything, counts what it would have left,
+    // and notes where the records of unknown authors came from.
+    let (o, _) = node_in("sync_observe", &[], net, |cfg| {
+        assert_eq!(cfg.risk.sync_mode, RiskMode::Observe);
+        cfg.risk.sync_new_records_per_peer_per_day = 3;
+    })
+    .await;
+    assert!(handshake_and_add_peer(&o.state, &source.url, &source_key.pubkey_hex()).await);
+    sync_one_peer_fast(&o.state, &source.url).await.unwrap();
+    assert_eq!((records_of(&o, &x).await, records_of(&o, &a).await), (5, 2));
+    assert_eq!(o.counts("sync_peer_day").await, (0, 2));
+    let (_, text) = o.local(reqwest::Method::GET, "/api/node/sources", None).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["peers"][0]["records"].as_u64(), Some(5));
 }
 
 #[tokio::test]

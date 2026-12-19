@@ -448,6 +448,16 @@ pub struct RiskConfig {
     /// A segment or vote posted directly with a date further back than this is refused: the
     /// date is written by the author.
     pub max_past_skew_secs: u64,
+    /// What peers bring that this node's operator did not pin (`[federation] pinned_peers`):
+    /// records of authors this node does not know (no key of a unit, no regular contributor).
+    /// The same three modes as `mode`, with a switch of its own: under `enforce` such a record
+    /// is not taken beyond the limits below, and stays with the peer until a pinned peer has
+    /// it, or until tomorrow. Records of known authors and everything from pinned peers are
+    /// always taken.
+    pub sync_mode: crate::risk::RiskMode,
+    /// From one unpinned peer in a day, and from all of them together.
+    pub sync_new_records_per_peer_per_day: u32,
+    pub sync_new_records_per_day: u32,
 }
 
 impl Default for RiskConfig {
@@ -472,6 +482,9 @@ impl Default for RiskConfig {
             surge_floor_per_10min: 100,
             surge_multiple: 3,
             max_past_skew_secs: 1800,
+            sync_mode: crate::risk::RiskMode::Observe,
+            sync_new_records_per_peer_per_day: 300,
+            sync_new_records_per_day: 2000,
         }
     }
 }

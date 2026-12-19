@@ -3116,6 +3116,38 @@ pub fn find_duplicate_segment<C: DbConn + ?Sized>(
     )
 }
 
+/// What unpinned peers brought (`event_sources`): per peer how many records of unknown authors,
+/// of how many authors, and when the last one came.
+pub fn event_sources_by_peer<C: DbConn + ?Sized>(conn: &C) -> Result<Vec<(String, i64, i64, i64)>> {
+    let mut out = Vec::new();
+    conn.query_each(
+        "SELECT s.peer_url, COUNT(*), COUNT(DISTINCT e.author), MAX(s.received_at)
+         FROM event_sources s JOIN events e ON e.event_id = s.event_id
+         GROUP BY s.peer_url ORDER BY COUNT(*) DESC, s.peer_url LIMIT 200",
+        sql_params![],
+        |r| {
+            out.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// The authors of the records one unpinned peer brought, with how many records each.
+pub fn event_source_authors<C: DbConn + ?Sized>(conn: &C, peer_url: &str) -> Result<Vec<(String, i64)>> {
+    let mut out = Vec::new();
+    conn.query_each(
+        "SELECT e.author, COUNT(*) FROM event_sources s JOIN events e ON e.event_id = s.event_id
+         WHERE s.peer_url = ?1 GROUP BY e.author ORDER BY COUNT(*) DESC, e.author LIMIT 5000",
+        sql_params![peer_url],
+        |r| {
+            out.push((r.get(0)?, r.get(1)?));
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
 /// Did this key already submit exactly this segment (whatever became of it)?
 pub fn own_duplicate_segment<C: DbConn + ?Sized>(
     conn: &C,

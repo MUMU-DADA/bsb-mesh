@@ -1169,6 +1169,34 @@ impl PeerPullIngestOutcome {
 /// Most ids asked for in one `GET /fed/v1/events?ids=...`.
 const PARENT_FETCH_IDS: usize = 64;
 
+/// `AppState::ingest_pulled` behind the door for unpinned peers (`AppState::sync_door`): what the
+/// door lets through is verified and stored, and of the records it counted against the peer's
+/// day, those that were stored are noted with the peer they came from.
+async fn ingest_through_sync_door(
+    state: &AppState,
+    peer_url: &str,
+    events: Vec<SignedEvent>,
+) -> Result<(crate::state::BatchVerifyStats, Vec<SignedEvent>)> {
+    let (events, counted, left) = state.sync_door(peer_url, events).await?;
+    if left > 0 {
+        debug!("Left {left} record(s) of unknown authors with {peer_url}: its day is used up");
+    }
+    if events.is_empty() {
+        state.risk.sync_stored(peer_url, 0, left as u32, state.now_ms());
+        return Ok((crate::state::BatchVerifyStats::default(), Vec::new()));
+    }
+    let (stats, parentless) = state.ingest_pulled(events).await?;
+    // On the peer's account is what this node did not have: a record another peer brought in
+    // the meantime is not.
+    let stored: HashSet<&String> = stats.new_event_ids.iter().collect();
+    let ids: Vec<String> = counted.into_iter().filter(|id| stored.contains(id)).collect();
+    state.risk.sync_stored(peer_url, ids.len() as u32, left as u32, state.now_ms());
+    if let Err(e) = state.db.note_event_sources(peer_url.to_string(), ids, state.now_ms()).await {
+        warn!("Could not note where records came from: {e}");
+    }
+    Ok((stats, parentless))
+}
+
 /// Store a page of records pulled from `peer_url`, votes last (`AppState::ingest_pulled`). For
 /// votes whose parent (`segment.submit` / `council.propose`) is not stored here, the peer is asked
 /// for the parent by id, at most once per page and parent. Votes that still have none are left
@@ -1189,7 +1217,7 @@ async fn ingest_peer_pulled_events(
     }
     let offered: HashSet<String> = events.iter().map(|e| e.event_id.clone()).collect();
 
-    let (stats, parentless) = state.ingest_pulled(events).await?;
+    let (stats, parentless) = ingest_through_sync_door(state, peer_url, events).await?;
     outcome.add(&stats);
     let parentless = state.set_aside_with_parent(parentless);
 
@@ -1237,7 +1265,7 @@ async fn ingest_peer_pulled_events(
                 })
                 .collect();
             if !parents.is_empty() {
-                let (stats, _) = state.ingest_pulled(parents).await?;
+                let (stats, _) = ingest_through_sync_door(state, peer_url, parents).await?;
                 outcome.add(&stats);
             }
         }
@@ -1245,7 +1273,7 @@ async fn ingest_peer_pulled_events(
         let left_out = if ids.is_empty() {
             parentless
         } else {
-            let (stats, still_parentless) = state.ingest_pulled(parentless).await?;
+            let (stats, still_parentless) = ingest_through_sync_door(state, peer_url, parentless).await?;
             outcome.add(&stats);
             state.set_aside_with_parent(still_parentless)
         };
@@ -1573,6 +1601,11 @@ fn is_valid_child_bucket_prefix(parent: &str, child: &str) -> bool {
 /// shared logical scope (`"global"` plus every site hosted by both sides) independently and skips
 /// scopes whose root XOR already matches.
 pub async fn reconcile_with_peer(state: &AppState, peer_url: &str) -> Result<usize> {
+    // What an unpinned peer has beyond its day would be asked for and left with it again
+    // (`[risk] sync_mode = "enforce"`): tomorrow, or once a pinned peer has it.
+    if !state.peers.is_pinned(peer_url) && state.risk.sync_exhausted(peer_url, state.now_ms()) {
+        return Ok(0);
+    }
     let mut requests_used = 0usize;
     let mut total_accepted = 0usize;
 

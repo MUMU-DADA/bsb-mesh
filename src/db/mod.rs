@@ -388,6 +388,15 @@ pub(crate) fn init_base_tables_sqlite(conn: &Connection) -> rusqlite::Result<()>
             fail_count INTEGER NOT NULL DEFAULT 0,
             bad_score INTEGER NOT NULL DEFAULT 0
         );
+
+        -- Which unpinned peer a record of an unknown author first came from (this node's own
+        -- notes; never passed on, no part of what nodes agree on)
+        CREATE TABLE IF NOT EXISTS event_sources (
+            event_id TEXT PRIMARY KEY,
+            peer_url TEXT NOT NULL,
+            received_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_sources_peer ON event_sources(peer_url);
         "#,
     )
 }
@@ -1856,6 +1865,13 @@ pub enum WriteCommand {
         last_seq: u64,
         fail_count: u32,
         bad_score: u32,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Note from which unpinned peer these records came (`event_sources`).
+    NoteEventSources {
+        peer_url: String,
+        event_ids: Vec<String>,
+        now_ms: u64,
         reply: oneshot::Sender<Result<()>>,
     },
     RunMaintenance {
@@ -3790,6 +3806,19 @@ impl DbHandle {
         rx.await?
     }
 
+    /// Note that these records of unknown authors came from the unpinned peer `peer_url`.
+    pub async fn note_event_sources(&self, peer_url: String, event_ids: Vec<String>, now_ms: u64) -> Result<()> {
+        if event_ids.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()
+            .send(WriteCommand::NoteEventSources { peer_url, event_ids, now_ms, reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer actor channel closed"))?;
+        rx.await?
+    }
+
     pub async fn refresh_trust_expiry(&self) -> Result<usize> {
         let (tx, rx) = oneshot::channel();
         self.writer_tx()
@@ -4938,6 +4967,21 @@ fn writer_loop(
                         stats_epoch.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(out)
+                })();
+                let _ = reply.send(res);
+            }
+            WriteCommand::NoteEventSources { peer_url, event_ids, now_ms, reply } => {
+                let res = (|| -> Result<()> {
+                    for id in &event_ids {
+                        // (Only what is stored, and only the first peer it came from.)
+                        conn.execute(
+                            "INSERT INTO event_sources (event_id, peer_url, received_at)
+                             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM events WHERE event_id = ?1)
+                             ON CONFLICT(event_id) DO NOTHING",
+                            sql_params![id.as_str(), peer_url.as_str(), now_ms as i64],
+                        )?;
+                    }
+                    Ok(())
                 })();
                 let _ = reply.send(res);
             }

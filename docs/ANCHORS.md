@@ -942,6 +942,12 @@ bsb-mesh node ban-list --file list.csv [--dry-run]
                                              # sign `ban` / `hide` / `revoke` for every row
 bsb-mesh node cosign [--dry-run]             # sign the bans and hidings of other anchor nodes
                                              # that are not in force yet
+bsb-mesh node list-impact --add <node key> --remove <node key>
+                                             # before proposing a change of the list (3.7): which
+                                             # bans, hidings, locks, regular keys and units would
+                                             # stop or start to count with the list as it would be
+bsb-mesh node sources [--peer <url> [--csv]] # what unpinned peers brought: records of authors
+                                             # this node did not know, by the peer they came from
 ```
 
 Nothing about them is a rule of its own: each row becomes an ordinary `trust.attest` record of

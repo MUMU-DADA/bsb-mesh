@@ -571,7 +571,7 @@ async fn postgres_reconnect_statement_cache_and_5000_row_batch_rollup() {
                      daily_skip_counters, stats_rollups, local_skip_counters, \
                      user_names, segments_view, events_set_aside, events, keys, \
                      genesis_vip_users, lock_category_hashes, genesis_lock_categories, \
-                     genesis_segments, peer_cursors, meta CASCADE;",
+                     genesis_segments, peer_cursors, event_sources, meta CASCADE;",
                 )
                 .expect("clean postgres db");
             });

@@ -512,6 +512,241 @@ pub async fn get_node_suspicious(
     }
 }
 
+/// What a change of the list of anchor nodes would change in what counts: "more than half"
+/// becomes another number, and what a removed anchor node said is no longer among it.
+#[derive(Debug, Default, Serialize)]
+pub struct ListImpact {
+    pub anchors_now: usize,
+    pub anchors_then: usize,
+    /// How many anchor nodes have to say the same for a statement to count, now and then.
+    pub needed_now: usize,
+    pub needed_then: usize,
+    /// Per kind of statement: what counts now and would not then (`lost`), and the other way
+    /// round (`gained`). At most `MAX_IMPACT_SHOWN` of each are listed; the numbers are complete.
+    pub kinds: Vec<ImpactKind>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ImpactKind {
+    pub kind: &'static str,
+    pub lost: usize,
+    pub gained: usize,
+    pub lost_shown: Vec<String>,
+    pub gained_shown: Vec<String>,
+}
+
+const MAX_IMPACT_SHOWN: usize = 100;
+
+/// Work out `ListImpact` for adding `add` and removing `remove`, from the records this node
+/// holds. Nothing is signed or stored: the trust state is compiled a second time for the list
+/// as it would be, and the two are compared.
+pub fn list_impact<C: DbConn + ?Sized>(
+    conn: &C,
+    rules: &crate::trust::MembershipRules,
+    now: &TrustSnapshot,
+    add: &[String],
+    remove: &[String],
+    now_ms: u64,
+) -> Result<ListImpact> {
+    let mut council = (*now.council).clone();
+    for k in remove {
+        council.anchors.remove(k);
+    }
+    for k in add {
+        council.anchors.insert(k.clone());
+    }
+    let then = TrustSnapshot::compile_network(rules, now_ms, council, |author| {
+        let mut out = Vec::new();
+        conn.query_each(
+            "SELECT created_at, event_id, payload_json FROM events
+             WHERE kind = 'trust.attest' AND author = ?1",
+            sql_params![author],
+            |r| {
+                let raw: String = r.get(2)?;
+                if let Ok(rule) = serde_json::from_str::<TrustAttestPayload>(&raw) {
+                    out.push(Attestation {
+                        created_at: r.get::<i64>(0)?.max(0) as u64,
+                        event_id: r.get(1)?,
+                        rule,
+                    });
+                }
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    })?;
+    let locks = |s: &TrustSnapshot| -> BTreeSet<String> {
+        s.locked_video_categories
+            .iter()
+            .filter(|(_, on)| **on)
+            .map(|((svc, video, cat), _)| format!("{svc} {video} {cat}"))
+            .collect()
+    };
+    let set = |s: &std::collections::HashSet<String>| -> BTreeSet<String> { s.iter().cloned().collect() };
+    let units = |s: &TrustSnapshot| -> BTreeSet<String> {
+        s.unit_of.iter().filter(|(k, a)| k != a).map(|(k, _)| k.clone()).collect()
+    };
+    let pairs: [(&'static str, BTreeSet<String>, BTreeSet<String>); 6] = [
+        ("banned keys", set(&now.banned_pubkeys), set(&then.banned_pubkeys)),
+        ("banned legacy users", set(&now.banned_legacy_users), set(&then.banned_legacy_users)),
+        ("hidden segments", set(&now.hidden_segments), set(&then.hidden_segments)),
+        ("locked categories", locks(now), locks(&then)),
+        ("regular keys", set(&now.regular_pubkeys), set(&then.regular_pubkeys)),
+        ("keys of units (bridges, bots)", units(now), units(&then)),
+    ];
+    let mut out = ListImpact {
+        anchors_now: now.anchors.len(),
+        anchors_then: then.anchors.len(),
+        needed_now: now.anchors.len() / 2 + 1,
+        needed_then: then.anchors.len() / 2 + 1,
+        kinds: Vec::new(),
+    };
+    for (kind, a, b) in pairs {
+        let lost: Vec<String> = a.difference(&b).cloned().collect();
+        let gained: Vec<String> = b.difference(&a).cloned().collect();
+        out.kinds.push(ImpactKind {
+            kind,
+            lost: lost.len(),
+            gained: gained.len(),
+            lost_shown: lost.into_iter().take(MAX_IMPACT_SHOWN).collect(),
+            gained_shown: gained.into_iter().take(MAX_IMPACT_SHOWN).collect(),
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ImpactBody {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// `POST /api/node/list-impact` (with `local_api_token`): what adding and removing these anchor
+/// nodes would change in what counts (`ListImpact`). Signs and stores nothing.
+pub async fn post_node_list_impact(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<ImpactBody>,
+) -> Response {
+    if let Err(err) = check_local_node_api_auth(&state, addr, &headers) {
+        return err.into_response();
+    }
+    let clean = |v: Vec<String>| -> Vec<String> {
+        v.into_iter().map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect()
+    };
+    let (add, remove) = (clean(body.add), clean(body.remove));
+    let is_key = |k: &String| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit());
+    if (add.is_empty() && remove.is_empty()) || !add.iter().chain(&remove).all(is_key) {
+        return (StatusCode::BAD_REQUEST, "add, remove: node key ids (64 hex characters), at least one")
+            .into_response();
+    }
+    let trust = state.db.current_trust();
+    if let Some(k) = remove.iter().find(|k| !trust.is_anchor(k)) {
+        return (StatusCode::BAD_REQUEST, format!("{k} is not an anchor node")).into_response();
+    }
+    if let Some(k) = add.iter().find(|k| trust.is_anchor(k)) {
+        return (StatusCode::BAD_REQUEST, format!("{k} is an anchor node already")).into_response();
+    }
+    let rules = state.db.membership.clone();
+    let now_ms = state.now_ms();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| list_impact(conn, &rules, &trust, &add, &remove, now_ms))
+        .await
+    {
+        Ok(impact) => Json(serde_json::json!({ "impact": impact })).into_response(),
+        Err(e) => {
+            error!("post_node_list_impact: {e:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SourcesQuery {
+    #[serde(default)]
+    peer: String,
+    #[serde(default)]
+    format: String,
+}
+
+/// `GET /api/node/sources` (with `local_api_token`): what unpinned peers brought, by this
+/// node's own notes: per peer how many records of authors the node did not know, and of how
+/// many authors. `?peer=<url>`: the authors of the records that peer brought;
+/// `&format=csv`: as a table `POST /api/node/ban-list` reads.
+pub async fn get_node_sources(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<SourcesQuery>,
+) -> Response {
+    if let Err(err) = check_local_node_api_auth(&state, addr, &headers) {
+        return err.into_response();
+    }
+    let trust = state.db.current_trust();
+    let peer = q.peer.trim().trim_end_matches('/').to_string();
+    if peer.is_empty() {
+        let res = state.db.reader.with_db(|conn| crate::db::repo::event_sources_by_peer(conn)).await;
+        return match res {
+            Ok(rows) => {
+                let peers: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .map(|(url, records, authors, last)| {
+                        serde_json::json!({
+                            "peer_url": url,
+                            "records": records,
+                            "authors": authors,
+                            "last_ms": last,
+                            "pinned": state.peers.is_pinned(&url),
+                        })
+                    })
+                    .collect();
+                Json(serde_json::json!({ "peers": peers })).into_response()
+            }
+            Err(e) => {
+                error!("get_node_sources: {e:#}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            }
+        };
+    }
+    let peer_q = peer.clone();
+    match state
+        .db
+        .reader
+        .with_db(move |conn| crate::db::repo::event_source_authors(conn, &peer_q))
+        .await
+    {
+        Ok(rows) if q.format == "csv" => {
+            let mut out = String::from("subject_type,subject_id,action,reason,expires_days,records,banned\n");
+            for (author, n) in &rows {
+                out.push_str(&format!(
+                    "pubkey,{author},ban,brought by {},,{n},{}\n",
+                    peer.replace(',', " "),
+                    trust.is_banned(author)
+                ));
+            }
+            ([(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")], out).into_response()
+        }
+        Ok(rows) => {
+            let authors: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|(author, n)| {
+                    serde_json::json!({ "author": author, "records": n, "banned": trust.is_banned(&author) })
+                })
+                .collect();
+            Json(serde_json::json!({ "peer_url": peer, "authors": authors })).into_response()
+        }
+        Err(e) => {
+            error!("get_node_sources: {e:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListBody {
     /// The table (see `parse_list`).

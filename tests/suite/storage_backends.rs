@@ -780,7 +780,7 @@ async fn sqlite_and_postgres_cross_backend_parity() {
                      daily_skip_counters, stats_rollups, local_skip_counters, \
                      user_names, segments_view, events_set_aside, events, keys, \
                      genesis_vip_users, lock_category_hashes, genesis_lock_categories, \
-                     genesis_segments, peer_cursors, meta CASCADE;",
+                     genesis_segments, peer_cursors, event_sources, meta CASCADE;",
                 )
                 .expect("clean postgres test database");
             });
@@ -2039,6 +2039,9 @@ struct Rules9Snapshot {
     /// and of its operator's tools: who looks suspicious, what a list comes to (new, already
     /// said, unknown), and how many statements of the other anchor node wait to be seconded.
     operator: (Vec<String>, (usize, usize, usize), usize),
+    /// This node's notes of what an unpinned peer brought: per peer `(records, authors)`, and
+    /// the authors of one peer's records.
+    sources: (Vec<(String, i64, i64)>, Vec<(String, i64)>),
 }
 
 /// The keys of the scenario, the same for both backends.
@@ -2237,7 +2240,12 @@ async fn rules9_snapshot(state: &AppState, events: &[SignedEvent], keys: &Rules9
     let own_bridge = keys.bridge.pubkey_hex();
     let now_ms = state.now_ms();
     let (trust_q, me) = (state.db.current_trust(), state.node_kp.pubkey_hex());
-    let (view, door_regular, other_bridges, standing, operator) = state
+    // Two stored records and one this node does not have, as if an unpinned peer brought them.
+    let brought = vec![events[0].event_id.clone(), events[1].event_id.clone(), "f".repeat(64)];
+    state.db.note_event_sources("http://peer.example".into(), brought.clone(), now_ms).await.unwrap();
+    // (A second peer that offers the same records is not the one they came from.)
+    state.db.note_event_sources("http://later.example".into(), brought, now_ms).await.unwrap();
+    let (view, door_regular, other_bridges, standing, operator, sources) = state
         .db
         .reader
         .with_db(move |conn| {
@@ -2271,7 +2279,14 @@ async fn rules9_snapshot(state: &AppState, events: &[SignedEvent], keys: &Rules9
             let plan = bsb_mesh::moderation::plan_list(conn, &trust_q, &me, rows, invalid, false, now_ms)?;
             let pending = bsb_mesh::moderation::pending_cosign(conn, &trust_q, &me, now_ms)?.len();
             let operator = (suspects, (plan.new, plan.already_said, plan.unknown.len()), pending);
-            Ok((view, door, others, standing, operator))
+            let sources = (
+                bsb_mesh::db::repo::event_sources_by_peer(conn)?
+                    .into_iter()
+                    .map(|(peer, records, authors, _)| (peer, records, authors))
+                    .collect::<Vec<_>>(),
+                bsb_mesh::db::repo::event_source_authors(conn, "http://peer.example")?,
+            );
+            Ok((view, door, others, standing, operator, sources))
         })
         .await
         .unwrap();
@@ -2283,6 +2298,7 @@ async fn rules9_snapshot(state: &AppState, events: &[SignedEvent], keys: &Rules9
         other_bridges,
         standing,
         operator,
+        sources,
     }
 }
 
@@ -2334,6 +2350,8 @@ async fn rule_set_9_gives_the_same_on_both_backends() {
     assert!(sq.standing.0.regular() && !sq.standing.1.regular(), "{:?}", sq.standing);
     // The legacy user is known to this node, the key in the list is not.
     assert_eq!(sq.operator.1, (1, 0, 1));
+    assert_eq!(sq.sources.0.len(), 1, "{:?}", sq.sources);
+    assert_eq!((sq.sources.0[0].0.as_str(), sq.sources.0[0].1), ("http://peer.example", 2));
     assert_eq!(sq.other_bridges, vec![keys.bridge_b.pubkey_hex()]);
 
     #[cfg(feature = "postgres")]
@@ -2350,7 +2368,7 @@ async fn rule_set_9_gives_the_same_on_both_backends() {
                      daily_skip_counters, stats_rollups, local_skip_counters, \
                      user_names, segments_view, events_set_aside, events, keys, \
                      genesis_vip_users, lock_category_hashes, genesis_lock_categories, \
-                     genesis_segments, peer_cursors, meta CASCADE;",
+                     genesis_segments, peer_cursors, event_sources, meta CASCADE;",
                 )
                 .expect("clean postgres test database");
             });

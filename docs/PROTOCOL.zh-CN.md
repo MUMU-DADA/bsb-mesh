@@ -214,6 +214,8 @@ council_notice_secs=<u64>
   - `GET /api/node/suspicious` — 按本节点的记录，最近提交的片段多数被踩下线或被隐藏的贡献者（`{ suspicious: [{ subject_type, subject_id, recent, recent_bad, standing, first_seen_ms, banned }] }`；加 `?format=csv` 则输出 `ban-list` 可直接读取的表格）。每次查询时现算，不保存。对应命令 `bsb-mesh node suspicious [--csv]`。
   - `POST /api/node/ban-list` — 仅限锚点节点。请求 `{ csv, dry_run?, include_unknown? }`：表格第一行是列名，列为 `subject_type`（`pubkey`、`legacy_user`、`segment`）、`subject_id`，以及可选的 `action`（`ban`、`hide`、`revoke`）、`reason`、`expires_days`；最多 2,000 行。返回 `{ dry_run, list: { rows, new, already_said, would_take_effect, unknown, invalid }, signed, left }`。每次调用最多签发 25 条声明（每行一条 `trust.attest`）；`left > 0` 时把同一张表格再提交一次即可。命令 `bsb-mesh node ban-list --file <csv> [--dry-run] [--include-unknown]` 会自动重复提交。
   - `POST /api/node/cosign` — 仅限锚点节点。其他锚点节点已签发、尚未生效、且本节点未表态的封禁和隐藏：`{ dry_run, pending, shown, signed, left }`。对应命令 `bsb-mesh node cosign [--dry-run]`。
+  - `POST /api/node/list-impact` — 请求 `{ add?: [节点密钥], remove?: [节点密钥] }`：按本节点持有的记录，算出这样变更锚点名单会让哪些裁定失效或开始生效（`{ impact: { anchors_now, anchors_then, needed_now, needed_then, kinds: [{ kind, lost, gained, lost_shown, gained_shown }] } }`）。不签名、不保存。对应命令 `bsb-mesh node list-impact`。
+  - `GET /api/node/sources` — 未置顶的对等节点带来了什么（`[risk] sync_mode`）：`{ peers: [{ peer_url, records, authors, last_ms, pinned }] }`；加 `?peer=<地址>` 列出作者（再加 `&format=csv` 输出成 `ban-list` 可用的表格）。这是本节点自己的记录，不传给别人。对应命令 `bsb-mesh node sources`。
   - `POST /api/node/statement` — 使用 `node.key` 签名并广播仅影响展示的 `SignedStatement`（请求 `{ kind: "bio" | "avatar" | "announcement" | "hide", ... }`，返回 `{ kind, rev, unchanged, expires_at }`）；在 `established` 之前即可调用。
 - **鉴权边界**：
   - 挂载在宽松的公共 CORS 层之外；任何携带 `Origin` 请求头或非 `none` 的 `Sec-Fetch-Site` 请求头的请求都会立即返回 `403 Forbidden`。

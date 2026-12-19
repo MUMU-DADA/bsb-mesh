@@ -253,6 +253,15 @@ surge_floor_per_10min = 100
 surge_multiple = 3
 # 直接提交的片段或投票，自带日期早于当前这么多秒的不接收（记录里的日期是作者自己写的）
 max_past_skew_secs = 1800
+# 未置顶的对等节点（不在 [federation] pinned_peers 里的）带来的东西：本节点不认识的作者
+# （既不是单元内的密钥，也不是常规贡献者）的记录。同样的三种模式，但有自己的开关。
+# "enforce" 模式下，这类记录超出下面的限额就不接收，留在对方那里，等某个置顶节点有了它、
+# 或者到明天再接收；认识的作者的记录、以及置顶节点带来的一切，始终照常接收。
+# 请置顶你愿意直接采信的节点（锚点节点），并请锚点节点的运营者置顶你的节点。
+sync_mode = "observe"
+# 每个未置顶节点一天内、所有未置顶节点合计一天内
+sync_new_records_per_peer_per_day = 300
+sync_new_records_per_day = 2000
 
 [logging]
 # 零敏感审计与慢请求 stdout 输出格式："text"（默认）或 "json"

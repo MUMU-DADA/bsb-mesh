@@ -863,6 +863,12 @@ impl PeerRegistry {
             .collect()
     }
 
+    /// Did this node's operator name the peer (`[federation] pinned_peers`)? A peer the node
+    /// merely found is not pinned, and neither is an address it does not know.
+    pub fn is_pinned(&self, url: &str) -> bool {
+        self.peers.read().unwrap().get(url).is_some_and(|p| p.pinned)
+    }
+
     pub fn list_all(&self) -> Vec<PeerEntry> {
         self.peers.read().unwrap().values().cloned().collect()
     }
@@ -2576,6 +2582,55 @@ impl AppState {
         }
 
         Ok(stats)
+    }
+
+    /// The door for what a peer brings that this node's operator did not pin (`[risk]
+    /// sync_mode`). Returns what goes on to be verified and stored, the ids of the records that
+    /// were counted against the peer's day (records of authors this node does not know), and
+    /// how many were left with the peer.
+    ///
+    /// Everything from a pinned peer goes on. From an unpinned one: what is stored already,
+    /// appointments, resolutions and ballots (no door keeps the anchor nodes from changing the
+    /// list), and the records of authors this node knows: keys of a unit, anchor nodes, regular
+    /// contributors. The rest is taken within the peer's day.
+    pub async fn sync_door(
+        &self,
+        peer_url: &str,
+        events: Vec<SignedEvent>,
+    ) -> Result<(Vec<SignedEvent>, Vec<String>, usize)> {
+        use crate::risk::{RiskMode, Tier};
+        if self.risk.sync_mode() == RiskMode::Off || events.is_empty() || self.peers.is_pinned(peer_url) {
+            return Ok((events, Vec::new(), 0));
+        }
+        // (`None`: this node only observes. Everything goes on, and is counted afterwards.)
+        let room = self.risk.sync_room(peer_url, self.now_ms()).map(|n| n as usize);
+        let mut kept = Vec::with_capacity(events.len());
+        let mut counted = Vec::new();
+        let mut left = 0usize;
+        for ev in events {
+            let known = self.db.has_event(&ev.event_id)
+                || matches!(
+                    ev.kind,
+                    EventKind::CouncilAppoint | EventKind::CouncilPropose | EventKind::CouncilVote
+                )
+                || matches!(
+                    self.risk_tier_of_key(&ev.author).await?,
+                    Tier::Exempt | Tier::Vip | Tier::Regular
+                );
+            if known {
+                kept.push(ev);
+            } else if room.is_none_or(|n| counted.len() < n) {
+                counted.push(ev.event_id.clone());
+                kept.push(ev);
+            } else {
+                left += 1;
+            }
+        }
+        if left > 0 {
+            self.metrics.ingress_rejected.fetch_add(left as u64, Ordering::Relaxed);
+            self.metrics.rejected_quota.fetch_add(left as u64, Ordering::Relaxed);
+        }
+        Ok((kept, counted, left))
     }
 
     /// The door for segments and votes signed elsewhere (`[risk]`): what stays, and the authors

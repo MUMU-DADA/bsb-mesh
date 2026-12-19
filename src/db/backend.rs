@@ -1827,6 +1827,13 @@ pub mod pg {
                 fail_count BIGINT NOT NULL DEFAULT 0,
                 bad_score BIGINT NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS event_sources (
+                event_id TEXT COLLATE "C" PRIMARY KEY,
+                peer_url TEXT COLLATE "C" NOT NULL,
+                received_at BIGINT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_event_sources_peer ON event_sources(peer_url);
             "#,
         )?;
         let has_legacy_gen_table: bool = conn

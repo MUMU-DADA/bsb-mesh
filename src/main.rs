@@ -639,6 +639,30 @@ enum NodeCliCommand {
         #[arg(long, default_value_t = false)]
         include_unknown: bool,
     },
+    /// Show what unpinned peers brought: records of authors this node did not know, by the peer
+    /// they first came from
+    Sources {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// The authors of the records this peer brought (its address as the first list shows it)
+        #[arg(long)]
+        peer: Option<String>,
+        /// With --peer: print a table that `ban-list --file` reads
+        #[arg(long, default_value_t = false)]
+        csv: bool,
+    },
+    /// Before proposing a change of the anchor list: show which statements (bans, hidings,
+    /// locks, regular keys, units) would stop or start to count with the list as it would be
+    ListImpact {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// Node key ids that would be added, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        add: Vec<String>,
+        /// Node key ids that would be removed, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        remove: Vec<String>,
+    },
     /// Second the bans and hidings other anchor nodes signed that are not in force yet
     Cosign {
         #[command(flatten)]
@@ -2680,6 +2704,84 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
                 println!("Signed {signed} statement(s).");
             }
         }
+        NodeCliCommand::Sources { node, peer, csv } => {
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            match peer {
+                None => {
+                    let v = node_api(&client, reqwest::Method::GET, &base, &tok, "/api/node/sources", None).await?;
+                    let peers = v["peers"].as_array().cloned().unwrap_or_default();
+                    println!("{} unpinned peer(s) brought records of authors this node did not know", peers.len());
+                    for p in peers {
+                        println!(
+                            "  {:>7} record(s) of {:>5} author(s)  {}{}",
+                            p["records"].as_u64().unwrap_or(0),
+                            p["authors"].as_u64().unwrap_or(0),
+                            p["peer_url"].as_str().unwrap_or("?"),
+                            if p["pinned"].as_bool() == Some(true) { "  (pinned now)" } else { "" }
+                        );
+                    }
+                }
+                Some(peer) => {
+                    let mut url = reqwest::Url::parse(&format!("{base}/api/node/sources"))?;
+                    url.query_pairs_mut().append_pair("peer", &peer);
+                    if csv {
+                        url.query_pairs_mut().append_pair("format", "csv");
+                    }
+                    let mut req = client.get(url);
+                    if !tok.is_empty() {
+                        req = req.bearer_auth(tok);
+                    }
+                    let resp = req.send().await?;
+                    let status = resp.status();
+                    let text = resp.text().await?;
+                    if !status.is_success() {
+                        anyhow::bail!("GET /api/node/sources failed ({status}): {text}");
+                    }
+                    if csv {
+                        print!("{text}");
+                    } else {
+                        let v: serde_json::Value = serde_json::from_str(&text)?;
+                        let authors = v["authors"].as_array().cloned().unwrap_or_default();
+                        println!("{} author(s) in what {} brought", authors.len(), peer);
+                        for a in authors {
+                            println!(
+                                "  {:>7} record(s)  {}{}",
+                                a["records"].as_u64().unwrap_or(0),
+                                a["author"].as_str().unwrap_or("?"),
+                                if a["banned"].as_bool() == Some(true) { "  (banned)" } else { "" }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        NodeCliCommand::ListImpact { node, add, remove } => {
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            let body = serde_json::json!({ "add": add, "remove": remove });
+            let v = node_api(&client, reqwest::Method::POST, &base, &tok, "/api/node/list-impact", Some(body)).await?;
+            let i = &v["impact"];
+            println!(
+                "anchor nodes: {} -> {}   needed for a statement to count: {} -> {}",
+                i["anchors_now"], i["anchors_then"], i["needed_now"], i["needed_then"]
+            );
+            let mut any = false;
+            for k in i["kinds"].as_array().into_iter().flatten() {
+                let (lost, gained) = (k["lost"].as_u64().unwrap_or(0), k["gained"].as_u64().unwrap_or(0));
+                if lost + gained == 0 {
+                    continue;
+                }
+                any = true;
+                println!("{}: {lost} would no longer count, {gained} would start to count", k["kind"].as_str().unwrap_or("?"));
+                for (sign, key) in [("-", "lost_shown"), ("+", "gained_shown")] {
+                    for x in k[key].as_array().into_iter().flatten() {
+                        println!("  {sign} {}", x.as_str().unwrap_or("?"));
+                    }
+                }
+            }
+            if !any {
+                println!("Nothing that counts now would change.");
+            }
+        }
         NodeCliCommand::Cosign { node, dry_run } => {
             let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
             let mut signed = 0u64;
@@ -3774,6 +3876,16 @@ fn localize_clap_command(cmd: clap::Command, locale: Locale) -> clap::Command {
             let c = set_arg_help(c, "file", "表格文件（CSV，第一行为列名）");
             let c = set_arg_help(c, "dry_run", "只预览这份清单的结果，不签发任何记录");
             set_arg_help(c, "include_unknown", "本节点没有任何记录的对象也一并签发")
+        });
+        let s = localize_sub(s, "sources", |c| {
+            let c = c.about("查看未置顶的对等节点带进来了什么：本节点不认识的作者的记录，按最先带它进来的节点统计");
+            let c = set_arg_help(c, "peer", "列出这个节点带进来的记录的作者（地址以第一张列表显示的为准）");
+            set_arg_help(c, "csv", "与 --peer 一起用：输出成 ban-list --file 可以直接读取的表格")
+        });
+        let s = localize_sub(s, "list-impact", |c| {
+            let c = c.about("提议变更锚点名单之前：列出按变更后的名单，哪些裁定（封禁、隐藏、分类锁定、老用户、单元）会失效或开始生效");
+            let c = set_arg_help(c, "add", "拟加入的节点密钥编号，逗号分隔");
+            set_arg_help(c, "remove", "拟移除的节点密钥编号，逗号分隔")
         });
         localize_sub(s, "cosign", |c| {
             let c = c.about("附议其他锚点节点已签发、但尚未过半生效的封禁和隐藏");

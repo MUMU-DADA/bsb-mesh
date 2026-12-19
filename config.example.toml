@@ -271,6 +271,16 @@ surge_multiple = 3
 # A segment or vote posted directly whose date lies further back than this is not taken
 # (the date in a record is written by its author)
 max_past_skew_secs = 1800
+# What peers bring that this node's operator did NOT pin ([federation] pinned_peers): records of
+# authors this node does not know (no key of a unit, no regular contributor). The same three
+# modes, with a switch of its own. Under "enforce" such a record is not taken beyond the limits
+# below and stays with the peer until a pinned peer has it, or until tomorrow; records of known
+# authors and everything from pinned peers are always taken. Pin the nodes you take on their
+# word (the anchor nodes), and ask the anchor nodes' operators to pin yours.
+sync_mode = "observe"
+# From one unpinned peer in a day, and from all unpinned peers together
+sync_new_records_per_peer_per_day = 300
+sync_new_records_per_day = 2000
 
 [logging]
 # Structured zero-PII audit & slow-request log line format on stdout: "text" (default) or "json"

@@ -188,6 +188,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/node/suspicious", get(crate::moderation::get_node_suspicious))
         .route("/api/node/ban-list", post(crate::moderation::post_node_ban_list))
         .route("/api/node/cosign", post(crate::moderation::post_node_cosign))
+        .route("/api/node/sources", get(crate::moderation::get_node_sources))
+        .route("/api/node/list-impact", post(crate::moderation::post_node_list_impact))
         .with_state(state.clone());
 
     let traffic_state = state.clone();

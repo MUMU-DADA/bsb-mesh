@@ -538,6 +538,12 @@ Then set `mode = "enforce"` and restart. A request over a limit is answered `429
 
 Independent of `[risk]` and always on: the door of an anchor node's bridge is careful with votes against segments (`[legacy_bridge] guard_votes`, section 7).
 
+**What unpinned peers bring** (`sync_mode`, a switch of its own, `observe` by default). Anybody can run a node, and what a node stored other nodes pull from it: a way around every door. So a node counts what peers bring that its operator did not pin (`[federation] pinned_peers`): records of authors it does not know (no key of a unit, no regular contributor). Under `sync_mode = "enforce"` it takes 300 such records a day from one unpinned peer and 2,000 from all of them together; what is beyond that stays with the peer until a pinned peer has it, or until tomorrow. Records of known authors, appointments, resolutions and ballots, and everything from pinned peers are always taken, and a peer is never blamed for what was left with it. On a peer's account is only what was new to the node; and since every node counts for itself, the network as a whole takes at most these numbers once per node that enforces them and that others pin (with three anchor nodes: three times). This is the one setting with which a node does not take everything another node stored, so:
+
+- pin the nodes you take on their word, as a rule the anchor nodes; what an anchor node took reaches everybody;
+- if you run a community node with users of its own, ask the anchor nodes' operators to pin it, or its newcomers' records reach the network 300 a day per anchor node;
+- `bsb-mesh node sources` shows what unpinned peers brought (the node notes the peer a record of an unknown author first came from; this is not stored in the records and not passed on), `bsb-mesh node sources --peer <url> --csv` gives the authors as a table for `ban-list`.
+
 **Those who misbehave** (anchor nodes):
 
 ```bash

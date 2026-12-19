@@ -66,10 +66,12 @@ pub enum Rule {
     TrustedCap,
     StaleDate,
     Duplicate,
+    SyncPeerDay,
+    SyncDay,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 14] = [
+    pub const ALL: [Rule; 16] = [
         Rule::IdentTenMin,
         Rule::IdentDaySubmits,
         Rule::IdentDayVotes,
@@ -84,6 +86,8 @@ impl Rule {
         Rule::TrustedCap,
         Rule::StaleDate,
         Rule::Duplicate,
+        Rule::SyncPeerDay,
+        Rule::SyncDay,
     ];
 
     pub fn name(self) -> &'static str {
@@ -102,6 +106,8 @@ impl Rule {
             Rule::TrustedCap => "trusted_cap",
             Rule::StaleDate => "stale_date",
             Rule::Duplicate => "duplicate",
+            Rule::SyncPeerDay => "sync_peer_day",
+            Rule::SyncDay => "sync_day",
         }
     }
 
@@ -124,6 +130,8 @@ impl Rule {
             Rule::TrustedCap => "this key is far above its usual volume; held until tomorrow",
             Rule::StaleDate => "the date of this record is too far in the past",
             Rule::Duplicate => "this segment has already been submitted",
+            Rule::SyncPeerDay => "enough records of unknown authors from this peer for today",
+            Rule::SyncDay => "enough records of unknown authors from unpinned peers for today",
         }
     }
 
@@ -311,6 +319,10 @@ fn over(have: u32, more: u32, limit: u32) -> bool {
 #[derive(Debug, Clone, Serialize)]
 pub struct RiskStatus {
     pub mode: RiskMode,
+    /// The same switch for what unpinned peers bring (`sync_mode`), and how many records of
+    /// authors this node does not know it took from them today.
+    pub sync_mode: RiskMode,
+    pub sync_taken_today: u32,
     /// Per limit: how often it refused, and how often it would have under `observe`.
     pub rules: Vec<RuleCount>,
     pub surge_line_per_10min: u32,
@@ -333,6 +345,9 @@ pub struct Risk {
     addrs: DashMap<String, AddrCount>,
     videos: DashMap<String, (u64, u32)>,
     surge: Mutex<Surge>,
+    /// peer -> (day, records of unknown authors taken from it), and the same for all of them.
+    sync_peers: DashMap<String, (u64, u32)>,
+    sync_all: Mutex<(u64, u32)>,
     refused: Vec<AtomicU64>,
     would_refuse: Vec<AtomicU64>,
     last_log: Mutex<Option<Instant>>,
@@ -346,6 +361,8 @@ impl Risk {
             addrs: DashMap::new(),
             videos: DashMap::new(),
             surge: Mutex::new(Surge::default()),
+            sync_peers: DashMap::new(),
+            sync_all: Mutex::new((0, 0)),
             refused: Rule::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
             would_refuse: Rule::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
             last_log: Mutex::new(None),
@@ -379,7 +396,7 @@ impl Risk {
                 if let Some(addr) = req.addr {
                     self.note_refusal(addr, now_ms);
                 }
-                self.note(refusal.rule, req.ident);
+                self.note(refusal.rule, req.ident, self.cfg.mode == RiskMode::Enforce);
                 if self.cfg.mode == RiskMode::Enforce {
                     Some(refusal)
                 } else {
@@ -396,18 +413,100 @@ impl Risk {
         match self.cfg.mode {
             RiskMode::Off => false,
             RiskMode::Observe => {
-                self.note(rule, ident);
+                self.note(rule, ident, false);
                 false
             }
             RiskMode::Enforce => {
-                self.note(rule, ident);
+                self.note(rule, ident, true);
                 true
             }
         }
     }
 
-    fn note(&self, rule: Rule, ident: &str) {
-        let enforce = self.cfg.mode == RiskMode::Enforce;
+    pub fn sync_mode(&self) -> RiskMode {
+        self.cfg.sync_mode
+    }
+
+    fn sync_counts(&self, peer: &str, day: u64) -> (u32, u32) {
+        let of_peer = self.sync_peers.get(peer).filter(|c| c.0 == day).map(|c| c.1).unwrap_or(0);
+        let all = self.sync_all.lock().unwrap_or_else(|e| e.into_inner());
+        (of_peer, if all.0 == day { all.1 } else { 0 })
+    }
+
+    /// How many more records by authors this node does not know it takes today from this peer,
+    /// which its operator did not pin. `None`: no limit applies (the switch is off, or the node
+    /// only observes); the caller tells `sync_stored` what it took all the same.
+    ///
+    /// This is the one place where a node does not take what another node stored: a record an
+    /// unpinned peer holds beyond its day stays there until a pinned peer (an anchor node, as a
+    /// rule) has it, or until tomorrow. So an operator pins the nodes whose records it takes on
+    /// their word, and everybody else's flood ends at the peers that took it.
+    pub fn sync_room(&self, peer: &str, now_ms: u64) -> Option<u32> {
+        if self.cfg.sync_mode != RiskMode::Enforce {
+            return None;
+        }
+        let (of_peer, of_all) = self.sync_counts(peer, day_of(now_ms));
+        let room = |have: u32, limit: u32| if limit == 0 { u32::MAX } else { limit.saturating_sub(have) };
+        Some(
+            room(of_peer, self.cfg.sync_new_records_per_peer_per_day)
+                .min(room(of_all, self.cfg.sync_new_records_per_day)),
+        )
+    }
+
+    /// `stored` records of unknown authors were taken from this unpinned peer and are new to
+    /// this node, and `left` were left with it. Counted after the fact: what this node got from
+    /// somebody else in the meantime is not on the peer's account.
+    pub fn sync_stored(&self, peer: &str, stored: u32, left: u32, now_ms: u64) {
+        if self.cfg.sync_mode == RiskMode::Off || (stored == 0 && left == 0) {
+            return;
+        }
+        let day = day_of(now_ms);
+        let (of_peer, of_all) = self.sync_counts(peer, day);
+        let (lim_peer, lim_all) =
+            (self.cfg.sync_new_records_per_peer_per_day, self.cfg.sync_new_records_per_day);
+        // The limit that is the nearer one is the one that was met.
+        let room = |have: u32, limit: u32| if limit == 0 { u32::MAX } else { limit.saturating_sub(have) };
+        let rule = if room(of_peer, lim_peer) <= room(of_all, lim_all) { Rule::SyncPeerDay } else { Rule::SyncDay };
+        if self.cfg.sync_mode == RiskMode::Enforce {
+            for _ in 0..left {
+                self.note(rule, peer, true);
+            }
+        } else {
+            // What an enforcing door would have left: the part of `stored` beyond the limits.
+            let beyond = |have: u32, limit: u32| {
+                if limit == 0 { 0 } else { have.saturating_add(stored).saturating_sub(limit.max(have)) }
+            };
+            for _ in 0..beyond(of_peer, lim_peer).max(beyond(of_all, lim_all)) {
+                self.note(rule, peer, false);
+            }
+        }
+        if stored == 0 {
+            return;
+        }
+        if self.sync_peers.len() < MAX_ADDRS || self.sync_peers.contains_key(peer) {
+            let mut c = self.sync_peers.entry(peer.to_string()).or_insert((day, 0));
+            if c.0 != day {
+                *c = (day, 0);
+            }
+            c.1 = c.1.saturating_add(stored);
+        }
+        let mut all = self.sync_all.lock().unwrap_or_else(|e| e.into_inner());
+        if all.0 != day {
+            *all = (day, 0);
+        }
+        all.1 = all.1.saturating_add(stored);
+    }
+
+    /// Nothing more is taken from this unpinned peer today (so there is no point in asking it
+    /// what it has that this node has not). Only a door that enforces says so.
+    pub fn sync_exhausted(&self, peer: &str, now_ms: u64) -> bool {
+        if self.cfg.sync_mode != RiskMode::Enforce {
+            return false;
+        }
+        self.sync_room(peer, now_ms) == Some(0)
+    }
+
+    fn note(&self, rule: Rule, ident: &str, enforce: bool) {
         let table = if enforce { &self.refused } else { &self.would_refuse };
         table[rule.index()].fetch_add(1, Ordering::Relaxed);
         // One line a minute at most: a flood must not fill the log.
@@ -612,6 +711,7 @@ impl Risk {
         self.idents.retain(|_, c| c.day == day || c.slot == slot);
         self.addrs.retain(|_, a| a.day == day || a.watch_until_ms > now_ms);
         self.videos.retain(|_, v| v.0 == day);
+        self.sync_peers.retain(|_, c| c.0 == day);
     }
 
     pub fn status(&self, now_ms: u64) -> RiskStatus {
@@ -620,8 +720,14 @@ impl Risk {
             surge.roll(slot_of(now_ms), &self.cfg);
             (surge.line, surge.count, surge.history.len())
         };
+        let sync_taken_today = {
+            let all = self.sync_all.lock().unwrap_or_else(|e| e.into_inner());
+            if all.0 == day_of(now_ms) { all.1 } else { 0 }
+        };
         RiskStatus {
             mode: self.cfg.mode,
+            sync_mode: self.cfg.sync_mode,
+            sync_taken_today,
             rules: Rule::ALL
                 .iter()
                 .map(|r| RuleCount {
@@ -1031,6 +1137,52 @@ mod tests {
         assert!(!risk(RiskMode::Off).refuses(Rule::StaleDate, "k"));
         assert!(!risk(RiskMode::Observe).refuses(Rule::StaleDate, "k"));
         assert!(risk(RiskMode::Enforce).refuses(Rule::StaleDate, "k"));
+    }
+
+    #[test]
+    fn an_unpinned_peer_brings_so_many_records_of_unknown_authors_a_day() {
+        let cfg = RiskConfig {
+            sync_mode: RiskMode::Enforce,
+            sync_new_records_per_peer_per_day: 3,
+            sync_new_records_per_day: 5,
+            ..RiskConfig::default()
+        };
+        let r = Risk::new(cfg.clone());
+        // A page of five: three have room, two are left with the peer.
+        assert_eq!(r.sync_room("p1", T0), Some(3));
+        r.sync_stored("p1", 3, 2, T0);
+        assert_eq!(r.sync_room("p1", T0), Some(0));
+        assert!(r.sync_exhausted("p1", T0) && !r.sync_exhausted("p2", T0));
+        // All unpinned peers together: five, so another peer has room for two.
+        assert_eq!(r.sync_room("p2", T0), Some(2));
+        r.sync_stored("p2", 2, 3, T0);
+        assert!(r.sync_exhausted("p3", T0), "the day of all of them is used up");
+        // What the node got from somebody else in the meantime is not on a peer's account.
+        r.sync_stored("p3", 0, 0, T0);
+        let st = r.status(T0);
+        let get = |name: &str| st.rules.iter().find(|x| x.rule == name).map(|x| (x.refused, x.would_refuse));
+        assert_eq!((get("sync_peer_day"), get("sync_day")), (Some((2, 0)), Some((3, 0))));
+        assert_eq!(st.sync_taken_today, 5);
+        // Tomorrow is another day.
+        assert_eq!(r.sync_room("p1", T0 + DAY_MS), Some(3));
+        r.sync_stored("p1", 1, 0, T0 + DAY_MS);
+        assert_eq!(r.status(T0 + DAY_MS).sync_taken_today, 1);
+
+        // Observing (the default): no limit applies, and what would have been left is counted.
+        assert_eq!(RiskConfig::default().sync_mode, RiskMode::Observe);
+        let r = Risk::new(RiskConfig { sync_mode: RiskMode::Observe, ..cfg.clone() });
+        assert_eq!(r.sync_room("p1", T0), None);
+        r.sync_stored("p1", 2, 0, T0);
+        r.sync_stored("p1", 3, 0, T0);
+        assert!(!r.sync_exhausted("p1", T0));
+        let st = r.status(T0);
+        assert_eq!(st.rules.iter().find(|x| x.rule == "sync_peer_day").map(|x| x.would_refuse), Some(2));
+        assert_eq!(st.sync_taken_today, 5);
+        // The switch of the door for clients is another one.
+        let r = Risk::new(RiskConfig { mode: RiskMode::Enforce, sync_mode: RiskMode::Off, ..cfg });
+        assert_eq!(r.sync_room("p1", T0), None);
+        r.sync_stored("p1", 9, 0, T0);
+        assert_eq!(r.status(T0).sync_taken_today, 0);
     }
 
     #[test]

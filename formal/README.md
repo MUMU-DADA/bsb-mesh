@@ -264,6 +264,11 @@ These are not defects; they follow from the rules, and the model states them exa
   model takes "the signature verifies" as a fact about a record.
 - What a node does at its own door for its own protection (rate limits, quotas, surge, `[risk]`): these
   are not rules of the network, and the model shows they cannot change what nodes agree on.
+  One setting is outside that statement: `[risk] sync_mode = "enforce"`. With it a node takes
+  records of authors it does not know from peers its operator did not pin only up to a number
+  a day, so "what a node stored is taken from it" (above) then holds for pinned peers and for
+  known authors; the rest waits until a pinned peer has it. Nobody is blamed for such a record,
+  and the default (`observe`) changes nothing.
 - The Rust code as such. The model is written by hand, following the code step by step, and the
   two are kept in step by reading them side by side and by the comparison described above. A
   change of the rules should be made here first, and the cases printed again.
