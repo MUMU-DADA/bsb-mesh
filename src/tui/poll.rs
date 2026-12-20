@@ -5,7 +5,7 @@
 
 use super::live::Own;
 use super::look::{node_fits, Look, Site, Wanted, NODE_LIST_DAYS};
-use super::theme::{now_ms, num};
+use super::theme::{now_ms, num, short_key};
 use super::wizard::{self, Deploy};
 use crate::config::Config;
 use crate::council_client;
@@ -109,6 +109,12 @@ pub enum Event {
     Seen { look: Look, answer: Result<Value, String> },
     Probe(Box<NetworkFootprintProbe>),
     Done(Done),
+    /// What page 8 shows (`guard::Guard::data`).
+    Guard(Result<Value, String>),
+    /// What a list of bans read from `file` comes to (the node's dry run).
+    BanPlan { file: String, csv: String, answer: Result<Value, String> },
+    /// What a change of the anchor list would change in what counts (`/api/node/list-impact`).
+    ListImpact { add: Vec<String>, remove: Vec<String>, reason: String, answer: Result<Value, String> },
 }
 
 /// Things the pages ask for.
@@ -120,6 +126,11 @@ pub enum Work {
     Look(Look),
     Probe { use_builtin: bool, network_file: String, config: Option<PathBuf>, lang: Locale },
     Act(Action, Locale),
+    /// What page 8 shows.
+    Guard,
+    /// Read a list of bans and ask the node what it comes to, signing nothing.
+    BanPlan { file: String },
+    ListImpact { add: Vec<String>, remove: Vec<String>, reason: String },
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +142,19 @@ pub enum Action {
     Uninstall { config: PathBuf, data_dir: PathBuf },
     SaveConfig { config: PathBuf, overrides: NodeOverrides },
     Deploy(Box<Deploy>),
+    /// Second what other anchor nodes signed and is not in force yet.
+    Cosign,
+    /// Sign a list of bans (the table as read).
+    BanList { csv: String },
+    /// Write the list of suspicious contributors as a table `BanList` reads.
+    SaveSuspicious { path: PathBuf },
+    /// A resolution of the anchor nodes: anchor nodes to add or remove, or a newer rule set.
+    Propose { config: PathBuf, add: Vec<String>, remove: Vec<String>, rules_to: Option<u32>, reason: String },
+    /// This anchor node steps down.
+    Resign { config: PathBuf, reason: String },
+    /// Write this node's chain file (the decided steps of its anchor list) out, or take one in.
+    ExportChain { config: PathBuf, path: PathBuf },
+    ImportChain { config: PathBuf, path: PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +430,26 @@ pub async fn work(
                         wizard::run_probe(use_builtin, &network_file, config.as_deref(), lang).await;
                     let _ = events.send(Event::Probe(Box::new(found)));
                 }
+                Work::Guard => {
+                    let answer = guard_data(&node).await.map_err(|e| plain(&e));
+                    let _ = events.send(Event::Guard(answer));
+                }
+                Work::BanPlan { file } => {
+                    let (csv, answer) = match tokio::fs::read_to_string(&file).await {
+                        Err(e) => (String::new(), Err(format!("{file}: {e}"))),
+                        Ok(csv) => {
+                            let body = json!({ "csv": csv, "dry_run": true });
+                            let answer = node.post("/api/node/ban-list", &body).await.map_err(|e| plain(&e));
+                            (csv, answer)
+                        }
+                    };
+                    let _ = events.send(Event::BanPlan { file, csv, answer });
+                }
+                Work::ListImpact { add, remove, reason } => {
+                    let body = json!({ "add": add, "remove": remove });
+                    let answer = node.post("/api/node/list-impact", &body).await.map_err(|e| plain(&e));
+                    let _ = events.send(Event::ListImpact { add, remove, reason, answer });
+                }
                 Work::Act(action, lang) => {
                     let title = wizard::failure_title(&action, lang);
                     let done = act(&node, action, lang).await.unwrap_or_else(|e| Done {
@@ -529,6 +573,30 @@ fn systemctl(verb: &str) -> Result<()> {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(())
+}
+
+/// What page 8 shows: the door's counts, the suspicious contributors, and what waits to be
+/// seconded (`null` where the node is no anchor node: it seconds nothing).
+async fn guard_data(node: &Node) -> Result<Value> {
+    let risk = node.ask("/api/node/risk", &[]).await?;
+    let suspicious = node.ask("/api/node/suspicious", &[]).await?;
+    let cosign = node.post("/api/node/cosign", &json!({ "dry_run": true })).await.ok();
+    Ok(json!({ "risk": risk, "suspicious": suspicious["suspicious"], "cosign": cosign }))
+}
+
+/// Post the same request again while the node signs a share of it each time (every statement
+/// costs a proof of work) and says some are `left`. Returns how many were signed in all.
+async fn sign_all(node: &Node, path: &str, body: &Value) -> Result<u64> {
+    let mut signed = 0;
+    for _ in 0..1000 {
+        let answer = node.post(path, body).await?;
+        let now = answer["signed"].as_u64().unwrap_or(0);
+        signed += now;
+        if now == 0 || answer["left"].as_u64().unwrap_or(0) == 0 {
+            break;
+        }
+    }
+    Ok(signed)
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -658,12 +726,158 @@ async fn act(node: &Node, action: Action, lang: Locale) -> Result<Done> {
             };
             Done { is_error: !there.runs, ..done(title, there.text, After::Reload(there.config)) }
         }
+        Action::Cosign => {
+            let n = sign_all(node, "/api/node/cosign", &json!({})).await?;
+            let body = match lang {
+                Locale::En => format!("Seconded {n} statement(s). Other nodes will have them within a minute or so."),
+                Locale::ZhCn => format!("已附议 {n} 条，其他节点一分钟左右就能看到。"),
+            };
+            done(lang.pick("Seconded", "附议完成"), body, After::Refresh)
+        }
+        Action::BanList { csv } => {
+            let n = sign_all(node, "/api/node/ban-list", &json!({ "csv": csv })).await?;
+            let body = match lang {
+                Locale::En => format!("Signed {n} statement(s). Other nodes will have them within a minute or so."),
+                Locale::ZhCn => format!("已签 {n} 条，其他节点一分钟左右就能看到。"),
+            };
+            done(lang.pick("Signed", "签好了"), body, After::Refresh)
+        }
+        Action::SaveSuspicious { path } => {
+            let table = node.get("/api/node/suspicious", &[("format", "csv".into())]).await?.text().await?;
+            let rows = table.lines().count().saturating_sub(1);
+            let shown = path.display().to_string();
+            blocking(move || Ok(std::fs::write(&path, table)?)).await?;
+            let body = match lang {
+                Locale::En => format!("{rows} row(s) written to {shown}."),
+                Locale::ZhCn => format!("已把 {rows} 行写进 {shown}。"),
+            };
+            done(lang.pick("Saved", "已保存"), body, After::Nothing)
+        }
+        Action::Propose { config, add, remove, rules_to, reason } => {
+            let p = council_client::propose(&config, None, false, &add, &remove, rules_to, &reason, None).await?;
+            let body = match lang {
+                Locale::En => format!(
+                    "Resolution {} is out. The other anchor nodes have {} to vote; this node counts as one of the {} approvals needed.",
+                    short_key(&p.resolution_id),
+                    council_client::span(p.voting_secs * 1000),
+                    p.needed
+                ),
+                Locale::ZhCn => format!(
+                    "决议 {} 已发出。其他锚点有 {} 投票；本节点已算 1 票赞成，共需 {} 票。",
+                    short_key(&p.resolution_id),
+                    council_client::span(p.voting_secs * 1000),
+                    p.needed
+                ),
+            };
+            done(lang.pick("Proposed", "决议已发起"), body, After::Refresh)
+        }
+        Action::Resign { config, reason } => {
+            let p = council_client::resign(&config, None, false, &reason).await?;
+            let body = match lang {
+                Locale::En => format!(
+                    "The resignation {} is out. It takes effect after the notice period of {}; until then it can be taken back on the council page (vote against it).",
+                    short_key(&p.resolution_id),
+                    council_client::span(p.notice_ms)
+                ),
+                Locale::ZhCn => format!(
+                    "退出锚点的声明 {} 已发出，公示期 {} 结束后生效；在那之前可以在治理页对它投反对票撤回。",
+                    short_key(&p.resolution_id),
+                    council_client::span(p.notice_ms)
+                ),
+            };
+            done(lang.pick("Stepping down", "已申请退出"), body, After::Refresh)
+        }
+        Action::ExportChain { config, path } => {
+            let shown = path.display().to_string();
+            let digest = blocking(move || {
+                let (text, digest) = council_client::export_chain(&config)?;
+                std::fs::write(&path, text)?;
+                Ok(digest)
+            })
+            .await?;
+            let body = match lang {
+                Locale::En => format!("Written to {shown} (fingerprint {}).", short_key(&digest)),
+                Locale::ZhCn => format!("已写进 {shown}（指纹 {}）。", short_key(&digest)),
+            };
+            done(lang.pick("Saved", "已导出"), body, After::Nothing)
+        }
+        Action::ImportChain { config, path } => {
+            let (steps, digest) = blocking(move || council_client::import_chain(&config, &path)).await?;
+            let body = match lang {
+                Locale::En => format!("Taken in: {steps} decided step(s), fingerprint {}.", short_key(&digest)),
+                Locale::ZhCn => format!("已导入：{steps} 步定案记录，指纹 {}。", short_key(&digest)),
+            };
+            done(lang.pick("Imported", "已导入"), body, After::Refresh)
+        }
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A made-up node on this machine that answers `path` with the given answers in turn, and
+    /// counts the questions.
+    async fn fake_node(routes: Vec<(&'static str, Vec<(u16, Value)>)>) -> (Node, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::routing::any;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut router = axum::Router::new();
+        for (path, answers) in routes {
+            let (asked, answers) = (asked.clone(), Arc::new(Mutex::new(answers.into_iter())));
+            router = router.route(
+                path,
+                any(move || {
+                    let (asked, answers) = (asked.clone(), answers.clone());
+                    async move {
+                        asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let (status, body) = answers.lock().unwrap().next().unwrap_or((500, Value::Null));
+                        (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(body))
+                    }
+                }),
+            );
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let target = Target { base_url, db_path: PathBuf::new(), data_dir: PathBuf::new(), token: Some("t".into()) };
+        (Node::new(target, Arc::new(Mutex::new(Own::default()))), asked)
+    }
+
+    #[tokio::test]
+    async fn signing_goes_on_until_nothing_is_left() {
+        let answers = vec![
+            (200, json!({"signed": 25, "left": 30})),
+            (200, json!({"signed": 25, "left": 5})),
+            (200, json!({"signed": 5, "left": 0})),
+            (200, json!({"signed": 99, "left": 0})),
+        ];
+        let (node, asked) = fake_node(vec![("/api/node/cosign", answers)]).await;
+        assert_eq!(sign_all(&node, "/api/node/cosign", &json!({})).await.unwrap(), 55);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // A node that signs nothing more (a statement it cannot sign) does not keep it asking.
+        let (node, asked) = fake_node(vec![("/api/node/ban-list", vec![(200, json!({"signed": 0, "left": 4}))])]).await;
+        assert_eq!(sign_all(&node, "/api/node/ban-list", &json!({"csv": ""})).await.unwrap(), 0);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A refusal is an error, with the node's words.
+        let (node, _) = fake_node(vec![("/api/node/cosign", vec![(403, json!("this node is not an anchor node"))])]).await;
+        let e = sign_all(&node, "/api/node/cosign", &json!({})).await.unwrap_err();
+        assert!(e.to_string().contains("not an anchor node"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_door_page_gets_all_three_answers_and_no_seconding_where_the_node_may_not() {
+        let risk = json!({"status": {"mode": "observe"}, "limits": {}});
+        let (node, _) = fake_node(vec![
+            ("/api/node/risk", vec![(200, risk.clone())]),
+            ("/api/node/suspicious", vec![(200, json!({"suspicious": [{"subject_id": "x"}]}))]),
+            ("/api/node/cosign", vec![(403, json!("this node is not an anchor node"))]),
+        ])
+        .await;
+        let d = guard_data(&node).await.unwrap();
+        assert_eq!(d["risk"], risk);
+        assert_eq!(d["suspicious"][0]["subject_id"], "x");
+        assert!(d["cosign"].is_null(), "{d}");
+    }
 
     #[test]
     fn the_token_stays_on_this_machine() {

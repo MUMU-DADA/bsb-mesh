@@ -115,6 +115,10 @@ impl App {
                 let id = d.id.clone();
                 return self.open_detail(Kind::User, &id);
             }
+            KeyCode::Char('x') if d.id.len() == 64 => {
+                let id = d.id.clone();
+                return self.ask_hide_profile(id);
+            }
             KeyCode::Char('d') if d.kind == Kind::Node => {
                 d.days = if d.days == 30 { 90 } else { 30 };
                 (d.cursor, d.at) = (None, 0);

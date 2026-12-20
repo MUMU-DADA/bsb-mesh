@@ -280,7 +280,7 @@ fn help(lang: Locale) -> Vec<(&'static str, &'static str)> {
     let p = |en, zh| lang.pick(en, zh);
     vec![
         ("", p("Everywhere", "任何页面")),
-        ("1-7 Tab ←→", p("change the page", "切换页面")),
+        ("1-8 Tab ←→", p("change the page", "切换页面")),
         ("/", p("search: users, nodes, videos", "搜索：用户、节点、视频")),
         (p("Enter", "回车"), p("open the record of the chosen user or node", "看选中的用户或节点的详情")),
         ("g", p("announcements of the network", "看主网公告")),
@@ -296,6 +296,13 @@ fn help(lang: Locale) -> Vec<(&'static str, &'static str)> {
         ("", p("Nodes, council, log", "节点、治理、日志")),
         ("c", p("nodes: compare the data of all peers", "节点页：和所有节点核对数据")),
         ("v", p("council: vote on the chosen resolution", "治理页：给选中的决议投票")),
+        ("p u x", p("council: propose, newer rule set, step down", "治理页：发起决议、改用新规则、退出锚点")),
+        ("e i", p("council: write out, take in the chain file", "治理页：导出、导入名单链档案")),
         ("f", p("log: show only one kind", "日志页：只看某一类")),
+        ("", p("Door (page 8, on the node's machine)", "门口（第 8 页，在节点本机上）")),
+        ("t", p("suspicious, waiting to be seconded", "可疑清单、等附议的")),
+        ("s b", p("second them all, sign a list of bans", "全部附议、按清单批量封禁")),
+        ("c", p("save the suspicious list as a table", "把可疑清单存成表格")),
+        ("x", p("in a record: hide the profile (anchor nodes)", "详情里：隐藏资料（锚点节点）")),
     ]
 }

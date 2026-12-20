@@ -212,6 +212,8 @@ fn every_page_fits_every_window() {
                 Page::Council => &["✓"],
                 Page::Logs => &["1890 ms", "/api/skipSegments/{prefix} ×4", "Mozilla/5.0"],
                 Page::Settings => &["Bilibili"],
+                // (No answer of the node yet: the page says it is asking.)
+                Page::Guard => &[lang.pick("Asking", "正在向节点读取")],
             };
             for w in wanted {
                 assert!(shown.contains(w), "{page:?} {lang:?} {w}\n{shown}");
@@ -506,6 +508,7 @@ fn the_demo_shows_every_page_and_says_what_it_is() {
             lang.pick("partofthename", "写一部分就行"),
             "/api/skipSegments/{prefix}",
             lang.pick("AsmallmachineinTokyo", "东京的小机器"),
+            "14/20",
         ]) {
             d.r.app.open(page);
             d.pass(1);
@@ -794,4 +797,168 @@ fn the_community_says_whose_work_counted_today() {
             "{shown}"
         );
     }
+}
+
+fn guard_answer() -> Value {
+    json!({
+        "risk": {"status": {"mode": "observe", "sync_mode": "enforce", "sync_taken_today": 3,
+            "rules": [{"rule": "ident_10min", "refused": 0, "would_refuse": 4}, {"rule": "duplicate", "refused": 0, "would_refuse": 0}],
+            "surge_line_per_10min": 40, "surge_now": 2, "surge_windows_known": 10, "addresses_watched": 1, "identities_counted": 9}},
+        "suspicious": [{"subject_type": "pubkey", "subject_id": key('5'), "recent": 20, "recent_bad": 14, "standing": 1, "first_seen_ms": NOW, "banned": false}],
+        "cosign": {"pending": 1, "shown": [{"statement": {"subject_type": "pubkey", "subject_id": key('6'), "action": "ban", "reason": "刷广告"},
+            "anchor_nodes_asking": [key('d')]}], "signed": 0, "left": 1},
+    })
+}
+
+#[test]
+fn the_door_page_counts_and_seconds_and_signs_lists() {
+    let mut r = Rig::running(Locale::ZhCn);
+    r.press(&[KeyCode::Char('8')]);
+    assert!(r.asked().iter().any(|w| matches!(w, Work::Guard)), "the page asks the node");
+    r.app.on_event(Event::Guard(Ok(guard_answer())));
+    let shown = r.screen(110, 34);
+    for wanted in ["只观察", "拦截", "同一个人 10 分钟内的片段", "14 / 20", "可疑"] {
+        assert!(shown.contains(wanted), "{wanted}\n{shown}");
+    }
+    assert!(!shown.contains("重复提交"), "a limit that was never reached is left out\n{shown}");
+    // The other list, and seconding it.
+    r.press(&[KeyCode::Char('t')]);
+    let shown = r.screen(110, 34);
+    assert!(shown.contains("刷广告") && shown.contains("封禁"), "{shown}");
+    r.press(&[KeyCode::Char('s')]);
+    assert!(matches!(&r.app.modal, Modal::Confirm { body, .. } if body.contains("1 条")), "{:?}", r.app.modal);
+    r.press(&[YES]);
+    assert!(matches!(r.acted()[..], [Action::Cosign]));
+    // A list of bans: what it comes to first, then signing it.
+    r.app.modal = Modal::None;
+    r.press(&[KeyCode::Char('b')]).write("bans.csv");
+    assert!(matches!(&r.asked()[..], [Work::BanPlan { file }] if file == "bans.csv"));
+    let plan = json!({"list": {"rows": 3, "new": 2, "already_said": 1, "would_take_effect": 1, "unknown": [], "invalid": ["line 4: what"]}});
+    r.app.on_event(Event::BanPlan { file: "bans.csv".into(), csv: "subject_type,subject_id\n".into(), answer: Ok(plan) });
+    assert!(
+        matches!(&r.app.modal, Modal::Confirm { body, .. } if body.contains("要签：2 条") && body.contains("line 4: what")),
+        "{:?}",
+        r.app.modal
+    );
+    r.press(&[YES]);
+    assert!(matches!(&r.acted()[..], [Action::BanList { csv }] if csv.starts_with("subject_type")));
+    // The suspicious list as a table.
+    r.app.modal = Modal::None;
+    r.press(&[KeyCode::Char('t'), KeyCode::Char('c')]).write("/nonexistent-dir/s.csv");
+    assert!(matches!(&r.acted()[..], [Action::SaveSuspicious { path }] if path.ends_with("s.csv")));
+}
+
+#[test]
+fn the_door_page_is_only_for_the_nodes_own_machine_and_signing_only_for_anchor_nodes() {
+    let mut r = Rig::running(Locale::ZhCn);
+    r.app.target.token = None;
+    r.press(&[KeyCode::Char('8')]);
+    assert!(r.asked().is_empty());
+    assert!(r.screen(110, 34).contains("只能在节点本机上看"), "{}", r.screen(110, 34));
+    let mut r = Rig::running(Locale::ZhCn);
+    r.app.on_event(Event::Network(network(false)));
+    r.press(&[KeyCode::Char('8')]);
+    r.app.on_event(Event::Guard(Ok(json!({"risk": guard_answer()["risk"], "suspicious": [], "cosign": null}))));
+    r.press(&[KeyCode::Char('s')]);
+    assert_eq!(r.app.banner.as_deref(), Some("只有锚点节点才能签这些。"));
+    r.press(&[KeyCode::Char('t')]);
+    assert!(r.screen(110, 34).contains("只有锚点节点才附议"), "{}", r.screen(110, 34));
+    assert!(r.acted().is_empty());
+}
+
+#[test]
+fn an_anchor_node_proposes_steps_down_and_keeps_its_chain_file_from_the_council_page() {
+    let mut r = Rig::running(Locale::ZhCn);
+    r.press(&[KeyCode::Char('4')]);
+    // Somebody who is an anchor node already cannot be added.
+    r.press(&[KeyCode::Char('p')]).write(&key('d'));
+    assert!(matches!(&r.app.modal, Modal::Message { is_error: true, title, .. } if title == "已经是锚点"));
+    r.app.modal = Modal::None;
+    // Add one: the node says what that changes before anything is signed.
+    r.press(&[KeyCode::Char('p')]).write(&key('8').to_uppercase()).write("").write("欢迎");
+    let asked = r.asked();
+    assert!(
+        matches!(&asked[..], [Work::ListImpact { add, remove, reason }] if *add == [key('8')] && remove.is_empty() && reason == "欢迎"),
+        "{asked:?}"
+    );
+    let impact = json!({"impact": {"anchors_now": 2, "anchors_then": 3, "needed_now": 2, "needed_then": 2,
+        "kinds": [{"kind": "banned keys", "lost": 1, "gained": 0}]}});
+    r.app.on_event(Event::ListImpact { add: vec![key('8')], remove: vec![], reason: "欢迎".into(), answer: Ok(impact) });
+    assert!(
+        matches!(&r.app.modal, Modal::Confirm { body, .. } if body.contains("锚点：2 → 3") && body.contains("封禁的密钥：1 条不再算数")),
+        "{:?}",
+        r.app.modal
+    );
+    r.press(&[YES]);
+    assert!(matches!(&r.acted()[..], [Action::Propose { add, rules_to: None, .. }] if *add == [key('8')]));
+    // A newer rule set.
+    r.app.modal = Modal::None;
+    r.app.council.as_mut().unwrap()["active_rules_version"] = json!(8);
+    r.press(&[KeyCode::Char('u')]).write("新规则");
+    r.press(&[YES]);
+    let to = crate::network::MAX_SUPPORTED_RULES_VERSION;
+    assert!(to > 8 && matches!(&r.acted()[..], [Action::Propose { rules_to: Some(v), .. }] if *v == to));
+    // Stepping down.
+    r.app.modal = Modal::None;
+    r.press(&[KeyCode::Char('x')]).write("");
+    assert!(matches!(&r.app.modal, Modal::Confirm { body, .. } if body.contains("锚点 2 → 1")), "{:?}", r.app.modal);
+    r.press(&[YES]);
+    assert!(matches!(r.acted()[..], [Action::Resign { .. }]));
+    // The chain file, out and in.
+    r.app.modal = Modal::None;
+    r.press(&[KeyCode::Char('e')]).write("/nonexistent-dir/chain.json");
+    assert!(matches!(&r.acted()[..], [Action::ExportChain { path, .. }] if path.ends_with("chain.json")));
+    r.app.modal = Modal::None;
+    r.press(&[KeyCode::Char('i')]).write("chain.json").press(&[YES]);
+    assert!(matches!(&r.acted()[..], [Action::ImportChain { path, .. }] if path.ends_with("chain.json")));
+}
+
+#[test]
+fn only_anchor_nodes_propose_and_the_last_one_cannot_step_down() {
+    let mut r = Rig::running(Locale::ZhCn);
+    r.press(&[KeyCode::Char('4')]);
+    r.app.council.as_mut().unwrap()["list"] = json!([key('a')]);
+    r.press(&[KeyCode::Char('x')]);
+    assert!(r.app.banner.as_deref().is_some_and(|b| b.starts_with("最后一个锚点不能退出")));
+    r.app.on_event(Event::Network(network(false)));
+    for k in ['p', 'u', 'x'] {
+        r.press(&[KeyCode::Char(k)]);
+        assert_eq!(r.app.banner.as_deref(), Some("只有锚点节点能这样做。"), "{k}");
+    }
+    assert!(matches!(r.app.modal, Modal::None) && r.acted().is_empty());
+}
+
+#[test]
+fn an_anchor_node_hides_a_profile_from_its_record_and_shows_it_again() {
+    let mut r = Rig::running(Locale::ZhCn);
+    r.app.open_detail(detail::Kind::User, &key('5'));
+    r.press(&[KeyCode::Char('x')]);
+    assert!(matches!(&r.app.modal, Modal::Confirm { title, .. } if title == "隐藏资料？"));
+    r.press(&[YES]);
+    assert!(matches!(&r.acted()[..], [Action::Statement(b)] if *b == json!({"kind": "hide", "key": key('5'), "hidden": true})));
+    // Hidden by this node: the same key shows it again.
+    r.app.modal = Modal::None;
+    r.app.intros.insert(key('5'), json!({"bio": "", "hidden_by": [key('a')]}));
+    r.press(&[KeyCode::Char('x'), YES]);
+    assert!(matches!(&r.acted()[..], [Action::Statement(b)] if b["hidden"] == false));
+}
+
+#[test]
+fn the_door_page_and_the_new_council_steps_can_be_tried_in_the_demo() {
+    let mut d = Demo::new(Locale::ZhCn);
+    d.r.press(&[KeyCode::Char('8')]);
+    d.pass(1);
+    assert!(d.shown().contains("14/20"), "{}", d.shown());
+    d.r.press(&[KeyCode::Char('t'), KeyCode::Char('s'), YES]);
+    d.pass(2);
+    d.r.press(&[KeyCode::Esc]);
+    d.pass(1);
+    assert!(d.shown().contains("没有等本节点附议的"), "{}", d.shown());
+    d.r.press(&[KeyCode::Char('4'), KeyCode::Char('p')]).write(&"37b8".repeat(16)).write("").write("试一试");
+    d.pass(2);
+    d.r.press(&[YES]);
+    d.pass(2);
+    d.r.press(&[KeyCode::Esc]);
+    d.pass(1);
+    assert!(d.shown().contains("试一试"), "{}", d.shown());
 }

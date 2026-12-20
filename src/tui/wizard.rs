@@ -473,6 +473,12 @@ pub fn failure_title(action: &Action, lang: Locale) -> String {
         }
         Action::SaveConfig { .. } => lang.pick("The config was not saved", "配置没有保存"),
         Action::Deploy(_) => lang.pick("The deployment failed", "部署没有成功"),
+        Action::Cosign => lang.pick("Nothing was seconded", "没有附议成功"),
+        Action::BanList { .. } => lang.pick("The list was not signed", "清单没有签成"),
+        Action::SaveSuspicious { .. } | Action::ExportChain { .. } => lang.pick("Not saved", "没有保存成功"),
+        Action::Propose { .. } => lang.pick("The resolution was not proposed", "决议没有发起成功"),
+        Action::Resign { .. } => lang.pick("The resignation was not sent", "退出申请没有发出"),
+        Action::ImportChain { .. } => lang.pick("Not imported", "没有导入成功"),
     }
     .into()
 }

@@ -3,25 +3,23 @@
 //! per-resolution ballots (`council.vote`), full resolution audit inspection (`list`, `show`,
 //! `stats`), and chain maintenance (`adopt`, `establish`, `export`, `import`).
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use bsb_mesh::config::Config;
 use bsb_mesh::council::{
     self, short, ChainState, ChainStore, CouncilRules, MemberBallotStatus, PeerReport,
     ResolutionStatus, ResolutionView,
 };
 use bsb_mesh::council_client::{
-    cast_vote, check_signing_preconditions, fetch_status, http, local_rules, post_event, status_str,
+    self, cast_vote, fetch_status, http, span, status_str,
 };
-use bsb_mesh::crypto::NodeKeyPair;
 use bsb_mesh::db;
 use bsb_mesh::i18n::{active_locale, Locale};
 use bsb_mesh::network::NetworkParams;
 use bsb_mesh::protocol::{
-    now_unix_ms, CouncilProposePayload, CouncilVoteChoice, EventKind, EventOrigin, SignedEvent,
+    now_unix_ms, CouncilVoteChoice,
 };
 use bsb_mesh::trust::MembershipRules;
 use clap::{Args, Subcommand, ValueEnum};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -271,24 +269,6 @@ fn fmt_epoch(epoch: u64, sub_epoch: u64) -> String {
         format!("{epoch}.{sub_epoch}")
     } else {
         epoch.to_string()
-    }
-}
-
-fn span(ms: u64) -> String {
-    let s = ms / 1000;
-    match active_locale() {
-        Locale::En => match s {
-            0..=119 => format!("{s} s"),
-            120..=7199 => format!("{} min", s / 60),
-            7200..=172_799 => format!("{} h {} min", s / 3600, s % 3600 / 60),
-            _ => format!("{} d {} h", s / 86_400, s % 86_400 / 3600),
-        },
-        Locale::ZhCn => match s {
-            0..=119 => format!("{s} 秒"),
-            120..=7199 => format!("{} 分钟", s / 60),
-            7200..=172_799 => format!("{} 小时 {} 分", s / 3600, s % 3600 / 60),
-            _ => format!("{} 天 {} 小时", s / 86_400, s % 86_400 / 3600),
-        },
     }
 }
 
@@ -824,72 +804,21 @@ async fn propose(
     reason: String,
     custom_voting_secs: Option<u64>,
 ) -> Result<()> {
-    let cfg = Config::load(&at.config)?;
-    let kp = NodeKeyPair::load(&cfg.node.node_key_path)
-        .with_context(|| format!("cannot read this node's key {}", cfg.node.node_key_path.display()))?;
-    let me = kp.pubkey_hex();
-    let base = match &at.url {
-        Some(url) => url.trim_end_matches('/').to_string(),
-        None => bsb_mesh::state::local_connect_url_for_listen(&cfg.node.listen),
-    };
-    let client = http()?;
-    let (st, _) = fetch_status(&client, &base, Some(&me), None, false).await?;
-    let rules = local_rules(&at.config)?;
-    check_signing_preconditions(&st, &rules, &base, &me, at.force)?;
-
-    let parse_keys = |raws: Vec<String>| -> Result<Vec<String>> {
-        let mut set = BTreeSet::new();
-        for raw in raws {
-            let k = raw.trim().to_ascii_lowercase();
-            if k.len() != 64 || bsb_mesh::crypto::parse_hex_32(&k).is_err() {
-                bail!("'{raw}' is not a 64-character hex node key");
-            }
-            set.insert(k);
-        }
-        Ok(set.into_iter().collect())
-    };
-    let add = parse_keys(add_raw)?;
-    let remove = parse_keys(remove_raw)?;
-    if add.iter().any(|k| remove.contains(k)) {
-        bail!("--add and --remove cannot contain the same key");
-    }
-    let cur_rv = st.active_rules_version.max(bsb_mesh::network::RULES_VERSION);
-    let Some((resulting, next_rv)) =
-        council::apply_transition(&st.list, cur_rv, &add, &remove, upgrade_rules_to)
-    else {
-        bail!("those --add/--remove/--upgrade-rules-to arguments produce no valid transition from the current council state");
-    };
-    let voting_secs = custom_voting_secs.unwrap_or_else(|| rules.default_voting_secs());
-    if voting_secs < rules.min_voting_secs() || voting_secs > rules.max_voting_secs() {
-        bail!(
-            "voting window {} is outside this network's allowed bounds ({} .. {})",
-            span(voting_secs * 1000),
-            span(rules.min_voting_secs() * 1000),
-            span(rules.max_voting_secs() * 1000),
-        );
-    }
-
-    let payload = serde_json::to_value(CouncilProposePayload {
-        network: st.network_id.clone(),
-        epoch: st.epoch,
-        sub_epoch: st.sub_epoch,
-        add: add.clone(),
-        remove: remove.clone(),
-        rules_version: upgrade_rules_to,
-        reason: reason.clone(),
-        voting_secs,
-    })?;
-    let ev = SignedEvent::build_and_sign(
-        &kp,
-        EventOrigin::Native,
-        EventKind::CouncilPropose,
-        payload,
-        now_unix_ms(),
-        cfg.network.submit_pow_bits,
-    )?;
-    post_event(&client, &base, &ev).await?;
-
-    let is_self_resign = council::is_self_resignation(&me, &add, &remove, upgrade_rules_to);
+    let done = council_client::propose(
+        &at.config,
+        at.url.as_deref(),
+        at.force,
+        &add_raw,
+        &remove_raw,
+        upgrade_rules_to,
+        &reason,
+        custom_voting_secs,
+    )
+    .await?;
+    let council_client::Proposed { resolution_id, epoch, sub_epoch, add, remove, needed, voting_secs, .. } = &done;
+    let (cur_rv, next_rv, notice_ms) = (done.rules_now, done.rules_then, done.notice_ms);
+    let ev_id = resolution_id;
+    let is_self_resign = done.is_self_resignation;
     let loc = active_locale();
     match loc {
         Locale::En => {
@@ -901,28 +830,28 @@ async fn propose(
                     "Published independent council resolution:"
                 }
             );
-            println!("  Resolution ID : {}", ev.event_id);
-            println!("  Epoch         : {}", fmt_epoch(st.epoch, st.sub_epoch));
+            println!("  Resolution ID : {}", ev_id);
+            println!("  Epoch         : {}", fmt_epoch(*epoch, *sub_epoch));
             if is_self_resign {
                 println!(
                     "  Notice period : {} (1/1 self-approved; other anchors do not need to vote)",
-                    span(rules.notice_ms())
+                    span(notice_ms)
                 );
                 println!(
                     "  Cancel before : `bsb-mesh council veto --proposal {}` before the notice period ends",
-                    short(&ev.event_id)
+                    short(&ev_id)
                 );
             } else {
                 println!(
                     "  Voting window : {} (proposer counts as 1/{} approvals)",
-                    span(voting_secs * 1000),
-                    st.needed
+                    span(*voting_secs * 1000),
+                    needed
                 );
             }
-            for k in &add {
+            for k in add {
                 println!("  + {k}");
             }
-            for k in &remove {
+            for k in remove {
                 println!("  - {k}");
             }
             if next_rv > cur_rv {
@@ -931,7 +860,7 @@ async fn propose(
             if !reason.is_empty() {
                 println!("  Reason        : {reason}");
             }
-            if st.list.as_slice() == std::slice::from_ref(&me) && resulting.len() > 1 {
+            if done.no_longer_alone {
                 println!(
                     "\nNote: once this resolution takes effect, this node will no longer be the only anchor \
                      node. Add the other anchor nodes to `[federation] pinned_peers`."
@@ -947,28 +876,28 @@ async fn propose(
                     "已发布独立议会决议:"
                 }
             );
-            println!("  决议编号   : {}", ev.event_id);
-            println!("  所属纪元   : {}", fmt_epoch(st.epoch, st.sub_epoch));
+            println!("  决议编号   : {}", ev_id);
+            println!("  所属纪元   : {}", fmt_epoch(*epoch, *sub_epoch));
             if is_self_resign {
                 println!(
                     "  公示期     : {}（本人 1/1 确认，无需其他锚点投票）",
-                    span(rules.notice_ms())
+                    span(notice_ms)
                 );
                 println!(
                     "  撤销方式   : 公示期结束前可执行 `bsb-mesh council veto --proposal {}` 取消退位",
-                    short(&ev.event_id)
+                    short(&ev_id)
                 );
             } else {
                 println!(
                     "  表决窗口   : {}（发起人已自动计为 1/{} 票赞成）",
-                    span(voting_secs * 1000),
-                    st.needed
+                    span(*voting_secs * 1000),
+                    needed
                 );
             }
-            for k in &add {
+            for k in add {
                 println!("  + {k}");
             }
-            for k in &remove {
+            for k in remove {
                 println!("  - {k}");
             }
             if next_rv > cur_rv {
@@ -977,7 +906,7 @@ async fn propose(
             if !reason.is_empty() {
                 println!("  决议理由   : {reason}");
             }
-            if st.list.as_slice() == std::slice::from_ref(&me) && resulting.len() > 1 {
+            if done.no_longer_alone {
                 println!(
                     "\n提示：该决议生效后，本节点将不再是唯一的锚点节点。请将其他锚点节点加入 `[federation] pinned_peers`。"
                 );
@@ -988,34 +917,15 @@ async fn propose(
 }
 
 async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
-    let cfg = Config::load(&at.config)?;
-    let kp = NodeKeyPair::load(&cfg.node.node_key_path)
-        .with_context(|| format!("cannot read this node's key {}", cfg.node.node_key_path.display()))?;
-    let me = kp.pubkey_hex();
-    let base = match &at.url {
-        Some(url) => url.trim_end_matches('/').to_string(),
-        None => bsb_mesh::state::local_connect_url_for_listen(&cfg.node.listen),
-    };
-    let client = http()?;
-    let (st, _) = fetch_status(&client, &base, Some(&me), None, false).await?;
-    let rules = local_rules(&at.config)?;
-    check_signing_preconditions(&st, &rules, &base, &me, at.force)?;
-
-    if st.list.len() <= 1 {
-        bail!(
-            "cannot resign: this node ({}) is the last remaining anchor node (at least 1 anchor must remain). \
-             Use `bsb-mesh council propose --add <new-anchor> --remove {me}` to hand over authority instead.",
-            short(&me)
-        );
-    }
-
     if !yes {
+        let preview = council_client::resign_preview(&at.config, at.url.as_deref(), at.force).await?;
+        let (me, n) = (&preview.me, preview.anchors_now);
         match active_locale() {
             Locale::En => {
                 println!("Unilateral anchor self-resignation preview:");
                 println!("  Anchor key    : {me}");
-                println!("  Current roster: {} -> {} anchor(s)", st.list.len(), st.list.len() - 1);
-                println!("  Notice period : {}", span(rules.notice_ms()));
+                println!("  Current roster: {} -> {} anchor(s)", n, n - 1);
+                println!("  Notice period : {}", span(preview.notice_ms));
                 if !reason.is_empty() {
                     println!("  Reason        : {reason}");
                 }
@@ -1028,8 +938,8 @@ async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
             Locale::ZhCn => {
                 println!("锚点单方自主退位预览:");
                 println!("  锚点公钥   : {me}");
-                println!("  名单变动   : {} -> {} 个锚点节点", st.list.len(), st.list.len() - 1);
-                println!("  公示期     : {}", span(rules.notice_ms()));
+                println!("  名单变动   : {} -> {} 个锚点节点", n, n - 1);
+                println!("  公示期     : {}", span(preview.notice_ms));
                 if !reason.is_empty() {
                     println!("  退位理由   : {reason}");
                 }
@@ -1041,60 +951,42 @@ async fn resign(at: SignArgs, reason: String, yes: bool) -> Result<()> {
         bail!("re-run with `--yes` to sign and publish this unilateral resignation");
     }
 
-    let voting_secs = rules.min_voting_secs();
-    let payload = serde_json::to_value(CouncilProposePayload {
-        network: st.network_id.clone(),
-        epoch: st.epoch,
-        sub_epoch: st.sub_epoch,
-        add: Vec::new(),
-        remove: vec![me.clone()],
-        rules_version: None,
-        reason: reason.clone(),
-        voting_secs,
-    })?;
-    let ev = SignedEvent::build_and_sign(
-        &kp,
-        EventOrigin::Native,
-        EventKind::CouncilPropose,
-        payload,
-        now_unix_ms(),
-        cfg.network.submit_pow_bits,
-    )?;
-    post_event(&client, &base, &ev).await?;
+    let done = council_client::resign(&at.config, at.url.as_deref(), at.force, &reason).await?;
+    let me = &done.me;
 
     match active_locale() {
         Locale::En => {
             println!("Published unilateral self-resignation:");
-            println!("  Resolution ID : {}", ev.event_id);
-            println!("  Epoch         : {}", fmt_epoch(st.epoch, st.sub_epoch));
+            println!("  Resolution ID : {}", done.resolution_id);
+            println!("  Epoch         : {}", fmt_epoch(done.epoch, done.sub_epoch));
             println!("  Removing self : {me}");
             println!(
                 "  Notice period : {} (enters notice immediately; no other anchor votes required)",
-                span(rules.notice_ms())
+                span(done.notice_ms)
             );
             if !reason.is_empty() {
                 println!("  Reason        : {reason}");
             }
             println!(
                 "  To cancel     : run `bsb-mesh council veto --proposal {}` before the notice period ends",
-                short(&ev.event_id)
+                short(&done.resolution_id)
             );
         }
         Locale::ZhCn => {
             println!("已发布锚点单方自主退位声明:");
-            println!("  决议编号   : {}", ev.event_id);
-            println!("  所属纪元   : {}", fmt_epoch(st.epoch, st.sub_epoch));
+            println!("  决议编号   : {}", done.resolution_id);
+            println!("  所属纪元   : {}", fmt_epoch(done.epoch, done.sub_epoch));
             println!("  退出节点   : {me}");
             println!(
                 "  公示期     : {}（立即进入公示期，无需其他锚点投票）",
-                span(rules.notice_ms())
+                span(done.notice_ms)
             );
             if !reason.is_empty() {
                 println!("  退位理由   : {reason}");
             }
             println!(
                 "  撤销方式   : 公示期结束前可执行 `bsb-mesh council veto --proposal {}` 取消退位",
-                short(&ev.event_id)
+                short(&done.resolution_id)
             );
         }
     }
@@ -1229,23 +1121,12 @@ fn establish(config: &Path, yes: bool) -> Result<()> {
 }
 
 fn export(config: &Path, out: Option<&Path>) -> Result<()> {
-    let (_rules, _conn, path) = local(config)?;
-    let chain = ChainStore::read_file(&path)?
-        .ok_or_else(|| anyhow!("no chain file at {} yet", path.display()))?;
-    let text = serde_json::to_string_pretty(&chain)?;
+    let (text, digest) = council_client::export_chain(config)?;
     if let Some(p) = out {
         std::fs::write(p, &text)?;
         match active_locale() {
-            Locale::En => println!(
-                "Exported chain to {} (digest {}).",
-                p.display(),
-                short(&chain.digest())
-            ),
-            Locale::ZhCn => println!(
-                "已导出名单链档案至 {}（指纹 {}）。",
-                p.display(),
-                short(&chain.digest())
-            ),
+            Locale::En => println!("Exported chain to {} (digest {}).", p.display(), short(&digest)),
+            Locale::ZhCn => println!("已导出名单链档案至 {}（指纹 {}）。", p.display(), short(&digest)),
         }
     } else {
         println!("{text}");
@@ -1254,33 +1135,15 @@ fn export(config: &Path, out: Option<&Path>) -> Result<()> {
 }
 
 fn import(config: &Path, file: &Path) -> Result<()> {
-    let (rules, _conn, path) = local(config)?;
-    let raw = std::fs::read_to_string(file)
-        .with_context(|| format!("cannot read {}", file.display()))?;
-    let incoming: ChainState = serde_json::from_str(&raw)
-        .with_context(|| format!("{} is not a valid chain file", file.display()))?;
-    let now = now_unix_ms();
-    let chain = ChainStore::update_file(&path, |existing| {
-        let mut c = existing.unwrap_or_else(|| ChainState::new(&rules, false, now));
-        c.import(&rules, incoming, now)?;
-        Ok((c.clone(), c))
-    })?;
-    if let Ok(cfg) = Config::load(config) {
-        let _ = db::mirror_council_chain_for_config(&cfg, &chain);
-    }
+    let (steps, digest) = council_client::import_chain(config, file)?;
     match active_locale() {
         Locale::En => println!(
             "Imported chain from {} ({} finalized step(s); digest {}).",
             file.display(),
-            chain.final_steps(),
-            short(&chain.digest()),
+            steps,
+            short(&digest),
         ),
-        Locale::ZhCn => println!(
-            "已从 {} 导入名单链档案（{} 步定案记录；指纹 {}）。",
-            file.display(),
-            chain.final_steps(),
-            short(&chain.digest()),
-        ),
+        Locale::ZhCn => println!("已从 {} 导入名单链档案（{} 步定案记录；指纹 {}）。", file.display(), steps, short(&digest)),
     }
     Ok(())
 }

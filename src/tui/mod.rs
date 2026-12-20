@@ -14,6 +14,7 @@ mod community;
 mod council;
 mod demo;
 mod detail;
+mod guard;
 mod live;
 mod logs;
 mod look;
@@ -72,10 +73,11 @@ enum Page {
     Search,
     Logs,
     Settings,
+    Guard,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 8] = [
         Page::Monitor,
         Page::Community,
         Page::Nodes,
@@ -83,6 +85,7 @@ impl Page {
         Page::Search,
         Page::Logs,
         Page::Settings,
+        Page::Guard,
     ];
 
     fn name(self, lang: Locale) -> &'static str {
@@ -94,6 +97,7 @@ impl Page {
             Page::Search => lang.pick("Search", "搜索"),
             Page::Logs => lang.pick("Log", "日志"),
             Page::Settings => lang.pick("Settings", "设置"),
+            Page::Guard => lang.pick("Door", "门口"),
         }
     }
 
@@ -120,6 +124,7 @@ enum List {
     Logs,
     Settings,
     Segments,
+    Guard,
 }
 
 /// Something on the screen that can be clicked.
@@ -212,6 +217,7 @@ struct App {
     modal: Modal,
     banner: Option<String>,
     draft: settings::AnnouncementDraft,
+    guard: guard::Guard,
     should_quit: bool,
 
     // Setting a node up
@@ -321,6 +327,7 @@ impl App {
             modal: Modal::None,
             banner: None,
             draft: settings::AnnouncementDraft::default(),
+            guard: guard::Guard::default(),
             should_quit: false,
             wizard,
             host_specs,
@@ -562,6 +569,14 @@ impl App {
                 self.recompute_preflight();
             }
             Event::Done(d) => self.on_done(d),
+            Event::Guard(answer) => {
+                self.guard.waiting = false;
+                self.guard.data = Some(answer);
+                let len = if self.guard.on_pending { guard::pending(self).len() } else { guard::suspicious(self).len() };
+                self.guard.at = self.guard.at.min(len.saturating_sub(1));
+            }
+            Event::BanPlan { file, csv, answer } => self.on_ban_plan(file, csv, answer),
+            Event::ListImpact { add, remove, reason, answer } => self.on_list_impact(add, remove, reason, answer),
         }
     }
 
@@ -576,6 +591,9 @@ impl App {
                 // The introduction may be what was changed.
                 self.asked.remove(&format!("key:{}", self.own_key()));
                 self.links.refresh.notify_one();
+                if self.page == Page::Guard {
+                    self.ask_guard();
+                }
             }
             After::Reload(path) => self.reload(path),
             After::ReloadAndOfferRestart(path) => {
@@ -642,6 +660,9 @@ impl App {
         if page == Page::Nodes {
             self.ask_about_peer();
         }
+        if page == Page::Guard {
+            self.ask_guard();
+        }
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -670,7 +691,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
-            KeyCode::Char(c @ '1'..='7') => self.open(Page::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='8') => self.open(Page::ALL[c as usize - '1' as usize]),
             KeyCode::Char('/') => {
                 self.open(Page::Search);
                 self.search.write_anew();
@@ -684,6 +705,9 @@ impl App {
                 if self.page == Page::Settings {
                     self.start_probe();
                 }
+                if self.page == Page::Guard {
+                    self.ask_guard();
+                }
                 self.banner = Some(self.lang.pick("Asking again", "已重新读取").into());
             }
             KeyCode::Char('l') | KeyCode::Char('L') => self.next_language(),
@@ -696,6 +720,7 @@ impl App {
                 Page::Council => self.on_council_key(code),
                 Page::Logs => self.on_logs_key(code),
                 Page::Settings => self.on_settings_key(code),
+                Page::Guard => self.on_guard_key(code),
             },
         }
     }
@@ -787,6 +812,7 @@ impl App {
             }
             List::Settings => put(&mut self.setting_at),
             List::Segments => self.details.last_mut().is_some_and(|d| put(&mut d.at)),
+            List::Guard => put(&mut self.guard.at),
         }
     }
 

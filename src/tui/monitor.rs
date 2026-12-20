@@ -51,6 +51,7 @@ pub fn draw_screen(f: &mut Frame, app: &App) {
         Page::Nodes => nodes::draw(f, page, app),
         Page::Council => council::draw(f, page, app),
         Page::Logs => logs::draw(f, page, app),
+        Page::Guard => super::guard::draw(f, page, app),
     }
     draw_bottom(f, bottom, app);
 }
@@ -145,6 +146,11 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &App) {
     } else if matches!(app.modal, Modal::None) {
         let enter = lang.pick("Enter", "回车");
         let mut hints: Vec<(&str, &str)> = match app.page {
+            _ if !app.details.is_empty() && app.is_anchor() => vec![
+                ("Esc", lang.pick("back", "返回")),
+                (enter, lang.pick("the video", "查这个视频")),
+                ("x", lang.pick("hide profile", "隐藏资料")),
+            ],
             _ if !app.details.is_empty() => {
                 vec![("Esc", lang.pick("back", "返回")), (enter, lang.pick("the video", "查这个视频"))]
             }
@@ -168,10 +174,25 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &App) {
                 ("↑↓", lang.pick("events", "选动态")),
             ],
             Page::Nodes => vec![(enter, lang.pick("record", "详情")), ("c", lang.pick("compare data", "核对数据"))],
-            Page::Council if council::can_vote(app) => {
-                vec![("v", lang.pick("vote", "投票")), (enter, lang.pick("record", "详情")), ("t", lang.pick("other list", "换列表"))]
-            }
+            Page::Council if council::can_vote(app) => vec![
+                ("v", lang.pick("vote", "投票")),
+                ("p", lang.pick("propose", "发起决议")),
+                (enter, lang.pick("record", "详情")),
+                ("t", lang.pick("other list", "换列表")),
+            ],
+            Page::Council if app.is_anchor() => vec![
+                ("p", lang.pick("propose", "发起决议")),
+                (enter, lang.pick("record", "详情")),
+                ("t", lang.pick("other list", "换列表")),
+            ],
             Page::Council => vec![(enter, lang.pick("record", "详情")), ("t", lang.pick("other list", "换列表"))],
+            Page::Guard if app.is_anchor() => vec![
+                ("t", lang.pick("other list", "换列表")),
+                ("s", lang.pick("second", "附议")),
+                ("b", lang.pick("ban list", "批量封禁")),
+                ("c", lang.pick("save table", "存表格")),
+            ],
+            Page::Guard => vec![("t", lang.pick("other list", "换列表")), ("c", lang.pick("save table", "存表格"))],
             Page::Logs => vec![("f", lang.pick("filter", "筛选"))],
             Page::Settings => vec![(lang.pick("Enter", "回车"), lang.pick("change", "修改"))],
         };

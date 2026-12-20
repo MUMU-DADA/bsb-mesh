@@ -164,6 +164,8 @@ pub struct Stage {
     announcements: Vec<Value>,
     anchors: Vec<usize>,
     resolutions: Vec<ResolutionView>,
+    /// Statements of other anchor nodes that wait for this one (page 8), until it seconds them.
+    waiting: usize,
 }
 
 impl Stage {
@@ -204,6 +206,7 @@ impl Stage {
             })],
             anchors: vec![0, 1, 2],
             resolutions: Vec::new(),
+            waiting: 2,
         };
         let day = 86_400_000;
         let mut open = s.resolution(1, 1, now_ms - day);
@@ -253,7 +256,7 @@ impl Stage {
             ballot(*i, status, at)
         });
         ResolutionView {
-            resolution_id: ["", "9b1e", "40fd", "c752"][id].repeat(16),
+            resolution_id: ["", "9b1e", "40fd", "c752", "6e0a", "b3f9"][id].repeat(16),
             epoch: 1,
             sub_epoch: 0,
             proposer: key(by),
@@ -767,6 +770,32 @@ impl Stage {
                 after = After::ReloadAndOfferRestart(config);
                 lang.pick("The changes would be in the config file now.", "平时这时改动就已经写进配置文件了。")
             }
+            Action::Cosign => {
+                self.waiting = 0;
+                lang.pick("They would be seconded now.", "平时这时就已经附议了。")
+            }
+            Action::BanList { .. } => lang.pick("The list would be signed now.", "平时这时清单就已经签好了。"),
+            Action::SaveSuspicious { .. } | Action::ExportChain { .. } => {
+                after = After::Nothing;
+                lang.pick("The file would be written now.", "平时这时文件就已经写好了。")
+            }
+            Action::ImportChain { .. } => lang.pick("The chain file would be taken in now.", "平时这时就已经导入了。"),
+            Action::Propose { add, remove, rules_to, reason, .. } => {
+                let mut r = self.resolution(4, 0, self.now_ms);
+                (r.add, r.remove, r.rules_version, r.reason) = (add, remove, rules_to, reason);
+                self.resolutions.insert(0, r);
+                lang.pick("The resolution is out; the other anchor nodes vote now.", "决议已经发出，轮到其他锚点投票了。")
+            }
+            Action::Resign { reason, .. } => {
+                let mut r = self.resolution(5, 0, self.now_ms);
+                (r.remove, r.reason, r.is_self_resignation) = (vec![key(0)], reason, true);
+                (r.status, r.ripe_at_ms) = (ResolutionStatus::Notice, Some(self.now_ms + NOTICE_MS));
+                self.resolutions.insert(0, r);
+                lang.pick(
+                    "The resignation is out. (The notice period takes a minute here.)",
+                    "退出声明已经发出。（演示里公示期只有一分钟。）",
+                )
+            }
         };
         let note = lang.pick("Demo: nothing was really changed.", "演示：没有真的改动任何东西。");
         Done { title: lang.pick("Done", "完成").into(), body: format!("{body}\n\n{note}"), is_error: false, after }
@@ -800,6 +829,20 @@ impl Stage {
                 })
                 .collect(),
             Work::Probe { .. } => vec![(900, Event::Probe(Box::new(reference_mainnet_probe())))],
+            Work::Guard => vec![(300, Event::Guard(Ok(self.guard())))],
+            Work::BanPlan { file } => {
+                let plan = json!({"rows": 3, "new": 2, "already_said": 1, "would_take_effect": 1, "unknown": [], "invalid": []});
+                vec![(400, Event::BanPlan { file, csv: String::new(), answer: Ok(json!({ "list": plan })) })]
+            }
+            Work::ListImpact { add, remove, reason } => {
+                let n = self.anchors.len();
+                let then = n + add.len() - remove.len().min(n);
+                let impact = json!({
+                    "anchors_now": n, "anchors_then": then, "needed_now": need(n), "needed_then": need(then),
+                    "kinds": [{"kind": "banned keys", "lost": 0, "gained": 1}, {"kind": "hidden segments", "lost": 0, "gained": 0}],
+                });
+                vec![(500, Event::ListImpact { add, remove, reason, answer: Ok(json!({ "impact": impact })) })]
+            }
             Work::Act(action, lang) => {
                 let takes = match action {
                     Action::Service(ServiceOp::Stop | ServiceOp::Restart) | Action::Deploy(_) => 2500,
@@ -808,6 +851,35 @@ impl Stage {
                 vec![(takes, Event::Done(self.act(action, lang)))]
             }
         }
+    }
+
+    /// What page 8 shows: the door, two suspicious contributors, two statements to second.
+    fn guard(&self) -> Value {
+        let lang = self.lang;
+        let rules = [("ident_10min", 3, 0), ("addr_day", 1, 0), ("surge_gate", 0, 2)]
+            .map(|(rule, refused, would)| json!({"rule": rule, "refused": refused, "would_refuse": would}));
+        let suspect = |i: usize, bad: u32, all: u32| {
+            json!({"subject_type": "pubkey", "subject_id": key(i), "recent": all, "recent_bad": bad, "standing": 1,
+                   "first_seen_ms": self.now_ms - 6 * 86_400_000, "banned": false})
+        };
+        let ask = |i: usize, action: &str, reason: &str| {
+            json!({"statement": {"subject_type": "pubkey", "subject_id": key(i), "action": action, "reason": reason, "expires_at": null},
+                   "anchor_nodes_asking": [key(1)]})
+        };
+        let shown: Vec<Value> = [
+            ask(3, "ban", lang.pick("advertising in every segment", "每个片段都在打广告")),
+            ask(4, "ban", lang.pick("votes against everything", "什么都投反对票")),
+        ]
+        .into_iter()
+        .take(self.waiting)
+        .collect();
+        json!({
+            "risk": {"status": {"mode": "observe", "sync_mode": "observe", "sync_taken_today": 12, "rules": rules,
+                                "surge_line_per_10min": 40, "surge_now": 6, "surge_windows_known": 900,
+                                "addresses_watched": 2, "identities_counted": 57}},
+            "suspicious": [suspect(3, 14, 20), suspect(4, 9, 12)],
+            "cosign": {"pending": self.waiting, "shown": shown, "signed": 0, "left": self.waiting},
+        })
     }
 
     fn introduction(&self, k: &str) -> Value {

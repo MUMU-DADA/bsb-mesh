@@ -3,7 +3,7 @@
 
 use super::modal::{level_word, Modal, Pick};
 use super::nodes::avatar;
-use super::poll::{Action, ServiceOp};
+use super::poll::{Action, ServiceOp, Work};
 use super::theme::*;
 use super::wizard::{self, Choices, DeployMode};
 use super::{App, List};
@@ -22,6 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use serde_json::json;
+use std::path::PathBuf;
 
 /// What an input box asks for.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +35,17 @@ pub enum Ask {
     AnnouncementLink,
     AnnouncementDays,
     BallotReason { resolution_id: String, choice: CouncilVoteChoice },
+    /// Page 3: a resolution of the anchor nodes, step by step.
+    ProposeAdd,
+    ProposeRemove { add: Vec<String> },
+    ProposeReason { add: Vec<String>, remove: Vec<String> },
+    RulesReason { to: u32 },
+    ResignReason,
+    ChainExport,
+    ChainImport,
+    /// Page 8.
+    SuspiciousFile,
+    BanListFile,
     NetworkFile,
     NewName,
     Listen,
@@ -138,7 +150,13 @@ pub fn working_text(action: &Action, lang: Locale) -> String {
             "节点正在收尾，最多要半分钟左右。",
         ),
         Action::Deploy(_) => lang.pick("Setting up the node…", "正在部署…"),
-        Action::Vote { .. } => lang.pick("Signing and sending…", "正在签名并发送…"),
+        Action::Vote { .. } | Action::Propose { .. } | Action::Resign { .. } => {
+            lang.pick("Signing and sending…", "正在签名并发送…")
+        }
+        Action::Cosign | Action::BanList { .. } => lang.pick(
+            "Signing one by one (each statement costs a proof of work)…",
+            "正在逐条签名（每一条都要算一次工作量证明）…",
+        ),
         _ => lang.pick("Working…", "正在处理…"),
     }
     .into()
@@ -499,6 +517,33 @@ impl App {
                 );
             }
             Ask::BallotReason { resolution_id, choice } => self.confirm_ballot(resolution_id, choice, value),
+            Ask::ProposeAdd => self.on_propose_add(value),
+            Ask::ProposeRemove { add } => self.on_propose_remove(add, value),
+            Ask::ProposeReason { add, remove } => self.on_propose_reason(add, remove, value),
+            Ask::RulesReason { to } => self.confirm_rules(to, value),
+            Ask::ResignReason => self.confirm_resign(value),
+            Ask::ChainExport => self.on_chain_file(false, value),
+            Ask::ChainImport => self.on_chain_file(true, value),
+            Ask::SuspiciousFile => {
+                if value.is_empty() {
+                    return;
+                }
+                let path = PathBuf::from(&value);
+                let action = Action::SaveSuspicious { path: path.clone() };
+                if path.exists() && !self.demo {
+                    let body = format!("{value}\n\n{}", lang.pick("This file is there already. Write over it?", "这个文件已经有了，覆盖它？"));
+                    self.confirm(lang.pick("Write over it?", "覆盖？"), body, action);
+                } else {
+                    self.act(action);
+                }
+            }
+            Ask::BanListFile => {
+                if value.is_empty() {
+                    return;
+                }
+                self.modal = Modal::Working(lang.pick("Reading the list…", "正在读清单…").into());
+                self.do_work(Work::BanPlan { file: value });
+            }
             Ask::NetworkFile => {
                 self.wizard.network_file_path = value;
                 self.wizard.use_builtin_mainnet = false;

@@ -810,6 +810,39 @@ async fn unilateral_self_resignation_cli_and_notice_lifecycle() {
         "expected last-anchor error, got: {}",
         String::from_utf8_lossy(&out_last.stderr)
     );
+
+    // 6. `council export` writes node A's chain file out; `council import` takes it in at node B,
+    //    which ends with the same steps (the same fingerprint).
+    let file = root.join("chain.json");
+    let out_export = run_cli(
+        bin,
+        &["council", "export", "--config", cfg_a_path.to_str().unwrap(), "--out", file.to_str().unwrap()],
+    )
+    .await;
+    let said = String::from_utf8_lossy(&out_export.stdout).to_string();
+    assert!(out_export.status.success() && said.starts_with("Exported chain to "), "{said} {}", String::from_utf8_lossy(&out_export.stderr));
+    let exported: bsb_mesh::council::ChainState = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(said.contains(&bsb_mesh::council::short(&exported.digest())), "{said}");
+    assert!(exported.final_steps() > 0, "the resignation and its veto left decided steps");
+    let out_import = run_cli(
+        bin,
+        &["council", "import", "--config", cfg_b_path.to_str().unwrap(), file.to_str().unwrap()],
+    )
+    .await;
+    let said = String::from_utf8_lossy(&out_import.stdout).to_string();
+    assert!(out_import.status.success(), "{said} {}", String::from_utf8_lossy(&out_import.stderr));
+    assert!(said.contains(&format!("({} finalized step(s); digest {})", exported.final_steps(), bsb_mesh::council::short(&exported.digest()))), "{said}");
+    // A file that is no chain file, and a chain of another network, are refused.
+    for (text, why) in [("not json", "not a valid chain file"), ("{}", "another network")] {
+        std::fs::write(&file, text).unwrap();
+        let out_bad = run_cli(
+            bin,
+            &["council", "import", "--config", cfg_b_path.to_str().unwrap(), file.to_str().unwrap()],
+        )
+        .await;
+        let err = String::from_utf8_lossy(&out_bad.stderr).to_string();
+        assert!(!out_bad.status.success() && err.contains(why), "{text}: {err}");
+    }
 }
 
 #[tokio::test]
