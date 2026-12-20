@@ -229,7 +229,8 @@ impl AuditRouteTemplate {
             if rest.starts_with("skipSegments/") {
                 return Self::ApiSkipSegmentsPrefix;
             }
-            if rest == "videoLabels" {
+            // (The batch asks by whole video ids, as `/api/videoLabels?videoID=` does.)
+            if rest == "videoLabels" || rest == "videoLabels/batch" {
                 return Self::ApiVideoLabels;
             }
             if rest.starts_with("videoLabels/") {

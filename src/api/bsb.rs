@@ -3531,7 +3531,9 @@ pub async fn get_video_labels_by_hash(
         .bsb_queries_served
         .fetch_add(1, Ordering::Relaxed);
     let prefix = prefix.to_ascii_lowercase();
-    if prefix.len() < 4
+    // Three digits are enough here, as on upstream SponsorBlockServer (`minimumPrefix` "3"):
+    // SponsorBlock asked for labels so up to 5.11.1, the Bilibili extension up to 0.9.4.
+    if prefix.len() < 3
         || prefix.len() > 32
         || !prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
@@ -3555,9 +3557,17 @@ pub async fn get_video_labels_by_hash(
     let scope_label = services.join("+");
 
     let use_cache = state.segment_cache.is_enabled();
-    let prefix4_u16 = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
+    // The four-digit buckets the prefix covers: one, or sixteen for three digits.
+    let buckets = if prefix.len() >= 4 {
+        let only = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
+        only..=only
+    } else {
+        let first = u16::from_str_radix(&prefix, 16).unwrap_or(0) << 4;
+        first..=first + 15
+    };
+    let version_now = || state.db.segment_epochs.version_for_buckets(buckets.clone());
     let (cache_key, cur_epoch) = if use_cache {
-        let ep = state.db.segment_epochs.version_for(prefix4_u16);
+        let ep = version_now();
         let key = format!("vlh:{scope_label}:{prefix}");
         if let Some(hit) = state.segment_cache.get(&key, ep) {
             return serve_cached_segments_response_with_privacy(
@@ -3572,13 +3582,14 @@ pub async fn get_video_labels_by_hash(
         (None, (0, 0))
     };
 
-    if services
-        .iter()
-        .all(|svc| !state.db.prefix_bitmaps.full_label_may_contain(svc, prefix4_u16))
-    {
+    if services.iter().all(|svc| {
+        buckets
+            .clone()
+            .all(|bucket| !state.db.prefix_bitmaps.full_label_may_contain(svc, bucket))
+    }) {
         let entry = CachedSegmentResponse::from_json_bytes(cur_epoch, b"[]".to_vec());
         if let Some(key) = cache_key {
-            if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+            if version_now() == cur_epoch {
                 state.segment_cache.insert(key, entry.clone());
             }
         }
@@ -3609,7 +3620,7 @@ pub async fn get_video_labels_by_hash(
             let serialized = serde_json::to_vec(&groups).unwrap_or_else(|_| b"[]".to_vec());
             let entry = CachedSegmentResponse::from_json_bytes(cur_epoch, serialized);
             if let Some(key) = cache_key {
-                if state.db.segment_epochs.version_for(prefix4_u16) == cur_epoch {
+                if version_now() == cur_epoch {
                     state.segment_cache.insert(key, entry.clone());
                 }
             }
@@ -3620,6 +3631,107 @@ pub async fn get_video_labels_by_hash(
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }
+}
+
+/// The most videos one `POST /api/videoLabels/batch` may ask about.
+pub const VIDEO_LABEL_BATCH_MAX_IDS: usize = 100;
+/// The largest body that request may have: a hundred ids take about 1.6 KB.
+pub const VIDEO_LABEL_BATCH_MAX_BODY: usize = 16 * 1024;
+
+#[derive(Serialize)]
+struct VideoLabelBatchEntry {
+    #[serde(rename = "videoID")]
+    video_id: String,
+    segments: Vec<repo::BsbVideoLabelItem>,
+}
+
+/// A Bilibili BV id: `BV` and ten letters or digits.
+fn is_bv_id(id: &str) -> bool {
+    id.len() == 12 && id.starts_with("BV") && id.bytes().skip(2).all(|b| b.is_ascii_alphanumeric())
+}
+
+/// `POST /api/videoLabels/batch` as the other Bilibili network's server answers it
+/// (BilibiliSponsorBlock/server `internal/server/labels.go`, 2026-12-19; their extension asks only
+/// this way after 0.25.2). The body is `{"videoIDs": [...]}` with 1 to 100 BV ids and nothing else,
+/// and the address carries no query. The answer has one `{videoID, segments}` per distinct id, in
+/// the order asked, with the label fields of `GET /api/videoLabels?videoID=` (an empty list when a
+/// video has none). BV ids exist only on Bilibili, so only Bilibili is read. The ids travel in the
+/// body, which no log ever records.
+pub async fn post_video_labels_batch(
+    State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+    body: axum::body::Bytes,
+) -> Response {
+    state
+        .metrics
+        .bsb_queries_served
+        .fetch_add(1, Ordering::Relaxed);
+    const WRONG_SHAPE: &str = "Expected a JSON object with 1 to 100 videoIDs.";
+    let refuse = |message: &'static str| (StatusCode::BAD_REQUEST, message).into_response();
+    if raw_query.is_some_and(|q| !q.is_empty()) {
+        return refuse(WRONG_SHAPE);
+    }
+    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&body) else {
+        return refuse(WRONG_SHAPE);
+    };
+    let asked = match fields.get("videoIDs") {
+        Some(Value::Array(asked))
+            if fields.len() == 1 && (1..=VIDEO_LABEL_BATCH_MAX_IDS).contains(&asked.len()) =>
+        {
+            asked
+        }
+        _ => return refuse(WRONG_SHAPE),
+    };
+    let mut ids: Vec<String> = Vec::with_capacity(asked.len());
+    for value in asked {
+        let Some(id) = value.as_str().filter(|id| is_bv_id(id)) else {
+            return refuse("Invalid videoID.");
+        };
+        if !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_string());
+        }
+    }
+    let service = match resolve_requested_service(&state, Some("Bilibili")) {
+        Ok(site) => site.name,
+        Err(resp) => return resp,
+    };
+
+    // Only buckets that may hold a full-video label are read at all.
+    let mut wanted: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for id in &ids {
+        let hash = crate::crypto::video_id_sha256_hex(id);
+        let bucket = u16::from_str_radix(&hash[..4], 16).unwrap_or(0);
+        if state.db.prefix_bitmaps.full_label_may_contain(service, bucket) {
+            wanted.entry(hash[..4].to_string()).or_default().push(id.clone());
+        }
+    }
+    let mut labels = if wanted.is_empty() {
+        HashMap::new()
+    } else {
+        match state
+            .db
+            .quick_read(move |conn| repo::query_video_labels_of_videos(conn, &wanted, service))
+            .await
+        {
+            Ok(labels) => labels,
+            Err(e) => {
+                error!("post_video_labels_batch db error: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+            }
+        }
+    };
+    let answer: Vec<VideoLabelBatchEntry> = ids
+        .into_iter()
+        .map(|video_id| VideoLabelBatchEntry {
+            segments: labels.remove(&video_id).unwrap_or_default(),
+            video_id,
+        })
+        .collect();
+    (
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(answer),
+    )
+        .into_response()
 }
 
 /// Mainline-compatible `GET /api/isUserVIP?userID=<private>` (also supports `publicUserID`).

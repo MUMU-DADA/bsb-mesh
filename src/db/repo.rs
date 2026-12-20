@@ -2496,67 +2496,70 @@ pub fn query_video_labels_by_video_id<C: DbConn + ?Sized>(
          WHERE video_id = ?1 AND service = ?2 AND action_type = 'full' AND hidden = 0 AND votes > -2",
         sql_params![video_id, req_norm],
         |r| {
-            rows.push(ViewSegmentRow {
-                segment_id: r.get(0)?,
-                video_id: r.get(1)?,
-                cid: r.get(2)?,
-                hash_full: r.get(3)?,
-                start_ms: 0,
-                end_ms: 0,
-                video_duration_ms: r.get(4)?,
-                category: r.get(5)?,
-                action_type: "full".to_string(),
-                description: String::new(),
-                votes: r.get(6)?,
-                vote_score: 0.0,
-                locked: r.get(7)?,
-                has_genesis_base: 0,
-                time_submitted_ms: 0,
-            });
+            rows.push(video_label_row(r)?);
             Ok(())
         },
     )?;
     Ok(choose_video_labels(rows))
 }
 
-/// Mainline-compatible `GET /api/videoLabels/{prefix}?service=<svc>`.
+/// One row of a label query: the columns of `SQL_VIDEO_LABELS_PREFIX`, in its order.
+fn video_label_row(r: &DbRow<'_>) -> Result<ViewSegmentRow> {
+    Ok(ViewSegmentRow {
+        segment_id: r.get(0)?,
+        video_id: r.get(1)?,
+        cid: r.get(2)?,
+        hash_full: r.get(3)?,
+        start_ms: 0,
+        end_ms: 0,
+        video_duration_ms: r.get(4)?,
+        category: r.get(5)?,
+        action_type: "full".to_string(),
+        description: String::new(),
+        votes: r.get(6)?,
+        vote_score: 0.0,
+        locked: r.get(7)?,
+        has_genesis_base: 0,
+        time_submitted_ms: 0,
+    })
+}
+
+/// The four-digit buckets a hash prefix of three or more hex digits falls in: `abcd…` is all in
+/// `abcd`, `abc` takes in the sixteen from `abc0` to `abcf`.
+pub fn hash_prefix_buckets(prefix: &str) -> Vec<String> {
+    if prefix.len() >= 4 {
+        vec![prefix[..4].to_string()]
+    } else {
+        "0123456789abcdef"
+            .chars()
+            .map(|digit| format!("{prefix}{digit}"))
+            .collect()
+    }
+}
+
+/// Mainline-compatible `GET /api/videoLabels/{prefix}?service=<svc>`. Three digits are enough here
+/// (SponsorBlock asked so up to 5.11.1, the Bilibili extension up to 0.9.4): their sixteen buckets
+/// are read one after the other with the same covering-index query.
 pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
     conn: &C,
     prefix: &str,
     service: &str,
 ) -> Result<Vec<BsbVideoLabelHashGroup>> {
-    let prefix4 = &prefix[..4];
     let req_norm = canonical_query_service(service);
     let mut by_video: BTreeMap<String, Vec<ViewSegmentRow>> = BTreeMap::new();
-    conn.query_each(
-        SQL_VIDEO_LABELS_PREFIX,
-        sql_params![prefix4, req_norm],
-        |r| {
-            let hash_full: String = r.get(3)?;
-            if !hash_full.starts_with(prefix) {
-                return Ok(());
-            }
-            let row = ViewSegmentRow {
-                segment_id: r.get(0)?,
-                video_id: r.get(1)?,
-                cid: r.get(2)?,
-                hash_full,
-                start_ms: 0,
-                end_ms: 0,
-                video_duration_ms: r.get(4)?,
-                category: r.get(5)?,
-                action_type: "full".to_string(),
-                description: String::new(),
-                votes: r.get(6)?,
-                vote_score: 0.0,
-                locked: r.get(7)?,
-                has_genesis_base: 0,
-                time_submitted_ms: 0,
-            };
-            by_video.entry(row.video_id.clone()).or_default().push(row);
-            Ok(())
-        },
-    )?;
+    for prefix4 in hash_prefix_buckets(prefix) {
+        conn.query_each(
+            SQL_VIDEO_LABELS_PREFIX,
+            sql_params![prefix4.as_str(), req_norm],
+            |r| {
+                let row = video_label_row(r)?;
+                if row.hash_full.starts_with(prefix) {
+                    by_video.entry(row.video_id.clone()).or_default().push(row);
+                }
+                Ok(())
+            },
+        )?;
+    }
 
     let mut out = Vec::with_capacity(by_video.len());
     for (video_id, segs) in by_video {
@@ -2575,6 +2578,38 @@ pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
         }
     }
     Ok(out)
+}
+
+/// `POST /api/videoLabels/batch`: the labels of the videos in `wanted` (four-digit hash bucket →
+/// video ids in it). Every bucket is read with the covering-index query of the prefix endpoint,
+/// which needs no table pages (that matters on a hard disk), and only the wanted videos are
+/// kept; so a video gets exactly the labels the prefix endpoint gives it, with the fields of
+/// `GET /api/videoLabels?videoID=`. Videos without labels are left out of the map.
+pub fn query_video_labels_of_videos<C: DbConn + ?Sized>(
+    conn: &C,
+    wanted: &BTreeMap<String, Vec<String>>,
+    service: &str,
+) -> Result<HashMap<String, Vec<BsbVideoLabelItem>>> {
+    let req_norm = canonical_query_service(service);
+    let mut by_video: HashMap<String, Vec<ViewSegmentRow>> = HashMap::new();
+    for (prefix4, ids) in wanted {
+        conn.query_each(
+            SQL_VIDEO_LABELS_PREFIX,
+            sql_params![prefix4.as_str(), req_norm],
+            |r| {
+                let row = video_label_row(r)?;
+                if ids.contains(&row.video_id) {
+                    by_video.entry(row.video_id.clone()).or_default().push(row);
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(by_video
+        .into_iter()
+        .map(|(video_id, rows)| (video_id, choose_video_labels(rows)))
+        .filter(|(_, labels)| !labels.is_empty())
+        .collect())
 }
 
 /// Soft byte budget for one page of events served to a peer. Together with the protocol's

@@ -175,6 +175,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/searchSegments", get(bsb::get_search_segments))
         .route("/api/videoLabels", get(bsb::get_video_labels))
         .route("/api/videoLabels/{prefix}", get(bsb::get_video_labels_by_hash))
+        .route(
+            "/api/videoLabels/batch",
+            post(bsb::post_video_labels_batch).layer(axum::extract::DefaultBodyLimit::max(
+                bsb::VIDEO_LABEL_BATCH_MAX_BODY,
+            )),
+        )
         .route("/api/overview", get(stats::get_overview))
         .route("/api/leaderboard", get(stats::get_leaderboard))
         .route("/api/getTopUsers", get(stats::get_top_users))

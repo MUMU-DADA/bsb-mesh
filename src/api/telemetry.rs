@@ -882,6 +882,10 @@ fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
     {
         return TrafficRouteCategory::BridgeSubmit;
     }
+    // (Labels of whole video ids, as `/api/videoLabels?videoID=`, not of a hash prefix.)
+    if path == "/api/videoLabels/batch" {
+        return TrafficRouteCategory::BsbDirectRead;
+    }
     if path.starts_with("/api/skipSegments/")
         || path.starts_with("/api/lockCategories/")
         || path.starts_with("/api/videoLabels/")

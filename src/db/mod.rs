@@ -1654,6 +1654,18 @@ impl SegmentEpochTracker {
         )
     }
 
+    /// The version of a run of buckets taken together (a three-digit prefix covers sixteen). It
+    /// changes whenever one of them changes, because every bucket only ever counts up. For a
+    /// single bucket it is `version_for`.
+    #[inline]
+    pub fn version_for_buckets(&self, buckets: std::ops::RangeInclusive<u16>) -> (u64, u32) {
+        let global = self.global.load(Ordering::Acquire);
+        let sum = buckets.fold(0u32, |sum, p| {
+            sum.wrapping_add(self.buckets[p as usize].load(Ordering::Acquire))
+        });
+        (global, sum)
+    }
+
     #[inline]
     pub fn bump_prefixes(&self, prefixes: &[u16]) {
         for &p in prefixes {

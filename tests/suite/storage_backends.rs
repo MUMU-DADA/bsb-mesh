@@ -2387,3 +2387,125 @@ async fn rule_set_9_gives_the_same_on_both_backends() {
         }
     }
 }
+
+/// Full-video labels by four and by three hex digits, of one video and in a batch, come out the
+/// same on SQLite and, when `BSB_TEST_POSTGRES_URL` is set, on PostgreSQL.
+#[tokio::test]
+async fn video_label_answers_match_on_both_backends() {
+    let tmp = crate::common::temp_dir("labels_backends");
+    let ([a, b, d], c) = crate::client_compat::ids_sharing_three_digits();
+    let zip_path = tmp.as_path().join("database.zip");
+    {
+        let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        zw.start_file("sponsorTimes.csv", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(
+            format!(
+                "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n\
+                 {a},0,0,3,0,lb-a-11,u_lb,1700000001000,1,sponsor,full,Bilibili,300,0,0,,11,\n\
+                 {a},0,0,9,0,lb-a-12s,u_lb,1700000002000,1,sponsor,full,Bilibili,300,0,0,,12,\n\
+                 {a},0,0,0,1,lb-a-12p,u_lb,1700000003000,1,selfpromo,full,Bilibili,300,0,0,,12,\n\
+                 {a},0,0,-2,0,lb-a-13,u_lb,1700000004000,1,sponsor,full,Bilibili,300,0,0,,13,\n\
+                 {b},0,0,2,0,lb-b-21,u_lb,1700000006000,1,exclusive_access,full,Bilibili,300,0,0,,21,\n\
+                 {c},0,0,2,0,lb-c-31,u_lb,1700000007000,1,sponsor,full,Bilibili,300,0,0,,31,\n\
+                 {d},0,0,1,0,lb-d-41,u_lb,1700000008000,1,selfpromo,full,Bilibili,300,0,0,,41,\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+    let batch = [b.as_str(), a.as_str(), "BV1NoLabel01", c.as_str(), d.as_str()];
+
+    let mut sqlite_cfg = Config::default();
+    let sqlite_dir = tmp.as_path().join("sqlite_node");
+    sqlite_cfg.node.db_path = sqlite_dir.join("bsb-mesh.db");
+    sqlite_cfg.node.node_key_path = sqlite_dir.join("node.key");
+    sqlite_cfg.node.bridge_key_path = sqlite_dir.join("bridge.key");
+    sqlite_cfg.storage.backend = "sqlite".into();
+    let sq = label_answers(sqlite_cfg, &zip_path, &a, &batch).await;
+    assert_eq!(sq[0].as_array().unwrap().len(), 1, "four digits: {}", sq[0]);
+    assert_eq!(sq[1].as_array().unwrap().len(), 3, "three digits: a, b and d: {}", sq[1]);
+    assert_eq!(sq[2].as_array().unwrap().len(), 2, "one video: {}", sq[2]);
+    assert_eq!(sq[3].as_array().unwrap().len(), 5, "batch: {}", sq[3]);
+
+    #[cfg(feature = "postgres")]
+    if let Ok(pg_url) = std::env::var("BSB_TEST_POSTGRES_URL") {
+        let pg_url = pg_url.trim().to_string();
+        if !pg_url.is_empty() {
+            use bsb_mesh::db::backend::{pg::PgConn, run_outside_tokio, DbConn};
+            let admin_url = pg_url.clone();
+            run_outside_tokio(move || {
+                let conn = PgConn::connect(&admin_url).expect("connect BSB_TEST_POSTGRES_URL");
+                conn.execute_batch(
+                    "DROP TABLE IF EXISTS \
+                     display_profiles, statements, daily_node_census, node_census_rollups, local_node_witnesses, \
+                     daily_skip_counters, stats_rollups, local_skip_counters, \
+                     user_names, segments_view, events_set_aside, events, keys, \
+                     genesis_vip_users, lock_category_hashes, genesis_lock_categories, \
+                     genesis_segments, peer_cursors, event_sources, meta CASCADE;",
+                )
+                .expect("clean postgres test database");
+            });
+            let mut pg_cfg = Config::default();
+            let pg_dir = tmp.as_path().join("pg_node");
+            pg_cfg.node.db_path = pg_dir.join("bsb-mesh.db");
+            pg_cfg.node.node_key_path = pg_dir.join("node.key");
+            pg_cfg.node.bridge_key_path = pg_dir.join("bridge.key");
+            pg_cfg.storage.backend = "postgres".into();
+            pg_cfg.storage.url = pg_url;
+            pg_cfg.storage.max_connections = 4;
+            let pg = label_answers(pg_cfg, &zip_path, &a, &batch).await;
+            assert_eq!(pg, sq, "full-video labels diverged between SQLite and PostgreSQL");
+        }
+    }
+}
+
+/// A node on `cfg` with the labels of `zip`, and its answers: `a`'s four-digit bucket, its three
+/// digits, `a` alone, and the batch.
+async fn label_answers(mut cfg: Config, zip: &Path, a: &str, batch: &[&str]) -> Vec<Value> {
+    std::fs::create_dir_all(cfg.node.db_path.parent().unwrap()).unwrap();
+    let import = DbHandle::import_genesis(&cfg, zip, None).unwrap();
+    cfg.network.genesis_hash = import.genesis_hash;
+    let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    cfg.network.seed_keys = vec![own.pubkey_hex()];
+    cfg.network.council_notice_secs = 0;
+    cfg.federation.enabled = false;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    cfg.node.listen = addr.to_string();
+    cfg.node.public_url = url.clone();
+    let state = AppState::build(cfg).unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let http = reqwest::Client::new();
+    let hash = video_id_sha256_hex(a);
+    let mut answers = Vec::new();
+    for path in [
+        format!("/api/videoLabels/{}", &hash[..4]),
+        format!("/api/videoLabels/{}", &hash[..3]),
+        format!("/api/videoLabels?videoID={a}"),
+    ] {
+        let resp = http.get(format!("{url}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        answers.push(resp.json::<Value>().await.unwrap());
+    }
+    let resp = http
+        .post(format!("{url}/api/videoLabels/batch"))
+        .json(&json!({ "videoIDs": batch }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    answers.push(resp.json::<Value>().await.unwrap());
+    server.abort();
+    answers
+}

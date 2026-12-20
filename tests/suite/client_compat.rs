@@ -1660,3 +1660,257 @@ async fn quick_lookups_do_not_wait_behind_wide_ones() {
     let wide = http.get(format!("{url}/mesh/v1/segments/YouTube/abcd")).send().await.unwrap();
     assert_eq!(wide.status(), 200);
 }
+
+/// Three BV ids whose SHA-256 begins with the same three hex digits, each with another fourth
+/// digit, the third not `0` (so it lies in neither the first of the sixteen buckets nor in those
+/// of the other two), and one id whose hash begins otherwise.
+pub(crate) fn ids_sharing_three_digits() -> ([String; 3], String) {
+    let id = |i: usize| format!("BV1Tri{i:06}");
+    let first = id(0);
+    let first_hash = video_id_sha256_hex(&first);
+    let mut same = vec![first];
+    let mut fourths = vec![first_hash.as_bytes()[3]];
+    let mut other = None;
+    for i in 1..1_000_000 {
+        let candidate = id(i);
+        let hash = video_id_sha256_hex(&candidate);
+        if hash[..3] != first_hash[..3] {
+            other.get_or_insert(candidate);
+            continue;
+        }
+        let fourth = hash.as_bytes()[3];
+        if fourths.contains(&fourth) || (same.len() == 2 && fourth == b'0') {
+            continue;
+        }
+        same.push(candidate);
+        fourths.push(fourth);
+        if same.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(same.len(), 3, "ids found: {same:?}");
+    let [a, b, c]: [String; 3] = same.try_into().unwrap();
+    ([a, b, c], other.unwrap())
+}
+
+/// `GET /api/videoLabels/{prefix}` takes three hex digits (SponsorBlock up to 5.11.1 and the
+/// Bilibili extension up to 0.9.4 ask so) and `POST /api/videoLabels/batch` answers as the other
+/// Bilibili network's server does (their extension asks only so after 0.25.2). Both index layouts,
+/// with the answer cache on.
+#[tokio::test]
+async fn video_labels_take_three_digit_prefixes_and_batches() {
+    let ([a, b, d], c) = ids_sharing_three_digits();
+    let hash_of = |id: &str| video_id_sha256_hex(id);
+    let prefix3 = hash_of(&a)[..3].to_string();
+
+    for hdd in [false, true] {
+        let root = temp_dir(if hdd { "labels3_hdd" } else { "labels3_ssd" });
+        let mut cfg = node_cfg(&root, "main");
+        cfg.storage.hdd_covering_index = hdd;
+        cfg.bsb_api.segment_cache_mb = 4;
+        let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+        cfg.network.seed_keys = vec![own.pubkey_hex()];
+        let vip_priv = "labels3-vip-private-user-0123456789";
+        let vip_pub = bsb_mesh::crypto::bsb_public_user_id(vip_priv);
+
+        let zip_path = root.join("database.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("vipUsers.csv", SimpleFileOptions::default()).unwrap();
+            zw.write_all(format!("userID\n{vip_pub}\n").as_bytes()).unwrap();
+            zw.start_file("sponsorTimes.csv", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(
+                format!(
+                    "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n\
+                     {a},0,0,3,0,l3-a-11,u_l3,1700000001000,1,sponsor,full,Bilibili,300,0,0,,11,\n\
+                     {a},0,0,9,0,l3-a-12s,u_l3,1700000002000,1,sponsor,full,Bilibili,300,0,0,,12,\n\
+                     {a},0,0,0,1,l3-a-12p,u_l3,1700000003000,1,selfpromo,full,Bilibili,300,0,0,,12,\n\
+                     {a},0,0,-2,0,l3-a-13,u_l3,1700000004000,1,sponsor,full,Bilibili,300,0,0,,13,\n\
+                     {a},10.0,20.0,5,0,l3-a-skip,u_l3,1700000005000,1,sponsor,skip,Bilibili,300,0,0,,11,\n\
+                     {b},0,0,2,0,l3-b-21,u_l3,1700000006000,1,exclusive_access,full,Bilibili,300,0,0,,21,\n\
+                     {c},0,0,2,0,l3-c-31,u_l3,1700000007000,1,sponsor,full,Bilibili,300,0,0,,31,\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        import_database_zip(&cfg.node.db_path, &zip_path, None).unwrap();
+        let (state, url) = spawn(cfg).await;
+        assert!(vouch_for_own_bridge(&state).await.unwrap());
+        let http = reqwest::Client::new();
+        let status = |path: String| {
+            let http = http.clone();
+            async move { http.get(path).send().await.unwrap().status().as_u16() }
+        };
+
+        // 1. Three digits: the same as the four-digit buckets of `a` and `b` put together.
+        let by_four = |id: &str| format!("{url}/api/videoLabels/{}", &hash_of(id)[..4]);
+        let of_a = get_json(&http, by_four(&a)).await;
+        let of_b = get_json(&http, by_four(&b)).await;
+        assert_eq!(of_a.as_array().unwrap().len(), 1, "hdd={hdd}: {of_a}");
+        assert_eq!(of_b.as_array().unwrap().len(), 1, "hdd={hdd}: {of_b}");
+        let three = get_json(&http, format!("{url}/api/videoLabels/{prefix3}")).await;
+        assert_eq!(three, json!([of_a[0], of_b[0]]), "hdd={hdd}");
+        assert_eq!(
+            of_a[0]["segments"],
+            json!([
+                { "cid": "11", "category": "sponsor" },
+                { "cid": "12", "category": "selfpromo" }
+            ]),
+            "hdd={hdd}: locked selfpromo wins cid 12, the downvoted cid 13 and the skip are out"
+        );
+        let upper = get_json(
+            &http,
+            format!("{url}/api/videoLabels/{}", prefix3.to_ascii_uppercase()),
+        )
+        .await;
+        assert_eq!(upper, three, "hdd={hdd}");
+        // Two digits are still too few, and segments still need four.
+        assert_eq!(status(format!("{url}/api/videoLabels/{}", &prefix3[..2])).await, 400);
+        assert_eq!(status(format!("{url}/api/skipSegments/{prefix3}")).await, 400);
+
+        // 2. A label added in a third bucket of the sixteen shows at once, though the answer
+        //    for the three digits was kept: it was kept for all sixteen buckets.
+        let again = http
+            .get(format!("{url}/api/videoLabels/{prefix3}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.status(), 200);
+        let etag = again.headers().get("etag").unwrap().clone();
+        let unchanged = http
+            .get(format!("{url}/api/videoLabels/{prefix3}"))
+            .header("if-none-match", etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unchanged.status(), 304, "hdd={hdd}");
+        let sub = http
+            .post(format!("{url}/api/skipSegments"))
+            .json(&json!({
+                "videoID": d,
+                "cid": "41",
+                "userID": vip_priv,
+                "videoDuration": 300.0,
+                "segments": [{
+                    "segment": [0.0, 0.0],
+                    "category": "sponsor",
+                    "actionType": "full",
+                    "description": ""
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sub.status(), 200, "hdd={hdd}");
+        let three_after = get_json(&http, format!("{url}/api/videoLabels/{prefix3}")).await;
+        let listed: Vec<&str> = three_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["videoID"].as_str().unwrap())
+            .collect();
+        let mut expected = vec![a.as_str(), b.as_str(), d.as_str()];
+        expected.sort();
+        assert_eq!(listed, expected, "hdd={hdd}: {three_after}");
+
+        // 3. The batch: one entry per distinct id in the order asked, each with the labels of
+        //    `GET /api/videoLabels?videoID=`, an empty list where there are none.
+        let batch = |body: Value| {
+            let http = http.clone();
+            let url = url.clone();
+            async move {
+                http.post(format!("{url}/api/videoLabels/batch"))
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let resp = batch(json!({ "videoIDs": [b, a, "BV1NoLabel01", a, c, d] })).await;
+        assert_eq!(resp.status(), 200, "hdd={hdd}");
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert!(resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json"));
+        let answer: Value = resp.json().await.unwrap();
+        let entries = answer.as_array().unwrap();
+        let order: Vec<&str> = entries.iter().map(|e| e["videoID"].as_str().unwrap()).collect();
+        assert_eq!(order, [b.as_str(), a.as_str(), "BV1NoLabel01", c.as_str(), d.as_str()]);
+        for entry in entries {
+            let id = entry["videoID"].as_str().unwrap();
+            let single = get_json(&http, format!("{url}/api/videoLabels?videoID={id}")).await;
+            assert_eq!(entry["segments"], single, "hdd={hdd}: {id}");
+        }
+        assert_eq!(entries[2]["segments"], json!([]));
+        assert_eq!(entries[1]["segments"][1]["UUID"], "l3-a-12p", "hdd={hdd}: {answer}");
+        assert_eq!(entries[1]["segments"][1]["locked"], 1);
+        assert_eq!(entries[0]["segments"][0]["category"], "exclusive_access");
+
+        // Exactly a hundred ids are fine, one more is not.
+        let hundred: Vec<String> = (0..100).map(|i| format!("BV1Max{i:06}")).collect();
+        let resp = batch(json!({ "videoIDs": hundred })).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.json::<Value>().await.unwrap().as_array().unwrap().len(), 100);
+        let mut too_many = hundred.clone();
+        too_many.push("BV1Max000100".to_string());
+
+        // What their server refuses is refused here too.
+        let shape = "Expected a JSON object with 1 to 100 videoIDs.";
+        for (body, message) in [
+            (json!({ "videoIDs": too_many }), shape),
+            (json!({}), shape),
+            (json!({ "videoIDs": [] }), shape),
+            (json!({ "videoIDs": a }), shape),
+            (json!([a]), shape),
+            (json!({ "videoIDs": [a], "service": "YouTube" }), shape),
+            (json!({ "videoIDs": ["dQw4w9WgXcQ"] }), "Invalid videoID."),
+            (json!({ "videoIDs": [a, "BV1Short"] }), "Invalid videoID."),
+            (json!({ "videoIDs": [42] }), "Invalid videoID."),
+        ] {
+            let resp = batch(body.clone()).await;
+            assert_eq!(resp.status(), 400, "{body}");
+            assert_eq!(resp.text().await.unwrap(), message, "{body}");
+        }
+        let with_query = http
+            .post(format!("{url}/api/videoLabels/batch?service=Bilibili"))
+            .json(&json!({ "videoIDs": [a] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(with_query.status(), 400);
+        let not_json = http
+            .post(format!("{url}/api/videoLabels/batch"))
+            .header("content-type", "application/json")
+            .body("videoIDs=BV1Tri000000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_json.status(), 400);
+        let huge = http
+            .post(format!("{url}/api/videoLabels/batch"))
+            .json(&json!({ "videoIDs": [a], "pad": "x".repeat(20_000) }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge.status(), 413);
+        // Asked the wrong way, or through an address that already ends in `/api`.
+        assert_eq!(status(format!("{url}/api/videoLabels/batch")).await, 405);
+        let doubled = http
+            .post(format!("{url}/api/api/videoLabels/batch"))
+            .json(&json!({ "videoIDs": [a] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(doubled.status(), 200);
+        assert_eq!(doubled.json::<Value>().await.unwrap()[0]["segments"], of_single(&http, &url, &a).await);
+    }
+}
+
+async fn of_single(http: &reqwest::Client, url: &str, id: &str) -> Value {
+    get_json(http, format!("{url}/api/videoLabels?videoID={id}")).await
+}
