@@ -965,6 +965,12 @@ async fn l1_index_slimming_migration_query_plans_and_space_savings() {
                 .collect()
         };
 
+        // Either index on the author fits: both hold only what is not genesis data. SQLite 3.55
+        // takes the one that also holds `segment_id` (no read of the row), 3.46 the narrower one.
+        let author_index = |l: &String| {
+            l.contains("INDEX idx_seg_author_all") || l.contains("INDEX idx_seg_author_fed_time")
+        };
+
         let p_gen = explain(
             "SELECT segment_id FROM segments_view WHERE contributor_id = 'u1' AND has_genesis_base = 1",
         );
@@ -987,7 +993,7 @@ async fn l1_index_slimming_migration_query_plans_and_space_savings() {
             "SELECT segment_id FROM segments_view WHERE origin != 'genesis' AND author = 'a1'",
         );
         assert!(
-            p_census.iter().any(|l| l.contains("USING INDEX idx_seg_author_all"))
+            p_census.iter().any(author_index)
                 && !p_census.iter().any(|l| l.contains("SCAN segments_view")),
             "unexpected plan for node_census author lookup: {p_census:?}"
         );
@@ -1003,7 +1009,7 @@ async fn l1_index_slimming_migration_query_plans_and_space_savings() {
         );
         assert!(
             p_union.iter().any(|l| l.contains("USING INDEX idx_seg_contributor_all"))
-                && p_union.iter().any(|l| l.contains("USING INDEX idx_seg_author_all"))
+                && p_union.iter().any(author_index)
                 && !p_union.iter().any(|l| l.contains("SCAN segments_view")),
             "unexpected plan for 3-branch per-user UNION: {p_union:?}"
         );

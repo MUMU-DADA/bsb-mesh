@@ -193,15 +193,15 @@ macro_rules! sql_params {
 }
 
 impl rusqlite::ToSql for SqlParam<'_> {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        use rusqlite::types::{ToSqlOutput, ValueRef};
-        Ok(match *self {
-            SqlParam::Null => ToSqlOutput::Borrowed(ValueRef::Null),
-            SqlParam::Int(v) => ToSqlOutput::Borrowed(ValueRef::Integer(v)),
-            SqlParam::Float(v) => ToSqlOutput::Borrowed(ValueRef::Real(v)),
-            SqlParam::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
-            SqlParam::Bytes(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b)),
-        })
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        use rusqlite::types::ValueRef;
+        match *self {
+            SqlParam::Null => ValueRef::Null.to_sql(a),
+            SqlParam::Int(v) => ValueRef::Integer(v).to_sql(a),
+            SqlParam::Float(v) => ValueRef::Real(v).to_sql(a),
+            SqlParam::Text(s) => ValueRef::Text(s.as_bytes()).to_sql(a),
+            SqlParam::Bytes(b) => ValueRef::Blob(b).to_sql(a),
+        }
     }
 }
 
