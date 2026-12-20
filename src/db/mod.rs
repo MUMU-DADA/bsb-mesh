@@ -743,10 +743,21 @@ const LONG_PREFIX_INDEX: &str = "idx_seg_hash8
 /// in every name, but the index holds them side by side.
 const NAME_INDEX: &str = "idx_unames_name ON user_names(user_name, public_user_id)";
 
+/// A Bilibili contributor's segments in the order they came, with what decides whether they count:
+/// the calendar the other network's extension shows (`/api/contributionStats` with `year`) and
+/// the list of the person's segments for its skip figures, read in one stretch of the index
+/// instead of row by row all over the disk (the biggest account has 27,000 segments).
+/// About 71 MB for the main network's half a million Bilibili segments (measured, 2026-12).
+const CONTRIBUTOR_INDEX: &str = "idx_seg_bili_contrib
+    ON segments_view(contributor_id, time_submitted_ms, hidden, votes, segment_id) WHERE service = 'Bilibili'";
+
 /// Indexes that are not made at the start, because that means reading large tables while nobody is
 /// answered: [`DbHandle::build_late_index`] adds them while the node is running.
-const LATE_INDEXES: [(&str, &str); 2] =
-    [("idx_seg_hash8", LONG_PREFIX_INDEX), ("idx_unames_name", NAME_INDEX)];
+const LATE_INDEXES: [(&str, &str); 3] = [
+    ("idx_seg_hash8", LONG_PREFIX_INDEX),
+    ("idx_unames_name", NAME_INDEX),
+    ("idx_seg_bili_contrib", CONTRIBUTOR_INDEX),
+];
 
 /// Tell SQLite what a new index is like. An index without statistics makes the next `PRAGMA
 /// optimize` examine the whole table it belongs to, which on a slow disk keeps the writer busy for
@@ -768,6 +779,17 @@ fn note_index_statistics(tx: &dyn DbConn, index: &str) -> Result<()> {
         let n: Vec<u64> = old.iter().flat_map(|s| s.split(' ')).filter_map(|n| n.parse().ok()).collect();
         let [rows, bucket, site, ..] = n[..] else { return Ok(()) };
         ("segments_view", format!("{rows} {bucket} {site} {}", (site / 16).max(1)))
+    } else if index == LATE_INDEXES[2].0 {
+        // The Bilibili segments and how many a contributor has on average (read from the new
+        // index itself, so the table is not read again).
+        let (rows, people): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT contributor_id) FROM segments_view INDEXED BY idx_seg_bili_contrib
+             WHERE service = 'Bilibili'",
+            sql_params![],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let rows = rows.max(1);
+        ("segments_view", format!("{rows} {} 1 1 1 1", (rows / people.max(1)).max(1)))
     } else {
         let rows = tx.query_opt("SELECT COUNT(*) FROM user_names", sql_params![], |r| r.get::<i64>(0))?;
         ("user_names", format!("{} 2 1", rows.unwrap_or(0)))
@@ -2738,6 +2760,8 @@ pub struct DbHandle {
     wide_reads: Arc<Semaphore>,
     /// [`LONG_PREFIX_INDEX`] was seen to be there.
     long_prefix_ready: Arc<AtomicBool>,
+    /// [`CONTRIBUTOR_INDEX`] was seen to be there.
+    contributor_index_ready: Arc<AtomicBool>,
     /// The writer is busy for minutes: new submissions are refused instead of left waiting.
     writes_paused: Arc<AtomicBool>,
     writer: Arc<WriterInner>,
@@ -3478,6 +3502,7 @@ impl DbHandle {
             quick_reader,
             wide_reads,
             long_prefix_ready: Arc::default(),
+            contributor_index_ready: Arc::default(),
             writes_paused: Arc::default(),
             writer: Arc::new(WriterInner {
                 tx: Some(tx),
@@ -3626,6 +3651,11 @@ impl DbHandle {
         self.writes_paused.load(Ordering::Acquire)
     }
 
+    /// Whether [`CONTRIBUTOR_INDEX`] was there when [`Self::missing_late_indexes`] last looked.
+    pub fn contributor_index_ready(&self) -> bool {
+        self.contributor_index_ready.load(Ordering::Acquire)
+    }
+
     /// The names of those [`LATE_INDEXES`] that are still to be built. The one for longer prefixes
     /// is not needed next to the covering index, which holds the hash itself.
     pub async fn missing_late_indexes(&self) -> Result<Vec<&'static str>> {
@@ -3647,6 +3677,7 @@ impl DbHandle {
             })
             .await?;
         self.long_prefix_ready.store(there[0], Ordering::Release);
+        self.contributor_index_ready.store(there[2], Ordering::Release);
         Ok(LATE_INDEXES
             .iter()
             .zip(there)

@@ -502,12 +502,19 @@ async fn long_prefix(pg: Option<String>) {
     };
 
     // The same answers without the index, with it, and after a restart.
-    assert_eq!(st.db.missing_late_indexes().await.unwrap(), ["idx_seg_hash8", "idx_unames_name"]);
+    assert_eq!(
+        st.db.missing_late_indexes().await.unwrap(),
+        ["idx_seg_hash8", "idx_unames_name", "idx_seg_bili_contrib"]
+    );
     check(st.clone()).await;
     st.db.run_maintenance().await.unwrap();
     st.db.build_late_index(&cfg, "idx_seg_hash8").await.unwrap();
     if cfg.storage.backend != "postgres" {
         assert_eq!(to_be_examined(&cfg), "", "a new index must not make it read the whole table");
+    }
+    st.db.build_late_index(&cfg, "idx_seg_bili_contrib").await.unwrap();
+    if cfg.storage.backend != "postgres" {
+        assert_eq!(to_be_examined(&cfg), "", "nor the one for contributors");
     }
     assert_eq!(st.db.missing_late_indexes().await.unwrap(), ["idx_unames_name"]);
     assert!(!st.db.writes_paused() && st.db.build_late_index(&cfg, "other").await.is_err());

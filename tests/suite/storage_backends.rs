@@ -2509,3 +2509,124 @@ async fn label_answers(mut cfg: Config, zip: &Path, a: &str, batch: &[&str]) -> 
     server.abort();
     answers
 }
+
+/// The contribution page of the other network's extension (`/api/contributionStats` with `year`,
+/// with and without `fields=calendar`) says the same on SQLite and, when `BSB_TEST_POSTGRES_URL`
+/// is set, on PostgreSQL, with the index for contributors built on both.
+#[tokio::test]
+async fn contribution_page_matches_on_both_backends() {
+    let tmp = crate::common::temp_dir("contrib_backends");
+    let user = format!("{:064x}", 0xC0FFEE_u64);
+    let other = format!("{:064x}", 0xBEEF_u64);
+    let now_ms = bsb_mesh::protocol::now_unix_ms();
+    let zip_path = tmp.as_path().join("database.zip");
+    crate::client_compat::write_contribution_zip(&zip_path, [&user, &other], now_ms);
+
+    let mut sqlite_cfg = Config::default();
+    let sqlite_dir = tmp.as_path().join("sqlite_node");
+    sqlite_cfg.node.db_path = sqlite_dir.join("bsb-mesh.db");
+    sqlite_cfg.node.node_key_path = sqlite_dir.join("node.key");
+    sqlite_cfg.node.bridge_key_path = sqlite_dir.join("bridge.key");
+    sqlite_cfg.storage.backend = "sqlite".into();
+    let sq = contribution_answers(sqlite_cfg, &zip_path, &user, now_ms, |cfg, sql| {
+        rusqlite::Connection::open(&cfg.node.db_path).unwrap().execute_batch(sql).unwrap();
+    })
+    .await;
+    let year = bsb_mesh::protocol::unix_ms_to_cst_date(now_ms)[..4].parse::<i64>().unwrap();
+    crate::client_compat::their_extension_accepts(&sq[0], &user, year, false).unwrap();
+    crate::client_compat::their_extension_accepts(&sq[1], &user, year, true).unwrap();
+    assert_eq!(sq[0]["impact"].as_array().unwrap().iter().filter(|d| d["status"] != "unavailable").count(), 5);
+
+    #[cfg(feature = "postgres")]
+    if let Ok(pg_url) = std::env::var("BSB_TEST_POSTGRES_URL") {
+        let pg_url = pg_url.trim().to_string();
+        if !pg_url.is_empty() {
+            use bsb_mesh::db::backend::{pg::PgConn, run_outside_tokio, DbConn};
+            let admin_url = pg_url.clone();
+            run_outside_tokio(move || {
+                let conn = PgConn::connect(&admin_url).expect("connect BSB_TEST_POSTGRES_URL");
+                conn.execute_batch(
+                    "DROP TABLE IF EXISTS \
+                     display_profiles, statements, daily_node_census, node_census_rollups, local_node_witnesses, \
+                     daily_skip_counters, stats_rollups, local_skip_counters, \
+                     user_names, segments_view, events_set_aside, events, keys, \
+                     genesis_vip_users, lock_category_hashes, genesis_lock_categories, \
+                     genesis_segments, peer_cursors, event_sources, meta CASCADE;",
+                )
+                .expect("clean postgres test database");
+            });
+            let mut pg_cfg = Config::default();
+            let pg_dir = tmp.as_path().join("pg_node");
+            pg_cfg.node.db_path = pg_dir.join("bsb-mesh.db");
+            pg_cfg.node.node_key_path = pg_dir.join("node.key");
+            pg_cfg.node.bridge_key_path = pg_dir.join("bridge.key");
+            pg_cfg.storage.backend = "postgres".into();
+            pg_cfg.storage.url = pg_url;
+            pg_cfg.storage.max_connections = 4;
+            let pg = contribution_answers(pg_cfg, &zip_path, &user, now_ms, |cfg, sql| {
+                let url = cfg.storage.url.clone();
+                let sql = sql.to_string();
+                run_outside_tokio(move || {
+                    PgConn::connect(&url).unwrap().execute_batch(&sql).unwrap();
+                });
+            })
+            .await;
+            // (`generatedAt` is the moment of answering.)
+            let timeless = |mut v: Vec<Value>| {
+                v[0].as_object_mut().unwrap().remove("generatedAt");
+                v
+            };
+            assert_eq!(timeless(pg), timeless(sq), "the contribution page diverged between SQLite and PostgreSQL");
+        }
+    }
+}
+
+/// A node on `cfg` with `zip`, the counts of the contribution test put in by `put` (which gets the
+/// SQL), and the index for contributors built: its page for `user` this year, then the calendar
+/// alone.
+async fn contribution_answers(
+    mut cfg: Config,
+    zip: &Path,
+    user: &str,
+    now_ms: u64,
+    put: impl FnOnce(&Config, &str),
+) -> Vec<Value> {
+    std::fs::create_dir_all(cfg.node.db_path.parent().unwrap()).unwrap();
+    let import = DbHandle::import_genesis(&cfg, zip, None).unwrap();
+    cfg.network.genesis_hash = import.genesis_hash;
+    let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    cfg.network.seed_keys = vec![own.pubkey_hex()];
+    cfg.network.council_notice_secs = 0;
+    cfg.federation.enabled = false;
+    put(&cfg, &crate::client_compat::contribution_counts_sql(&own.pubkey_hex(), now_ms));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    cfg.node.listen = addr.to_string();
+    cfg.node.public_url = url.clone();
+    let state = AppState::build(cfg.clone()).unwrap();
+    state.db.build_late_index(&cfg, "idx_seg_bili_contrib").await.unwrap();
+    state.db.missing_late_indexes().await.unwrap();
+    assert!(state.db.contributor_index_ready());
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let http = reqwest::Client::new();
+    let year = &bsb_mesh::protocol::unix_ms_to_cst_date(now_ms)[..4];
+    let mut answers = Vec::new();
+    for q in [
+        format!("publicUserID={user}&year={year}"),
+        format!("publicUserID={user}&year={year}&fields=calendar"),
+    ] {
+        let resp = http.get(format!("{url}/api/contributionStats?{q}")).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{q}");
+        answers.push(resp.json::<Value>().await.unwrap());
+    }
+    server.abort();
+    answers
+}

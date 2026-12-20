@@ -278,13 +278,98 @@ pub struct ContributionStatsQuery {
     pub cursor: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Sent by the other network's extension only (see `contribution_stats_for_their_extension`).
+    pub year: Option<String>,
+    /// `calendar`: only the calendar of `year`.
+    pub fields: Option<String>,
+}
+
+/// `GET /api/contributionStats` with `year`: the "我的贡献" page of the other Bilibili network's
+/// extension, in the shape it checks (`db_stats::BsbContributionCompatResponse`). The request is
+/// refused as their server refuses it (BilibiliSponsorBlock/server `panels.go`): a public user ID
+/// of 64 hex digits, a year from 2020 to this one, `fields` only `calendar`.
+async fn contribution_stats_for_their_extension(
+    state: AppState,
+    public_user_id: Option<String>,
+    year: String,
+    fields: Option<String>,
+) -> Response {
+    let refuse = || {
+        (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": "invalid_contribution_query" })))
+            .into_response()
+    };
+    let this_year = crate::protocol::unix_ms_to_cst_date(state.now_ms())[..4].to_string();
+    let Some(uid) = public_user_id
+        .filter(|u| u.len() == 64 && u.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    else {
+        return refuse();
+    };
+    let y = match year.parse::<i32>() {
+        Ok(y) if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) && y >= 2020 && year <= this_year => y,
+        _ => return refuse(),
+    };
+    let calendar_only = match fields.as_deref() {
+        None => false,
+        Some("calendar") => true,
+        Some(_) => return refuse(),
+    };
+    let cache_key = format!(
+        "user:contributionStatsCompat:{uid}:{y}:{}",
+        if calendar_only { "calendar" } else { "all" }
+    );
+    let st = state.clone();
+    let res = state
+        .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, true, move || async move {
+            let policy = st.stats_policy();
+            let now_ms = st.now_ms();
+            let baseline = st.db.current_genesis_baseline();
+            let rows_cap = if st.config.storage.hdd_covering_index {
+                db_stats::CONTRIBUTOR_ROWS_CAP_HDD
+            } else {
+                db_stats::CONTRIBUTOR_ROWS_CAP
+            };
+            let door_alias = repo::bridge_namespaced_id(&st.bridge_kp.pubkey_hex(), &uid);
+            let index = st.db.contributor_index_ready();
+            let answer = st
+                .db
+                .reader
+                .with_db(move |conn| {
+                    db_stats::query_bsb_contribution_compat(
+                        conn,
+                        &policy,
+                        &uid,
+                        &door_alias,
+                        now_ms,
+                        y,
+                        calendar_only,
+                        baseline.as_deref(),
+                        rows_cap,
+                        index,
+                    )
+                })
+                .await?;
+            Ok(serde_json::to_vec(&answer)?)
+        })
+        .await;
+    match res {
+        Ok(bytes) => json_bytes_response(&state, bytes),
+        Err(e) => {
+            error!("contribution stats for the other extension: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
 }
 
 /// Mainline BSB compatible `GET /api/contributionStats?publicUserID=<id>[&cursor=<ts:uuid>&limit=20]`.
+/// With `year` (which only the other Bilibili network's extension sends) the answer has the shape
+/// that extension checks: see [`contribution_stats_for_their_extension`].
 pub async fn get_contribution_stats(
     State(state): State<AppState>,
     Query(q): Query<ContributionStatsQuery>,
 ) -> Response {
+    if let Some(year) = q.year {
+        return contribution_stats_for_their_extension(state, q.public_user_id, year, q.fields).await;
+    }
     let Some(uid) = q
         .public_user_id
         .map(|s| s.trim().to_string())

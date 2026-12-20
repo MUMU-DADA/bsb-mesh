@@ -3840,6 +3840,442 @@ pub fn query_bsb_contribution_stats<C: DbConn + ?Sized>(
     )
 }
 
+/// One day of the calendar of the other network's extension: visible submissions that day.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompatCalendarDay {
+    pub date: String,
+    pub count: u64,
+}
+
+/// One of the last 90 days. `unavailable` (both figures `null`): no anchor node counted skips that
+/// day; `partial`: today, still going; `complete`: the rest (zero when nothing was skipped).
+#[derive(Debug, Clone, Serialize)]
+pub struct CompatImpactDay {
+    pub date: String,
+    pub skips: Option<u64>,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: Option<u64>,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompatCategoryDay {
+    pub date: String,
+    pub category: String,
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+}
+
+/// A segment as their lists show it; no title or part, which this node does not know.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompatTopSegment {
+    pub uuid: String,
+    #[serde(rename = "videoID")]
+    pub video_id: String,
+    pub cid: String,
+    pub part: Option<u32>,
+    pub title: Option<String>,
+    #[serde(rename = "startTime")]
+    pub start_time: f64,
+    #[serde(rename = "endTime")]
+    pub end_time: f64,
+    pub category: String,
+    pub skips: u64,
+    #[serde(rename = "savedMs")]
+    pub saved_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompatTopSegments {
+    #[serde(rename = "bySkips")]
+    pub by_skips: Vec<CompatTopSegment>,
+    #[serde(rename = "bySavedMs")]
+    pub by_saved_ms: Vec<CompatTopSegment>,
+}
+
+/// What `fields=calendar` leaves out.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompatContributionDetails {
+    #[serde(rename = "userName")]
+    pub user_name: String,
+    #[serde(rename = "todaySubmissions")]
+    pub today_submissions: u64,
+    pub timezone: &'static str,
+    #[serde(rename = "generatedAt")]
+    pub generated_at: String,
+    #[serde(rename = "collectionStartedAt")]
+    pub collection_started_at: String,
+    /// A name their extension insists on. Here it means: segments that are still visible.
+    #[serde(rename = "submissionBasis")]
+    pub submission_basis: &'static str,
+    #[serde(rename = "detailStart")]
+    pub detail_start: String,
+    pub lifetime: BsbContributionLifetime,
+    #[serde(rename = "recentSubmissions")]
+    pub recent_submissions: Vec<BsbRecentSubmission>,
+    pub impact: Vec<CompatImpactDay>,
+    pub categories: Vec<CompatCategoryDay>,
+    #[serde(rename = "topSegments")]
+    pub top_segments: CompatTopSegments,
+}
+
+/// `GET /api/contributionStats?publicUserID=…&year=…` in the shape the other Bilibili network's
+/// extension checks before it shows its "我的贡献" page (BilibiliSponsorBlock/plugin
+/// `src/contributions/model.ts`: `isContributionStats`, and `isContributionCalendar` for
+/// `fields=calendar`). Calendar, daily figures, categories and top segments count Bilibili only,
+/// as their server does (it has nothing else); lifetime, newest submissions and the name are this
+/// node's own figures for the person.
+#[derive(Debug, Clone, Serialize)]
+pub struct BsbContributionCompatResponse {
+    #[serde(rename = "apiVersion")]
+    pub api_version: u32,
+    #[serde(rename = "publicUserID")]
+    pub public_user_id: String,
+    pub year: i32,
+    pub today: String,
+    pub submissions: Vec<CompatCalendarDay>,
+    #[serde(flatten)]
+    pub details: Option<CompatContributionDetails>,
+}
+
+/// A day goes into the calendar for a visible segment submitted on it.
+fn count_submission_day(days: &mut BTreeMap<String, u64>, time_ms: i64, hidden: i64, votes: i64) {
+    if hidden == 0 && votes > -2 && time_ms >= 0 {
+        *days.entry(unix_ms_to_cst_date(time_ms as u64)).or_default() += 1;
+    }
+}
+
+/// Visible Bilibili submissions of `owners` (and, on the main network itself, of what `owners[0]`
+/// signed under its own key) per `Asia/Shanghai` day in `[from_ms, until_ms)`. With `whole` false
+/// only what was submitted on the main network is read: genesis rows are then left out.
+fn compat_submission_days<C: DbConn + ?Sized>(
+    conn: &C,
+    owners: &[&str],
+    from_ms: i64,
+    until_ms: i64,
+    whole: bool,
+) -> Result<BTreeMap<String, u64>> {
+    let mut days = BTreeMap::new();
+    if until_ms <= from_ms {
+        return Ok(days);
+    }
+    let by_contributor = if whole {
+        "SELECT time_submitted_ms, hidden, votes FROM segments_view
+         WHERE contributor_id = ?1 AND service = 'Bilibili'
+           AND time_submitted_ms >= ?2 AND time_submitted_ms < ?3"
+    } else {
+        "SELECT time_submitted_ms, hidden, votes FROM segments_view
+         WHERE contributor_id = ?1 AND origin != 'genesis' AND service = 'Bilibili'
+           AND time_submitted_ms >= ?2 AND time_submitted_ms < ?3"
+    };
+    for owner in owners {
+        conn.query_each(by_contributor, sql_params![*owner, from_ms, until_ms], |r| {
+            count_submission_day(&mut days, r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(())
+        })?;
+    }
+    let door = owners.get(1).copied().unwrap_or(owners[0]);
+    conn.query_each(
+        "SELECT time_submitted_ms, hidden, votes FROM segments_view
+         WHERE author = ?1 AND origin != 'genesis' AND service = 'Bilibili'
+           AND contributor_id != ?1 AND contributor_id != ?2
+           AND time_submitted_ms >= ?3 AND time_submitted_ms < ?4",
+        sql_params![owners[0], door, from_ms, until_ms],
+        |r| {
+            count_submission_day(&mut days, r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(())
+        },
+    )?;
+    Ok(days)
+}
+
+/// The Bilibili segments of `owners` (see [`compat_submission_days`]), possibly with some of other
+/// sites among those signed under the person's own key (sorted out by whoever reads them).
+fn compat_segment_ids<C: DbConn + ?Sized>(
+    conn: &C,
+    owners: &[&str],
+    whole: bool,
+) -> Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    let by_contributor = if whole {
+        "SELECT segment_id FROM segments_view WHERE contributor_id = ?1 AND service = 'Bilibili'"
+    } else {
+        "SELECT segment_id FROM segments_view
+         WHERE contributor_id = ?1 AND origin != 'genesis' AND service = 'Bilibili'"
+    };
+    for owner in owners {
+        conn.query_each(by_contributor, sql_params![*owner], |r| {
+            ids.insert(r.get::<String>(0)?);
+            Ok(())
+        })?;
+    }
+    conn.query_each(
+        "SELECT segment_id FROM segments_view WHERE author = ?1 AND origin != 'genesis'",
+        sql_params![owners[0]],
+        |r| {
+            ids.insert(r.get::<String>(0)?);
+            Ok(())
+        },
+    )?;
+    Ok(ids)
+}
+
+/// See [`BsbContributionCompatResponse`]. `contributor_index`: `idx_seg_bili_contrib` was there
+/// when last looked. Without it (a few minutes after an update), a person with more than
+/// `rows_cap` segments gets the calendar and daily figures of the main network's own submissions
+/// only, because their genesis segments could only be read one by one.
+#[allow(clippy::too_many_arguments)]
+pub fn query_bsb_contribution_compat<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    public_user_id: &str,
+    door_alias: &str,
+    now_ms: u64,
+    year: i32,
+    calendar_only: bool,
+    baseline: Option<&GenesisStatsBaseline>,
+    rows_cap: i64,
+    contributor_index: bool,
+) -> Result<BsbContributionCompatResponse> {
+    // This node's own figures for the person first (they hold their own read snapshot).
+    let own = if calendar_only {
+        None
+    } else {
+        Some(query_bsb_contribution_stats_paginated(
+            conn,
+            policy,
+            public_user_id,
+            door_alias,
+            now_ms,
+            baseline,
+            None,
+            10,
+            rows_cap,
+        )?)
+    };
+    let _snap = ReadSnapshotGuard::enter(conn)?;
+    let today = unix_ms_to_cst_date(now_ms);
+    let owners: Vec<&str> = if door_alias != public_user_id {
+        vec![public_user_id, door_alias]
+    } else {
+        vec![public_user_id]
+    };
+    let whole = contributor_index || {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM segments_view WHERE contributor_id = ?1 LIMIT ?2
+             ) AS p",
+            sql_params![public_user_id, rows_cap + 1],
+            |r| r.get(0),
+        )?;
+        n <= rows_cap
+    };
+
+    let bounds = |y: i32| cst_date_bounds_ms(&format!("{y:04}-01-01")).map(|b| b.0);
+    let (Some(year_start), Some(next_year)) = (bounds(year), bounds(year + 1)) else {
+        anyhow::bail!("year out of range: {year}");
+    };
+    let until = next_year.min(now_ms as i64 + 1);
+    let calendar = compat_submission_days(conn, &owners, year_start, until, whole)?;
+    let submissions: Vec<CompatCalendarDay> = calendar
+        .iter()
+        .map(|(date, &count)| CompatCalendarDay { date: date.clone(), count })
+        .collect();
+    let mut out = BsbContributionCompatResponse {
+        api_version: 1,
+        public_user_id: public_user_id.to_string(),
+        year,
+        today: today.clone(),
+        submissions,
+        details: None,
+    };
+    let Some(own) = own else {
+        return Ok(out);
+    };
+
+    let today_submissions = if today.starts_with(&format!("{year:04}-")) {
+        calendar.get(&today).copied().unwrap_or(0)
+    } else {
+        let (start, end) = cst_date_bounds_ms(&today).unwrap_or((0, 0));
+        compat_submission_days(conn, &owners, start, end.min(now_ms as i64 + 1), whole)?
+            .get(&today)
+            .copied()
+            .unwrap_or(0)
+    };
+
+    // Skips of the person's skip segments over the last 90 days, from the anchor nodes' counts.
+    let days90 = last_n_cst_dates(now_ms, 90);
+    let first_day = days90[0].clone();
+    let detail_start = days90[days90.len() - 7].clone();
+    let mine = compat_segment_ids(conn, &owners, whole)?;
+    let mut counted_days: HashSet<String> = HashSet::new();
+    let mut skips_by_segment: HashMap<String, BTreeMap<String, u64>> = HashMap::new();
+    conn.query_each(
+        "SELECT stat_date, node_pubkey, segment_id, skip_count FROM daily_skip_counters
+         WHERE service = 'Bilibili' AND stat_date >= ?1 AND stat_date <= ?2",
+        sql_params![&first_day, &today],
+        |r| {
+            let node: String = r.get(1)?;
+            if !policy.is_node_eligible(&node) {
+                return Ok(());
+            }
+            let day: String = r.get(0)?;
+            let segment: String = r.get(2)?;
+            let skips = policy.clamp_skips(&node, r.get::<i64>(3)?.max(0) as u64);
+            if mine.contains(&segment) && skips > 0 {
+                *skips_by_segment
+                    .entry(segment)
+                    .or_default()
+                    .entry(day.clone())
+                    .or_default() += skips;
+            }
+            counted_days.insert(day);
+            Ok(())
+        },
+    )?;
+
+    struct Segment {
+        video_id: String,
+        cid: String,
+        start_ms: i64,
+        end_ms: i64,
+        category: String,
+        visible: bool,
+    }
+    let mut segments: HashMap<String, Segment> = HashMap::new();
+    for id in skips_by_segment.keys() {
+        let found = conn.query_opt(
+            "SELECT action_type, start_ms, end_ms, category, hidden, votes, video_id, cid
+             FROM segments_view WHERE segment_id = ?1 AND service = 'Bilibili'",
+            sql_params![id],
+            |r| {
+                Ok((
+                    r.get::<String>(0)?,
+                    Segment {
+                        start_ms: r.get(1)?,
+                        end_ms: r.get(2)?,
+                        category: r.get(3)?,
+                        visible: r.get::<i64>(4)? == 0 && r.get::<i64>(5)? > -2,
+                        video_id: r.get(6)?,
+                        cid: r.get(7)?,
+                    },
+                ))
+            },
+        )?;
+        // Only skips count, as on their server: a mute or a label saves no time.
+        if let Some((_, segment)) = found.filter(|(action, _)| action == "skip") {
+            segments.insert(id.clone(), segment);
+        }
+    }
+
+    let saved = |s: &Segment, skips: u64| skips.saturating_mul(skip_duration_ms("skip", s.start_ms, s.end_ms));
+    let mut by_day: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut by_day_category: BTreeMap<(&str, &str), (u64, u64)> = BTreeMap::new();
+    let mut week_totals: Vec<(&str, &Segment, u64, u64)> = Vec::new();
+    for (id, per_day) in &skips_by_segment {
+        let Some(segment) = segments.get(id) else { continue };
+        let (mut skips_7, mut saved_7) = (0u64, 0u64);
+        for (day, &skips) in per_day {
+            let ms = saved(segment, skips);
+            let e = by_day.entry(day.as_str()).or_default();
+            e.0 = e.0.saturating_add(skips);
+            e.1 = e.1.saturating_add(ms);
+            if day.as_str() >= detail_start.as_str() {
+                let c = by_day_category.entry((day.as_str(), segment.category.as_str())).or_default();
+                c.0 = c.0.saturating_add(skips);
+                c.1 = c.1.saturating_add(ms);
+                skips_7 = skips_7.saturating_add(skips);
+                saved_7 = saved_7.saturating_add(ms);
+            }
+        }
+        if segment.visible && skips_7 > 0 {
+            week_totals.push((id.as_str(), segment, skips_7, saved_7));
+        }
+    }
+
+    let impact = days90
+        .iter()
+        .map(|day| {
+            if counted_days.contains(day) {
+                let (skips, saved_ms) = by_day.get(day.as_str()).copied().unwrap_or((0, 0));
+                CompatImpactDay {
+                    date: day.clone(),
+                    skips: Some(skips),
+                    saved_ms: Some(saved_ms),
+                    status: if *day == today { "partial" } else { "complete" },
+                }
+            } else {
+                CompatImpactDay { date: day.clone(), skips: None, saved_ms: None, status: "unavailable" }
+            }
+        })
+        .collect();
+    let categories = by_day_category
+        .into_iter()
+        .map(|((date, category), (skips, saved_ms))| CompatCategoryDay {
+            date: date.to_string(),
+            category: category.to_string(),
+            skips,
+            saved_ms,
+        })
+        .collect();
+    let top = |key: &dyn Fn(&(&str, &Segment, u64, u64)) -> (u64, u64)| -> Vec<CompatTopSegment> {
+        let mut rows: Vec<&(&str, &Segment, u64, u64)> = week_totals.iter().collect();
+        rows.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.0.cmp(b.0)));
+        rows.into_iter()
+            .take(10)
+            .map(|&(id, s, skips, saved_ms)| CompatTopSegment {
+                uuid: id.to_string(),
+                video_id: s.video_id.clone(),
+                cid: s.cid.clone(),
+                part: None,
+                title: None,
+                start_time: s.start_ms as f64 / 1000.0,
+                end_time: s.end_ms as f64 / 1000.0,
+                category: s.category.clone(),
+                skips,
+                saved_ms,
+            })
+            .collect()
+    };
+    let top_segments = CompatTopSegments {
+        by_skips: top(&|r| (r.2, r.3)),
+        by_saved_ms: top(&|r| (r.3, r.2)),
+    };
+
+    // Their extension wants used <= skip segments <= submissions and two kinds of status.
+    let mut lifetime = own.lifetime;
+    lifetime.skip_segments = lifetime.skip_segments.min(lifetime.submissions);
+    lifetime.used_segments = lifetime.used_segments.min(lifetime.skip_segments);
+    let recent_submissions = own
+        .recent_submissions
+        .into_iter()
+        .take(10)
+        .map(|mut s| {
+            if s.status != "visible" {
+                s.status = "hidden".to_string();
+            }
+            s
+        })
+        .collect();
+    let started = collection_started_date(conn, policy, now_ms)?;
+    out.details = Some(CompatContributionDetails {
+        user_name: own.user_name,
+        today_submissions,
+        timezone: "Asia/Shanghai",
+        generated_at: unix_ms_to_rfc3339_utc(now_ms),
+        collection_started_at: format!("{started}T00:00:00+08:00"),
+        submission_basis: "existing_segments",
+        detail_start,
+        lifetime,
+        recent_submissions,
+        impact,
+        categories,
+        top_segments,
+    });
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn query_bsb_contribution_stats_paginated<C: DbConn + ?Sized>(
     conn: &C,

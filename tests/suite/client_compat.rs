@@ -9,6 +9,7 @@ use axum::{routing::get, Json, Router};
 use bsb_mesh::api::build_router;
 use bsb_mesh::config::Config;
 use bsb_mesh::crypto::{video_id_sha256_hex, NodeKeyPair};
+use bsb_mesh::db::backend::DbConnExt;
 use bsb_mesh::db::genesis::import_database_zip;
 use bsb_mesh::db::IngestSource;
 use bsb_mesh::federation::{sync_one_peer_fast, vouch_for_own_bridge, FedInfoResponse};
@@ -18,6 +19,7 @@ use bsb_mesh::protocol::{
 };
 use bsb_mesh::state::AppState;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -1913,4 +1915,388 @@ async fn video_labels_take_three_digit_prefixes_and_batches() {
 
 async fn of_single(http: &reqwest::Client, url: &str, id: &str) -> Value {
     get_json(http, format!("{url}/api/videoLabels?videoID={id}")).await
+}
+
+/// A moment on the `Asia/Shanghai` day `days_ago` days before `now_ms` (noon; today: a minute ago)
+/// and that day.
+fn cst_moment(now_ms: u64, days_ago: i64) -> (String, i64) {
+    if days_ago == 0 {
+        let today = bsb_mesh::protocol::unix_ms_to_cst_date(now_ms);
+        let (start, _) = bsb_mesh::protocol::cst_date_bounds_ms(&today).unwrap();
+        return (today, (now_ms as i64 - 60_000).max(start));
+    }
+    let day = bsb_mesh::protocol::unix_ms_to_cst_date((now_ms as i64 - days_ago * 86_400_000) as u64);
+    let (start, _) = bsb_mesh::protocol::cst_date_bounds_ms(&day).unwrap();
+    (day, start + 12 * 3_600_000)
+}
+
+/// The Bilibili segments of the contribution page test: `(uuid, user, action, category, start,
+/// end, votes, hidden, when)`. `user` 0 is the person, 1 somebody else.
+pub(crate) fn contribution_rows(now_ms: u64) -> Vec<(&'static str, usize, &'static str, &'static str, f64, f64, i64, i64, i64)> {
+    let at = |days_ago| cst_moment(now_ms, days_ago).1;
+    let this_year = &bsb_mesh::protocol::unix_ms_to_cst_date(now_ms)[..4];
+    let last_year: i32 = this_year.parse::<i32>().unwrap() - 1;
+    let (jan, _) = bsb_mesh::protocol::cst_date_bounds_ms(&format!("{last_year}-01-15")).unwrap();
+    vec![
+        ("cs-s1", 0, "skip", "sponsor", 10.0, 40.0, 3, 0, at(3)),
+        ("cs-s2", 0, "skip", "selfpromo", 5.0, 6.0, 0, 0, at(3) + 3_600_000),
+        ("cs-s3", 0, "skip", "sponsor", 20.0, 25.0, 0, 1, at(3)),
+        ("cs-s4", 0, "skip", "sponsor", 30.0, 35.0, -2, 0, at(3)),
+        ("cs-s5", 0, "full", "exclusive_access", 0.0, 0.0, 1, 0, at(40)),
+        ("cs-s7", 0, "skip", "sponsor", 50.0, 60.0, 0, 0, jan + 12 * 3_600_000),
+        ("cs-s9", 0, "skip", "intro", 1.0, 3.0, 0, 0, at(0)),
+        ("cs-v1", 1, "skip", "sponsor", 0.0, 10.0, 0, 0, at(3)),
+    ]
+}
+
+/// `database.zip` with [`contribution_rows`] for `users`.
+pub(crate) fn write_contribution_zip(path: &Path, users: [&str; 2], now_ms: u64) {
+    let mut csv = String::from(
+        "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n",
+    );
+    for (uuid, who, action, category, start, end, votes, hidden, when) in contribution_rows(now_ms) {
+        csv.push_str(&format!(
+            "BV1Cs{:07},{start},{end},{votes},0,{uuid},{},{when},0,{category},{action},Bilibili,300,{hidden},0,,1,\n",
+            uuid.len() * 1000 + uuid.as_bytes()[4] as usize,
+            users[who]
+        ));
+    }
+    let mut zw = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    zw.start_file("sponsorTimes.csv", SimpleFileOptions::default()).unwrap();
+    zw.write_all(csv.as_bytes()).unwrap();
+    zw.finish().unwrap();
+}
+
+/// What the anchor `node` counted: `(days ago, segment, skips)`. The day 100 days back is outside
+/// the 90 the page shows; the label `cs-s5` saves no time; `cs-v1` is somebody else's.
+pub(crate) const CONTRIBUTION_COUNTS: [(i64, &str, i64); 8] = [
+    (1, "cs-s1", 5),
+    (1, "cs-v1", 7),
+    (1, "cs-s3", 6),
+    (1, "cs-s5", 3),
+    (2, "cs-s2", 4),
+    (0, "cs-s1", 2),
+    (10, "cs-s1", 3),
+    (100, "cs-s1", 9),
+];
+
+/// SQL putting [`CONTRIBUTION_COUNTS`] (and one count of somebody else's segment five days back,
+/// which makes that day a counted one) into `daily_skip_counters` as reported by `node`. (It marks
+/// the one-time move of a node's own raw counters as done: otherwise the first start would take
+/// these rows for raw counters of the node itself.)
+pub(crate) fn contribution_counts_sql(node: &str, now_ms: u64) -> String {
+    let mut sql = String::from(
+        "INSERT INTO meta (key, value) VALUES ('local_skip_counters_v', '1') ON CONFLICT(key) DO NOTHING;\n",
+    );
+    for (days_ago, segment, skips) in CONTRIBUTION_COUNTS.iter().copied().chain([(5, "cs-v1", 1)]) {
+        let day = cst_moment(now_ms, days_ago).0;
+        sql.push_str(&format!(
+            "INSERT INTO daily_skip_counters (service, stat_date, node_pubkey, segment_id, skip_count, updated_at) \
+             VALUES ('Bilibili', '{day}', '{node}', '{segment}', {skips}, {now_ms});\n"
+        ));
+    }
+    sql
+}
+
+/// What the other network's extension checks before it shows the page (BilibiliSponsorBlock/plugin
+/// `src/contributions/model.ts` at 47c1c711: `isContributionCalendar`, `isContributionStats`,
+/// `isTopSegment`), rule by rule. `Err` names the first rule broken.
+pub(crate) fn their_extension_accepts(v: &Value, user: &str, year: i64, calendar_only: bool) -> Result<(), String> {
+    let is_date = |s: &Value| s.as_str().and_then(bsb_mesh::protocol::parse_cst_date).is_some();
+    let day_of = |s: &Value| bsb_mesh::protocol::parse_cst_date(s.as_str().unwrap()).unwrap();
+    let count = |x: &Value| x.as_u64().is_some_and(|n| n < (1 << 53));
+    let text = |x: &Value, max: usize| x.as_str().is_some_and(|s| s.encode_utf16().count() <= max);
+    let timestamp = |x: &Value| x.as_str().is_some_and(|s| s.len() >= 11 && is_date(&json!(&s[..10])) && &s[10..11] == "T");
+    let top = |s: &Value| {
+        text(&s["uuid"], 128) && text(&s["videoID"], 128) && text(&s["cid"], 100)
+            && (s["part"].is_null() || s["part"].as_u64().is_some_and(|p| p > 0))
+            && (s["title"].is_null() || text(&s["title"], 300))
+            && s["startTime"].as_f64().is_some_and(|t| t >= 0.0)
+            && s["endTime"].as_f64().is_some_and(|t| t >= s["startTime"].as_f64().unwrap_or(f64::MAX))
+            && text(&s["category"], 100) && count(&s["skips"]) && count(&s["savedMs"])
+    };
+    let check = |ok: bool, rule: &str| if ok { Ok(()) } else { Err(rule.to_string()) };
+    check(v.is_object() && v["apiVersion"] == 1 && v["publicUserID"] == user && v["year"] == year, "calendar head")?;
+    check(is_date(&v["today"]), "today")?;
+    let today = v["today"].as_str().unwrap().to_string();
+    let days = v["submissions"].as_array().ok_or("submissions")?;
+    check(days.len() <= 366, "366 days")?;
+    for d in days {
+        check(is_date(&d["date"]) && d["date"].as_str().unwrap().starts_with(&format!("{year}-")), "day in year")?;
+        check(d["date"].as_str().unwrap() <= today.as_str() && count(&d["count"]), "day count")?;
+    }
+    let distinct: HashSet<&str> = days.iter().map(|d| d["date"].as_str().unwrap()).collect();
+    check(distinct.len() == days.len(), "days distinct")?;
+    if calendar_only {
+        return Ok(());
+    }
+    check(text(&v["userName"], 512) && count(&v["todaySubmissions"]), "name, today")?;
+    check(v["timezone"] == "Asia/Shanghai" && is_date(&v["detailStart"]), "timezone, detailStart")?;
+    check(timestamp(&v["generatedAt"]) && timestamp(&v["collectionStartedAt"]), "timestamps")?;
+    check(v["submissionBasis"] == "existing_segments", "submissionBasis")?;
+    if let Some(l) = v.get("lifetime") {
+        let keys = ["submissions", "skipSegments", "usedSegments", "skips", "savedMs", "positiveSegments"];
+        check(keys.iter().all(|k| count(&l[*k])), "lifetime counts")?;
+        check(l["usedSegments"].as_u64() <= l["skipSegments"].as_u64(), "used <= skip")?;
+        check(l["skipSegments"].as_u64() <= l["submissions"].as_u64(), "skip <= submissions")?;
+    }
+    if let Some(r) = v.get("recentSubmissions") {
+        let rows = r.as_array().ok_or("recent array")?;
+        check(rows.len() <= 10, "recent <= 10")?;
+        for row in rows {
+            let mut s = row.clone();
+            if s["skips"].is_null() {
+                s["skips"] = json!(0);
+            }
+            s["savedMs"] = json!(0);
+            check(top(&s) && count(&row["timeSubmitted"]) && text(&row["actionType"], 30), "recent row")?;
+            check((row["status"] == "visible" || row["status"] == "hidden") && row["positive"].is_boolean(), "recent status")?;
+        }
+    }
+    check(day_of(&v["detailStart"]) == day_of(&json!(today)) - 6, "detailStart = today - 6")?;
+    let impact = v["impact"].as_array().ok_or("impact")?;
+    check(impact.len() == 90, "90 days")?;
+    for (i, d) in impact.iter().enumerate() {
+        check(is_date(&d["date"]) && day_of(&d["date"]) == day_of(&json!(today)) - (89 - i as i64), "impact days")?;
+        let fine = if d["status"] == "unavailable" {
+            d["skips"].is_null() && d["savedMs"].is_null()
+        } else {
+            (d["status"] == "complete" || d["status"] == "partial") && count(&d["skips"]) && count(&d["savedMs"])
+        };
+        check(fine, "impact day")?;
+    }
+    let cats = v["categories"].as_array().ok_or("categories")?;
+    check(cats.len() <= 700, "700 categories")?;
+    let detail = v["detailStart"].as_str().unwrap();
+    for c in cats {
+        let d = c["date"].as_str().unwrap_or("");
+        check(is_date(&c["date"]) && d >= detail && d <= today.as_str(), "category day")?;
+        check(text(&c["category"], 100) && count(&c["skips"]) && count(&c["savedMs"]), "category figures")?;
+    }
+    for key in ["bySkips", "bySavedMs"] {
+        let list = v["topSegments"][key].as_array().ok_or("topSegments")?;
+        check(list.len() <= 10 && list.iter().all(top), "top segments")?;
+    }
+    Ok(())
+}
+
+/// `/api/contributionStats` with `year` answers in the shape the other network's extension checks
+/// for its "我的贡献" page, with the figures this node holds; without `year` nothing changes.
+#[tokio::test]
+async fn their_extension_gets_its_contribution_page() {
+    let root = temp_dir("contrib_compat");
+    let mut cfg = node_cfg(&root, "main");
+    let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    cfg.network.seed_keys = vec![own.pubkey_hex()];
+    let user = format!("{:064x}", 0xC0FFEE_u64);
+    let other = format!("{:064x}", 0xBEEF_u64);
+    let now_ms = bsb_mesh::protocol::now_unix_ms();
+    let zip_path = root.join("database.zip");
+    write_contribution_zip(&zip_path, [&user, &other], now_ms);
+    import_database_zip(&cfg.node.db_path, &zip_path, None).unwrap();
+    rusqlite::Connection::open(&cfg.node.db_path)
+        .unwrap()
+        .execute_batch(&contribution_counts_sql(&own.pubkey_hex(), now_ms))
+        .unwrap();
+    let (state, url) = spawn(cfg.clone()).await;
+    let http = reqwest::Client::new();
+    let today = bsb_mesh::protocol::unix_ms_to_cst_date(now_ms);
+    let this_year: i64 = today[..4].parse().unwrap();
+    let page = |q: String| get_json(&http, format!("{url}/api/contributionStats?{q}"));
+
+    // The calendar: visible submissions per day of the year asked, nothing of other years.
+    let expected = |year: i64| -> Vec<Value> {
+        let mut days: BTreeMap<String, u64> = BTreeMap::new();
+        for (_, who, _, _, _, _, votes, hidden, when) in contribution_rows(now_ms) {
+            let day = bsb_mesh::protocol::unix_ms_to_cst_date(when as u64);
+            if who == 0 && hidden == 0 && votes > -2 && day.starts_with(&format!("{year}-")) {
+                *days.entry(day).or_default() += 1;
+            }
+        }
+        days.into_iter().map(|(date, count)| json!({ "date": date, "count": count })).collect()
+    };
+    for year in [this_year, this_year - 1] {
+        let cal = page(format!("publicUserID={user}&year={year}&fields=calendar")).await;
+        their_extension_accepts(&cal, &user, year, true).unwrap();
+        assert_eq!(cal["submissions"], json!(expected(year)), "{year}: {cal}");
+        assert!(cal.get("impact").is_none(), "fields=calendar is the calendar only: {cal}");
+    }
+
+    // The whole page.
+    let v = page(format!("publicUserID={user}&year={this_year}")).await;
+    their_extension_accepts(&v, &user, this_year, false).unwrap_or_else(|rule| panic!("{rule}: {v}"));
+    assert_eq!(v["submissions"], json!(expected(this_year)));
+    let submitted_today = contribution_rows(now_ms)
+        .iter()
+        .filter(|r| r.1 == 0 && r.7 == 0 && r.6 > -2 && bsb_mesh::protocol::unix_ms_to_cst_date(r.8 as u64) == today)
+        .count();
+    assert_eq!(v["todaySubmissions"], submitted_today, "cs-s9, a minute ago");
+    let impact = v["impact"].as_array().unwrap();
+    let on = |days_ago: i64| impact[89 - days_ago as usize].clone();
+    assert_eq!(on(0), json!({ "date": today, "skips": 2, "savedMs": 60_000, "status": "partial" }));
+    // cs-s1 5 x 30 s, cs-s3 (hidden since, its skips still happened) 6 x 5 s; cs-s5 saves nothing.
+    assert_eq!(on(1)["skips"], 11);
+    assert_eq!(on(1)["savedMs"], 180_000);
+    assert_eq!((on(2)["skips"].clone(), on(2)["savedMs"].clone()), (json!(4), json!(4_000)));
+    assert_eq!((on(5)["skips"].clone(), on(5)["status"].clone()), (json!(0), json!("complete")), "a counted day without the person's segments");
+    assert_eq!(on(10)["skips"], 3);
+    assert_eq!(on(3)["status"], "unavailable");
+    assert_eq!(impact.iter().filter(|d| d["status"] != "unavailable").count(), 5);
+    let (d1, d2) = (cst_moment(now_ms, 1).0, cst_moment(now_ms, 2).0);
+    assert_eq!(
+        v["categories"],
+        json!([
+            { "date": d2, "category": "selfpromo", "skips": 4, "savedMs": 4_000 },
+            { "date": d1, "category": "sponsor", "skips": 11, "savedMs": 180_000 },
+            { "date": today, "category": "sponsor", "skips": 2, "savedMs": 60_000 },
+        ])
+    );
+    // The last seven days; the hidden cs-s3 is not listed.
+    let ids = |key: &str| -> Vec<String> {
+        v["topSegments"][key].as_array().unwrap().iter().map(|s| s["uuid"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(ids("bySkips"), ["cs-s1", "cs-s2"]);
+    assert_eq!(ids("bySavedMs"), ["cs-s1", "cs-s2"]);
+    assert_eq!((v["topSegments"]["bySkips"][0]["skips"].clone(), v["topSegments"]["bySkips"][0]["savedMs"].clone()), (json!(7), json!(210_000)));
+    // Lifetime and the newest submissions are what this node shows the person anyway.
+    let ours = page(format!("publicUserID={user}&limit=10")).await;
+    assert_eq!(v["lifetime"]["submissions"], ours["lifetime"]["submissions"]);
+    assert_eq!(v["lifetime"]["skips"], ours["lifetime"]["skips"]);
+    assert_eq!(v["recentSubmissions"].as_array().unwrap().len(), ours["recentSubmissions"].as_array().unwrap().len());
+    assert!(v["recentSubmissions"].as_array().unwrap().iter().any(|s| s["uuid"] == "cs-s4" && s["status"] == "hidden"), "downvoted shows as hidden");
+
+    // Without `year` the answer is this node's own, as before.
+    assert!(ours.get("hasMore").is_some() && ours.get("year").is_none() && ours.get("impact").is_none());
+
+    // Refused as their server refuses it.
+    let next_year = this_year + 1;
+    for q in [
+        format!("publicUserID={user}&year=2019"),
+        format!("publicUserID={user}&year={next_year}"),
+        format!("publicUserID={user}&year=26"),
+        format!("publicUserID={user}&year={this_year}&fields=all"),
+        format!("publicUserID=abc&year={this_year}"),
+        format!("publicUserID={}&year={this_year}", user.to_uppercase()),
+        format!("year={this_year}"),
+    ] {
+        let resp = http.get(format!("{url}/api/contributionStats?{q}")).send().await.unwrap();
+        assert_eq!(resp.status(), 400, "{q}");
+        assert_eq!(resp.json::<Value>().await.unwrap(), json!({ "error": "invalid_contribution_query" }), "{q}");
+    }
+
+    // For the out-of-band check against their extension's own code.
+    if let Ok(dir) = std::env::var("BSB_COMPAT_DUMP") {
+        let cal = page(format!("publicUserID={user}&year={this_year}&fields=calendar")).await;
+        std::fs::write(Path::new(&dir).join("contribution.json"), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        std::fs::write(Path::new(&dir).join("calendar.json"), serde_json::to_vec_pretty(&cal).unwrap()).unwrap();
+        std::fs::write(Path::new(&dir).join("user.txt"), &user).unwrap();
+    }
+    drop(state);
+}
+
+/// Somebody with more genesis segments than a hard-disk node reads one by one: before the index is
+/// there only what was submitted on the main network counts, afterwards all of it, read from the
+/// index alone.
+#[tokio::test]
+async fn big_contributors_get_their_whole_calendar_once_the_index_is_there() {
+    let root = temp_dir("contrib_compat_big");
+    let mut cfg = node_cfg(&root, "main");
+    cfg.storage.hdd_covering_index = true;
+    let own = NodeKeyPair::load_or_create(&cfg.node.node_key_path).unwrap();
+    cfg.network.seed_keys = vec![own.pubkey_hex()];
+    let user = format!("{:064x}", 0xB16_u64);
+    let now_ms = bsb_mesh::protocol::now_unix_ms();
+    let (day3, at3) = cst_moment(now_ms, 3);
+    let (day4, at4) = cst_moment(now_ms, 4);
+    let mut csv = String::from(
+        "videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n",
+    );
+    for i in 0..301 {
+        let when = if i < 150 { at3 } else { at4 };
+        csv.push_str(&format!("BV1Big{i:06},1,11,0,0,big-{i},{user},{when},0,sponsor,skip,Bilibili,300,0,0,,1,\n"));
+    }
+    let zip_path = root.join("database.zip");
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zw.start_file("sponsorTimes.csv", SimpleFileOptions::default()).unwrap();
+        zw.write_all(csv.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+    import_database_zip(&cfg.node.db_path, &zip_path, None).unwrap();
+    let day1 = cst_moment(now_ms, 1).0;
+    rusqlite::Connection::open(&cfg.node.db_path)
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO daily_skip_counters (service, stat_date, node_pubkey, segment_id, skip_count, updated_at) \
+             VALUES ('Bilibili', '{day1}', '{}', 'big-7', 4, {now_ms});
+             INSERT INTO meta (key, value) VALUES ('local_skip_counters_v', '1') ON CONFLICT(key) DO NOTHING;",
+            own.pubkey_hex()
+        ))
+        .unwrap();
+    let (state, url) = spawn(cfg.clone()).await;
+    let this_year: i32 = bsb_mesh::protocol::unix_ms_to_cst_date(now_ms)[..4].parse().unwrap();
+    let ask = |index: bool| {
+        let st = state.clone();
+        let user = user.clone();
+        async move {
+            let policy = st.stats_policy();
+            let door = bsb_mesh::db::repo::bridge_namespaced_id(&st.bridge_kp.pubkey_hex(), &user);
+            st.db
+                .reader
+                .with_db(move |conn| {
+                    bsb_mesh::db::stats::query_bsb_contribution_compat(
+                        conn, &policy, &user, &door, now_ms, this_year, false, None, 300, index,
+                    )
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // Not there yet: the 301 genesis segments are more than a hard disk reads one by one.
+    assert!(!state.db.contributor_index_ready());
+    let before = serde_json::to_value(ask(false).await).unwrap();
+    their_extension_accepts(&before, &user, this_year as i64, false).unwrap();
+    assert_eq!(before["submissions"], json!([]));
+    assert_eq!(before["impact"][88]["skips"], 0);
+
+    // The node builds it after an update; here by hand.
+    state.db.build_late_index(&cfg, "idx_seg_bili_contrib").await.unwrap();
+    assert!(state.db.missing_late_indexes().await.unwrap().iter().all(|i| *i != "idx_seg_bili_contrib"));
+    assert!(state.db.contributor_index_ready());
+    let plan: Vec<String> = state
+        .db
+        .reader
+        .with_db(|conn| {
+            let mut rows = Vec::new();
+            conn.query_each(
+                "EXPLAIN QUERY PLAN SELECT time_submitted_ms, hidden, votes FROM segments_view
+                 WHERE contributor_id = ?1 AND service = 'Bilibili'
+                   AND time_submitted_ms >= ?2 AND time_submitted_ms < ?3",
+                bsb_mesh::sql_params!["x", 0i64, 1i64],
+                |r| {
+                    rows.push(r.get::<String>(3)?);
+                    Ok(())
+                },
+            )?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert!(plan.iter().any(|p| p.contains("COVERING INDEX idx_seg_bili_contrib")), "{plan:?}");
+
+    let v = get_json(
+        &reqwest::Client::new(),
+        format!("{url}/api/contributionStats?publicUserID={user}&year={this_year}"),
+    )
+    .await;
+    their_extension_accepts(&v, &user, this_year as i64, false).unwrap();
+    let mut days = vec![json!({ "date": day4, "count": 151 }), json!({ "date": day3, "count": 150 })];
+    days.sort_by(|a, b| a["date"].as_str().cmp(&b["date"].as_str()));
+    if day3.starts_with(&this_year.to_string()) && day4.starts_with(&this_year.to_string()) {
+        assert_eq!(v["submissions"], json!(days));
+    }
+    assert_eq!(v["impact"][88]["skips"], 4);
+    assert_eq!(v["impact"][88]["savedMs"], 40_000);
+    assert_eq!(v["topSegments"]["bySkips"][0]["uuid"], "big-7");
 }
