@@ -15,6 +15,8 @@ mod causal_and_disorder_matrix;
 mod client_compat;
 #[path = "suite/council_rules.rs"]
 mod council_rules;
+#[path = "suite/crypto_versions.rs"]
+mod crypto_versions;
 #[path = "suite/e2e_federation.rs"]
 mod e2e_federation;
 #[path = "suite/formal_vectors.rs"]
