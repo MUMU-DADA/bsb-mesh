@@ -1056,3 +1056,102 @@ async fn docker_single_image_cloudflare_tunnel_onboarding_and_entrypoint_supervi
         assert!(exit.success());
     }
 }
+
+/// The slow-request log leaves out the proof of work the node computes for a request (waiting
+/// for a mining slot included), and still notes a request that is slow for any other reason.
+#[tokio::test]
+async fn slow_request_log_leaves_out_the_proof_of_work_the_node_computes() {
+    let dir = temp_dir("slow_log_pow");
+    let genesis_dir = dir.join("genesis_csv");
+    write_mini_genesis_dir(&genesis_dir);
+
+    let node_kp = NodeKeyPair::generate();
+    let bridge_kp = NodeKeyPair::generate();
+    node_kp.save_to_file(&dir.join("node.key")).unwrap();
+    bridge_kp.save_to_file(&dir.join("bridge.key")).unwrap();
+
+    let token = "slow_log_pow_local_token_445566";
+    let mut cfg = Config::default();
+    cfg.node.db_path = dir.join("node.db");
+    cfg.node.node_key_path = dir.join("node.key");
+    cfg.node.bridge_key_path = dir.join("bridge.key");
+    cfg.node.local_api_token = token.to_string();
+    cfg.network.seed_keys = vec![node_kp.pubkey_hex()];
+    cfg.network.submit_pow_bits = SUBMIT_BITS;
+    cfg.network.vote_pow_bits = VOTE_BITS;
+    cfg.network.council_notice_secs = 0;
+    cfg.federation.enabled = false;
+    cfg.logging.format = "json".to_string();
+    cfg.logging.audit_enabled = true;
+    cfg.logging.slow_request_ms = 200;
+
+    let rep =
+        import_genesis_for_config_service(&cfg, &genesis_dir, None, "Bilibili").expect("genesis");
+    cfg.network.genesis_hash = rep.genesis_hash;
+
+    let (state, base, server_task) = spawn_test_node(cfg).await;
+    state.audit.enable_test_capture();
+    let slow_entries = |state: &AppState| {
+        state
+            .audit
+            .snapshot_recent()
+            .into_iter()
+            .filter(|e| e.kind == "slow_request")
+            .count()
+    };
+    let submission = |video: &str| {
+        json!({
+            "videoID": video,
+            "segments": [{ "segment": [15.0, 35.0], "category": "sponsor", "actionType": "skip" }]
+        })
+    };
+    let wait = std::time::Duration::from_millis(400);
+
+    // 1. Every mining slot is taken for 400 ms, so the request waits that long for one: the time
+    //    belongs to proof of work and is not noted.
+    let slots = state.bridge_pow_sem.available_permits() as u32;
+    let held = state.bridge_pow_sem.clone().acquire_many_owned(slots).await.unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        drop(held);
+    });
+    let http = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    let resp = http
+        .post(format!("{base}/api/node/submitSegments"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&submission("BV1SlowPowWait1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(started.elapsed() >= wait, "the request did wait for a mining slot");
+    release.await.unwrap();
+    assert_eq!(slow_entries(&state), 0, "proof-of-work time is not a slow request");
+
+    // 2. The same route, slow for another reason (its body comes 400 ms after its headers): noted.
+    let addr = base.trim_start_matches("http://").to_string();
+    let body = submission("BV1SlowBodyLate").to_string();
+    let header = format!(
+        "POST /api/node/submitSegments HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let status_line = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(header.as_bytes()).unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(wait);
+        s.write_all(body.as_bytes()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer.lines().next().unwrap_or_default().to_string()
+    })
+    .await
+    .unwrap();
+    assert!(status_line.starts_with("HTTP/1.1 200"), "{status_line}");
+    assert_eq!(slow_entries(&state), 1, "a request slow for another reason is still noted");
+
+    server_task.abort();
+}

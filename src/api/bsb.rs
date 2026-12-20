@@ -1314,12 +1314,20 @@ enum SubmitCheck {
     Locked(String),
 }
 
-async fn acquire_pow_slot(state: &AppState) -> Option<tokio::sync::OwnedSemaphorePermit> {
+async fn acquire_pow_slot(state: &AppState) -> Option<PowSlot> {
+    let timer = crate::logging::ServerPowTimer::start();
     let wait = std::time::Duration::from_secs(state.config.legacy_bridge.pow_wait_timeout_secs.max(1));
     match tokio::time::timeout(wait, state.bridge_pow_sem.clone().acquire_owned()).await {
-        Ok(Ok(permit)) => Some(permit),
+        Ok(Ok(permit)) => Some(PowSlot { _permit: permit, _timer: timer }),
         _ => None,
     }
+}
+
+/// A mining slot. From asking for it until it is given back, the time counts as proof of work of
+/// the request (left out of the slow-request log).
+struct PowSlot {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _timer: crate::logging::ServerPowTimer,
 }
 
 /// Drop-in compatible `POST /api/skipSegments`:

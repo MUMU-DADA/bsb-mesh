@@ -42,6 +42,48 @@ pub struct ExpectedOtaDisabled503;
 #[derive(Debug, Clone, Copy)]
 pub struct AuditReason(pub &'static str);
 
+tokio::task_local! {
+    /// Milliseconds the request being served spent on proof of work the node computes itself
+    /// (waiting for a mining slot included). Mining is meant to take time, so the slow-request
+    /// log leaves this time out.
+    static SERVER_POW_MS: Arc<AtomicU64>;
+}
+
+/// Runs `fut` (one HTTP request) with a fresh proof-of-work clock. Returns its output and the
+/// milliseconds the `ServerPowTimer`s started inside it counted.
+pub async fn with_server_pow_clock<F: std::future::Future>(fut: F) -> (F::Output, u64) {
+    let clock = Arc::new(AtomicU64::new(0));
+    let out = SERVER_POW_MS.scope(clock.clone(), fut).await;
+    (out, clock.load(Ordering::Relaxed))
+}
+
+/// Counts the time from `start()` until it is dropped as proof-of-work time of the request being
+/// served. Started outside a request (background jobs, the command line), it counts nothing.
+/// It may be moved into a blocking mining thread: it keeps its own handle on the clock.
+pub struct ServerPowTimer {
+    since: std::time::Instant,
+    clock: Option<Arc<AtomicU64>>,
+}
+
+impl ServerPowTimer {
+    pub fn start() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            clock: SERVER_POW_MS.try_with(Arc::clone).ok(),
+        }
+    }
+}
+
+impl Drop for ServerPowTimer {
+    fn drop(&mut self) {
+        if let Some(clock) = &self.clock {
+            // At most ~49 days a timer: the sum cannot overflow.
+            let ms = self.since.elapsed().as_millis().min(u128::from(u32::MAX)) as u64;
+            clock.fetch_add(ms, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Compile-time normalized HTTP route templates (strips all path parameters such as `{prefix}`,
 /// `{video_id}`, and `{key_id}` so user viewing behavior can never be correlated from logs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -822,5 +864,38 @@ mod tests {
         let huge = "A".repeat(500);
         let capped = sanitize_user_agent(Some(&huge));
         assert_eq!(capped.len(), MAX_SANITIZED_UA_BYTES);
+    }
+
+    #[tokio::test]
+    async fn proof_of_work_timers_count_only_inside_their_request() {
+        let pause = std::time::Duration::from_millis(30);
+        let untimed = std::time::Duration::from_millis(200);
+        // Outside a request: counts nothing (and does not fail).
+        drop(ServerPowTimer::start());
+
+        let started = std::time::Instant::now();
+        let ((), ms) = with_server_pow_clock(async {
+            // Waiting in the request itself counts.
+            let waiting = ServerPowTimer::start();
+            tokio::time::sleep(pause).await;
+            drop(waiting);
+            // So does a timer handed to a blocking mining thread.
+            let mining = ServerPowTimer::start();
+            tokio::task::spawn_blocking(move || {
+                let _mining = mining;
+                std::thread::sleep(pause);
+            })
+            .await
+            .unwrap();
+            // Time with no timer running does not.
+            tokio::time::sleep(untimed).await;
+        })
+        .await;
+        let total = started.elapsed().as_millis() as u64;
+        assert!(ms >= 60, "both timers counted: {ms} ms");
+        assert!(ms + 200 <= total, "the untimed pause is left out: {ms} of {total} ms");
+
+        let ((), none) = with_server_pow_clock(async { tokio::time::sleep(pause).await }).await;
+        assert_eq!(none, 0, "a request with no proof of work has none");
     }
 }

@@ -1,6 +1,7 @@
 use crate::crypto::{
     bsb_iterated_hash, bsb_public_user_id, canonical_json, decode_pubkey_b64, decode_sig_b64,
-    leading_zero_bits, parse_hex_32, sha256_bytes, verify_hybrid_signature, CryptoError,
+    leading_zero_bits, mine_pow, parse_hex_32, sha256_bytes, verify_hybrid_signature,
+    CryptoError,
     NodeKeyPair, DOMAIN_DISPLAY_PROFILE_V1, DOMAIN_EVENT_V2, DOMAIN_NODE_BRIDGE_BIND_V1,
     DOMAIN_NODE_CENSUS_V1, DOMAIN_NODE_HEARTBEAT_V1, DOMAIN_NODE_PING_V1, DOMAIN_STATS_ROLLUP_V3,
 };
@@ -453,9 +454,8 @@ impl SignedEvent {
         // Validate BEFORE mining so an invalid or oversized payload never costs proof-of-work.
         validate_payload(kind, origin, &payload)?;
         let author = kp.pubkey_hex();
-        let mut nonce: u64 = 0;
-        let (event_id_bytes, event_id_hex) = loop {
-            let unsigned = json!({
+        let text = |nonce: u64| -> Result<String, ProtocolError> {
+            Ok(canonical_json(&json!({
                 "v": PROTOCOL_VERSION,
                 "kind": kind,
                 "origin": origin,
@@ -463,21 +463,18 @@ impl SignedEvent {
                 "created_at": created_at,
                 "payload": payload,
                 "pow_nonce": nonce,
-            });
-            let canon = canonical_json(&unsigned)?;
-            // Checked once, before any work: the nonce is one digit now and can grow to 20.
-            if nonce == 0 && canon.len() + 19 > MAX_EVENT_CANONICAL_BYTES {
-                return Err(ProtocolError::EventTooLarge {
-                    size: canon.len(),
-                    max: MAX_EVENT_CANONICAL_BYTES,
-                });
-            }
-            let hash = sha256_bytes(canon.as_bytes());
-            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
-                break (hash, hex::encode(hash));
-            }
-            nonce = nonce.wrapping_add(1);
+            }))?)
         };
+        // Checked once, before any work: the nonce is one digit now and can grow to 20.
+        let size = text(0)?.len();
+        if size + 19 > MAX_EVENT_CANONICAL_BYTES {
+            return Err(ProtocolError::EventTooLarge {
+                size,
+                max: MAX_EVENT_CANONICAL_BYTES,
+            });
+        }
+        let (nonce, event_id_bytes) = mine_pow(text, min_pow_bits)?;
+        let event_id_hex = hex::encode(event_id_bytes);
 
         let sig = kp.sign_domain(DOMAIN_EVENT_V2, &event_id_bytes)?;
         let ev = SignedEvent {
@@ -1237,25 +1234,23 @@ impl SignedStatsRollup {
         // The entry list is hashed ONCE; proof-of-work then iterates over a small fixed-size header,
         // so signing cost no longer grows with the number of entries.
         let entries_hash = rollup_entries_hash(&entries)?;
-        let mut nonce: u64 = 0;
-        let (hash_bytes, hash_hex) = loop {
-            let canon = rollup_header_canon(
-                ROLLUP_FORMAT_VERSION,
-                &node_pubkey,
-                &service,
-                &stat_date,
-                rev,
-                updated_at,
-                entries.len(),
-                &entries_hash,
-                nonce,
-            )?;
-            let hash = sha256_bytes(canon.as_bytes());
-            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
-                break (hash, hex::encode(hash));
-            }
-            nonce = nonce.wrapping_add(1);
-        };
+        let (nonce, hash_bytes) = mine_pow(
+            |nonce| {
+                rollup_header_canon(
+                    ROLLUP_FORMAT_VERSION,
+                    &node_pubkey,
+                    &service,
+                    &stat_date,
+                    rev,
+                    updated_at,
+                    entries.len(),
+                    &entries_hash,
+                    nonce,
+                )
+            },
+            min_pow_bits,
+        )?;
+        let hash_hex = hex::encode(hash_bytes);
 
         let sig = kp.sign_domain(DOMAIN_STATS_ROLLUP_V3, &hash_bytes)?;
         let rollup = Self {
@@ -1781,27 +1776,25 @@ impl NodeHeartbeatProof {
             ));
         }
         let stat_date = unix_ms_to_cst_date(timestamp_ms);
-        let mut nonce: u64 = 0;
-        let (hash_bytes, hash_hex) = loop {
-            let canon = heartbeat_canon(
-                NODE_CENSUS_FORMAT_VERSION,
-                &network_id,
-                &genesis_hash,
-                &stat_date,
-                timestamp_ms,
-                &node_pubkey,
-                &bridge_pubkey,
-                &version,
-                &public_url,
-                &challenge_token,
-                nonce,
-            )?;
-            let hash = sha256_bytes(canon.as_bytes());
-            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
-                break (hash, hex::encode(hash));
-            }
-            nonce = nonce.wrapping_add(1);
-        };
+        let (nonce, hash_bytes) = mine_pow(
+            |nonce| {
+                heartbeat_canon(
+                    NODE_CENSUS_FORMAT_VERSION,
+                    &network_id,
+                    &genesis_hash,
+                    &stat_date,
+                    timestamp_ms,
+                    &node_pubkey,
+                    &bridge_pubkey,
+                    &version,
+                    &public_url,
+                    &challenge_token,
+                    nonce,
+                )
+            },
+            min_pow_bits,
+        )?;
+        let hash_hex = hex::encode(hash_bytes);
 
         let node_sig = node_kp.sign_domain(DOMAIN_NODE_HEARTBEAT_V1, &hash_bytes)?;
         let bridge_sig = sign_node_bridge_bind(bridge_kp, &network_id, &node_pubkey)?;
@@ -2058,24 +2051,22 @@ impl SignedNodeCensusRollup {
 
         let anchor_pubkey = kp.pubkey_hex();
         let entries_hash = census_entries_hash(&entries)?;
-        let mut nonce: u64 = 0;
-        let (hash_bytes, hash_hex) = loop {
-            let canon = census_header_canon(
-                NODE_CENSUS_FORMAT_VERSION,
-                &anchor_pubkey,
-                &stat_date,
-                rev,
-                updated_at,
-                entries.len(),
-                &entries_hash,
-                nonce,
-            )?;
-            let hash = sha256_bytes(canon.as_bytes());
-            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
-                break (hash, hex::encode(hash));
-            }
-            nonce = nonce.wrapping_add(1);
-        };
+        let (nonce, hash_bytes) = mine_pow(
+            |nonce| {
+                census_header_canon(
+                    NODE_CENSUS_FORMAT_VERSION,
+                    &anchor_pubkey,
+                    &stat_date,
+                    rev,
+                    updated_at,
+                    entries.len(),
+                    &entries_hash,
+                    nonce,
+                )
+            },
+            min_pow_bits,
+        )?;
+        let hash_hex = hex::encode(hash_bytes);
 
         let sig = kp.sign_domain(DOMAIN_NODE_CENSUS_V1, &hash_bytes)?;
         let rollup = Self {
@@ -2461,25 +2452,23 @@ impl SignedDisplayProfile {
         min_pow_bits: u32,
     ) -> Result<Self, ProtocolError> {
         let signer_pubkey = signer_kp.pubkey_hex();
-        let mut nonce: u64 = 0;
-        let (hash32, hash_hex) = loop {
-            let canon = display_profile_canon(
-                DISPLAY_PROFILE_FORMAT_VERSION,
-                subject_kind,
-                &subject_id,
-                &display_name,
-                rev,
-                updated_at,
-                &signer_pubkey,
-                &lamport_proof,
-                nonce,
-            )?;
-            let hash = sha256_bytes(canon.as_bytes());
-            if min_pow_bits == 0 || leading_zero_bits(&hash) >= min_pow_bits {
-                break (hash, hex::encode(hash));
-            }
-            nonce = nonce.wrapping_add(1);
-        };
+        let (nonce, hash32) = mine_pow(
+            |nonce| {
+                display_profile_canon(
+                    DISPLAY_PROFILE_FORMAT_VERSION,
+                    subject_kind,
+                    &subject_id,
+                    &display_name,
+                    rev,
+                    updated_at,
+                    &signer_pubkey,
+                    &lamport_proof,
+                    nonce,
+                )
+            },
+            min_pow_bits,
+        )?;
+        let hash_hex = hex::encode(hash32);
         let sig = signer_kp.sign_domain(DOMAIN_DISPLAY_PROFILE_V1, &hash32)?;
         Ok(Self {
             v: DISPLAY_PROFILE_FORMAT_VERSION,
@@ -2948,6 +2937,44 @@ fn default_service() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proof_of_work_finds_the_first_nonce_as_before_and_the_event_holds() {
+        // `mine_pow` hashes only the nonce and what follows it each round; the old loop built and
+        // hashed the whole event. Same nonce, same id, and the event passes its checks.
+        let kp = NodeKeyPair::generate();
+        let payload = json!({
+            "service": "Bilibili", "video_id": "BV1xx411c7mD", "cid": "1", "start_ms": 1000,
+            "end_ms": 20000, "video_duration_ms": 600000, "category": "sponsor",
+            "action_type": "skip", "description": "",
+        });
+        let ev = SignedEvent::build_and_sign(
+            &kp,
+            EventOrigin::Native,
+            EventKind::SegmentSubmit,
+            payload.clone(),
+            1_800_000_000_000,
+            12,
+        )
+        .unwrap();
+        let mut nonce = 0u64;
+        let id = loop {
+            let canon = canonical_json(&json!({
+                "v": PROTOCOL_VERSION, "kind": EventKind::SegmentSubmit, "origin": EventOrigin::Native,
+                "author": kp.pubkey_hex(), "created_at": 1_800_000_000_000u64, "payload": payload,
+                "pow_nonce": nonce,
+            }))
+            .unwrap();
+            let h = sha256_bytes(canon.as_bytes());
+            if leading_zero_bits(&h) >= 12 {
+                break h;
+            }
+            nonce += 1;
+        };
+        assert_eq!((ev.pow_nonce, ev.event_id.clone()), (nonce, hex::encode(id)));
+        let checked = ev.verify_event_id().unwrap();
+        ev.verify_signature(&checked).unwrap();
+    }
 
     #[test]
     fn appointment_payload_rules() {

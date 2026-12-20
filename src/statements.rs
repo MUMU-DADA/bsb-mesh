@@ -17,7 +17,7 @@
 //! A kind or version this software does not know is skipped, not an error: it is somebody newer.
 
 use crate::crypto::{
-    base64url_decode_strict, canonical_json, decode_sig_b64, leading_zero_bits, sha256_bytes, verify_hybrid_signature,
+    base64url_decode_strict, canonical_json, decode_sig_b64, leading_zero_bits, mine_pow, sha256_bytes, verify_hybrid_signature,
     NodeKeyPair, DOMAIN_STATEMENT_V1,
 };
 use crate::protocol::{ProtocolError, MAX_FUTURE_SKEW_MS};
@@ -394,6 +394,11 @@ pub struct SignedStatement {
 
 impl SignedStatement {
     fn canonical(&self) -> Result<String, ProtocolError> {
+        self.canonical_with(self.pow_nonce)
+    }
+
+    /// The canonical text as it would be with another nonce (proof of work tries them).
+    fn canonical_with(&self, pow_nonce: u64) -> Result<String, ProtocolError> {
         let mut m = Map::new();
         m.insert("v".into(), json!(self.v));
         m.insert("kind".into(), json!(self.kind));
@@ -405,7 +410,7 @@ impl SignedStatement {
             m.insert("expires_at".into(), json!(t));
         }
         m.insert("body".into(), self.body.clone());
-        m.insert("pow_nonce".into(), json!(self.pow_nonce));
+        m.insert("pow_nonce".into(), json!(pow_nonce));
         Ok(canonical_json(&Value::Object(m))?)
     }
 
@@ -441,13 +446,8 @@ impl SignedStatement {
             sig: String::new(),
             pubkey: kp.public_key_b64().to_string(),
         };
-        let hash32 = loop {
-            let h = sha256_bytes(st.canonical()?.as_bytes());
-            if leading_zero_bits(&h) >= pow_bits {
-                break h;
-            }
-            st.pow_nonce = st.pow_nonce.wrapping_add(1);
-        };
+        let (nonce, hash32) = mine_pow(|nonce| st.canonical_with(nonce), pow_bits)?;
+        st.pow_nonce = nonce;
         st.hash = hex::encode(hash32);
         st.sig = kp.sign_domain(DOMAIN_STATEMENT_V1, &hash32)?;
         Ok(st)
@@ -528,6 +528,26 @@ mod tests {
             text: "first line\nsecond line".into(),
             link: link.into(),
         })
+    }
+
+    #[test]
+    fn proof_of_work_finds_the_first_nonce_as_before_and_the_record_holds() {
+        // `mine_pow` hashes only the nonce and what follows it each round; the old loop hashed the
+        // whole text. Same nonce, same hash, and the record passes every check.
+        let kp = NodeKeyPair::generate();
+        let st = SignedStatement::build_and_sign(&kp, "net", &bio("挖矿"), 3, T, None, 12).unwrap();
+        let mut plain = st.clone();
+        plain.pow_nonce = 0;
+        let first = loop {
+            let h = sha256_bytes(plain.canonical().unwrap().as_bytes());
+            if leading_zero_bits(&h) >= 12 {
+                break h;
+            }
+            plain.pow_nonce += 1;
+        };
+        assert_eq!((st.pow_nonce, st.hash.clone()), (plain.pow_nonce, hex::encode(first)));
+        let (_, h) = st.validate("net", T, 12).unwrap();
+        st.verify_signature(&h).unwrap();
     }
 
     #[test]

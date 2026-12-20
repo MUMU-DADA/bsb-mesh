@@ -650,6 +650,10 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     assert_eq!(cs_a["totals"], cs_b["totals"]);
     assert_eq!(cs_a["totals"]["skips"], 3);
     assert_eq!(cs_a["totals"]["savedMs"], 100_000);
+    // Whose work counted today: Alice (skipped, and submitted today), the genesis author
+    // (skipped) and the bridge user (submitted today). Two of the three submitted today.
+    assert_eq!(cs_a["totals"]["contributors"], 3, "{}", cs_a["totals"]);
+    assert_eq!(cs_a["totals"]["submittersToday"], 2, "{}", cs_a["totals"]);
     assert_eq!(cs_a["topSegments"], cs_b["topSegments"]);
     // Alice's segment got 2 skips on Node A today -> must be #1 topSegment!
     assert_eq!(cs_a["topSegments"][0]["uuid"], alice_ev.event_id);
@@ -1523,4 +1527,199 @@ async fn e2e_carbon_audit_security_and_compat_regressions() {
 
     drop(state2);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A small genesis that both nodes of a test network import.
+fn announce_test_genesis(root: &PathBuf) -> PathBuf {
+    let zip_path = root.join("database.zip");
+    let f = File::create(&zip_path).unwrap();
+    let mut zw = zip::ZipWriter::new(f);
+    zw.start_file("sponsorTimes.csv", SimpleFileOptions::default()).unwrap();
+    zw.write_all(
+        b"videoID,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,cid,description\n\
+          BV14741127BN,10.0,40.0,3,0,announce-genesis-uuid-01,legacy_author_1,1700000000000,100,intro,skip,Bilibili,600.0,0,0,,168885122,\n",
+    )
+    .unwrap();
+    zw.finish().unwrap();
+    zip_path
+}
+
+/// A node's announces to its peers: the first new events go out at once, those that follow in
+/// quick succession go out together, one announce at most every `ANNOUNCE_EVERY_MS`, with at most
+/// `ANNOUNCE_MAX_IDS` ids. (2026-12-20: during a bulk sync, peers answered 429 to thousands.)
+#[tokio::test]
+async fn announces_in_quick_succession_go_out_together() {
+    use bsb_mesh::federation::{broadcast_announce, ANNOUNCE_EVERY_MS, ANNOUNCE_MAX_IDS};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    // A stand-in peer that writes down every announce it gets, and when.
+    let got: Arc<Mutex<Vec<(Instant, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = got.clone();
+    let app = axum::Router::new().route(
+        "/fed/v1/announce",
+        axum::routing::post(move |axum::Json(v): axum::Json<Value>| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().unwrap().push((Instant::now(), v));
+                axum::http::StatusCode::ACCEPTED
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let root = temp_dir("announce_merge");
+    let cfg = make_node_cfg(&root, "node");
+    import_database_zip(&cfg.node.db_path, &announce_test_genesis(&root), None).unwrap();
+    let (state, _url, node) = spawn_test_node(cfg).await;
+    assert!(state.peers.add_discovered(&peer_url));
+    state
+        .peers
+        .record_handshake_telemetry(&peer_url, "ab".repeat(32), String::new(), 0, 0, 0, 1);
+
+    let id = |n: usize| format!("{n:064x}");
+    let announce = |seq: u64, ids: Vec<String>| {
+        let st = state.clone();
+        tokio::spawn(async move { broadcast_announce(&st, seq, ids).await })
+    };
+    let count = || got.lock().unwrap().len();
+
+    // 1. The first new events go out at once.
+    let started = Instant::now();
+    announce(1, vec![id(1), id(2)]);
+    while count() < 1 && started.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(count(), 1, "the first announce went out");
+    assert!(started.elapsed() < Duration::from_millis(1_000), "and at once");
+
+    // 2. Thirty more batches of five, 100 ms apart (150 ids in 3 s), the first one twice over.
+    for k in 0..30usize {
+        let ids: Vec<String> = (0..5).map(|j| id(100 + k * 5 + j)).collect();
+        announce(2 + k as u64, ids.clone());
+        if k == 0 {
+            announce(2, ids);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Long enough for whatever is still waiting to go out.
+    tokio::time::sleep(Duration::from_millis(ANNOUNCE_EVERY_MS * 2 + 500)).await;
+
+    let got = got.lock().unwrap().clone();
+    let window = started.elapsed().as_millis() as u64;
+    assert!(
+        got.len() as u64 <= window / ANNOUNCE_EVERY_MS + 1,
+        "{} announces in {window} ms",
+        got.len()
+    );
+    assert_eq!(got.len(), 3, "at once, then two that each carry what waited");
+    for pair in got.windows(2) {
+        let gap = pair[1].0.duration_since(pair[0].0);
+        assert!(gap >= Duration::from_millis(ANNOUNCE_EVERY_MS - 200), "{gap:?} between two");
+    }
+    let ids_of = |v: &Value| -> Vec<String> {
+        v["event_ids"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+    };
+    let mut all = Vec::new();
+    for (_, v) in &got {
+        let ids = ids_of(v);
+        assert!(!ids.is_empty() && ids.len() <= ANNOUNCE_MAX_IDS, "{} ids in one", ids.len());
+        all.extend(ids);
+    }
+    let unique: std::collections::HashSet<&String> = all.iter().collect();
+    assert_eq!(unique.len(), all.len(), "no id is named twice");
+    assert_eq!(ids_of(&got[0].1), vec![id(1), id(2)]);
+    assert_eq!(ids_of(&got[1].1).len(), ANNOUNCE_MAX_IDS, "the second is full");
+    assert!(ids_of(&got[2].1).contains(&id(100 + 29 * 5 + 4)), "the last batch went out too");
+    assert_eq!(got[2].1["latest_seq"], 31, "with the newest sequence number");
+
+    node.abort();
+    peer.abort();
+}
+
+/// Two nodes: a burst of submissions on one is announced to the other without a single `429`.
+#[tokio::test]
+async fn a_burst_of_submissions_is_announced_without_being_refused() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let root = temp_dir("announce_burst");
+    let genesis = announce_test_genesis(&root);
+    let mut cfg_a = make_node_cfg(&root, "node_a");
+    let mut cfg_b = make_node_cfg(&root, "node_b");
+    import_database_zip(&cfg_a.node.db_path, &genesis, None).unwrap();
+    import_database_zip(&cfg_b.node.db_path, &genesis, None).unwrap();
+    let key_a = node_key_of(&cfg_a);
+    let key_b = node_key_of(&cfg_b);
+    for cfg in [&mut cfg_a, &mut cfg_b] {
+        seed(cfg, &[&key_a]);
+    }
+    let token = "announce_burst_local_token_7788";
+    cfg_a.node.local_api_token = token.to_string();
+    let (state_a, _url_a, h_a) = spawn_test_node(cfg_a).await;
+    let (state_b, url_b, h_b) = spawn_test_node(cfg_b).await;
+    assert!(state_a.peers.add_discovered(&url_b));
+    state_a.peers.record_handshake_telemetry(&url_b, key_b.pubkey_hex(), String::new(), 0, 0, 0, 1);
+
+    // Forty submissions on node A, one after the other (each one new events, each one an
+    // announce before announces were sent together).
+    let http = reqwest::Client::new();
+    let mut accepted = 0;
+    for n in 0..40 {
+        let resp = http
+            .post(format!("{}/api/node/submitSegments", state_a.config.node.public_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "videoID": format!("BV1Burst{n:04}x"),
+                "segments": [{ "segment": [15.0, 35.0], "category": "sponsor", "actionType": "skip" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status().is_success() {
+            accepted += 1;
+        }
+    }
+    assert!(accepted >= 35, "{accepted} of 40 submissions taken");
+    tokio::time::sleep(Duration::from_millis(bsb_mesh::federation::ANNOUNCE_EVERY_MS * 2 + 500)).await;
+
+    let received = state_b.metrics.announces_received.load(Ordering::Relaxed);
+    let refused = state_b.metrics.fed_ingress_rate_limited.load(Ordering::Relaxed);
+    assert!(received >= 2, "node B heard of them ({received} announces)");
+    assert!(received <= 4, "in a few announces, not one per submission ({received})");
+    assert_eq!(refused, 0, "and none was refused");
+
+    h_a.abort();
+    h_b.abort();
+}
+
+/// A send that waits holds no database: a node stopped right after new events lets go of its
+/// database at once and can be started again on it (three restart tests failed while a waiting
+/// send still held the node's state).
+#[tokio::test]
+async fn a_waiting_announce_does_not_keep_the_database_open() {
+    use bsb_mesh::federation::broadcast_announce;
+
+    let root = temp_dir("announce_release");
+    let cfg = make_node_cfg(&root, "node");
+    import_database_zip(&cfg.node.db_path, &announce_test_genesis(&root), None).unwrap();
+    let again = cfg.clone();
+    let (state, _url, node) = spawn_test_node(cfg).await;
+    let peer = "http://127.0.0.1:9".to_string();
+    assert!(state.peers.add_discovered(&peer));
+    state.peers.record_handshake_telemetry(&peer, "ab".repeat(32), String::new(), 0, 0, 0, 1);
+
+    // The first goes out at once, the second waits for its turn.
+    broadcast_announce(&state, 1, vec![format!("{:064x}", 1)]).await;
+    broadcast_announce(&state, 2, vec![format!("{:064x}", 2)]).await;
+
+    node.abort();
+    let _ = node.await;
+    drop(state);
+    let restarted = AppState::build(again);
+    assert!(restarted.is_ok(), "the database was let go: {:?}", restarted.err());
 }

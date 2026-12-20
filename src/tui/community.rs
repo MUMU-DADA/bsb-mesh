@@ -267,11 +267,20 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(block, top);
     if let Some(t) = c.today.as_ref().map(|t| &t["totals"]) {
         let thirds = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(inner);
-        let contributors = thousands(num(&t["contributors"]));
+        // The people whose work counted today (their segments were skipped, or they submitted),
+        // and of them those who submitted (a node that does not say leaves that part out).
+        let mut contributors = thousands(num(&t["contributors"]));
+        if t["submittersToday"].is_u64() {
+            let s = thousands(num(&t["submittersToday"]));
+            contributors += &match lang {
+                Locale::En => format!(" ({s} submitted)"),
+                Locale::ZhCn => format!("（{s} 人投稿）"),
+            };
+        }
         for (place, (name, value)) in thirds.iter().zip([
             (lang.pick("skips", "跳过"), thousands(num(&t["skips"]))),
             (lang.pick("time saved", "为大家节省"), time_saved(num(&t["savedMs"]), lang)),
-            (lang.pick("contributors", "活跃贡献者"), contributors),
+            (lang.pick("contributors", "生效贡献者"), contributors),
         ]) {
             let line = Line::from(vec![Span::styled(format!(" {name}  "), soft()), Span::styled(value, bold())]);
             f.render_widget(line, *place);

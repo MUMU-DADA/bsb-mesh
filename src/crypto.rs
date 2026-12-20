@@ -985,6 +985,82 @@ pub fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
     zeros
 }
 
+/// Proof of work: the first nonce, counting from 0, whose canonical text `text(nonce)` hashes
+/// (SHA-256) to at least `min_bits` leading zero bits, and that hash.
+///
+/// The text of one record differs between nonces only in the nonce's own decimal digits: it is one
+/// integer member of a canonical JSON object. So the text is made just for nonces 0 and 1, which
+/// shows where those digits sit. What comes before them is fed into SHA-256 once; each round then
+/// hashes only the digits and what follows them, on top of a copy of that state. The nonce and hash
+/// are the ones hashing every whole text would give (`mine_pow_matches_the_plain_way`): the
+/// winner's whole text is made and hashed once more to be sure, and a text of any other shape is
+/// hashed whole every round.
+pub fn mine_pow<E>(
+    text: impl Fn(u64) -> Result<String, E>,
+    min_bits: u32,
+) -> Result<(u64, [u8; 32]), E> {
+    let zero = text(0)?;
+    let zero_hash = sha256_bytes(zero.as_bytes());
+    if leading_zero_bits(&zero_hash) >= min_bits {
+        return Ok((0, zero_hash));
+    }
+    let one = text(1)?;
+    if let Some((before, after)) = nonce_slot(zero.as_bytes(), one.as_bytes()) {
+        let mut base = Sha256::new();
+        base.update(before);
+        let mut digits = [0u8; 20];
+        let mut nonce: u64 = 1;
+        while nonce != 0 {
+            let mut hasher = base.clone();
+            hasher.update(decimal_digits(nonce, &mut digits));
+            hasher.update(after);
+            let hash: [u8; 32] = hasher.finalize().into();
+            if leading_zero_bits(&hash) >= min_bits {
+                if sha256_bytes(text(nonce)?.as_bytes()) == hash {
+                    return Ok((nonce, hash));
+                }
+                break;
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+    }
+    // The plain way: every round's text made and hashed whole.
+    let mut nonce: u64 = 0;
+    loop {
+        let hash = sha256_bytes(text(nonce)?.as_bytes());
+        if leading_zero_bits(&hash) >= min_bits {
+            return Ok((nonce, hash));
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
+/// Where the nonce's digits sit, from the texts for nonces 0 and 1: what comes before and after
+/// them. `None` if the texts differ in anything else, or the digit is part of a longer number.
+fn nonce_slot<'a>(zero: &'a [u8], one: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    if zero.len() != one.len() {
+        return None;
+    }
+    let at = zero.iter().zip(one).position(|(a, b)| a != b)?;
+    let isolated = (at == 0 || !zero[at - 1].is_ascii_digit())
+        && !zero.get(at + 1).is_some_and(u8::is_ascii_digit);
+    (zero[at] == b'0' && one[at] == b'1' && zero[at + 1..] == one[at + 1..] && isolated)
+        .then(|| (&zero[..at], &zero[at + 1..]))
+}
+
+/// `n` in decimal, as canonical JSON writes it, without an allocation.
+fn decimal_digits(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut at = buf.len();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &buf[at..];
+        }
+    }
+}
+
 /// Strict zero-float RFC 8785 (JCS) canonical JSON serializer.
 /// Rejects any non-integer JSON number to prevent cross-language float serialization drift.
 pub fn canonical_json(value: &Value) -> Result<String, CryptoError> {
@@ -1221,6 +1297,67 @@ mod tests {
         h[1] = 0x00;
         h[2] = 0x3f; // 0011_1111 -> 2 leading zeros -> total 18
         assert_eq!(leading_zero_bits(&h), 18);
+    }
+
+    /// The way proof of work was done before `mine_pow`: every round's text made and hashed whole.
+    fn mine_plain(text: impl Fn(u64) -> String, min_bits: u32) -> (u64, [u8; 32]) {
+        let mut nonce = 0u64;
+        loop {
+            let hash = sha256_bytes(text(nonce).as_bytes());
+            if leading_zero_bits(&hash) >= min_bits {
+                return (nonce, hash);
+            }
+            nonce += 1;
+        }
+    }
+
+    #[test]
+    fn mine_pow_matches_the_plain_way() {
+        let ok = |s: String| Ok::<String, CryptoError>(s);
+        // Records as the protocol makes them: the nonce one member of a canonical object, among
+        // members and payloads that hold digits, the word "pow_nonce" and escapes of their own.
+        let payloads = [
+            json!({}),
+            json!({ "video_id": "BV1xx411c7mD", "start_ms": 1000, "end_ms": 20000 }),
+            json!({ "note": "\"pow_nonce\":0 10 01", "list": [0, 1, 10, -1], "deep": { "pow_nonce": 7 } }),
+            json!({ "text": "长一点的说明 ".repeat(40), "n": u64::MAX }),
+        ];
+        for (i, payload) in payloads.iter().enumerate() {
+            let make = |nonce: u64| {
+                canonical_json(&json!({
+                    "v": 2, "kind": "segment.submit", "author": "ab".repeat(32),
+                    "created_at": 1_766_000_000_000u64 + i as u64, "payload": payload,
+                    "pow_nonce": nonce,
+                }))
+                .unwrap()
+            };
+            for bits in [0, 1, 4, 8, 11] {
+                let fast = mine_pow(|n| ok(make(n)), bits).unwrap();
+                assert_eq!(fast, mine_plain(make, bits), "payload {i}, {bits} bits");
+                assert_eq!(fast.1, sha256_bytes(make(fast.0).as_bytes()));
+            }
+        }
+        // The nonce where a sort puts it: first, last, alone.
+        for make in [
+            (|n: u64| canonical_json(&json!({ "a": 1, "pow_nonce": n })).unwrap()) as fn(u64) -> String,
+            |n| canonical_json(&json!({ "pow_nonce": n, "z": "0" })).unwrap(),
+            |n| canonical_json(&json!({ "pow_nonce": n })).unwrap(),
+            // A nonce written as a string.
+            |n| canonical_json(&json!({ "nonce": n.to_string(), "x": [1] })).unwrap(),
+            // Shapes the shortcut does not take: the plain way, with the same result.
+            |n| format!("{n}-{n}"),
+            |n| format!("x{}", n * 10),
+            |n| format!("{}{}", n, n + 1),
+        ] {
+            assert_eq!(mine_pow(|n| ok(make(n)), 9).unwrap(), mine_plain(make, 9));
+        }
+        // Digits as canonical JSON writes them.
+        let mut buf = [0u8; 20];
+        for n in [0, 1, 9, 10, 99, 100, 1_234_567_890, u64::MAX] {
+            assert_eq!(decimal_digits(n, &mut buf), n.to_string().as_bytes());
+        }
+        // An error of the text is handed on.
+        assert!(mine_pow(|_| Err::<String, _>("no"), 3).is_err());
     }
 
     #[test]

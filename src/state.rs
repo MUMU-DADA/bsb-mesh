@@ -1621,6 +1621,8 @@ pub struct AppState {
     pub bridge_vote_limiter: Arc<RateLimiter>,
     pub fed_egress_limiter: Arc<RateLimiter>,
     pub fed_announce_limiter: Arc<RateLimiter>,
+    /// This node's own announces to its peers, sent together when they come in quick succession.
+    pub announce_outbox: Arc<crate::federation::AnnounceOutbox>,
     pub view_rate_limiter: Arc<RateLimiter>,
     /// Per-IP rate limiter for direct posts that fail signature verification (`docs/SIGNATURES.md` §5).
     pub bad_sig_ip_limiter: Arc<RateLimiter>,
@@ -1790,6 +1792,7 @@ impl AppState {
             bridge_vote_limiter: Arc::new(RateLimiter::new()),
             fed_egress_limiter: Arc::new(RateLimiter::new()),
             fed_announce_limiter: Arc::new(RateLimiter::new()),
+            announce_outbox: Arc::new(crate::federation::AnnounceOutbox::default()),
             view_rate_limiter: Arc::new(RateLimiter::new()),
             bad_sig_ip_limiter: Arc::new(RateLimiter::new()),
             pq_key_cache: Arc::new(PqKeyCache::new()),
@@ -4728,7 +4731,9 @@ impl AppState {
         let kp = self.node_kp.clone();
         let network = self.db.network.network_id.clone();
         let pow_bits = self.statement_pow_bits();
+        let pow_time = crate::logging::ServerPowTimer::start();
         let st = tokio::task::spawn_blocking(move || {
+            let _pow_time = pow_time;
             SignedStatement::build_and_sign(
                 &kp, &network, &body, rev, updated_at, expires_at, pow_bits,
             )
@@ -4779,7 +4784,9 @@ impl AppState {
         let now_ms = self.now_ms();
         let pow_bits = self.profile_pow_bits();
         let norm_c = norm.clone();
+        let pow_time = crate::logging::ServerPowTimer::start();
         let prof = tokio::task::spawn_blocking(move || {
+            let _pow_time = pow_time;
             SignedDisplayProfile::build_and_sign_pubkey(&kp, &norm_c, next_rev, now_ms, pow_bits)
         })
         .await

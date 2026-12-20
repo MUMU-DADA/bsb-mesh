@@ -915,7 +915,13 @@ impl Stage {
             totals: BsbCommunityTotals {
                 skips: sum(1),
                 saved_ms: sum(2),
-                contributors: self.people.iter().filter(|p| p.today[1] > 0).count() as u64,
+                contributors: self
+                    .people
+                    .iter()
+                    .filter(|p| on_site(p.today[0], site) + on_site(p.today[1], site) > 0)
+                    .count() as u64,
+                submitters_today: self.people.iter().filter(|p| on_site(p.today[0], site) > 0).count()
+                    as u64,
             },
             top_segments: segments
                 .iter()

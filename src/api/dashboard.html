@@ -384,6 +384,7 @@
   .btn.wide { width: 100%; padding: 8px 12px; font-size: 13.5px; }
   .get-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; padding: 11px 16px; border-radius: 12px; background: var(--accent-wash); font-size: 14px; margin-bottom: 16px; }
   .get-strip .btn { flex: none; }
+  .get-strip .gs-a { display: flex; align-items: center; gap: 6px; margin-left: auto; }
   .in-hero { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); gap: 28px 44px; align-items: center; padding: 32px 34px; }
   .in-hero h2 { font-size: 30px; line-height: 1.22; font-weight: 720; letter-spacing: -.015em; margin-top: 12px; }
   .in-hero .lead { margin: 12px 0 0; font-size: 15px; max-width: 52ch; }
@@ -692,6 +693,7 @@ const I18N = {
     'in.off': 'This node does not offer this page.',
     'in.strip.b': 'No extension yet?',
     'in.strip.d': 'With it installed, these segments are skipped for you while you watch.',
+    'in.strip.close': 'Don\'t show this again',
     'in.eyebrow': 'Browser extension · free · open source',
     'in.hero.h': 'Skip the sponsor reads while you watch',
     'in.hero.lead': 'For Bilibili and YouTube. The segments are marked by the community and kept on every node of this network: no single server is in charge of them.',
@@ -1040,8 +1042,10 @@ const I18N = {
     'cm.tile.skipsSub': '{day} · UTC+8',
     'cm.tile.saved': 'Time Saved Today',
     'cm.tile.savedSub': 'Computed locally from segment duration',
-    'cm.tile.contrib': 'Active Contributors Today',
+    'cm.tile.contrib': 'Contributors Helping Today',
     'cm.tile.contribSub': '{n} anchor {unit} reported',
+    'cm.tile.contribSubWith': '{s} submitted today · {n} anchor {unit} reported',
+    'cm.tile.contribTip': 'Everyone whose segments were skipped today, and everyone who submitted a new segment today, each counted once.',
     'cm.noneSince': 'No skip records today yet. Daily stats collection started on {since}.',
     'cm.none': 'No skip records today yet.',
     'cm.noneFull': '{none} Once data arrives, today\'s top segments, top time-savers, and top submitters will appear here.',
@@ -1293,6 +1297,7 @@ const I18N = {
     'in.off': '这个节点没有开启这个页面。',
     'in.strip.b': '还没装扩展？',
     'in.strip.d': '装上之后，看视频时会自动跳过这些片段。',
+    'in.strip.close': '不再显示',
     'in.eyebrow': '浏览器扩展 · 免费 · 开源',
     'in.hero.h': '看视频时，自动跳过赞助广告',
     'in.hero.lead': '支持哔哩哔哩和 YouTube。片段由社区标注，保存在这个网络的每个节点上，没有哪一台服务器说了算。',
@@ -1641,8 +1646,10 @@ const I18N = {
     'cm.tile.skipsSub': '{day} · 北京时间',
     'cm.tile.saved': '今日为大家节省',
     'cm.tile.savedSub': '按片段时长在本机算出',
-    'cm.tile.contrib': '今日活跃贡献者',
+    'cm.tile.contrib': '今日生效贡献者',
     'cm.tile.contribSub': '{n} 个锚点节点已上报',
+    'cm.tile.contribSubWith': '其中 {s} 人今天投稿 · {n} 个锚点节点已上报',
+    'cm.tile.contribTip': '今天有片段被跳过的作者，加上今天投了新片段的人，每人只算一次。',
     'cm.noneSince': '今天还没有跳过记录。每日统计从 {since} 开始收集。',
     'cm.none': '今天还没有跳过记录。',
     'cm.noneFull': '{none}有了数据，这里会列出今日热门片段、省时榜和提交榜。',
@@ -2039,6 +2046,7 @@ const I = {
   ok: svg('M3.2 8.6l3.1 3 6.4-7.2'),
   warn: svg('M8 3.2v5.6M8 12v.3'),
   bad: svg('M4.4 4.4l7.2 7.2M11.6 4.4l-7.2 7.2'),
+  close: svg('M4.4 4.4l7.2 7.2M11.6 4.4l-7.2 7.2', 14),
   wait: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 5v3.2l2 1.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   copy: '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 3.4V3a1.5 1.5 0 0 0-1.5-1.5H3.5A1.5 1.5 0 0 0 2 3v5.5A1.5 1.5 0 0 0 3.5 10H4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
   done: svg('M3.2 8.6l3.1 3 6.4-7.2', 15),
@@ -2782,7 +2790,9 @@ function renderCommunity() {
   put('cm-tiles',
     tile(t('cm.tile.skips'), big(tot.skips), esc(t('cm.tile.skipsSub', { day })), int(tot.skips))
     + tile(t('cm.tile.saved'), bigDur(tot.savedMs), esc(t('cm.tile.savedSub')))
-    + tile(t('cm.tile.contrib'), big(tot.contributors), esc(t('cm.tile.contribSub', { n: int(repNodes), unit: pl(repNodes, 'node') })), int(tot.contributors)));
+    + tile(t('cm.tile.contrib'), big(tot.contributors), `<span data-tip="${esc(t('cm.tile.contribTip'))}">${esc(tot.submittersToday == null
+      ? t('cm.tile.contribSub', { n: int(repNodes), unit: pl(repNodes, 'node') })
+      : t('cm.tile.contribSubWith', { s: int(tot.submittersToday), n: int(repNodes), unit: pl(repNodes, 'node') }))}</span>`, int(tot.contributors)));
   const none = since && since >= day ? t('cm.noneSince', { since }) : t('cm.none');
   const segs = d.topSegments || [], saved = d.topSaved || [], subs = d.topSubmissions || [];
   if (!segs.length && !saved.length && !subs.length) {
@@ -3182,14 +3192,31 @@ function myBrowser() {
 // The addresses come from the node's operator. Only a plain https address becomes a link.
 const httpsLink = u => (typeof u === 'string' && u.length <= 300 && /^https:\/\/[^\s"'<>\\`]+$/.test(u)) ? u : '';
 const outLink = (cls, href, label) => `<a class="${cls}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}${I.out}</a>`;
+// The strip on the overview and community pages that points here is for one visit only: once it
+// has been on screen it is not shown on a later visit, and closing it or coming to this page takes
+// it away at once. The entry in the top bar always stays.
+const STRIP_KEY = 'bsb-get-strip';
+let stripGone = false;
+try { stripGone = !!localStorage.getItem(STRIP_KEY); } catch (_) {}
+function noteStripSeen() {
+  if (stripGone || !S.cl || S.cl.show === false || (S.tab !== 'overview' && S.tab !== 'community')) return;
+  try { if (!localStorage.getItem(STRIP_KEY)) localStorage.setItem(STRIP_KEY, 'seen'); } catch (_) {}
+}
+function dropStrip() {
+  try { localStorage.setItem(STRIP_KEY, 'done'); } catch (_) {}
+  if (stripGone) return;
+  stripGone = true;
+  put('ov-get', ''); put('cm-get', '');
+}
 function renderInstall() {
   const d = S.cl; if (!d) return;
   const x = d.extension || {}, off = d.show === false;
   const L = { chrome: httpsLink(x.chromeStore), edge: httpsLink(x.edgeStore), firefox: httpsLink(x.firefoxStore), releases: httpsLink(x.releases), guide: httpsLink(x.guide) };
   // The ways to this page from elsewhere in the console.
   document.querySelectorAll('[data-get]').forEach(el => { el.hidden = off; });
-  const strip = off ? '' : `<div class="get-strip"><div><b>${esc(t('in.strip.b'))}</b> ${esc(t('in.strip.d'))}</div><a class="btn pri" href="/install" data-nav="install">${esc(t('in.strip.btn'))}</a></div>`;
+  const strip = off || stripGone ? '' : `<div class="get-strip"><div><b>${esc(t('in.strip.b'))}</b> ${esc(t('in.strip.d'))}</div><div class="gs-a"><a class="btn pri" href="/install" data-nav="install">${esc(t('in.strip.btn'))}</a><button class="ibtn" type="button" data-act="getStripClose" aria-label="${esc(t('in.strip.close'))}" data-tip="${esc(t('in.strip.close'))}">${I.close}</button></div></div>`;
   put('ov-get', strip); put('cm-get', strip);
+  noteStripSeen();
   if (off) { put('in-body', `<div class="card">${empty(t('in.off'))}</div>`); return; }
 
   // What each browser is offered: [address, label, text under its name, listed in its own store].
@@ -3256,6 +3283,7 @@ function renderInstall() {
 function setTab(tab, push) {
   S.tab = tab; S.tabErr = null; hideTip(); renderTabErr();
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === 'view-' + tab));
+  if (tab === 'install') dropStrip(); else noteStripSeen();
   syncControls();
   if (push) {
     const path = ROUTES[tab], cur = location.pathname.replace(/\/+$/, '') || '/';
@@ -3335,6 +3363,7 @@ const ACT = {
   },
   closeDrawer() { closeDrawer(); },
   inMore() { const el = $('in-browsers'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
+  getStripClose() { hideTip(); dropStrip(); },
 };
 async function copyText(text, btn) {
   let ok = false;

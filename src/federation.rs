@@ -1109,9 +1109,12 @@ pub async fn sync_all_peers_fast(state: &AppState) {
 
 /// Peers we exchange data with: reachable, not quarantined, and on the same genesis snapshot.
 fn data_peer_urls(state: &AppState) -> Vec<String> {
-    state
-        .peers
-        .list_active_due(state.now_ms())
+    data_peers_of(&state.peers, state.now_ms())
+}
+
+fn data_peers_of(peers: &crate::state::PeerRegistry, now_ms: u64) -> Vec<String> {
+    peers
+        .list_active_due(now_ms)
         .into_iter()
         // `node_pubkey` is set by the first successful `/fed/v1/info` exchange, which is also
         // where the genesis snapshot is compared.
@@ -1853,32 +1856,134 @@ async fn reconcile_one_scope(
     Ok((total_accepted, false))
 }
 
-/// Lightweight signed announce push: sends at most 64 event_ids so peers fetch only missing IDs.
+/// At most one announce goes out every this long (to every data peer at once). A receiver takes
+/// 30 a minute from one address (`post_fed_announce`: a bucket that refills one every 2 s), and
+/// pulls what announces name at most once every 5 s per peer. A node that ingested page after
+/// page of a bulk sync sent one per page and was answered `429` 10,135 times in one night
+/// (2026-12-20). One every 2.5 s is 24 a minute: below the line, still within seconds.
+pub const ANNOUNCE_EVERY_MS: u64 = 2_500;
+/// The most event ids one announce names (a receiver reads no more).
+pub const ANNOUNCE_MAX_IDS: usize = 64;
+
+/// Announces waiting to go out. The first new events go out at once; those that come while the
+/// last announce is younger than `ANNOUNCE_EVERY_MS` wait and go out together when it is not.
+#[derive(Default)]
+pub struct AnnounceOutbox {
+    inner: std::sync::Mutex<OutboxState>,
+}
+
+#[derive(Default)]
+struct OutboxState {
+    last_sent: Option<std::time::Instant>,
+    /// A send is planned and takes along whatever is added before it goes.
+    planned: bool,
+    ids: Vec<String>,
+    latest_seq: u64,
+}
+
+impl AnnounceOutbox {
+    fn lock(&self) -> std::sync::MutexGuard<'_, OutboxState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// What an announce needs when it goes out. It holds no database: a send that waits never keeps
+/// a stopped (or restarted) node's database open.
+struct Announcer {
+    outbox: std::sync::Arc<AnnounceOutbox>,
+    peers: std::sync::Arc<crate::state::PeerRegistry>,
+    kp: std::sync::Arc<crate::crypto::NodeKeyPair>,
+    config: std::sync::Arc<crate::config::Config>,
+    http: reqwest::Client,
+}
+
+impl Announcer {
+    fn of(state: &AppState) -> Self {
+        Self {
+            outbox: state.announce_outbox.clone(),
+            peers: state.peers.clone(),
+            kp: state.node_kp.clone(),
+            config: state.config.clone(),
+            http: state.http.clone(),
+        }
+    }
+
+    /// The node's clock (`AppState::now_ms`).
+    fn now_ms(&self) -> u64 {
+        crate::protocol::now_unix_ms()
+            .saturating_add(self.config.clock_offset_ms.load(Ordering::Relaxed))
+    }
+
+    /// Sends what waits in the outbox to every data peer.
+    async fn flush(self) {
+        let (latest_seq, ids) = {
+            let mut o = self.outbox.lock();
+            o.planned = false;
+            o.last_sent = Some(std::time::Instant::now());
+            (o.latest_seq, std::mem::take(&mut o.ids))
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let now_ms = self.now_ms();
+        let targets = data_peers_of(&self.peers, now_ms);
+        if targets.is_empty() {
+            return;
+        }
+        let kp = self.kp.clone();
+        let public_url = self.config.node.public_url.clone();
+        let Ok(Ok(payload)) = tokio::task::spawn_blocking(move || {
+            FedAnnounceRequest::build_and_sign(&kp, public_url, latest_seq, ids, now_ms)
+        })
+        .await
+        else {
+            return;
+        };
+        for url in targets {
+            let url = format!("{url}/fed/v1/announce");
+            let http = self.http.clone();
+            let body = payload.clone();
+            tokio::spawn(async move {
+                let _ = http.post(&url).json(&body).send().await;
+            });
+        }
+    }
+}
+
+/// Lightweight signed announce push: names at most 64 event_ids so peers fetch only missing IDs.
+/// New events that come in quick succession go out together (`ANNOUNCE_EVERY_MS`); beyond 64,
+/// the rest reach the peers by the regular sync.
 pub async fn broadcast_announce(state: &AppState, latest_seq: u64, event_ids: Vec<String>) {
-    let ids: Vec<String> = event_ids.into_iter().take(64).collect();
-    if ids.is_empty() {
+    if event_ids.is_empty() {
         return;
     }
-    let targets = data_peer_urls(state);
-    if targets.is_empty() {
-        return;
-    }
-    let kp = state.node_kp.clone();
-    let public_url = state.config.node.public_url.clone();
-    let ts = state.now_ms();
-    let Ok(Ok(payload)) = tokio::task::spawn_blocking(move || {
-        FedAnnounceRequest::build_and_sign(&kp, public_url, latest_seq, ids, ts)
-    })
-    .await
-    else {
-        return;
+    let wait = {
+        let mut o = state.announce_outbox.lock();
+        o.latest_seq = o.latest_seq.max(latest_seq);
+        for id in event_ids {
+            if o.ids.len() >= ANNOUNCE_MAX_IDS {
+                break;
+            }
+            if !o.ids.contains(&id) {
+                o.ids.push(id);
+            }
+        }
+        if o.planned {
+            return;
+        }
+        o.planned = true;
+        let every = Duration::from_millis(ANNOUNCE_EVERY_MS);
+        o.last_sent
+            .map(|at| every.saturating_sub(at.elapsed()))
+            .unwrap_or(Duration::ZERO)
     };
-    for url in targets {
-        let url = format!("{url}/fed/v1/announce");
-        let http = state.http.clone();
-        let body = payload.clone();
+    let announcer = Announcer::of(state);
+    if wait.is_zero() {
+        announcer.flush().await;
+    } else {
         tokio::spawn(async move {
-            let _ = http.post(&url).json(&body).send().await;
+            tokio::time::sleep(wait).await;
+            announcer.flush().await;
         });
     }
 }

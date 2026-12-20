@@ -341,7 +341,12 @@ pub struct BsbCommunityTotals {
     pub skips: u64,
     #[serde(rename = "savedMs")]
     pub saved_ms: u64,
+    /// The people whose work counted today: the authors of the segments skipped today and
+    /// everyone who submitted a new segment today, each once.
     pub contributors: u64,
+    /// Of them, those who submitted a new segment today.
+    #[serde(rename = "submittersToday")]
+    pub submitters_today: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3667,6 +3672,7 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
         },
     )?;
 
+    let submitters_today = subs_by_user.len() as u64;
     let mut top_sub_raw: Vec<(String, u64, u64)> = subs_by_user
         .into_iter()
         .map(|(uid, (submissions, vids))| (uid, submissions, vids.len() as u64))
@@ -3746,6 +3752,7 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
             skips: total_skips,
             saved_ms: total_saved_ms,
             contributors: today_contributors.len() as u64,
+            submitters_today,
         },
         top_segments,
         top_saved,

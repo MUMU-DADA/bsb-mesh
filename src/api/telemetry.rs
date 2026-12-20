@@ -936,7 +936,9 @@ pub async fn track_local_http_traffic(
     let category = classify_route(req.method(), eff_path);
     let route_tpl = AuditRouteTemplate::from_path(eff_path);
 
-    let resp = next.run(req).await;
+    // `pow_ms`: proof of work the node computed for this request. It counts in the traffic
+    // figures but not in the slow-request log.
+    let (resp, pow_ms) = crate::logging::with_server_pow_clock(next.run(req)).await;
     let duration_ms = started.elapsed().as_millis() as u64;
     let status = resp.status().as_u16();
     let bytes_out = resp
@@ -1004,7 +1006,7 @@ pub async fn track_local_http_traffic(
         }
     } else if !expected_ota_503
         && state.audit.slow_request_ms > 0
-        && duration_ms > state.audit.slow_request_ms
+        && duration_ms.saturating_sub(pow_ms) > state.audit.slow_request_ms
     {
         state.audit.record(AuditInput::http(
             AuditKind::SlowRequest,

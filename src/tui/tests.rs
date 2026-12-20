@@ -780,3 +780,18 @@ fn the_community_of_the_demo_can_be_walked_through() {
     d.pass(1);
     assert!(d.shown().contains("近30天在线") && d.shown().contains("跑在老机械硬盘上"), "{}", d.shown());
 }
+
+#[test]
+fn the_community_says_whose_work_counted_today() {
+    for lang in [Locale::En, Locale::ZhCn] {
+        let mut d = Demo::new(lang);
+        d.r.press(&[KeyCode::Char('2')]);
+        d.pass(1);
+        let shown = d.shown();
+        assert!(
+            shown.contains(lang.pick("contributors", "生效贡献者"))
+                && shown.contains(lang.pick("submitted)", "人投稿）")),
+            "{shown}"
+        );
+    }
+}

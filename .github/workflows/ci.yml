@@ -85,6 +85,42 @@ jobs:
           storage_backends ipv6_and_db_hardening identities_and_node_submit
           causal_and_disorder_matrix statements_and_discovery restart_and_kept_answers
 
+  formal-model:
+    name: Lean Model of the Rules (formal/)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The release that formal/lean-toolchain names, checked against the SHA-256 that the
+      # leanprover/lean4 release page lists for it. Moving to another Lean version means
+      # changing lean-toolchain, LEAN_VERSION and LEAN_SHA256 together.
+      - name: Install Lean
+        env:
+          LEAN_VERSION: 4.37.1
+          LEAN_SHA256: dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1
+        run: |
+          if [ "$(cat formal/lean-toolchain)" != "leanprover/lean4:v$LEAN_VERSION" ]; then
+            echo "::error::formal/lean-toolchain names another Lean version than this job installs"
+            exit 1
+          fi
+          command -v zstd >/dev/null || sudo apt-get install -y --no-install-recommends zstd
+          f="lean-$LEAN_VERSION-linux.tar.zst"
+          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/$f"
+          echo "$LEAN_SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar --zstd -xf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/lean-$LEAN_VERSION-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Check every theorem (lake build)
+        working-directory: formal
+        run: lake build
+
+      - name: The cases the node is tested against are the ones the model prints
+        working-directory: formal
+        run: |
+          lake env lean Vectors.lean > "$RUNNER_TEMP/formal_rules.txt"
+          diff -u ../tests/vectors/formal_rules.txt "$RUNNER_TEMP/formal_rules.txt"
+
   docker-build:
     name: Docker Image Build Check
     runs-on: ubuntu-24.04
