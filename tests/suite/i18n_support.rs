@@ -182,8 +182,8 @@ fn docs_diagrams_and_config_examples_bilingual_parity() {
     assert!(readme_en.contains("One Result per Network"));
     assert!(readme_zh.contains("全网统一一个结果"));
 
-    // 2. Five paired docs under `docs/`.
-    let doc_names = ["ANCHORS", "DEPLOYMENT", "GOVERNANCE", "PROTOCOL", "SIGNATURES"];
+    // 2. Six paired docs under `docs/`.
+    let doc_names = ["ANCHORS", "CLIENTS", "DEPLOYMENT", "GOVERNANCE", "PROTOCOL", "SIGNATURES"];
     let mut all_texts: Vec<(String, String)> = vec![
         ("README.md".into(), readme_en),
         ("README.zh-CN.md".into(), readme_zh),

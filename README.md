@@ -44,7 +44,7 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 | **YouTube · Browser** | SponsorBlock (Chrome, Firefox, Edge, Safari, Opera) | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
 | **YouTube / Multi-Site · Apps & CLI** | ReVanced (RVX), SmartTube (Android TV), PipePipe / Tubular (NewPipe), LibreTube, FreeTube, iSponsorBlock (uYouPlus / YTLite), MPV, Kodi, `yt-dlp --sponsorblock-api` | [3rd-Party Ports](https://wiki.sponsor.ajay.app/w/3rd_Party_Ports) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
 
-**Connect**: Client Settings → **Server Address** → set any HTTPS `bsb-mesh` root URL (e.g. `https://your-node.example.com`; trailing `/` or `/api` suffixes and omitted `service` parameters are automatically normalized for 3rd-party clients). Check `GET /api/capabilities` for hosted sites.
+**Connect**: Client Settings → **Server Address** → set any HTTPS `bsb-mesh` root URL (e.g. `https://your-node.example.com`; trailing `/` or `/api` suffixes and omitted `service` parameters are automatically normalized for 3rd-party clients). Check `GET /api/capabilities` for hosted sites. Where each client keeps this setting and what to type, and which clients have the address built in and cannot be pointed at a node: [docs/CLIENTS.md](docs/CLIENTS.md).
 
 **Open snapshots**: nodes P2P-bootstrap pinned genesis data automatically, or import/export upstream `database.zip` via `import-genesis` / `export-snapshot`. Respect upstream dataset licenses (e.g. [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)).
 

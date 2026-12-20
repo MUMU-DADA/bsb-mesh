@@ -44,7 +44,7 @@ SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记�
 | **YouTube · 浏览器** | SponsorBlock（Chrome、Firefox、Edge、Safari、Opera） | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
 | **YouTube / 双站 · 客户端与 CLI** | ReVanced（RVX）、SmartTube（Android TV）、PipePipe / Tubular（NewPipe，支持双站）、LibreTube、FreeTube、iSponsorBlock（uYouPlus / YTLite）、MPV、Kodi、`yt-dlp --sponsorblock-api` | [第三方移植列表](https://wiki.sponsor.ajay.app/w/3rd_Party_Ports) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
 
-**接入方式**：客户端设置 → **服务器地址** → 填入任意 HTTPS `bsb-mesh` 节点根地址（如 `https://your-node.example.com`；服务端亦自动兼容末尾多余 `/`、附带 `/api` 后缀及缺省 `service` 参数的第三方客户端）；可通过 `GET /api/capabilities` 查看节点所托管站点。
+**接入方式**：客户端设置 → **服务器地址** → 填入任意 HTTPS `bsb-mesh` 节点根地址（如 `https://your-node.example.com`；服务端亦自动兼容末尾多余 `/`、附带 `/api` 后缀及缺省 `service` 参数的第三方客户端）；可通过 `GET /api/capabilities` 查看节点所托管站点。每个客户端在哪里改、填什么，以及哪几个客户端把地址写死在程序里、接不进来，见 [docs/CLIENTS.zh-CN.md](docs/CLIENTS.zh-CN.md)。
 
 **开放快照**：新节点自动 P2P 拉取并校验创世数据，亦可通过 `import-genesis` / `export-snapshot` 导入导出上游 `database.zip`。使用上游公开数据集（如 `https://sponsor.ajay.app/database`）请遵守其许可协议（[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)）。
 
