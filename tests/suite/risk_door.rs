@@ -55,13 +55,14 @@ struct Node {
     url: String,
     http: reqwest::Client,
     clock: Arc<AtomicU64>,
-    tick: AtomicU64,
 }
 
 impl Node {
-    /// The node's own time, never the same twice.
+    /// The node's own time, never the same twice. Advancing `clock` keeps `state.now_ms()`
+    /// (used by server-side signing such as `/api/node/cosign`) at or ahead of prior test events.
     fn at(&self) -> u64 {
-        self.state.now_ms() + self.tick.fetch_add(1, Ordering::SeqCst)
+        self.clock.fetch_add(1, Ordering::SeqCst);
+        self.state.now_ms()
     }
 
     fn submit_ev(&self, kp: &NodeKeyPair, video: &str, start_ms: u64, at: u64) -> SignedEvent {
@@ -290,7 +291,7 @@ async fn node_in(
     tokio::spawn(async move {
         let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
     });
-    (Node { _dir: root, state, url, http: reqwest::Client::new(), clock, tick: AtomicU64::new(0) }, me)
+    (Node { _dir: root, state, url, http: reqwest::Client::new(), clock }, me)
 }
 
 #[tokio::test]
