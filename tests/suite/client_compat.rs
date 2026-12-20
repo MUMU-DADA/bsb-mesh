@@ -2300,3 +2300,69 @@ async fn big_contributors_get_their_whole_calendar_once_the_index_is_there() {
     assert_eq!(v["impact"][88]["savedMs"], 40_000);
     assert_eq!(v["topSegments"]["bySkips"][0]["uuid"], "big-7");
 }
+
+/// The console's list of recent events (`/api/localMonitor`) names the video a vote is about (the
+/// vote itself names only the segment): for a segment of the genesis data and for one submitted on
+/// the network.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_console_names_the_video_of_a_vote() {
+    let root = temp_dir("vote_video");
+    let cfg = node_cfg(&root, "main");
+    let now_ms = bsb_mesh::protocol::now_unix_ms();
+    let zip_path = root.join("database.zip");
+    let (a, b) = (format!("{:064x}", 0xA11CE_u64), format!("{:064x}", 0xB0B_u64));
+    write_contribution_zip(&zip_path, [&a, &b], now_ms);
+    import_database_zip(&cfg.node.db_path, &zip_path, None).unwrap();
+    let (_state, url) = spawn(cfg).await;
+    let http = reqwest::Client::new();
+
+    // `write_contribution_zip` names the video of a genesis segment after its UUID.
+    let genesis_video = format!("BV1Cs{:07}", "cs-s1".len() * 1000 + b'1' as usize);
+    let voter = "vote-video-voter-0123456789abcdef";
+    let submit = |video: &'static str, user: &'static str| {
+        let http = http.clone();
+        let url = url.clone();
+        async move {
+            let res = http
+                .post(format!("{url}/api/skipSegments"))
+                .json(&json!({
+                    "videoID": video,
+                    "cid": "1",
+                    "userID": user,
+                    "userAgent": "BilibiliSponsorBlock/test",
+                    "videoDuration": 600.0,
+                    "segments": [{ "segment": [10.0, 20.0], "category": "sponsor", "actionType": "skip", "description": "" }]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "submit {video}");
+            let body: Value = res.json().await.unwrap();
+            body[0]["UUID"].as_str().unwrap().to_string()
+        }
+    };
+    let mesh_uuid = submit("BV1VoteVid01", "vote-video-submitter-0123456789abcdef").await;
+    // (Like mainline, a vote counts only from somebody who has submitted in the category.)
+    submit("BV1VoteVid02", voter).await;
+
+    for uuid in ["cs-s1", mesh_uuid.as_str()] {
+        let vote = http
+            .post(format!("{url}/api/voteOnSponsorTime?UUID={uuid}&userID={voter}&type=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vote.status(), 200, "vote on {uuid}");
+    }
+    let mon = get_json(&http, format!("{url}/api/localMonitor")).await;
+    let video_of = |uuid: &str| {
+        mon["recent_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "segment.vote" && e["target_uuid"] == uuid)
+            .unwrap_or_else(|| panic!("the vote on {uuid} is listed: {mon}"))["video_id"]
+            .clone()
+    };
+    assert_eq!(video_of("cs-s1"), json!(genesis_video), "a segment of the genesis data");
+    assert_eq!(video_of(&mesh_uuid), json!("BV1VoteVid01"), "a segment submitted on the network");
+}

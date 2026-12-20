@@ -593,6 +593,25 @@ pub fn vote_parent_is_stored<C: DbConn + ?Sized>(conn: &C, parent: &VoteParent) 
     }
 }
 
+/// The video of a segment, for `events.video_id` of the votes and attestations on it: the console's
+/// list of recent events links them to their video (the event itself names only the segment). For a
+/// vote the same rows were read moments before to check its parent, and the segment is read again
+/// anyway when it is recomputed, so this adds no disk reads to speak of (a lookup when the list is
+/// shown instead would cost about 1.8 s on a cold hard disk for 40 events, measured). `None` when
+/// the segment is not here (yet). `events.video_id` never leaves the node, and only
+/// `segment.cid_migrate` rows are looked up by it.
+fn segment_video_id<C: DbConn + ?Sized>(conn: &C, segment_id: &str) -> Result<Option<String>> {
+    let submitted: Option<Option<String>> = conn.query_opt(
+        "SELECT video_id FROM events WHERE event_id = ?1 AND kind = 'segment.submit'",
+        sql_params![segment_id],
+        |r| r.get(0),
+    )?;
+    if let Some(video) = submitted {
+        return Ok(video);
+    }
+    conn.query_opt("SELECT video_id FROM segments_view WHERE segment_id = ?1", sql_params![segment_id], |r| r.get(0))
+}
+
 /// Insert a batch of pre-verified events inside a single transaction, update the 65,536-bucket XOR
 /// index, and incrementally rematerialize all touched segments.
 ///
@@ -727,6 +746,10 @@ pub fn ingest_batch_tx<C: DbConn + ?Sized>(
             let video_id = match &parsed {
                 ParsedPayload::SegmentSubmit(p) => Some(p.video_id.clone()),
                 ParsedPayload::SegmentCidMigrate(p) => Some(p.video_id.clone()),
+                ParsedPayload::SegmentVote(v) => segment_video_id(tx, &v.target_uuid)?,
+                ParsedPayload::TrustAttest(p) if p.subject_type == crate::protocol::TrustSubjectType::Segment => {
+                    segment_video_id(tx, &p.subject_id)?
+                }
                 _ => None,
             };
             let payload_json = serde_json::to_string(&ev.payload)?;

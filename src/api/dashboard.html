@@ -3038,7 +3038,7 @@ function renderMonitor() {
         <td><span data-tip="${esc(e.kind)}">${esc(kindName(e.kind))}</span></td>
         <td>${originBadge(e.origin)}</td>
         <td>${evAuthorCell(e)}</td>
-        <td class="hs">${e.video_id ? videoLink(e.video_id) : (e.target_uuid ? `<span class="mono muted">${esc(shortId(e.target_uuid))}</span>` : '<span class="muted">—</span>')}</td>
+        <td class="hs">${e.video_id ? (e.target_uuid && e.kind !== 'segment.submit' ? `<span data-tip="${esc(e.target_uuid)}">${videoLink(e.video_id)}</span>` : videoLink(e.video_id)) : (e.target_uuid ? `<span class="mono muted">${esc(shortId(e.target_uuid))}</span>` : '<span class="muted">—</span>')}</td>
         <td class="hs mono muted" data-tip="${esc(e.event_id)}">${esc(shortId(e.event_id))}</td></tr>`).join('')
     + '</tbody></table></div>' + (evs.length > 12 ? `<div class="pager"><span>${esc(t(S.open.events ? 'mon.ev.all' : 'mon.ev.recent', { n: int(evs.length) }))}</span><button class="btn" data-act="more" data-val="events">${esc(t(S.open.events ? 'btn.collapse' : 'btn.showAll'))}</button></div>` : '') : empty(t('mon.ev.empty')));
 }

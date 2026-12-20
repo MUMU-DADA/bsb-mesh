@@ -720,6 +720,18 @@ async fn exercise_backend(
         local_monitor["recent_events"].as_array().map(|a| a.len()),
         Some(fix.events.len())
     );
+    // A vote names only its segment; the list carries the segment's video, on either backend (one
+    // vote on a segment submitted on the network, one on a genesis segment).
+    let votes: Vec<&Value> = local_monitor["recent_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "segment.vote")
+        .collect();
+    assert_eq!(votes.len(), 2, "{local_monitor}");
+    for v in votes {
+        assert_eq!(v["video_id"], "BV1ParityA001", "{v}");
+    }
 
     server.abort();
     let _ = server.await;

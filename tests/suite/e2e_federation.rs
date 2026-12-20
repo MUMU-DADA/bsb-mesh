@@ -449,6 +449,19 @@ async fn e2e_two_node_federation_reconcile_trust_and_bsb_compat() {
     publish(&[&state_a], &hide).await;
     let pulled = sync_one_peer_fast(&state_b, &url_a).await.unwrap();
     assert!(pulled >= 1, "the attestation reaches Node B like any other event");
+    // Both consoles name the video the attestation is about, the one where it came in and the one
+    // that pulled it (the attestation itself names only the segment).
+    for u in [&url_a, &url_b] {
+        let mon: Value = http.get(format!("{u}/api/localMonitor")).send().await.unwrap().json().await.unwrap();
+        let listed = mon["recent_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event_id"] == hide.event_id.as_str())
+            .unwrap_or_else(|| panic!("{u}: the attestation is listed: {mon}"))
+            .clone();
+        assert_eq!(listed["video_id"], "BV1TestMesh02", "{u}: {listed}");
+    }
 
     let hidden_a: Value = http
         .get(format!("{url_a}/api/skipSegments?videoID=BV1TestMesh02"))
