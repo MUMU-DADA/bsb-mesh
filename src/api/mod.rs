@@ -262,6 +262,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/install/", get(telemetry::get_dashboard))
         .route("/api/clients", get(telemetry::get_clients))
         .route("/metrics", get(telemetry::get_prometheus_metrics))
+        // What a client may ask, described (OpenAPI 3.1; `src/api/openapi.json`).
+        .route("/openapi.json", get(telemetry::get_openapi))
         // Drop-in BilibiliSponsorBlock compatible REST API (/api/*)
         .route("/api/ready", get(bsb::get_ready))
         .route("/api/status", get(bsb::get_status))

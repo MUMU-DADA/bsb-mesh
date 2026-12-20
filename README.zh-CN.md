@@ -85,7 +85,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | 路径 | 用途 |
 | --- | --- |
 | `src/` | 节点核心、抗量子密码学、线协议、议会与信任、联邦同步、TUI、预检、CLI 与国际化 |
-| `src/api/` | 上游兼容 `/api/*`、原生 `/mesh/v1/*`、`/fed/v1/*`、`/api/node/*` 与内嵌 `dashboard.html` / `avatar.html` |
+| `src/api/` | 上游兼容 `/api/*`、原生 `/mesh/v1/*`、`/fed/v1/*`、`/api/node/*` 与内嵌 `dashboard.html` / `avatar.html` / `openapi.json` |
 | `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 18、快照导入导出 |
 | `networks/` | 内嵌 `mainnet.toml` 主网模板与 `testnet.toml` 测试网配置 |
 | `docs/` | 中英双语指南、规范、12 张 SVG 架构图与测试向量 |
@@ -104,6 +104,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | [docs/PROTOCOL.zh-CN.md](docs/PROTOCOL.zh-CN.md) | 联邦线协议（`bsb-mesh/v1`）、JCS 信封、同步、DFS 对账与 CRDT 统计 |
 | [docs/SIGNATURES.zh-CN.md](docs/SIGNATURES.zh-CN.md) | 抗量子混合签名（`Ed25519 + ML-DSA-44/87`）与 5 层防 DoS 验签漏斗 |
 | [config.example.zh-CN.toml](config.example.zh-CN.toml) | 带中文注释的完整配置模板 |
+| [src/api/openapi.json](src/api/openapi.json) | 面向客户端与工具的 HTTP 接口说明（OpenAPI 3.1，英文）；每个节点都在 `GET /openapi.json` 提供 |
 | [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs) · [BSB 服务端文档](https://github.com/BilibiliSponsorBlock/server/tree/master/doc) | 上游 REST API 参考（中心化抓取接口 `/api/cidReplacement` → `501`；`/api/portVideo` 与 `/api/branding` 读 → `404` / 写 → `501`） |
 
 ## 致谢

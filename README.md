@@ -85,7 +85,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | Path | Purpose |
 | --- | --- |
 | `src/` | Core node, PQ crypto, protocol, council/trust, federation, TUI, preflight, CLI, i18n |
-| `src/api/` | Upstream-compatible `/api/*`, native `/mesh/v1/*`, `/fed/v1/*`, `/api/node/*`, embedded `dashboard.html` & `avatar.html` |
+| `src/api/` | Upstream-compatible `/api/*`, native `/mesh/v1/*`, `/fed/v1/*`, `/api/node/*`, embedded `dashboard.html`, `avatar.html` & `openapi.json` |
 | `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 18, snapshot import/export |
 | `networks/` | Built-in `mainnet.toml` template and `testnet.toml` fixture |
 | `docs/` | Bilingual guides, specifications, 12 SVG diagrams, and test vectors |
@@ -104,6 +104,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire protocol (`bsb-mesh/v1`), JCS envelopes, sync, DFS reconciliation, CRDT stats |
 | [docs/SIGNATURES.md](docs/SIGNATURES.md) | Post-quantum hybrid signatures (`Ed25519 + ML-DSA-44/87`) & 5-stage anti-DoS funnel |
 | [config.example.toml](config.example.toml) | Annotated configuration template |
+| [src/api/openapi.json](src/api/openapi.json) | The HTTP interface for clients and tools (OpenAPI 3.1); every node serves it at `GET /openapi.json` |
 | [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs) · [BSB Server Docs](https://github.com/BilibiliSponsorBlock/server/tree/master/doc) | Upstream REST API references (centralized scraper endpoints `/api/cidReplacement` → `501`; `/api/portVideo` & `/api/branding` → `404` read / `501` write) |
 
 ## Acknowledgments

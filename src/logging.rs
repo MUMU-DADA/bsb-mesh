@@ -310,6 +310,7 @@ impl AuditRouteTemplate {
                 | "/install"
                 | "/install/"
                 | "/metrics"
+                | "/openapi.json"
         ) {
             return Self::UiOrMetrics;
         }

@@ -1,0 +1,3084 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "bsb-mesh node",
+    "version": "0.0.0",
+    "summary": "Segments to skip in Bilibili and YouTube videos, from a decentralized network.",
+    "description": "The HTTP interface of a bsb-mesh node, for clients and tools.\n\n- `/api/*` speaks the interface of the original SponsorBlock servers and of BilibiliSponsorBlock, so existing clients work by changing their server address (docs/CLIENTS.md).\n- `/mesh/v1/*` is the network's own interface for clients that sign their records themselves (docs/PROTOCOL.md).\n\nEvery answer carries `X-Bsb-Mesh-Version` (the program), `X-Bsb-Mesh-Rules` (the rule set in force) and `X-Bsb-Mesh-Rules-Max` (the newest rule set the program follows; below the rule set in force the node refuses writes). Any origin may call (CORS). Request bodies are limited to 512 KiB. Addresses of the original servers are corrected: a doubled `/api/api/`, a missing `/api`, extra `/`.\n\nNot described here: the console's pages and the data behind its monitor (`/api/localMonitor`), node-to-node synchronization (`/fed/v1/*`, docs/PROTOCOL.md) and a node's local administration (`/api/node/*`, which needs the node's own token).\n\n`info.version` is filled in by the node with its own version when this document is served at `/openapi.json`.",
+    "license": {"name": "BSD-3-Clause", "identifier": "BSD-3-Clause"}
+  },
+  "externalDocs": {"description": "Source and documentation", "url": "https://github.com/MUMU-DADA/bsb-mesh"},
+  "tags": [
+    {"name": "segments", "description": "Segments: read, submit, vote, count skips."},
+    {"name": "labels", "description": "Whole-video labels."},
+    {"name": "locks", "description": "Categories locked for a video."},
+    {"name": "users", "description": "Users of the old interface (private and public IDs)."},
+    {"name": "statistics", "description": "Statistics of the network, as on the console."},
+    {"name": "node", "description": "The node itself."},
+    {"name": "native", "description": "The network's own interface (signed records)."},
+    {
+      "name": "not offered",
+      "description": "Addresses of the original servers that a decentralized node does not serve."
+    }
+  ],
+  "paths": {
+    "/api/skipSegments": {
+      "get": {
+        "tags": ["segments"],
+        "summary": "Segments of one video",
+        "operationId": "get_api_skipSegments",
+        "description": "Flat list of the segments of one video (not grouped). Only segments that are not hidden and have more than -2 votes; segments of the same cid, category and action type that overlap by 25 % or more collapse into the best one. Without `service` the site is inferred: a `cid` means Bilibili; then hints of the client (Origin, Referer, X-Client-Name, User-Agent); then the categories asked for; then the shape of the videoID (11 characters: YouTube); otherwise Bilibili.",
+        "parameters": [
+          {
+            "name": "videoID",
+            "in": "query",
+            "required": true,
+            "description": "The video (also `videoid`). No format check.",
+            "schema": {"type": "string"}
+          },
+          {"$ref": "#/components/parameters/cid"},
+          {"$ref": "#/components/parameters/service"},
+          {"$ref": "#/components/parameters/category"},
+          {"$ref": "#/components/parameters/categories"},
+          {"$ref": "#/components/parameters/actionType"},
+          {"$ref": "#/components/parameters/actionTypes"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Segments; `[]` when there are none (or 404, if the node is configured with `[bsb_api] empty_status = 404`).",
+            "content": {
+              "application/json": {
+                "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Segment"}}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {
+            "description": "Nothing found, only on nodes configured with `empty_status = 404`.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "post": {
+        "tags": ["segments"],
+        "summary": "Submit segments (old interface)",
+        "operationId": "post_api_skipSegments",
+        "description": "A user of an older extension submits segments; the node signs them under its bridge key. The body may be JSON, form fields, or query parameters (JSON first, then the query, then the form). Alternatively the JSON body carries `signed_event` (a `segment.submit` signed by the user's own key), which is stored as it is and answered `[{\"UUID\": <event_id>}]`.",
+        "parameters": [
+          {
+            "name": "videoID",
+            "in": "query",
+            "description": "The video (also in the body).",
+            "schema": {"type": "string"}
+          },
+          {"name": "cid", "in": "query", "description": "Bilibili only.", "schema": {"type": "string"}},
+          {
+            "name": "userID",
+            "in": "query",
+            "description": "The user's PRIVATE ID, 8 to 256 characters.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "service",
+            "in": "query",
+            "description": "Optional; inferred like GET.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {"schema": {"$ref": "#/components/schemas/SubmitBody"}},
+            "application/x-www-form-urlencoded": {"schema": {"$ref": "#/components/schemas/SubmitBody"}}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One entry per submitted segment, in order; a duplicate carries the existing UUID. For a `signed_event`: `[{\"UUID\": <event_id>}]`.",
+            "content": {
+              "application/json": {
+                "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Segment"}}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {
+            "description": "Writes refused: cross-origin write, the old interface switched off, a banned user, or the category is locked for this video.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "409": {
+            "description": "Every segment had been submitted already.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {
+            "description": "Not established, writes paused for maintenance, or no proof-of-work slot free (`bridge busy, try again shortly`).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/skipSegments/{prefix}": {
+      "get": {
+        "tags": ["segments"],
+        "summary": "Segments by the first characters of the video's SHA-256",
+        "operationId": "get_api_skipSegments_prefix",
+        "description": "Private lookup: the client sends only the first 4 to 32 hex characters of SHA-256(videoID) and picks its video out of the answer. Grouped by video, sorted by videoID. Without `service`: a request with no query at all means Bilibili; categories of one site, or client hints, choose that site; otherwise every site the node hosts. `service=all`: every site.",
+        "parameters": [
+          {
+            "name": "prefix",
+            "in": "path",
+            "required": true,
+            "description": "4 to 32 hex characters (lowercased by the node).",
+            "schema": {"type": "string", "pattern": "^[0-9a-fA-F]{4,32}$"}
+          },
+          {
+            "name": "service",
+            "in": "query",
+            "description": "`Bilibili`, `YouTube` (also `yt`), or `all`.",
+            "schema": {"type": "string"}
+          },
+          {"$ref": "#/components/parameters/category"},
+          {"$ref": "#/components/parameters/categories"},
+          {"$ref": "#/components/parameters/actionType"},
+          {"$ref": "#/components/parameters/actionTypes"}
+        ],
+        "responses": {
+          "200": {
+            "description": "One entry per video in the bucket; `[]` when none (or 404 with `empty_status = 404`). Supports `If-None-Match` (304) and gzip.",
+            "content": {
+              "application/json": {
+                "schema": {"type": "array", "items": {"$ref": "#/components/schemas/VideoSegments"}}
+              }
+            }
+          },
+          "304": {"description": "Not modified (ETag)."},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/voteOnSponsorTime": {
+      "get": {
+        "tags": ["segments"],
+        "summary": "Vote on a segment (old interface, GET form)",
+        "operationId": "get_api_voteOnSponsorTime",
+        "description": "`type` 1 = up, 0 = down, 20 = undo; or `category` (without `type`) to vote for another category. Values come from a JSON body, the query or a form, in that order. Like the original server, a vote that is not taken is also answered `OK` (for example a down vote of somebody who has not submitted in that category).",
+        "parameters": [
+          {"name": "UUID", "in": "query", "description": "The segment.", "schema": {"type": "string"}},
+          {
+            "name": "userID",
+            "in": "query",
+            "description": "The voter's PRIVATE ID, 8 to 256 characters.",
+            "schema": {"type": "string"}
+          },
+          {"name": "type", "in": "query", "description": "1, 0 or 20.", "schema": {"type": "integer"}},
+          {
+            "name": "category",
+            "in": "query",
+            "description": "A category to move the segment to.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {"description": "`OK`.", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {
+            "description": "Cross-origin write, voting switched off, or a banned user.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "404": {
+            "description": "No such segment.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {
+            "description": "Not established, writes paused, or no proof-of-work slot free.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "post": {
+        "tags": ["segments"],
+        "summary": "Vote on a segment (old interface)",
+        "operationId": "post_api_voteOnSponsorTime",
+        "description": "`type` 1 = up, 0 = down, 20 = undo; or `category` (without `type`) to vote for another category. Values come from a JSON body, the query or a form, in that order. Like the original server, a vote that is not taken is also answered `OK` (for example a down vote of somebody who has not submitted in that category).",
+        "parameters": [
+          {"name": "UUID", "in": "query", "description": "The segment.", "schema": {"type": "string"}},
+          {
+            "name": "userID",
+            "in": "query",
+            "description": "The voter's PRIVATE ID, 8 to 256 characters.",
+            "schema": {"type": "string"}
+          },
+          {"name": "type", "in": "query", "description": "1, 0 or 20.", "schema": {"type": "integer"}},
+          {
+            "name": "category",
+            "in": "query",
+            "description": "A category to move the segment to.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {"schema": {"$ref": "#/components/schemas/VoteBody"}},
+            "application/x-www-form-urlencoded": {"schema": {"$ref": "#/components/schemas/VoteBody"}}
+          }
+        },
+        "responses": {
+          "200": {"description": "`OK`.", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {
+            "description": "Cross-origin write, voting switched off, or a banned user.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "404": {
+            "description": "No such segment.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {
+            "description": "Not established, writes paused, or no proof-of-work slot free.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/viewedVideoSponsorTime": {
+      "get": {
+        "tags": ["segments"],
+        "summary": "Count a skip (GET form)",
+        "operationId": "get_api_viewedVideoSponsorTime",
+        "description": "Tells the node that a segment was skipped. Always answered `OK` once a UUID is given; the node drops repeats (the same address and segment within 5 minutes) and floods quietly.",
+        "parameters": [
+          {
+            "name": "UUID",
+            "in": "query",
+            "description": "The segment (also `uuid`, or in a JSON or form body).",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {"description": "`OK`.", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "400": {
+            "description": "`UUID required`.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "403": {"$ref": "#/components/responses/CrossOriginWrite"},
+          "503": {
+            "description": "This node's program is too old for the rule set in force.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          }
+        }
+      },
+      "post": {
+        "tags": ["segments"],
+        "summary": "Count a skip",
+        "operationId": "post_api_viewedVideoSponsorTime",
+        "description": "Tells the node that a segment was skipped. Always answered `OK` once a UUID is given; the node drops repeats (the same address and segment within 5 minutes) and floods quietly.",
+        "parameters": [
+          {
+            "name": "UUID",
+            "in": "query",
+            "description": "The segment (also `uuid`, or in a JSON or form body).",
+            "schema": {"type": "string"}
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {"schema": {"type": "object", "properties": {"UUID": {"type": "string"}}}}
+          }
+        },
+        "responses": {
+          "200": {"description": "`OK`.", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "400": {
+            "description": "`UUID required`.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "403": {"$ref": "#/components/responses/CrossOriginWrite"},
+          "503": {
+            "description": "This node's program is too old for the rule set in force.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          }
+        }
+      }
+    },
+    "/api/segmentInfo": {
+      "get": {
+        "tags": ["segments"],
+        "summary": "Details of segments by UUID",
+        "operationId": "get_api_segmentInfo",
+        "description": "Up to 10 UUIDs (`UUID` repeated, or `UUIDs` as a JSON array). Unknown ones are left out.",
+        "parameters": [
+          {
+            "name": "UUID",
+            "in": "query",
+            "description": "A segment (repeatable; also `uuid`).",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "UUIDs",
+            "in": "query",
+            "description": "JSON array of UUIDs (also `uuids`).",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The segments found.",
+            "content": {
+              "application/json": {
+                "schema": {"type": "array", "items": {"$ref": "#/components/schemas/SegmentInfo"}}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {
+            "description": "None of them is known.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/searchSegments": {
+      "get": {
+        "tags": ["segments"],
+        "summary": "Search the segments of one video",
+        "operationId": "get_api_searchSegments",
+        "description": "Every segment of a video, hidden ones too, with filters, sorting and pages. Unknown parameters are refused.",
+        "parameters": [
+          {"name": "videoID", "in": "query", "required": true, "schema": {"type": "string"}},
+          {"$ref": "#/components/parameters/service"},
+          {"$ref": "#/components/parameters/category"},
+          {"$ref": "#/components/parameters/categories"},
+          {"$ref": "#/components/parameters/actionType"},
+          {"$ref": "#/components/parameters/actionTypes"},
+          {
+            "name": "page",
+            "in": "query",
+            "description": "0-based page, default 0.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 100, default 10.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {
+            "name": "sortBy",
+            "in": "query",
+            "description": "`timeSubmitted` (default), `startTime`, `endTime`, `votes`, `views`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "sortDir",
+            "in": "query",
+            "description": "`asc` (default) or `desc`.",
+            "schema": {"type": "string"}
+          },
+          {"name": "minVotes", "in": "query", "description": "Default -3.", "schema": {"type": "integer"}},
+          {"name": "maxVotes", "in": "query", "schema": {"type": "integer"}},
+          {"name": "minViews", "in": "query", "schema": {"type": "integer", "minimum": 0}},
+          {"name": "maxViews", "in": "query", "schema": {"type": "integer", "minimum": 0}},
+          {
+            "name": "locked",
+            "in": "query",
+            "description": "`false` leaves locked segments out.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "hidden",
+            "in": "query",
+            "description": "`false` leaves hidden segments out.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "ignored",
+            "in": "query",
+            "description": "`false` leaves ignored segments out.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matches.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "segmentCount": {"type": "integer", "minimum": 0},
+                    "page": {"type": "integer", "minimum": 0},
+                    "segments": {"type": "array", "items": {"$ref": "#/components/schemas/SegmentInfo"}}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {
+            "description": "The video has no segment on that site.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/segmentID": {
+      "get": {
+        "tags": ["segments"],
+        "summary": "The full UUID of a segment from its first characters",
+        "operationId": "get_api_segmentID",
+        "parameters": [
+          {
+            "name": "UUID",
+            "in": "query",
+            "required": true,
+            "description": "The beginning of the UUID (case-sensitive).",
+            "schema": {"type": "string"}
+          },
+          {"name": "videoID", "in": "query", "required": true, "schema": {"type": "string"}},
+          {"$ref": "#/components/parameters/serviceOptional"}
+        ],
+        "responses": {
+          "200": {"description": "The full UUID.", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {"description": "No match."},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/chapterNames": {
+      "get": {
+        "tags": ["segments"],
+        "summary": "Chapter names that start like the given text",
+        "operationId": "get_api_chapterNames",
+        "parameters": [
+          {
+            "name": "description",
+            "in": "query",
+            "required": true,
+            "description": "1 to 256 bytes.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "videoID",
+            "in": "query",
+            "description": "The video. With only `channelID` the answer is 404 `[]` (no channel data on a decentralized node).",
+            "schema": {"type": "string"}
+          },
+          {"name": "channelID", "in": "query", "schema": {"type": "string"}},
+          {"$ref": "#/components/parameters/serviceOptional"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Up to 5 chapter names of the video.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {"type": "object", "properties": {"description": {"type": "string"}}}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {
+            "description": "No match, or only `channelID` was given: `[]`.",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"type": "object", "properties": {}}}}
+            }
+          },
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/videoLabels": {
+      "get": {
+        "tags": ["labels"],
+        "summary": "Whole-video labels of one video",
+        "operationId": "get_api_videoLabels",
+        "description": "One label per cid: the best `full` segment (sponsor, exclusive_access, selfpromo, aigc_* in that order; locked ones first, then votes).",
+        "parameters": [
+          {
+            "name": "videoID",
+            "in": "query",
+            "required": true,
+            "description": "Up to 64 bytes (also `videoid`).",
+            "schema": {"type": "string"}
+          },
+          {"$ref": "#/components/parameters/cid"},
+          {"$ref": "#/components/parameters/service"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Labels; `[]` when none (never 404).",
+            "content": {
+              "application/json": {
+                "schema": {"type": "array", "items": {"$ref": "#/components/schemas/VideoLabel"}}
+              }
+            }
+          },
+          "304": {"description": "Not modified (ETag)."},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/videoLabels/{prefix}": {
+      "get": {
+        "tags": ["labels"],
+        "summary": "Whole-video labels by hash prefix",
+        "operationId": "get_api_videoLabels_prefix",
+        "description": "Like `/api/skipSegments/{prefix}`, for whole-video labels. Takes 3 to 32 hex characters (older extensions send 3).",
+        "parameters": [
+          {
+            "name": "prefix",
+            "in": "path",
+            "required": true,
+            "description": "3 to 32 hex characters.",
+            "schema": {"type": "string", "pattern": "^[0-9a-fA-F]{3,32}$"}
+          },
+          {
+            "name": "service",
+            "in": "query",
+            "description": "`Bilibili`, `YouTube` or `all`; a request with no query means Bilibili.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Grouped by video; `[]` when none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "videoID": {"type": "string"},
+                      "segments": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {"cid": {"type": "string"}, "category": {"type": "string"}}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "304": {"description": "Not modified (ETag)."},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/videoLabels/batch": {
+      "post": {
+        "tags": ["labels"],
+        "summary": "Whole-video labels of up to 100 Bilibili videos",
+        "operationId": "post_api_videoLabels_batch",
+        "description": "As the BilibiliSponsorBlock server answers it. The body must be exactly `{\"videoIDs\": [...]}` with 1 to 100 BV ids, and the address must carry no query. Body limit 16 KiB.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "videoIDs": {
+                    "type": "array",
+                    "items": {"type": "string", "pattern": "^BV[0-9A-Za-z]{10}$"},
+                    "minItems": 1,
+                    "maxItems": 100
+                  }
+                },
+                "required": ["videoIDs"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One entry per distinct id, in the order asked; `segments` is `[]` for a video without labels.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "videoID": {"type": "string"},
+                      "segments": {"type": "array", "items": {"$ref": "#/components/schemas/VideoLabel"}}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`Expected a JSON object with 1 to 100 videoIDs.` or `Invalid videoID.`",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "413": {
+            "description": "Body larger than 16 KiB.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/lockCategories": {
+      "get": {
+        "tags": ["locks"],
+        "summary": "Locked categories of one video",
+        "operationId": "get_api_lockCategories",
+        "parameters": [
+          {"name": "videoID", "in": "query", "required": true, "schema": {"type": "string"}},
+          {"$ref": "#/components/parameters/service"},
+          {
+            "name": "cid",
+            "in": "query",
+            "description": "Only used to tell the site.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "categories",
+            "in": "query",
+            "description": "JSON array; only used to tell the site.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "actionTypes",
+            "in": "query",
+            "description": "JSON array; default `[\"skip\",\"mute\"]`.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The locks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {"type": "string"},
+                    "categories": {"type": "array", "items": {"type": "string"}},
+                    "actionTypes": {"type": "array", "items": {"type": "string"}}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {
+            "description": "No locked category.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/lockCategories/{prefix}": {
+      "get": {
+        "tags": ["locks"],
+        "summary": "Locked categories by hash prefix",
+        "operationId": "get_api_lockCategories_prefix",
+        "parameters": [
+          {
+            "name": "prefix",
+            "in": "path",
+            "required": true,
+            "description": "4 to 32 hex characters.",
+            "schema": {"type": "string", "pattern": "^[0-9a-fA-F]{4,32}$"}
+          },
+          {
+            "name": "service",
+            "in": "query",
+            "description": "`Bilibili`, `YouTube` or `all`. Without it: categories of one site, or client hints, choose that site; otherwise every site the node hosts.",
+            "schema": {"type": "string"}
+          },
+          {"$ref": "#/components/parameters/categories"},
+          {
+            "name": "actionTypes",
+            "in": "query",
+            "description": "JSON array; default `[\"skip\",\"mute\"]`.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Grouped by video; `[]` when none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "videoID": {"type": "string"},
+                      "hash": {"type": "string"},
+                      "reason": {"type": "string"},
+                      "categories": {"type": "array", "items": {"type": "string"}}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/lockReason": {
+      "get": {
+        "tags": ["locks"],
+        "summary": "Why categories of a video are locked",
+        "operationId": "get_api_lockReason",
+        "parameters": [
+          {"name": "videoID", "in": "query", "required": true, "schema": {"type": "string"}},
+          {"$ref": "#/components/parameters/service"},
+          {"$ref": "#/components/parameters/category"},
+          {"$ref": "#/components/parameters/categories"},
+          {
+            "name": "actionTypes",
+            "in": "query",
+            "description": "JSON array; default `[\"skip\",\"mute\"]`.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Without categories: every locked one; with categories: one entry each.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "category": {"type": "string"},
+                      "locked": {"type": "integer"},
+                      "reason": {"type": "string"},
+                      "userID": {"type": "string"},
+                      "userName": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/userInfo": {
+      "get": {
+        "tags": ["users"],
+        "summary": "A user's numbers",
+        "operationId": "get_api_userInfo",
+        "description": "By private `userID` or `publicUserID` (also `userid` / `publicuserid`). `value` (repeatable) or `values` (JSON array) choose the fields; default: userID, userName, minutesSaved, segmentCount, ignoredSegmentCount, viewCount, ignoredViewCount, warnings, warningReason, reputation, vip, lastSegmentID. Also selectable: banned, permissions.",
+        "parameters": [
+          {"$ref": "#/components/parameters/userID"},
+          {"$ref": "#/components/parameters/publicUserID"},
+          {
+            "name": "value",
+            "in": "query",
+            "description": "A field to return (repeatable).",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "values",
+            "in": "query",
+            "description": "JSON array of fields.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Only the fields asked for.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UserInfo"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/getUserInfo": {
+      "get": {
+        "tags": ["users"],
+        "summary": "A user's numbers (older name of /api/userInfo)",
+        "operationId": "get_api_getUserInfo",
+        "description": "By private `userID` or `publicUserID` (also `userid` / `publicuserid`). `value` (repeatable) or `values` (JSON array) choose the fields; default: userID, userName, minutesSaved, segmentCount, ignoredSegmentCount, viewCount, ignoredViewCount, warnings, warningReason, reputation, vip, lastSegmentID. Also selectable: banned, permissions.",
+        "parameters": [
+          {"$ref": "#/components/parameters/userID"},
+          {"$ref": "#/components/parameters/publicUserID"},
+          {
+            "name": "value",
+            "in": "query",
+            "description": "A field to return (repeatable).",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "values",
+            "in": "query",
+            "description": "JSON array of fields.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Only the fields asked for.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UserInfo"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/userStats": {
+      "get": {
+        "tags": ["users"],
+        "summary": "A user's segments per category and action type",
+        "operationId": "get_api_userStats",
+        "parameters": [
+          {"$ref": "#/components/parameters/userID"},
+          {"$ref": "#/components/parameters/publicUserID"},
+          {
+            "name": "fetchCategoryStats",
+            "in": "query",
+            "description": "`true` adds `categoryCount`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "fetchActionTypeStats",
+            "in": "query",
+            "description": "`true` adds `actionTypeCount`.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Counts of visible segments.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "userID": {"type": "string"},
+                    "userName": {"type": "string"},
+                    "overallStats": {
+                      "type": "object",
+                      "properties": {
+                        "minutesSaved": {"type": "number"},
+                        "segmentCount": {"type": "integer", "minimum": 0}
+                      }
+                    },
+                    "categoryCount": {
+                      "type": "object",
+                      "additionalProperties": {"type": "integer", "minimum": 0}
+                    },
+                    "actionTypeCount": {
+                      "type": "object",
+                      "additionalProperties": {"type": "integer", "minimum": 0}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/isUserVIP": {
+      "get": {
+        "tags": ["users"],
+        "summary": "Is the user a VIP?",
+        "operationId": "get_api_isUserVIP",
+        "description": "True for the VIP list of the genesis data (frozen) and for the keys of the anchor nodes and their bridges; nobody else is made VIP on this network.",
+        "parameters": [
+          {"$ref": "#/components/parameters/userID"},
+          {"$ref": "#/components/parameters/publicUserID"}
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"hashedUserID": {"type": "string"}, "vip": {"type": "boolean"}}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/getViewsForUser": {
+      "get": {
+        "tags": ["users"],
+        "summary": "How often a user's segments were skipped",
+        "operationId": "get_api_getViewsForUser",
+        "parameters": [
+          {"$ref": "#/components/parameters/userID"},
+          {"$ref": "#/components/parameters/publicUserID"}
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "properties": {"viewCount": {"type": "integer", "minimum": 0}}}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {"description": "The user has no segment."},
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/getSavedTimeForUser": {
+      "get": {
+        "tags": ["users"],
+        "summary": "Minutes a user's segments saved others",
+        "operationId": "get_api_getSavedTimeForUser",
+        "parameters": [
+          {"$ref": "#/components/parameters/userID"},
+          {"$ref": "#/components/parameters/publicUserID"}
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "properties": {"timeSaved": {"type": "number"}}}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {"description": "No segment counts."},
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/userID": {
+      "get": {
+        "tags": ["users"],
+        "summary": "Find users by name",
+        "operationId": "get_api_userID",
+        "parameters": [
+          {
+            "name": "username",
+            "in": "query",
+            "required": true,
+            "description": "1 to 64 characters; at least 3 unless `exact`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "exact",
+            "in": "query",
+            "description": "`true`: the whole name.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Up to 10 matches.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {"userName": {"type": "string"}, "userID": {"type": "string"}}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"description": "Missing or too short."},
+          "404": {"description": "No match."},
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/getUsername": {
+      "get": {
+        "tags": ["users"],
+        "summary": "A user's name",
+        "operationId": "get_api_getUsername",
+        "description": "By private `userID` or `publicUserID` (also `userid` / `publicuserid`).",
+        "parameters": [
+          {"$ref": "#/components/parameters/userID"},
+          {"$ref": "#/components/parameters/publicUserID"}
+        ],
+        "responses": {
+          "200": {
+            "description": "The signed name, else the name of the genesis data, else the public ID.",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "properties": {"userName": {"type": "string"}}}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {
+            "description": "This node's program is too old for the rule set in force.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/setUsername": {
+      "post": {
+        "tags": ["users"],
+        "summary": "Set a user's name (old interface)",
+        "operationId": "post_api_setUsername",
+        "description": "The node signs the name under its bridge key. `username` may be empty to clear the name. Values from a JSON body, the query or a form.",
+        "parameters": [
+          {
+            "name": "userID",
+            "in": "query",
+            "description": "The PRIVATE ID, 8 to 256 characters.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "username",
+            "in": "query",
+            "description": "Up to 64 characters, no control characters.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {"userID": {"type": "string"}, "username": {"type": "string"}}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "`OK`.", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {
+            "description": "Cross-origin write or a banned user.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "503": {
+            "description": "Program too old for the rule set in force, or the node is busy.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/getTotalStats": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "Totals of the network",
+        "operationId": "get_api_getTotalStats",
+        "parameters": [{"$ref": "#/components/parameters/serviceOptional"}],
+        "responses": {
+          "200": {
+            "description": "`userCount`, `activeUsers`, `apiUsers` are all the number of contributors; `viewCount` is skips.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "userCount": {"type": "integer", "minimum": 0},
+                    "activeUsers": {"type": "integer", "minimum": 0},
+                    "apiUsers": {"type": "integer", "minimum": 0},
+                    "viewCount": {"type": "integer", "minimum": 0},
+                    "totalSubmissions": {"type": "integer", "minimum": 0},
+                    "totalSignedEvents": {"type": "integer", "minimum": 0},
+                    "minutesSaved": {"type": "number"},
+                    "savedMs": {"type": "integer", "minimum": 0}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/ServiceError"},
+          "503": {"$ref": "#/components/responses/NotEstablished"}
+        }
+      }
+    },
+    "/api/getDaysSavedFormatted": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "Days saved by everybody",
+        "operationId": "get_api_getDaysSavedFormatted",
+        "parameters": [{"$ref": "#/components/parameters/serviceOptional"}],
+        "responses": {
+          "200": {
+            "description": "Two decimals.",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "properties": {"daysSaved": {"type": "string"}}}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/ServiceError"},
+          "503": {"$ref": "#/components/responses/NotEstablished"}
+        }
+      }
+    },
+    "/api/overview": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "The console's overview",
+        "operationId": "get_api_overview",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "1 to 90, default 14.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {"$ref": "#/components/parameters/serviceOptional"}
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Overview"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/leaderboard": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "Leaderboard of contributors",
+        "operationId": "get_api_leaderboard",
+        "parameters": [
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "`submissions` (default), `saved`, `skips`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "`all` (default), `users`, `nodes`.",
+            "schema": {"type": "string"}
+          },
+          {"$ref": "#/components/parameters/serviceOptional"},
+          {
+            "name": "page",
+            "in": "query",
+            "description": "1 to 200, default 1.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 50, default 20.",
+            "schema": {"type": "integer", "minimum": 0}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Leaderboard"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/getTopUsers": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "Top 100 users (original server's format)",
+        "operationId": "get_api_getTopUsers",
+        "parameters": [
+          {
+            "name": "sortType",
+            "in": "query",
+            "required": true,
+            "description": "0 = time saved, 1 = skips, 2 = submissions.",
+            "schema": {"type": "string", "enum": ["0", "1", "2"]}
+          },
+          {
+            "name": "categoryStats",
+            "in": "query",
+            "description": "`true` adds per-category counts.",
+            "schema": {"type": "string"}
+          },
+          {"$ref": "#/components/parameters/serviceOptional"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Parallel arrays.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TopUsers"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {
+            "description": "`Disabled for load reasons` (per-category counts over too many segments).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/getTopCategoryUsers": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "Top 100 users of one category",
+        "operationId": "get_api_getTopCategoryUsers",
+        "parameters": [
+          {
+            "name": "sortType",
+            "in": "query",
+            "required": true,
+            "schema": {"type": "string", "enum": ["0", "1", "2"]}
+          },
+          {"name": "category", "in": "query", "required": true, "schema": {"type": "string"}},
+          {"$ref": "#/components/parameters/serviceOptional"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Parallel arrays.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TopUsers"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {
+            "description": "`Disabled for load reasons`.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/communityStats": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "The community page",
+        "operationId": "get_api_communityStats",
+        "description": "Totals, the segments that saved the most today, the people who saved and submitted the most. Days are Asia/Shanghai days.",
+        "parameters": [{"$ref": "#/components/parameters/serviceOptional"}],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommunityStats"}}}
+          },
+          "400": {"$ref": "#/components/responses/ServiceError"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/contributionStats": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "One contributor's page",
+        "operationId": "get_api_contributionStats",
+        "description": "Two shapes. Without `year`: this network's own (lifetime numbers, newest submissions page by page, the person's introduction). With `year` (the shape BilibiliSponsorBlock's extension reads for its contribution page, refused as the BilibiliSponsorBlock server refuses it): a calendar of the year, and unless `fields=calendar` also 90 days of skips, 7 days of categories and the top segments.",
+        "parameters": [
+          {
+            "name": "publicUserID",
+            "in": "query",
+            "required": true,
+            "description": "With `year`: exactly 64 lowercase hex characters.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Without `year`: `<timeSubmitted ms>:<UUID>` from `nextCursor`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Without `year`: 1 to 50, default 20.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "description": "2020 to this year (Asia/Shanghai): the other extension's shape.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "fields",
+            "in": "query",
+            "description": "With `year`: `calendar` for the calendar only.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`ContributionStats` without `year`, `ContributionCalendar` with it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {"$ref": "#/components/schemas/ContributionStats"},
+                    {"$ref": "#/components/schemas/ContributionCalendar"}
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query. With `year` the answer is `{\"error\":\"invalid_contribution_query\"}`.",
+            "content": {
+              "text/plain": {"schema": {"type": "string"}},
+              "application/json": {"schema": {"type": "object", "properties": {"error": {"type": "string"}}}}
+            }
+          },
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/nodeStats": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "The nodes of the network",
+        "operationId": "get_api_nodeStats",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "1 to 90, default 14.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "`skips` (default), `saved`, `submissions`, `active_days`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "1 to 200, default 1.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 50, default 20.",
+            "schema": {"type": "integer", "minimum": 0}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NodeStats"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/nodeContribution": {
+      "get": {
+        "tags": ["statistics"],
+        "summary": "One node's page",
+        "operationId": "get_api_nodeContribution",
+        "parameters": [
+          {
+            "name": "nodePubkey",
+            "in": "query",
+            "required": true,
+            "description": "64 hex characters.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "1 to 90, default 30.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {"name": "cursor", "in": "query", "description": "From `nextCursor`.", "schema": {"type": "string"}},
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 50, default 20.",
+            "schema": {"type": "integer", "minimum": 0}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NodeContribution"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {
+            "description": "`node not found`.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/ready": {
+      "get": {
+        "tags": ["node"],
+        "summary": "Is the node ready to answer?",
+        "operationId": "get_api_ready",
+        "responses": {
+          "200": {"description": "`OK`.", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "503": {
+            "description": "Not established yet, or the program is too old for the rule set in force.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          }
+        }
+      }
+    },
+    "/api/status": {
+      "get": {
+        "tags": ["node"],
+        "summary": "The node's status (original server's format, extended)",
+        "operationId": "get_api_status",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Status"}}}
+          }
+        }
+      }
+    },
+    "/api/status/{value}": {
+      "get": {
+        "tags": ["node"],
+        "summary": "One field of /api/status",
+        "operationId": "get_api_status_value",
+        "parameters": [
+          {
+            "name": "value",
+            "in": "path",
+            "required": true,
+            "description": "A top-level key of /api/status.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The field as JSON text (strings quoted).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "404": {
+            "description": "`Status value not found`.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          }
+        }
+      }
+    },
+    "/api/capabilities": {
+      "get": {
+        "tags": ["node"],
+        "summary": "What this node offers",
+        "operationId": "get_api_capabilities",
+        "responses": {
+          "200": {
+            "description": "Sites with their categories and action types, whether writes are taken, and what is not supported.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Capabilities"}}}
+          }
+        }
+      }
+    },
+    "/api/clients": {
+      "get": {
+        "tags": ["node"],
+        "summary": "Where to get a client of this network",
+        "operationId": "get_api_clients",
+        "responses": {
+          "200": {
+            "description": "Addresses the operator configured; `\"\"` means not offered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "show": {"type": "boolean"},
+                    "extension": {
+                      "type": "object",
+                      "properties": {
+                        "chromeStore": {"type": "string"},
+                        "edgeStore": {"type": "string"},
+                        "firefoxStore": {"type": "string"},
+                        "releases": {"type": "string"},
+                        "guide": {"type": "string"}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mirror/nodes": {
+      "get": {
+        "tags": ["node"],
+        "summary": "Nodes of this network, for clients of the old interface",
+        "operationId": "get_api_mirror_nodes",
+        "description": "The same answer as `/mesh/v1/nodes`, at the address where clients of the old interface look for more servers (`nodes[].url`).",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NodeList"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/ota": {
+      "get": {
+        "tags": ["node"],
+        "summary": "Over-the-air rules file (switched off by default)",
+        "operationId": "get_api_ota",
+        "responses": {
+          "200": {"description": "The operator's file.", "content": {"application/json": {"schema": {}}}},
+          "503": {
+            "description": "`{\"error\":\"ota_disabled\"}` (the default) or `{\"error\":\"ota_unavailable\"}`.",
+            "content": {
+              "application/json": {"schema": {"type": "object", "properties": {"error": {"type": "string"}}}}
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": ["node"],
+        "summary": "Prometheus metrics",
+        "operationId": "get_metrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus text format (bsb_mesh_* metrics).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": ["node"],
+        "summary": "This description",
+        "operationId": "get_openapi_json",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1; `info.version` is the node's own version.",
+            "content": {"application/json": {"schema": {"type": "object"}}}
+          }
+        }
+      }
+    },
+    "/api/cidReplacement": {
+      "get": {
+        "tags": ["not offered"],
+        "summary": "Replacing the cid of a video part (not offered)",
+        "operationId": "get_api_cidReplacement",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "responses": {
+          "501": {
+            "description": "`{\"error\":\"cid_replacement_unsupported\", ...}`: cid changes travel as anchor-signed `segment.cid_migrate` records.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"error": {"type": "string"}, "message": {"type": "string"}}
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["not offered"],
+        "summary": "Replacing the cid of a video part (not offered)",
+        "operationId": "post_api_cidReplacement",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "responses": {
+          "501": {
+            "description": "`{\"error\":\"cid_replacement_unsupported\", ...}`: cid changes travel as anchor-signed `segment.cid_migrate` records.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"error": {"type": "string"}, "message": {"type": "string"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/portVideo": {
+      "get": {
+        "tags": ["not offered"],
+        "summary": "Segments of a re-uploaded video (not offered yet)",
+        "operationId": "get_api_portVideo",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "responses": {"404": {"description": "Always, with an empty body."}}
+      },
+      "post": {
+        "tags": ["not offered"],
+        "summary": "Segments of a re-uploaded video (not offered yet)",
+        "operationId": "post_api_portVideo",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "responses": {
+          "501": {
+            "description": "Always: `{\"error\": ..., \"message\": ...}`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"error": {"type": "string"}, "message": {"type": "string"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/portVideo/{prefix}": {
+      "get": {
+        "tags": ["not offered"],
+        "summary": "Segments of re-uploaded videos by hash prefix (not offered yet)",
+        "operationId": "get_api_portVideo_prefix",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "parameters": [
+          {
+            "name": "prefix",
+            "in": "path",
+            "required": true,
+            "description": "Ignored.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {"404": {"description": "Always, with an empty body."}}
+      }
+    },
+    "/api/votePort": {
+      "post": {
+        "tags": ["not offered"],
+        "summary": "Vote on a re-upload mapping (not offered yet)",
+        "operationId": "post_api_votePort",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "responses": {
+          "501": {
+            "description": "Always: `{\"error\": ..., \"message\": ...}`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"error": {"type": "string"}, "message": {"type": "string"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/updatePortedSegments": {
+      "post": {
+        "tags": ["not offered"],
+        "summary": "Update segments of a re-upload (not offered yet)",
+        "operationId": "post_api_updatePortedSegments",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "responses": {
+          "501": {
+            "description": "Always: `{\"error\": ..., \"message\": ...}`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"error": {"type": "string"}, "message": {"type": "string"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/branding": {
+      "get": {
+        "tags": ["not offered"],
+        "summary": "DeArrow titles and thumbnails (not hosted)",
+        "operationId": "get_api_branding",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "responses": {
+          "404": {
+            "description": "Always: `{}`.",
+            "content": {"application/json": {"schema": {"type": "object"}}}
+          }
+        }
+      },
+      "post": {
+        "tags": ["not offered"],
+        "summary": "DeArrow titles and thumbnails (not hosted)",
+        "operationId": "post_api_branding",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "responses": {
+          "501": {
+            "description": "Always: `{\"error\": ..., \"message\": ...}`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"error": {"type": "string"}, "message": {"type": "string"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/branding/{id}": {
+      "get": {
+        "tags": ["not offered"],
+        "summary": "DeArrow titles and thumbnails by id (not hosted)",
+        "operationId": "get_api_branding_id",
+        "description": "The original server's feature is not offered on a decentralized node; the address answers so that clients degrade gracefully.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Ignored.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "404": {
+            "description": "Always: `{}`.",
+            "content": {"application/json": {"schema": {"type": "object"}}}
+          }
+        }
+      }
+    },
+    "/mesh/v1/network": {
+      "get": {
+        "tags": ["native"],
+        "summary": "The network this node belongs to",
+        "operationId": "get_mesh_v1_network",
+        "description": "Network id, genesis, rule sets, proof-of-work difficulty, anchor nodes, sites and peers. Clients read it before they join a network.",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MeshNetwork"}}}
+          }
+        }
+      }
+    },
+    "/mesh/v1/nodes": {
+      "get": {
+        "tags": ["native"],
+        "summary": "Nodes of this network",
+        "operationId": "get_mesh_v1_nodes",
+        "description": "Addresses that answered within the last 15 minutes and have at least one node in good standing; those named by anchor nodes first.",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NodeList"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/segments/{service}/{prefix}": {
+      "get": {
+        "tags": ["native"],
+        "summary": "Segments by hash prefix, one site",
+        "operationId": "get_mesh_v1_segments_service_prefix",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "path",
+            "required": true,
+            "description": "`Bilibili` or `YouTube`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "prefix",
+            "in": "path",
+            "required": true,
+            "description": "4 to 32 hex characters.",
+            "schema": {"type": "string", "pattern": "^[0-9a-fA-F]{4,32}$"}
+          },
+          {"$ref": "#/components/parameters/category"},
+          {"$ref": "#/components/parameters/categories"},
+          {"$ref": "#/components/parameters/actionType"},
+          {"$ref": "#/components/parameters/actionTypes"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Grouped by video; `[]` when none (never 404).",
+            "content": {
+              "application/json": {
+                "schema": {"type": "array", "items": {"$ref": "#/components/schemas/VideoSegments"}}
+              }
+            }
+          },
+          "304": {"description": "Not modified (ETag)."},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/locks/{service}/{prefix}": {
+      "get": {
+        "tags": ["native"],
+        "summary": "Locked categories by hash prefix, one site",
+        "operationId": "get_mesh_v1_locks_service_prefix",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "path",
+            "required": true,
+            "description": "`Bilibili` or `YouTube`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "prefix",
+            "in": "path",
+            "required": true,
+            "description": "4 to 32 hex characters.",
+            "schema": {"type": "string", "pattern": "^[0-9a-fA-F]{4,32}$"}
+          },
+          {
+            "name": "actionTypes",
+            "in": "query",
+            "description": "JSON array; default `[\"skip\",\"mute\"]`.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "videoID": {"type": "string"},
+                      "hash": {"type": "string"},
+                      "reason": {"type": "string"},
+                      "categories": {"type": "array", "items": {"type": "string"}}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/lock-reasons/{service}/{video_id}": {
+      "get": {
+        "tags": ["native"],
+        "summary": "Why categories of a video are locked, one site",
+        "operationId": "get_mesh_v1_lock_reasons_service_video_id",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "path",
+            "required": true,
+            "description": "`Bilibili` or `YouTube`.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "video_id",
+            "in": "path",
+            "required": true,
+            "description": "A video id valid for the site.",
+            "schema": {"type": "string"}
+          },
+          {"$ref": "#/components/parameters/category"},
+          {"$ref": "#/components/parameters/categories"},
+          {
+            "name": "actionTypes",
+            "in": "query",
+            "description": "JSON array; default `[\"skip\",\"mute\"]`.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "category": {"type": "string"},
+                      "locked": {"type": "integer"},
+                      "reason": {"type": "string"},
+                      "userID": {"type": "string"},
+                      "userName": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/users/{key_id}": {
+      "get": {
+        "tags": ["native"],
+        "summary": "A key's numbers and introduction",
+        "operationId": "get_mesh_v1_users_key_id",
+        "parameters": [
+          {
+            "name": "key_id",
+            "in": "path",
+            "required": true,
+            "description": "64 hex characters.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MeshUser"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "503": {"$ref": "#/components/responses/NotEstablished"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/events": {
+      "post": {
+        "tags": ["native"],
+        "summary": "Publish signed records",
+        "operationId": "post_mesh_v1_events",
+        "description": "1 to 25 signed records (`segment.submit`, `segment.vote`, `segment.cid_migrate`, `trust.attest`, `council.*`), each with its proof of work and hybrid signature; see docs/PROTOCOL.md.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {"$ref": "#/components/schemas/SignedEvent"},
+                  {
+                    "type": "object",
+                    "properties": {
+                      "events": {"type": "array", "items": {"$ref": "#/components/schemas/SignedEvent"}}
+                    },
+                    "required": ["events"]
+                  },
+                  {"type": "array", "items": {"$ref": "#/components/schemas/SignedEvent"}}
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Something was taken (or known already).",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IngestResponse"}}}
+          },
+          "400": {
+            "description": "Nothing was taken (JSON), or not 1 to 25 records (text).",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/IngestResponse"}},
+              "text/plain": {"schema": {"type": "string"}}
+            }
+          },
+          "403": {"$ref": "#/components/responses/CrossOriginWrite"},
+          "415": {
+            "description": "Not a JSON body (415: no `Content-Type: application/json`), or not the shape described (422).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "422": {
+            "description": "Not a JSON body (415: no `Content-Type: application/json`), or not the shape described (422).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "429": {
+            "description": "Held by the node's door (JSON, with `Retry-After`), or too many invalid signatures from this address (text).",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/IngestResponse"}},
+              "text/plain": {"schema": {"type": "string"}}
+            }
+          },
+          "503": {
+            "description": "Writes paused, or the program is too old for the rule set in force.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/profiles": {
+      "get": {
+        "tags": ["native"],
+        "summary": "Signed display names, page by page",
+        "operationId": "get_mesh_v1_profiles",
+        "parameters": [
+          {
+            "name": "since_seq",
+            "in": "query",
+            "description": "Default 0.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 500, default 200.",
+            "schema": {"type": "integer", "minimum": 0}
+          },
+          {
+            "name": "if_none_match_root",
+            "in": "query",
+            "description": "With `expect_view`: when both still match the node's `profiles_root_hash` and `trust_digest`, the page is empty.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "expect_view",
+            "in": "query",
+            "description": "The `trust_digest` of the last page read.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "profiles_root_hash": {"type": "string"},
+                    "profiles": {"type": "array", "items": {"type": "object"}},
+                    "last_seq": {"type": "integer", "minimum": 0},
+                    "latest_seq": {"type": "integer", "minimum": 0},
+                    "has_more": {"type": "boolean"},
+                    "trust_digest": {"type": "string"},
+                    "snapshot_atomic": {"type": "boolean"}
+                  }
+                }
+              }
+            }
+          },
+          "429": {"$ref": "#/components/responses/RateLimited"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "post": {
+        "tags": ["native"],
+        "summary": "Publish signed display names",
+        "operationId": "post_mesh_v1_profiles",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {"profiles": {"type": "array", "items": {"type": "object"}}}
+                  },
+                  {"type": "array", "items": {"type": "object"}},
+                  {"type": "object"}
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Something was taken (or known already).",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IngestResponse"}}}
+          },
+          "400": {
+            "description": "Nothing was taken (JSON), or not 1 to 50 names (text).",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/IngestResponse"}},
+              "text/plain": {"schema": {"type": "string"}}
+            }
+          },
+          "403": {"$ref": "#/components/responses/CrossOriginWrite"},
+          "415": {
+            "description": "Not a JSON body (415: no `Content-Type: application/json`), or not the shape described (422).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "422": {
+            "description": "Not a JSON body (415: no `Content-Type: application/json`), or not the shape described (422).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "429": {
+            "description": "More than 60 a minute from this address, or too many invalid signatures.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "503": {
+            "description": "Program too old for the rule set in force.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/views": {
+      "post": {
+        "tags": ["native"],
+        "summary": "Count a skip",
+        "operationId": "post_mesh_v1_views",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "query",
+            "description": "The segment (also `UUID`, or a JSON body `{\"uuid\": ...}`).",
+            "schema": {"type": "string"}
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {"schema": {"type": "object", "properties": {"uuid": {"type": "string"}}}}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "`recorded` is false when the node dropped the view (repeat, flood).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"ok": {"type": "boolean"}, "recorded": {"type": "boolean"}}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`valid uuid is required`.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "403": {"$ref": "#/components/responses/CrossOriginWrite"},
+          "503": {
+            "description": "Program too old for the rule set in force.",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          }
+        }
+      }
+    },
+    "/mesh/v1/statements": {
+      "post": {
+        "tags": ["native"],
+        "summary": "Publish signed statements (name, introduction, picture, announcements, ...)",
+        "operationId": "post_mesh_v1_statements",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {"statements": {"type": "array", "items": {"type": "object"}}}
+                  },
+                  {"type": "array", "items": {"type": "object"}},
+                  {"type": "object"}
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Something was taken (or known already).",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StatementsResponse"}}}
+          },
+          "400": {
+            "description": "Nothing was taken (JSON), or not 1 to 20 statements (text).",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/StatementsResponse"}},
+              "text/plain": {"schema": {"type": "string"}}
+            }
+          },
+          "403": {"$ref": "#/components/responses/CrossOriginWrite"},
+          "415": {
+            "description": "Not a JSON body (415: no `Content-Type: application/json`), or not the shape described (422).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "422": {
+            "description": "Not a JSON body (415: no `Content-Type: application/json`), or not the shape described (422).",
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+          },
+          "429": {
+            "description": "More than 30 statements a minute from this address (JSON with `rate_limited`, or text), or too many invalid signatures.",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/StatementsResponse"}},
+              "text/plain": {"schema": {"type": "string"}}
+            }
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/statements/{key_id}": {
+      "get": {
+        "tags": ["native"],
+        "summary": "What a key says about itself",
+        "operationId": "get_mesh_v1_statements_key_id",
+        "parameters": [
+          {
+            "name": "key_id",
+            "in": "path",
+            "required": true,
+            "description": "64 hex characters.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The introduction as shown, and the revision of each kind of statement.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/Introduction"},
+                    {
+                      "type": "object",
+                      "properties": {
+                        "key_id": {"type": "string"},
+                        "revs": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/avatars": {
+      "get": {
+        "tags": ["native"],
+        "summary": "Pictures of up to 50 keys",
+        "operationId": "get_mesh_v1_avatars",
+        "parameters": [
+          {
+            "name": "keys",
+            "in": "query",
+            "required": true,
+            "description": "1 to 50 key ids (64 lowercase hex), separated by commas.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Keys whose picture is not shown (banned, switched off, hidden) are left out.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "avatars": {
+                      "type": "object",
+                      "additionalProperties": {"$ref": "#/components/schemas/Avatar"}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/mesh/v1/announcements": {
+      "get": {
+        "tags": ["native"],
+        "summary": "Announcements of the anchor nodes",
+        "operationId": "get_mesh_v1_announcements",
+        "responses": {
+          "200": {
+            "description": "Live ones, critical first, then the newest.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "announcements": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "level": {"type": "string", "enum": ["info", "maintenance", "critical"]},
+                          "title": {"type": "string"},
+                          "text": {"type": "string"},
+                          "link": {"type": "string"},
+                          "updated_at": {"type": "integer", "minimum": 0},
+                          "expires_at": {"type": "integer", "minimum": 0},
+                          "anchor": {"type": "string"},
+                          "anchor_name": {"type": "string"}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "service": {
+        "name": "service",
+        "in": "query",
+        "description": "`Bilibili` (default) or `YouTube` (also `yt`). Without it the site may be inferred, see the operation.",
+        "schema": {"type": "string"}
+      },
+      "serviceOptional": {
+        "name": "service",
+        "in": "query",
+        "description": "`Bilibili`, `YouTube`, or absent / `all` for every site.",
+        "schema": {"type": "string"}
+      },
+      "videoID": {"name": "videoID", "in": "query", "required": true, "schema": {"type": "string"}},
+      "cid": {
+        "name": "cid",
+        "in": "query",
+        "description": "Bilibili: the part of the video. Segments with this cid or with none.",
+        "schema": {"type": "string"}
+      },
+      "category": {
+        "name": "category",
+        "in": "query",
+        "description": "A category (repeatable).",
+        "schema": {"type": "string"}
+      },
+      "categories": {
+        "name": "categories",
+        "in": "query",
+        "description": "JSON array of categories, e.g. `[\"sponsor\",\"intro\"]`.",
+        "schema": {"type": "string"}
+      },
+      "actionType": {
+        "name": "actionType",
+        "in": "query",
+        "description": "`skip`, `mute`, `full`, `poi`, `chapter` (repeatable).",
+        "schema": {"type": "string"}
+      },
+      "actionTypes": {
+        "name": "actionTypes",
+        "in": "query",
+        "description": "JSON array of action types.",
+        "schema": {"type": "string"}
+      },
+      "hashPrefix": {
+        "name": "prefix",
+        "in": "path",
+        "required": true,
+        "description": "Hex characters of SHA-256(videoID).",
+        "schema": {"type": "string"}
+      },
+      "userID": {
+        "name": "userID",
+        "in": "query",
+        "description": "The user's PRIVATE ID. The node derives the public one from it; each one it has not seen before costs the address one of 120 per minute.",
+        "schema": {"type": "string"}
+      },
+      "publicUserID": {
+        "name": "publicUserID",
+        "in": "query",
+        "description": "The user's public ID. `userID` wins when both are given.",
+        "schema": {"type": "string"}
+      }
+    },
+    "schemas": {
+      "Segment": {
+        "type": "object",
+        "properties": {
+          "cid": {"type": "string"},
+          "category": {"type": "string"},
+          "actionType": {"type": "string"},
+          "segment": {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Start and end in seconds."
+          },
+          "UUID": {"type": "string"},
+          "videoDuration": {"type": "number"},
+          "locked": {"type": "integer"},
+          "votes": {"type": "integer"},
+          "description": {"type": "string"}
+        }
+      },
+      "VideoSegments": {
+        "type": "object",
+        "properties": {
+          "videoID": {"type": "string"},
+          "hash": {"type": "string", "description": "The full SHA-256 of the videoID."},
+          "segments": {"type": "array", "items": {"$ref": "#/components/schemas/Segment"}}
+        }
+      },
+      "VideoLabel": {
+        "type": "object",
+        "properties": {
+          "cid": {"type": "string"},
+          "category": {"type": "string"},
+          "UUID": {"type": "string"},
+          "locked": {"type": "integer"},
+          "votes": {"type": "integer"},
+          "videoDuration": {"type": "number"}
+        }
+      },
+      "SegmentInfo": {
+        "type": "object",
+        "properties": {
+          "videoID": {"type": "string"},
+          "cid": {"type": "string"},
+          "startTime": {"type": "number"},
+          "endTime": {"type": "number"},
+          "votes": {"type": "integer"},
+          "locked": {"type": "integer"},
+          "UUID": {"type": "string"},
+          "userID": {"type": "string"},
+          "timeSubmitted": {"type": "integer", "minimum": 0},
+          "views": {"type": "integer", "minimum": 0},
+          "category": {"type": "string"},
+          "actionType": {"type": "string"},
+          "service": {"type": "string"},
+          "videoDuration": {"type": "number"},
+          "hidden": {"type": "integer"},
+          "reputation": {"type": "number"},
+          "shadowHidden": {"type": "integer"},
+          "hashedVideoID": {"type": "string"},
+          "userAgent": {"type": "string"},
+          "description": {"type": "string"}
+        }
+      },
+      "SubmitBody": {
+        "type": "object",
+        "properties": {
+          "videoID": {"type": "string"},
+          "cid": {"type": "string"},
+          "userID": {"type": "string", "description": "PRIVATE ID, 8 to 256 characters."},
+          "service": {"type": "string"},
+          "videoDuration": {"type": "number"},
+          "userAgent": {"type": "string"},
+          "segments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "segment": {"type": "array", "items": {"type": "number"}},
+                "category": {"type": "string"},
+                "actionType": {"type": "string"},
+                "description": {"type": "string"}
+              },
+              "required": ["segment", "category"]
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "startTime": {"type": "number"},
+          "endTime": {"type": "number"},
+          "category": {"type": "string"},
+          "actionType": {"type": "string"},
+          "description": {"type": "string"},
+          "signed_event": {"$ref": "#/components/schemas/SignedEvent"}
+        }
+      },
+      "VoteBody": {
+        "type": "object",
+        "properties": {
+          "UUID": {"type": "string"},
+          "userID": {"type": "string"},
+          "type": {"type": "integer"},
+          "category": {"type": "string"}
+        }
+      },
+      "UserInfo": {
+        "type": "object",
+        "properties": {
+          "userID": {"type": "string"},
+          "userName": {"type": "string"},
+          "minutesSaved": {"type": "number"},
+          "segmentCount": {"type": "integer", "minimum": 0},
+          "ignoredSegmentCount": {"type": "integer", "minimum": 0},
+          "viewCount": {"type": "integer", "minimum": 0},
+          "ignoredViewCount": {"type": "integer", "minimum": 0},
+          "warnings": {"type": "integer"},
+          "warningReason": {"type": "string"},
+          "reputation": {"type": "number"},
+          "vip": {"type": "boolean"},
+          "banned": {"type": "boolean"},
+          "lastSegmentID": {"type": ["string", "null"]},
+          "permissions": {"type": "object", "additionalProperties": {"type": "boolean"}}
+        }
+      },
+      "Introduction": {
+        "type": "object",
+        "properties": {
+          "bio": {"type": "string"},
+          "avatar": {"oneOf": [{"$ref": "#/components/schemas/Avatar"}, {"type": "null"}]},
+          "deactivated": {"type": "boolean"},
+          "hidden_by": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "Avatar": {
+        "type": "object",
+        "properties": {"palette": {"type": "string"}, "pixels": {"type": "string"}}
+      },
+      "TopUsers": {
+        "type": "object",
+        "properties": {
+          "userNames": {"type": "array", "items": {"type": "string"}},
+          "viewCounts": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "totalSubmissions": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "minutesSaved": {"type": "array", "items": {"type": "number"}},
+          "categoryStats": {
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+          }
+        }
+      },
+      "Overview": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {"type": "integer"},
+          "generatedAt": {"type": "string"},
+          "totals": {
+            "type": "object",
+            "properties": {
+              "contributors": {"type": "integer", "minimum": 0},
+              "segments": {"type": "integer", "minimum": 0},
+              "videos": {"type": "integer", "minimum": 0},
+              "skips": {"type": "integer", "minimum": 0},
+              "savedMs": {"type": "integer", "minimum": 0}
+            }
+          },
+          "collection": {
+            "type": "object",
+            "properties": {"enabled": {"type": "boolean"}, "startedAt": {"type": ["string", "null"]}}
+          },
+          "history": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "date": {"type": "string"},
+                "submissions": {"type": "integer", "minimum": 0},
+                "skips": {"type": ["integer", "null"], "minimum": 0},
+                "savedMs": {"type": ["integer", "null"], "minimum": 0}
+              }
+            }
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {"category": {"type": "string"}, "segments": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "federation": {"type": "object"}
+        }
+      },
+      "Leaderboard": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {"type": "integer"},
+          "generatedAt": {"type": "string"},
+          "sort": {"type": "string"},
+          "filter": {"type": "string"},
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "rank": {"type": "integer", "minimum": 0},
+                "publicUserID": {"type": "string"},
+                "userName": {"type": "string"},
+                "hasCustomName": {"type": "boolean"},
+                "isNode": {"type": "boolean"},
+                "nodeRole": {"type": "string"},
+                "isSeed": {"type": "boolean"},
+                "submissions": {"type": "integer", "minimum": 0},
+                "skips": {"type": "integer", "minimum": 0},
+                "savedMs": {"type": "integer", "minimum": 0}
+              }
+            }
+          },
+          "pagination": {
+            "type": "object",
+            "properties": {
+              "page": {"type": "integer", "minimum": 0},
+              "limit": {"type": "integer", "minimum": 0},
+              "total": {"type": "integer", "minimum": 0},
+              "totalPages": {"type": "integer", "minimum": 0}
+            }
+          },
+          "federation": {"type": "object"}
+        }
+      },
+      "CommunityStats": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {"type": "integer"},
+          "today": {"type": "string"},
+          "timezone": {"type": "string"},
+          "generatedAt": {"type": "string"},
+          "collectionStartedAt": {"type": ["string", "null"]},
+          "totals": {
+            "type": "object",
+            "properties": {
+              "skips": {"type": "integer", "minimum": 0},
+              "savedMs": {"type": "integer", "minimum": 0},
+              "contributors": {"type": "integer", "minimum": 0},
+              "submittersToday": {"type": "integer", "minimum": 0}
+            }
+          },
+          "topSegments": {"type": "array", "items": {"type": "object"}},
+          "topSaved": {"type": "array", "items": {"type": "object"}},
+          "topSubmissions": {"type": "array", "items": {"type": "object"}},
+          "federation": {"type": "object"}
+        }
+      },
+      "ContributionStats": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {"type": "integer"},
+          "userName": {"type": "string"},
+          "hasCustomName": {"type": "boolean"},
+          "isNode": {"type": "boolean"},
+          "nodeRole": {"type": "string"},
+          "isSeed": {"type": "boolean"},
+          "todaySubmissions": {"type": "integer", "minimum": 0},
+          "lifetime": {
+            "type": "object",
+            "properties": {
+              "submissions": {"type": "integer", "minimum": 0},
+              "skipSegments": {"type": "integer", "minimum": 0},
+              "usedSegments": {"type": "integer", "minimum": 0},
+              "skips": {"type": "integer", "minimum": 0},
+              "savedMs": {"type": "integer", "minimum": 0},
+              "positiveSegments": {"type": "integer", "minimum": 0}
+            }
+          },
+          "recentSubmissions": {"type": "array", "items": {"type": "object"}},
+          "hasMore": {"type": "boolean"},
+          "nextCursor": {"type": "string"},
+          "mainnetSubmissions": {"type": "integer", "minimum": 0},
+          "totalListedSubmissions": {"type": "integer", "minimum": 0},
+          "genesisCapped": {"type": "boolean"},
+          "introduction": {"oneOf": [{"$ref": "#/components/schemas/Introduction"}, {"type": "null"}]}
+        }
+      },
+      "ContributionCalendar": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {"type": "integer"},
+          "publicUserID": {"type": "string"},
+          "year": {"type": "integer"},
+          "today": {"type": "string"},
+          "submissions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {"date": {"type": "string"}, "count": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "userName": {"type": "string"},
+          "todaySubmissions": {"type": "integer", "minimum": 0},
+          "timezone": {"type": "string"},
+          "generatedAt": {"type": "string"},
+          "collectionStartedAt": {"type": "string"},
+          "submissionBasis": {"type": "string"},
+          "detailStart": {"type": "string"},
+          "lifetime": {"type": "object"},
+          "recentSubmissions": {"type": "array", "items": {"type": "object"}},
+          "impact": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "date": {"type": "string"},
+                "skips": {"type": ["integer", "null"], "minimum": 0},
+                "savedMs": {"type": ["integer", "null"], "minimum": 0},
+                "status": {"type": "string", "enum": ["partial", "complete", "unavailable"]}
+              }
+            }
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "date": {"type": "string"},
+                "category": {"type": "string"},
+                "skips": {"type": "integer", "minimum": 0},
+                "savedMs": {"type": "integer", "minimum": 0}
+              }
+            }
+          },
+          "topSegments": {
+            "type": "object",
+            "properties": {
+              "bySkips": {"type": "array", "items": {"type": "object"}},
+              "bySavedMs": {"type": "array", "items": {"type": "object"}}
+            }
+          }
+        },
+        "required": ["apiVersion", "publicUserID", "year", "today", "submissions"]
+      },
+      "NodeStats": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {"type": "integer"},
+          "today": {"type": "string"},
+          "timezone": {"type": "string"},
+          "generatedAt": {"type": "string"},
+          "sort": {"type": "string"},
+          "totals": {"type": "object"},
+          "history": {"type": "array", "items": {"type": "object"}},
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {"label": {"type": "string"}, "count": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "suites": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {"label": {"type": "string"}, "count": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "todayActiveList": {"type": "array", "items": {"type": "object"}},
+          "rows": {"type": "array", "items": {"type": "object"}},
+          "pagination": {"type": "object"},
+          "federation": {"type": "object"}
+        }
+      },
+      "NodeContribution": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {"type": "integer"},
+          "generatedAt": {"type": "string"},
+          "node": {"type": "object"},
+          "totalActiveAnchors": {"type": "integer", "minimum": 0},
+          "history": {"type": "array", "items": {"type": "object"}},
+          "recentSegments": {"type": "array", "items": {"type": "object"}},
+          "hasMore": {"type": "boolean"},
+          "nextCursor": {"type": "string"},
+          "totalSegments": {"type": "integer", "minimum": 0},
+          "introduction": {"$ref": "#/components/schemas/Introduction"}
+        }
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "uptime": {"type": "number"},
+          "commit": {"type": "string"},
+          "startTime": {"type": "integer", "minimum": 0},
+          "processTime": {"type": "integer", "minimum": 0},
+          "protocol": {"type": "string"},
+          "role": {"type": "string"},
+          "nodePubkey": {"type": "string"},
+          "genesisHash": {"type": "string"},
+          "networkId": {"type": "string"},
+          "supportedServices": {"type": "array", "items": {"type": "string"}},
+          "enabledServices": {"type": "array", "items": {"type": "string"}},
+          "totalSegments": {"type": "integer", "minimum": 0},
+          "totalEvents": {"type": "integer", "minimum": 0},
+          "totalViews": {"type": "integer", "minimum": 0},
+          "totalSavedMs": {"type": "integer", "minimum": 0},
+          "contributors": {"type": "integer", "minimum": 0},
+          "peersTotal": {"type": "integer"},
+          "peersHealthy": {"type": "integer"},
+          "statusRequests": {"type": "integer", "minimum": 0},
+          "db": {"type": "integer"}
+        }
+      },
+      "Capabilities": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {"type": "integer"},
+          "role": {"type": "string"},
+          "isAnchor": {"type": "boolean"},
+          "readOnly": {"type": "boolean"},
+          "writePolicy": {"type": "string"},
+          "dataSource": {"type": "string"},
+          "supportedServices": {"type": "array", "items": {"type": "string"}},
+          "enabledServices": {"type": "array", "items": {"type": "string"}},
+          "configuredServices": {"type": "array", "items": {"type": "string"}},
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "usesCid": {"type": "boolean"},
+                "categories": {"type": "array", "items": {"type": "string"}},
+                "actionTypes": {"type": "array", "items": {"type": "string"}}
+              }
+            }
+          },
+          "promotionNotice": {"type": ["object", "null"]},
+          "cidReplacement": {"type": "object"}
+        }
+      },
+      "NodeList": {
+        "type": "object",
+        "properties": {
+          "network_id": {"type": "string"},
+          "checked_every_secs": {"type": "integer", "minimum": 0},
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": {"type": "string"},
+                "by_anchor": {"type": "boolean"},
+                "nodes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "node_pubkey": {"type": "string"},
+                      "name": {"type": "string"},
+                      "is_anchor": {"type": "boolean"}
+                    }
+                  }
+                },
+                "sites": {"type": "array", "items": {"type": "string"}},
+                "version": {"type": "string"},
+                "max_supported_rules_version": {"type": "integer", "minimum": 0},
+                "last_ok_ms": {"type": "integer", "minimum": 0}
+              }
+            }
+          }
+        }
+      },
+      "MeshNetwork": {
+        "type": "object",
+        "properties": {
+          "protocol": {"type": "string"},
+          "version": {"type": "string"},
+          "network_id": {"type": "string"},
+          "genesis_hash": {"type": "string"},
+          "node_pubkey": {"type": "string"},
+          "node_name": {"type": "string"},
+          "bridge_pubkey": {"type": "string"},
+          "public_url": {"type": "string"},
+          "service_url": {"type": "string"},
+          "established": {"type": "boolean"},
+          "rules_version": {"type": "integer", "minimum": 0},
+          "active_rules_version": {"type": "integer", "minimum": 0},
+          "max_supported_rules_version": {"type": "integer", "minimum": 0},
+          "rules_supported": {"type": "boolean"},
+          "supported_services": {"type": "array", "items": {"type": "string"}},
+          "enabled_services": {"type": "array", "items": {"type": "string"}},
+          "pow": {"type": "object"},
+          "capabilities": {"type": "object"},
+          "anchors": {"type": "array", "items": {"type": "string"}},
+          "peers": {"type": "object"}
+        }
+      },
+      "MeshUser": {
+        "allOf": [
+          {"$ref": "#/components/schemas/Introduction"},
+          {
+            "type": "object",
+            "properties": {
+              "key_id": {"type": "string"},
+              "display_name": {"type": "string"},
+              "segment_count": {"type": "integer", "minimum": 0},
+              "ignored_segment_count": {"type": "integer", "minimum": 0},
+              "view_count": {"type": "integer", "minimum": 0},
+              "ignored_view_count": {"type": "integer", "minimum": 0},
+              "minutes_saved": {"type": "number"},
+              "reputation": {"type": "number"},
+              "is_anchor": {"type": "boolean"},
+              "trusted": {"type": "boolean"},
+              "banned": {"type": "boolean"},
+              "last_segment_id": {"type": ["string", "null"]}
+            }
+          }
+        ]
+      },
+      "SignedEvent": {
+        "type": "object",
+        "properties": {
+          "v": {"type": "integer", "minimum": 0},
+          "kind": {
+            "type": "string",
+            "enum": [
+              "segment.submit",
+              "segment.vote",
+              "segment.cid_migrate",
+              "trust.attest",
+              "council.appoint",
+              "council.propose",
+              "council.vote"
+            ]
+          },
+          "origin": {"type": "string", "enum": ["native", "bridge"]},
+          "author": {"type": "string"},
+          "created_at": {"type": "integer", "minimum": 0},
+          "payload": {"type": "object"},
+          "pow_nonce": {"type": "integer", "minimum": 0},
+          "event_id": {"type": "string"},
+          "sig": {"type": "string"},
+          "pubkey": {"type": "string"}
+        },
+        "required": ["v", "kind", "origin", "author", "created_at", "payload", "pow_nonce", "event_id", "sig"]
+      },
+      "IngestResponse": {
+        "type": "object",
+        "properties": {
+          "accepted": {"type": "integer", "minimum": 0},
+          "duplicates": {"type": "integer", "minimum": 0},
+          "rejected": {"type": "integer", "minimum": 0},
+          "errors": {"type": "array", "items": {"type": "string"}},
+          "retry_after_secs": {"type": "integer", "minimum": 0}
+        }
+      },
+      "StatementsResponse": {
+        "type": "object",
+        "properties": {
+          "accepted": {"type": "integer", "minimum": 0},
+          "duplicates": {"type": "integer", "minimum": 0},
+          "skipped": {"type": "integer", "minimum": 0},
+          "declined": {"type": "integer", "minimum": 0},
+          "invalid": {"type": "integer", "minimum": 0},
+          "errors": {"type": "array", "items": {"type": "string"}},
+          "rate_limited": {"type": "integer", "minimum": 0},
+          "retry_after_secs": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ServiceError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": ["unsupported_service", "service_not_enabled", "service_backfilling"]
+          },
+          "service": {"type": "string"},
+          "supportedServices": {"type": "array", "items": {"type": "string"}},
+          "enabledServices": {"type": "array", "items": {"type": "string"}},
+          "message": {"type": "string"}
+        }
+      }
+    },
+    "responses": {
+      "NotEstablished": {
+        "description": "The node does not know the anchor list's history yet, or its program is too old for the rule set in force (`Retry-After: 60`). Also `service_backfilling` (JSON) while a site is being imported.",
+        "content": {"text/plain": {"schema": {"type": "string"}}}
+      },
+      "BadRequest": {
+        "description": "Invalid input: a text saying what, or for an unknown or switched-off site the JSON `ServiceError`.",
+        "content": {
+          "text/plain": {"schema": {"type": "string"}},
+          "application/json": {"schema": {"$ref": "#/components/schemas/ServiceError"}}
+        }
+      },
+      "ServiceError": {
+        "description": "Unknown or switched-off site.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServiceError"}}}
+      },
+      "RateLimited": {
+        "description": "Too many requests from this address (or held by the node's door; then with `Retry-After`).",
+        "content": {"text/plain": {"schema": {"type": "string"}}}
+      },
+      "WritesPaused": {
+        "description": "Writes are paused for maintenance (`Retry-After: 600`).",
+        "content": {"text/plain": {"schema": {"type": "string"}}}
+      },
+      "CrossOriginWrite": {
+        "description": "`cross-origin write forbidden`: a web page of another site may not write.",
+        "content": {"text/plain": {"schema": {"type": "string"}}}
+      },
+      "InternalError": {
+        "description": "`internal server error`.",
+        "content": {"text/plain": {"schema": {"type": "string"}}}
+      }
+    }
+  }
+}

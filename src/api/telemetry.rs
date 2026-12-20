@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use tracing::error;
 
 #[derive(Debug, Serialize)]
@@ -853,6 +854,30 @@ pub async fn get_avatar_maker() -> Response {
             ),
         ],
         Html(include_str!("avatar.html")),
+    )
+        .into_response()
+}
+
+/// `GET /openapi.json`: the description of the node's interface for clients and tools
+/// (OpenAPI 3.1), kept beside this file as `openapi.json`. The file names no version
+/// (`"version": "0.0.0"`); the node fills in its own, once. `tests/suite/openapi_spec.rs` keeps
+/// the description and the routes of `build_router` in step.
+pub async fn get_openapi() -> Response {
+    static DOC: OnceLock<String> = OnceLock::new();
+    let doc = DOC.get_or_init(|| {
+        include_str!("openapi.json").replacen(
+            "\"version\": \"0.0.0\"",
+            concat!("\"version\": \"", env!("CARGO_PKG_VERSION"), "\""),
+            1,
+        )
+    });
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            // It changes only with the program.
+            (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600")),
+        ],
+        doc.as_str(),
     )
         .into_response()
 }

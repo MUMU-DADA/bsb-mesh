@@ -39,6 +39,8 @@ mod clients_page;
 mod node_identity;
 #[path = "suite/onboarding_cli.rs"]
 mod onboarding_cli;
+#[path = "suite/openapi_spec.rs"]
+mod openapi_spec;
 #[path = "suite/pq_signatures.rs"]
 mod pq_signatures;
 #[path = "suite/restart_and_kept_answers.rs"]
