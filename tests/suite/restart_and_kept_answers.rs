@@ -45,7 +45,13 @@ fn write_genesis(dir: &Path, videos: &[&str], per_video: usize) {
     )
     .unwrap();
     std::fs::write(dir.join("vipUsers.csv"), "userID\n").unwrap();
-    let names = "u1,小林,0\nu2,小林的猫,0\nu3,Mint,0\nu4,peppermint,0\nu5,小林,0\n";
+    let mut names = String::from("u1,小林,0\nu2,小林的猫,0\nu3,Mint,0\nu4,peppermint,0\nu5,小林,0\n");
+    // A search for "luv": 110 names that merely contain it and come first in name order, and the
+    // name itself and two that start with it further down (they sort after capitals).
+    for i in 0..110 {
+        names += &format!("a{i:03},Aaluv{i:03},0\n");
+    }
+    names += "u17,LUVfan,0\nu18,luv,0\nu19,Luvbird,0\n";
     std::fs::write(dir.join("userNames.csv"), format!("userID,userName,locked\n{names}")).unwrap();
 }
 
@@ -591,8 +597,21 @@ async fn by_name(pg: Option<String>) {
             }
         }
     }
+    // With the index, the name itself and names that start with it come first, however many names
+    // merely contain it (before, the 110 that sort first filled the list and "luv" was left out).
+    assert_eq!(
+        find(st.clone(), "luv", false).await,
+        "u18 u17 u19 a000 a001 a002 a003 a004 a005 a006"
+    );
+    // Typed in capitals: the same name in other letter case first, then those that start with it.
+    assert_eq!(find(st.clone(), "LUV", false).await, "u18 u17 u19 a000 a001 a002 a003 a004 a005 a006");
+    assert_eq!(find(st.clone(), "luv", true).await, "u18");
     if cfg.storage.backend != "postgres" {
-        for (filter, way) in [("user_name = ?1", "SEARCH"), ("LOWER(user_name) LIKE ?1", "SCAN")] {
+        for (filter, way) in [
+            ("user_name = ?1", "SEARCH"),
+            ("user_name >= ?1 AND user_name < ?1", "SEARCH"),
+            ("LOWER(user_name) LIKE ?1", "SCAN"),
+        ] {
             let plan = st
                 .db
                 .reader

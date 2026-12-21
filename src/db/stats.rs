@@ -5011,40 +5011,58 @@ pub fn query_user_ids_by_username_with_local<C: DbConn + ?Sized>(
     username: &str,
     exact: bool,
 ) -> Result<Vec<BsbUserIdLookupItem>> {
-    let mut by_uid: BTreeMap<String, String> = BTreeMap::new();
+    // Every match with its name and whether the name is a dynamic profile (true) or a genesis one.
+    let mut by_uid: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let needle_lower = username.to_lowercase();
+    let anywhere = format!("%{}%", escape_like_bang(&needle_lower));
 
     // 1. Query candidate subjects directly from `display_profiles` (bounded SQL query) and resolve
     // each candidate's true winning profile across signers so stale lower-rev/banned rows never match.
-    let (prof_sql, prof_pat) = if exact {
-        (
+    // The table is small (names people set themselves); a name that starts with the text is asked for
+    // on its own first, because the general search stops at 200 subjects in no particular order.
+    let mut cand_pks: Vec<String> = Vec::new();
+    let mut cand_legacy: Vec<String> = Vec::new();
+    let mut seen_subjects: HashSet<(String, String)> = HashSet::new();
+    let mut take_subject = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let kind: String = r.get(0)?;
+        let sid: String = r.get(1)?;
+        if seen_subjects.insert((kind.clone(), sid.clone())) {
+            match kind.as_str() {
+                "pubkey" => cand_pks.push(sid),
+                "legacy_user" => cand_legacy.push(sid),
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    if exact {
+        conn.query_each(
             "SELECT DISTINCT subject_kind, subject_id
              FROM display_profiles
              WHERE display_name = ?1
              LIMIT 200",
-            username.to_string(),
-        )
+            sql_params![username],
+            &mut take_subject,
+        )?;
     } else {
-        (
+        let starts = format!("{}%", escape_like_bang(&needle_lower));
+        conn.query_each(
+            "SELECT DISTINCT subject_kind, subject_id
+             FROM display_profiles
+             WHERE LOWER(display_name) LIKE ?1 ESCAPE '!'
+             LIMIT 50",
+            sql_params![&starts],
+            &mut take_subject,
+        )?;
+        conn.query_each(
             "SELECT DISTINCT subject_kind, subject_id
              FROM display_profiles
              WHERE LOWER(display_name) LIKE ?1 ESCAPE '!'
              LIMIT 200",
-            format!("%{}%", escape_like_bang(&needle_lower)),
-        )
-    };
-    let mut cand_pks: Vec<String> = Vec::new();
-    let mut cand_legacy: Vec<String> = Vec::new();
-    conn.query_each(prof_sql, sql_params![&prof_pat], |r| {
-        let kind: String = r.get(0)?;
-        let sid: String = r.get(1)?;
-        match kind.as_str() {
-            "pubkey" => cand_pks.push(sid),
-            "legacy_user" => cand_legacy.push(sid),
-            _ => {}
-        }
-        Ok(())
-    })?;
+            sql_params![&anywhere],
+            &mut take_subject,
+        )?;
+    }
     if !cand_pks.is_empty() || !cand_legacy.is_empty() {
         let resolved = load_display_profiles_for_subjects(
             conn,
@@ -5058,58 +5076,140 @@ pub fn query_user_ids_by_username_with_local<C: DbConn + ?Sized>(
                 && ((exact && name == username)
                     || (!exact && name.to_lowercase().contains(&needle_lower)))
             {
-                by_uid.entry(sid).or_insert(name);
+                by_uid.entry(sid).or_insert((name, true));
             }
         }
     }
 
     // 2. Immutable genesis `user_names` fallback (targeted check for dynamically overridden/cleared users)
-    let (gen_sql, gen_pat) = if exact {
-        (
+    let mut gen_rows: Vec<(String, String)> = Vec::new();
+    let mut seen_gen: HashSet<String> = HashSet::new();
+    let mut take_gen = |r: &crate::db::backend::DbRow<'_>| -> Result<()> {
+        let uid: String = r.get(0)?;
+        let name: String = r.get(1)?;
+        if !trust.is_legacy_user_banned(&uid)
+            && !by_uid.contains_key(&uid)
+            && seen_gen.insert(uid.clone())
+        {
+            gen_rows.push((uid, name));
+        }
+        Ok(())
+    };
+    // The name exactly as typed, and (for a search) names that start with the text in its usual
+    // spellings: short ranges of `idx_unames_name`, so that they are found however many names
+    // merely contain the text. Only once that index is there (it is built after the start): without
+    // it each of them would read the whole table.
+    let name_index = name_index_ready(conn);
+    if exact || name_index {
+        conn.query_each(
             "SELECT public_user_id, user_name
              FROM user_names
              WHERE user_name = ?1
              ORDER BY user_name ASC, public_user_id ASC
              LIMIT 100",
-            username.to_string(),
-        )
-    } else {
-        (
+            sql_params![username],
+            &mut take_gen,
+        )?;
+    }
+    if !exact {
+        if name_index {
+            for start in name_start_spellings(username) {
+                let mut end = start.clone();
+                end.push(char::MAX);
+                conn.query_each(
+                    "SELECT public_user_id, user_name
+                     FROM user_names
+                     WHERE user_name >= ?1 AND user_name < ?2
+                     ORDER BY user_name ASC, public_user_id ASC
+                     LIMIT 50",
+                    sql_params![&start, &end],
+                    &mut take_gen,
+                )?;
+            }
+        }
+        // Anywhere in the name: the first 100 in name order, as before.
+        conn.query_each(
             "SELECT public_user_id, user_name
              FROM user_names
              WHERE LOWER(user_name) LIKE ?1 ESCAPE '!'
              ORDER BY user_name ASC, public_user_id ASC
              LIMIT 100",
-            format!("%{}%", escape_like_bang(&needle_lower)),
-        )
-    };
-    let mut gen_rows: Vec<(String, String)> = Vec::new();
-    conn.query_each(gen_sql, sql_params![&gen_pat], |r| {
-        let uid: String = r.get(0)?;
-        let name: String = r.get(1)?;
-        if !trust.is_legacy_user_banned(&uid) && !by_uid.contains_key(&uid) {
-            gen_rows.push((uid, name));
-        }
-        Ok(())
-    })?;
+            sql_params![&anywhere],
+            &mut take_gen,
+        )?;
+    }
     if !gen_rows.is_empty() {
         let gen_uids: Vec<String> = gen_rows.iter().map(|(u, _)| u.clone()).collect();
         let gen_overrides =
             load_display_profiles_for_subjects(conn, trust, own_bridge, &[], &gen_uids)?;
         for (uid, name) in gen_rows {
             if !gen_overrides.legacy.contains_key(&uid) {
-                by_uid.entry(uid).or_insert(name);
+                by_uid.entry(uid).or_insert((name, false));
             }
         }
     }
 
-    let mut out: Vec<BsbUserIdLookupItem> = by_uid
+    // 3. The best ten: the name exactly as typed, then the same name in other letter case, then
+    // names that start with the text, then names that contain it; within each, names people set
+    // themselves before genesis names, then by name and ID.
+    let closeness = |name: &str| -> u8 {
+        if name == username {
+            return 0;
+        }
+        let lower = name.to_lowercase();
+        if lower == needle_lower {
+            1
+        } else if lower.starts_with(&needle_lower) {
+            2
+        } else {
+            3
+        }
+    };
+    let mut ranked: Vec<(u8, bool, String, String)> = by_uid
         .into_iter()
-        .map(|(user_id, user_name)| BsbUserIdLookupItem { user_name, user_id })
+        .map(|(user_id, (user_name, dynamic))| (closeness(&user_name), !dynamic, user_name, user_id))
         .collect();
-    out.sort_by(|a, b| a.user_name.cmp(&b.user_name).then(a.user_id.cmp(&b.user_id)));
-    out.truncate(10);
-    Ok(out)
+    ranked.sort();
+    ranked.truncate(10);
+    Ok(ranked
+        .into_iter()
+        .map(|(_, _, user_name, user_id)| BsbUserIdLookupItem { user_name, user_id })
+        .collect())
+}
+
+/// Whether the name index `idx_unames_name` can be used: it is one of the indexes a node builds
+/// after the start (`LATE_INDEXES`), and on PostgreSQL it exists before it is usable (`CONCURRENTLY`).
+fn name_index_ready<C: DbConn + ?Sized>(conn: &C) -> bool {
+    let sql = match conn.dialect() {
+        SqlDialect::Sqlite => {
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_unames_name'"
+        }
+        SqlDialect::Postgres => {
+            "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relname = 'idx_unames_name' AND n.nspname = current_schema() AND i.indisvalid"
+        }
+    };
+    matches!(conn.query_opt(sql, sql_params![], |r| r.get::<i64>(0)), Ok(Some(_)))
+}
+
+/// How names that start with a search text usually spell it: as typed, in lower case, capitalised
+/// and in upper case (no repeats).
+fn name_start_spellings(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut capitalised = String::with_capacity(lower.len());
+    let mut rest = lower.chars();
+    if let Some(first) = rest.next() {
+        capitalised.extend(first.to_uppercase());
+        capitalised.push_str(rest.as_str());
+    }
+    let mut out: Vec<String> = Vec::with_capacity(4);
+    for s in [text.to_string(), lower, capitalised, text.to_uppercase()] {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
