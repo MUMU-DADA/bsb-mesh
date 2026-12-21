@@ -1552,7 +1552,7 @@
         "operationId": "get_api_clients",
         "responses": {
           "200": {
-            "description": "Addresses the operator configured; `\"\"` means not offered.",
+            "description": "Where the extension is to be had (fixed addresses), and whether this node's console shows the page (`[clients] show`).",
             "content": {
               "application/json": {
                 "schema": {

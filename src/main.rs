@@ -1734,8 +1734,6 @@ async fn main() -> Result<()> {
                 save,
             )?;
             cfg.skip_preflight = skip_preflight;
-            // (`[clients]` is read from this file again while the node runs: `src/clients.rs`.)
-            cfg.config_path = Some(config.clone());
             if auto_inited {
                 info!(
                     "Auto-initialized {} (enabled_services={:?}, pinned_peers={})",

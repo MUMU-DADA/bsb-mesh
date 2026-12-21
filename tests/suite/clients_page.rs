@@ -1,20 +1,18 @@
 //! The console's page about the clients of the network (`/install`) and where its addresses come
-//! from (`GET /api/clients`, `[clients]` in the configuration file, `src/clients.rs`).
+//! from (`GET /api/clients`, `src/clients.rs`).
 //!
-//! What matters to the operator: an address written into the file on the day a store listing
-//! goes live shows on the page without a restart, and nothing written there by mistake can put
-//! a harmful link on the page.
+//! The addresses are fixed in the program: the extension is listed in three stores. What an
+//! operator can still say is whether the page is there (`[clients] show`), and a configuration
+//! file written for v0.2.1, which could set the addresses, must still start the node.
 
 use bsb_mesh::api::build_router;
-use bsb_mesh::clients::{LiveClients, CHROME_STORE, EDGE_STORE, FIREFOX_STORE, GUIDE, RELEASES};
+use bsb_mesh::clients::{CHROME_STORE, EDGE_STORE, FIREFOX_STORE, GUIDE, RELEASES};
 use bsb_mesh::config::{ClientsConfig, Config};
 use bsb_mesh::state::AppState;
 use reqwest::StatusCode;
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
 
 fn node_config(dir: &Path) -> Config {
     let mut cfg = Config::default();
@@ -37,7 +35,7 @@ async fn serve(state: AppState) -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn a_node_that_was_told_nothing_sends_visitors_to_the_built_in_addresses() {
+async fn a_node_sends_visitors_to_the_three_stores() {
     let dir = crate::common::temp_dir("clients_default");
     let state = AppState::build(node_config(&dir)).unwrap();
     let (addr, server) = serve(state).await;
@@ -45,8 +43,8 @@ async fn a_node_that_was_told_nothing_sends_visitors_to_the_built_in_addresses()
 
     let resp = http.get(format!("http://{addr}/api/clients")).send().await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    // Kept nowhere on the way: what the operator changes is to show at once.
-    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    // It changes only with a restart: browsers and proxies may keep it for a few minutes.
+    assert_eq!(resp.headers().get("cache-control").unwrap(), "public, max-age=300");
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["show"], true);
     assert_eq!(body["extension"]["chromeStore"], CHROME_STORE);
@@ -54,6 +52,10 @@ async fn a_node_that_was_told_nothing_sends_visitors_to_the_built_in_addresses()
     assert_eq!(body["extension"]["firefoxStore"], FIREFOX_STORE);
     assert_eq!(body["extension"]["releases"], RELEASES);
     assert_eq!(body["extension"]["guide"], GUIDE);
+    for store in ["chromeStore", "edgeStore", "firefoxStore"] {
+        let address = body["extension"][store].as_str().unwrap();
+        assert!(address.starts_with("https://") && address.len() > 20, "{store}: {address}");
+    }
 
     // The page: the console itself, under an address of its own, in both languages.
     for path in ["/install", "/install/"] {
@@ -64,14 +66,15 @@ async fn a_node_that_was_told_nothing_sends_visitors_to_the_built_in_addresses()
         assert!(html.contains("id=\"view-install\"") && html.contains("data-nav=\"install\""), "{path}");
         assert!(html.contains("'/api/clients'"), "{path} asks the node for the addresses");
         assert!(html.contains("Get the Browser Extension") && html.contains("获取浏览器扩展"), "{path} in both languages");
+        assert!(!html.contains("in review") && !html.contains("审核中"), "{path}: every store lists the extension now");
         // Where the programs themselves are: fixed, at the foot of every page of the console.
         assert!(
             html.contains("href=\"https://github.com/MUMU-DADA/bsb-mesh\"")
                 && html.contains("href=\"https://github.com/MUMU-DADA/bsb-mesh-extension\""),
             "{path} links to the source of the node and of the extension"
         );
-        // The addresses of the stores are nowhere in the page itself: what the operator sets is all there is.
-        for built_in in [CHROME_STORE, RELEASES, GUIDE] {
+        // The addresses of the stores are in one place only, not in the page as well.
+        for built_in in [CHROME_STORE, EDGE_STORE, FIREFOX_STORE, RELEASES, GUIDE] {
             assert!(!html.contains(built_in), "{path} must not carry {built_in}: it comes from /api/clients");
         }
     }
@@ -79,77 +82,52 @@ async fn a_node_that_was_told_nothing_sends_visitors_to_the_built_in_addresses()
 }
 
 #[tokio::test]
-async fn an_address_written_into_the_file_shows_without_a_restart() {
-    let dir = crate::common::temp_dir("clients_live");
-    let mut cfg = node_config(&dir);
-    // The file as `init` writes it: every section, `[clients]` with nothing set.
+async fn the_page_can_be_switched_off_and_a_file_of_the_version_before_still_starts_the_node() {
+    let dir = crate::common::temp_dir("clients_switch");
+    let cfg = node_config(&dir);
+    // The file as `init` writes it now: of `[clients]` only the switch.
     let file = dir.join("config.toml");
     cfg.save(&file).unwrap();
     let written = std::fs::read_to_string(&file).unwrap();
-    assert!(written.contains("[clients]") && written.contains("edge_store = \"\""), "{written}");
-    cfg.config_path = Some(file.clone());
-
-    let mut state = AppState::build(cfg.clone()).unwrap();
-    // (As the node does it, only without waiting five seconds between two looks at the file.)
-    state.clients = Arc::new(LiveClients::with_interval(&cfg.clients, Some(file.clone()), Duration::ZERO));
-    let (addr, server) = serve(state).await;
-    let http = reqwest::Client::new();
-    let ask = || async {
-        let resp = http.get(format!("http://{addr}/api/clients")).send().await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        resp.json::<Value>().await.unwrap()
-    };
-    let rewrite = |from: &str, to: &str| {
-        let now = std::fs::read_to_string(&file).unwrap();
-        assert!(now.contains(from), "the file has no {from:?}");
-        std::fs::write(&file, now.replace(from, to)).unwrap();
-    };
-
-    assert_eq!(ask().await["extension"]["edgeStore"], "");
-
-    // The listing at Edge Add-ons went live.
-    rewrite("edge_store = \"\"", "edge_store = \"https://microsoftedge.microsoft.com/addons/detail/abcdef\"");
-    let after = ask().await;
-    assert_eq!(after["extension"]["edgeStore"], "https://microsoftedge.microsoft.com/addons/detail/abcdef");
-    assert_eq!(after["extension"]["chromeStore"], CHROME_STORE, "the rest stays");
-
-    // Something that is no address of a page: left out, never passed on.
-    for harmful in ["javascript:alert(1)", "http://addons.mozilla.org/x", "https://a.example/\\\"><script>"] {
-        let now = std::fs::read_to_string(&file).unwrap();
-        let line = now.lines().find(|l| l.starts_with("firefox_store = ")).unwrap().to_string();
-        rewrite(&line, &format!("firefox_store = \"{harmful}\""));
-        let got = ask().await;
-        assert_eq!(got["extension"]["firefoxStore"], "", "{harmful}");
-        assert_eq!(
-            got["extension"]["edgeStore"],
-            "https://microsoftedge.microsoft.com/addons/detail/abcdef",
-            "one unusable address does not take the others with it"
-        );
+    assert!(written.contains("[clients]") && written.contains("show = true"), "{written}");
+    for gone in ["chrome_store", "edge_store", "firefox_store", "releases =", "guide ="] {
+        assert!(!written.contains(gone), "{gone} is no setting any more:\n{written}");
     }
 
-    // "none": nothing offered in that place, not even the built-in address.
-    rewrite("chrome_store = \"\"", "chrome_store = \"none\"");
-    assert_eq!(ask().await["extension"]["chromeStore"], "");
+    // A file from v0.2.1, where the operator had set addresses (one switched off, one of their
+    // own): it is read as before, and what it says about addresses is passed over.
+    let older = written.replace(
+        "show = true",
+        "show = false\nchrome_store = \"none\"\nedge_store = \"https://example.org/my-own-listing\"\nfirefox_store = \"\"\nreleases = \"\"\nguide = \"\"",
+    );
+    std::fs::write(&file, older).unwrap();
+    let cfg = Config::load(&file).expect("a configuration file of the version before is still understood");
+    assert!(!cfg.clients.show);
 
-    // The page switched off altogether.
-    rewrite("show = true", "show = false");
-    assert_eq!(ask().await["show"], false);
-
-    // A file that cannot be understood (saved half-way): the node keeps what it had.
-    std::fs::write(&file, "[clients\nshow = ").unwrap();
-    let kept = ask().await;
-    assert_eq!(kept["show"], false);
-    assert_eq!(kept["extension"]["edgeStore"], "https://microsoftedge.microsoft.com/addons/detail/abcdef");
+    let state = AppState::build(cfg).unwrap();
+    let (addr, server) = serve(state).await;
+    let http = reqwest::Client::new();
+    let body: Value = http.get(format!("http://{addr}/api/clients")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(body["show"], false, "the switch is honoured");
+    assert_eq!(body["extension"]["chromeStore"], CHROME_STORE, "\"none\" in an older file takes nothing away");
+    assert_eq!(body["extension"]["edgeStore"], EDGE_STORE, "an address set in an older file is not used");
+    assert_eq!(body["extension"]["firefoxStore"], FIREFOX_STORE);
+    // The console's page is still served (it says that the page is switched off), like every tab.
+    assert_eq!(http.get(format!("http://{addr}/install")).send().await.unwrap().status(), StatusCode::OK);
     server.abort();
 }
 
 #[test]
-fn both_example_configurations_show_the_section_with_nothing_set() {
+fn both_example_configurations_show_the_switch_and_nothing_else() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for name in ["config.example.toml", "config.example.zh-CN.toml"] {
         let raw = std::fs::read_to_string(root.join(name)).unwrap();
         assert!(raw.contains("\n[clients]\n"), "{name} explains [clients]");
+        for gone in ["chrome_store", "edge_store", "firefox_store", "\nreleases =", "\nguide ="] {
+            assert!(!raw.contains(gone), "{name} still shows {gone}");
+        }
         let cfg: Config = toml::from_str(&raw).unwrap();
-        assert_eq!(cfg.clients, ClientsConfig::default(), "{name}: left empty, the built-in addresses apply");
+        assert_eq!(cfg.clients, ClientsConfig::default(), "{name}");
+        assert!(cfg.clients.show);
     }
 }

@@ -86,18 +86,16 @@
   /* ---- top bar ---- */
   .top { position: sticky; top: 0; z-index: 20; background: var(--page); background: color-mix(in srgb, var(--page) 84%, transparent); -webkit-backdrop-filter: saturate(1.4) blur(14px); backdrop-filter: saturate(1.4) blur(14px); border-bottom: 1px solid var(--line); }
   .top-in { display: flex; align-items: center; gap: 18px; min-height: 56px; }
-  .brand { display: flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; font-weight: 680; font-size: 16px; white-space: nowrap; }
+  .brand { display: flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; font-weight: 680; font-size: 16px; white-space: nowrap; flex: none; }
   .brand svg { flex: none; color: var(--accent); }
   .brand small { font-weight: 400; color: var(--ink3); font-size: 12.5px; }
-  @media (max-width: 1380px) { .brand small { display: none; } }
-  .nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
-  .nav::-webkit-scrollbar { display: none; }
+  .nav { display: flex; gap: 2px; flex: none; }
   .nav a { position: relative; padding: 17px 12px; color: var(--ink2); text-decoration: none; font-size: 14px; white-space: nowrap; }
-  @media (max-width: 1120px) { .nav a { padding-left: 8px; padding-right: 8px; } }
   .nav a:hover { color: var(--ink); }
   .nav a[aria-current="page"] { color: var(--ink); font-weight: 650; }
   .nav a[aria-current="page"]::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; }
   .top-r { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .top-r .tgl { flex: none; }
   .live { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink2); padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); min-width: 0; }
   .live b { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink3); flex: none; }
@@ -374,12 +372,26 @@
   .nav a.get { color: var(--accent-ink); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
   .nav a.get svg { flex: none; }
   .nav a.get[hidden] { display: none; }
-  /* Seven entries in the top bar: the line under the name gives way sooner, the entries stand a
-     little closer, and the node's state is cut short instead of breaking into two lines. */
-  @media (max-width: 1560px) { .brand small { display: none; } }
-  @media (max-width: 1560px) and (min-width: 1121px) { .nav a { padding-left: 9px; padding-right: 9px; } .nav a[aria-current="page"]::after { left: 9px; right: 9px; } }
-  @media (max-width: 1120px) { .nav a.get svg { display: none; } }
-  @media (max-width: 1120px) and (min-width: 961px) { .nav { flex: none; } }
+  /* Seven entries in the top bar. The page is at most 1200 wide however wide the window is, so
+     the bar is laid out for that width, not for the window's. An entry never gives way (the row
+     of entries keeps its width): the line under the name shows only where the entries leave room
+     for it, which is in Chinese, and the node's state is cut short instead. */
+  .brand small { display: none; }
+  @media (min-width: 1200px) { html:lang(zh-CN) .brand small { display: inline; } }
+  @media (max-width: 1199px) and (min-width: 961px) { .nav a { padding-left: 9px; padding-right: 9px; } .nav a[aria-current="page"]::after { left: 9px; right: 9px; } }
+  @media (max-width: 1120px) and (min-width: 961px) { .nav a { padding-left: 8px; padding-right: 8px; } .nav a[aria-current="page"]::after { left: 8px; right: 8px; } .nav a.get svg { display: none; } }
+  /* English entries are a third longer: below 1061 they get the row of their own that every
+     language gets below 961 (the rules of that layout are further down), so that the node's
+     state is not squeezed to a few letters. */
+  @media (max-width: 1060px) and (min-width: 961px) {
+    html:lang(en) .top-in { flex-wrap: wrap; gap: 0 14px; }
+    html:lang(en) .brand { min-height: 50px; }
+    html:lang(en) .top-r { flex: 1 1 0; justify-content: flex-end; }
+    html:lang(en) .nav { order: 3; flex-wrap: wrap; width: calc(100% + 24px); margin: 0 -12px; border-top: 1px solid var(--line); }
+    html:lang(en) .nav a { padding: 12px 12px; }
+    html:lang(en) .nav a[aria-current="page"]::after { left: 12px; right: 12px; }
+    html:lang(en) .nav a.get svg { display: inline; }
+  }
   .live .hs { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   a.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; text-decoration: none; }
   .btn.pri { background: var(--accent); border-color: transparent; color: #fff; font-weight: 650; }
@@ -422,6 +434,10 @@
   .in-pkg .lead { margin: 6px 0 0; }
   .in-pkg h2 { font-size: 15.5px; font-weight: 660; }
   .in-pkg .acts { display: flex; gap: 10px; flex-wrap: wrap; }
+  /* "Other browsers, and installing by hand" leads the eye: the buttons it means light up twice. */
+  @keyframes in-flash { 0%, 50%, 100% { box-shadow: 0 0 0 0 transparent; } 25%, 75% { box-shadow: 0 0 0 2px var(--accent), 0 0 0 8px var(--accent-wash); background-color: var(--accent-wash); border-color: var(--accent); color: var(--accent-ink); } }
+  .btn.flash { animation: in-flash 1.4s ease-in-out .2s 1; }
+  @media (prefers-reduced-motion: reduce) { .btn.flash { animation: none; outline: 2px solid var(--accent); outline-offset: 2px; } }
   .in-pkg .how { grid-column: 1 / -1; margin-top: 0; }
   .in-pkg .how ul { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 6px; }
   .in-pkg .how code { font: 12px/1.5 var(--mono); background: var(--card2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; overflow-wrap: anywhere; }
@@ -446,15 +462,19 @@
     .facts > div:nth-child(odd) { padding-left: 0; border-left: 0; }
     .top-in { flex-wrap: wrap; gap: 0 14px; }
     .brand { min-height: 50px; }
-    .nav { order: 3; width: calc(100% + 24px); margin: 0 -12px; border-top: 1px solid var(--line); }
+    .top-r { flex: 1 1 0; justify-content: flex-end; }
+    .nav { order: 3; flex: none; flex-wrap: wrap; width: calc(100% + 24px); margin: 0 -12px; border-top: 1px solid var(--line); }
     .nav a { padding: 12px 12px; }
     .big { font-size: 48px; }
   }
   @media (max-width: 560px) {
     .wrap { padding: 0 16px; }
     .card { padding: 16px; } .tw { margin: 0 -16px; padding: 0 16px; }
-    .brand small, .hs { display: none; }
-    .nav a { padding: 12px 7px; }
+    .hs { display: none; }
+    .nav { gap: 0; }
+    .nav a { padding: 12px 5px; }
+    .nav a[aria-current="page"]::after { left: 5px; right: 5px; }
+    .nav a.get svg { display: none; }
     br.m { display: inline; }
     .hero-t { grid-template-columns: minmax(0, 1fr); gap: 12px; } .hero-t .tile { border-left: 0; padding-left: 0; }
     .tile .v { font-size: 24px; } .big { font-size: 42px; }
@@ -706,30 +726,20 @@ const I18N = {
     'in.hero.lead': 'For Bilibili and YouTube. The segments are marked by the community and kept on every node of this network: no single server is in charge of them.',
     'in.hero.more': 'Other browsers, and installing by hand',
     'in.hero.see': 'See how to install',
-    'in.why.edge': 'The listing at Edge Add-ons is still in review. Until then the Chrome Web Store serves Edge as well; it is the same extension.',
-    'in.why.firefox': 'The listing at Firefox Add-ons is still in review. Until then the package can only be loaded temporarily.',
     'in.why.other': 'For Chrome, Edge, Firefox and other browsers built on Chromium.',
     'in.why.mobile': 'This is an extension for browsers on a computer. Open this page there, in Chrome, Edge or Firefox.',
     'in.toast': 'Skipped: sponsor · 32 s',
     'in.cta.chrome': 'Add to Chrome',
     'in.cta.edge': 'Get it for Edge',
     'in.cta.firefox': 'Add to Firefox',
-    'in.cta.cws': 'Install from the Chrome Web Store',
-    'in.cta.pkg': 'Download the package',
     'in.b.yours': 'Your browser',
-    'in.b.live': 'In the store',
-    'in.b.review': 'In review',
     'in.chrome.live': 'From the Chrome Web Store, with automatic updates.',
-    'in.chrome.wait': 'Not in the Chrome Web Store yet. The package can be loaded by hand.',
     'in.edge.live': 'From Edge Add-ons, with automatic updates.',
-    'in.edge.cws': 'Still in review at Edge Add-ons. Edge can also install it from the Chrome Web Store.',
-    'in.edge.wait': 'Still in review at Edge Add-ons. The package can be loaded by hand.',
     'in.firefox.live': 'From Firefox Add-ons, with automatic updates.',
-    'in.firefox.wait': 'Still in review at Firefox Add-ons. Until then the package can only be loaded temporarily, and has to be loaded again each time Firefox starts.',
     'in.pkg.h': 'Installing by hand',
     'in.pkg.lead': 'When a store cannot be reached, download the package and load it yourself. It is the same build as in the stores, but it does not update by itself.',
     'in.pkg.btn': 'Newest release on GitHub',
-    'in.pkg.guide': 'Step-by-step guide',
+    'in.pkg.guide': 'The same steps with pictures',
     'in.pkg.how': 'How to load it',
     'in.pkg.how.c': 'Chrome and Edge: download {file} and unpack it, open the extensions page, switch on Developer mode, and load the unpacked folder.',
     'in.pkg.how.f': 'Firefox: download {file} and load it as a temporary add-on on the page {page}.',
@@ -1317,30 +1327,20 @@ const I18N = {
     'in.hero.lead': '支持哔哩哔哩和 YouTube。片段由社区标注，保存在这个网络的每个节点上，没有哪一台服务器说了算。',
     'in.hero.more': '其他浏览器和离线安装',
     'in.hero.see': '查看安装方式',
-    'in.why.edge': 'Edge 加载项商店还在审核。过审之前，Edge 也可以用 Chrome 应用商店安装，是同一个扩展。',
-    'in.why.firefox': 'Firefox 附加组件商店还在审核。过审之前只能临时载入安装包。',
     'in.why.other': '适用于 Chrome、Edge、Firefox，以及其他基于 Chromium 的浏览器。',
     'in.why.mobile': '这个扩展是给电脑上的浏览器用的。请在电脑上用 Chrome、Edge 或 Firefox 打开本页。',
     'in.toast': '已跳过 赞助广告 · 32 秒',
     'in.cta.chrome': '添加到 Chrome',
     'in.cta.edge': '从 Edge 加载项安装',
     'in.cta.firefox': '添加到 Firefox',
-    'in.cta.cws': '从 Chrome 应用商店安装',
-    'in.cta.pkg': '下载离线安装包',
     'in.b.yours': '你的浏览器',
-    'in.b.live': '已上架',
-    'in.b.review': '审核中',
     'in.chrome.live': '从 Chrome 应用商店安装，之后自动更新。',
-    'in.chrome.wait': '还没有在 Chrome 应用商店上架。可以先自己加载安装包。',
     'in.edge.live': '从 Edge 加载项商店安装，之后自动更新。',
-    'in.edge.cws': 'Edge 加载项商店还在审核。Edge 也可以从 Chrome 应用商店安装。',
-    'in.edge.wait': 'Edge 加载项商店还在审核。可以先自己加载安装包。',
     'in.firefox.live': '从 Firefox 附加组件商店安装，之后自动更新。',
-    'in.firefox.wait': 'Firefox 附加组件商店还在审核。过审之前只能临时载入安装包，每次启动 Firefox 后要重新载入。',
     'in.pkg.h': '离线安装',
     'in.pkg.lead': '打不开商店时，可以下载安装包自己加载。安装包和商店里的是同一份，但不会自动更新。',
     'in.pkg.btn': '到 GitHub 下载最新版',
-    'in.pkg.guide': '图文安装步骤',
+    'in.pkg.guide': '带图的安装步骤',
     'in.pkg.how': '怎么加载',
     'in.pkg.how.c': 'Chrome 和 Edge：下载 {file} 并解压，打开扩展管理页，开启“开发者模式”，加载解压出的文件夹。',
     'in.pkg.how.f': 'Firefox：下载 {file}，在 {page} 页面里临时载入。',
@@ -3244,13 +3244,15 @@ function myBrowser() {
   if (/\b(Chrome|Chromium)\//.test(ua)) return 'chrome';
   return 'other';
 }
-// The addresses come from the node's operator. Only a plain https address becomes a link.
+// The addresses come from the node (`GET /api/clients`), where they are fixed in the program. Only a plain
+// https address becomes a link.
 const httpsLink = u => (typeof u === 'string' && u.length <= 300 && /^https:\/\/[^\s"'<>\\`]+$/.test(u)) ? u : '';
 const outLink = (cls, href, label) => `<a class="${cls}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}${I.out}</a>`;
 // The strip on the overview and community pages that points here is for one visit only: once it
 // has been on screen it is not shown on a later visit, and closing it or coming to this page takes
 // it away at once. The entry in the top bar always stays.
 const STRIP_KEY = 'bsb-get-strip';
+let flashTimer = 0;
 let stripGone = false;
 try { stripGone = !!localStorage.getItem(STRIP_KEY); } catch (_) {}
 function noteStripSeen() {
@@ -3274,21 +3276,19 @@ function renderInstall() {
   noteStripSeen();
   if (off) { put('in-body', `<div class="card">${empty(t('in.off'))}</div>`); return; }
 
-  // What each browser is offered: [address, label, text under its name, listed in its own store].
-  const pkg = L.releases ? [L.releases, 'in.cta.pkg'] : null;
+  // What each browser is offered: [address, label, text under its name]. Every store lists the extension.
   const offer = {
-    chrome: L.chrome ? [L.chrome, 'in.cta.chrome', 'in.chrome.live', true] : pkg ? [...pkg, 'in.chrome.wait', false] : null,
-    edge: L.edge ? [L.edge, 'in.cta.edge', 'in.edge.live', true] : L.chrome ? [L.chrome, 'in.cta.cws', 'in.edge.cws', false] : pkg ? [...pkg, 'in.edge.wait', false] : null,
-    firefox: L.firefox ? [L.firefox, 'in.cta.firefox', 'in.firefox.live', true] : pkg ? [...pkg, 'in.firefox.wait', false] : null,
+    chrome: [L.chrome, 'in.cta.chrome', 'in.chrome.live'],
+    edge: [L.edge, 'in.cta.edge', 'in.edge.live'],
+    firefox: [L.firefox, 'in.cta.firefox', 'in.firefox.live'],
   };
   const NAME = { chrome: 'Chrome', edge: 'Microsoft Edge', firefox: 'Firefox' };
-  const me = myBrowser(), mine = offer[me];
-  const order = ['chrome', 'edge', 'firefox'].sort((a, b) => (b === me) - (a === me));
+  const me = myBrowser(), mine = offer[me] && offer[me][0] ? offer[me] : null;
+  const order = ['chrome', 'edge', 'firefox'].filter(k => offer[k][0]).sort((a, b) => (b === me) - (a === me));
 
   let cta;
   if (mine) {
-    const why = mine[3] ? '' : me === 'edge' && L.chrome ? t('in.why.edge') : me === 'firefox' ? t('in.why.firefox') : '';
-    cta = outLink('btn pri lg', mine[0], t(mine[1])) + `<button class="btn lg" type="button" data-act="inMore">${esc(t('in.hero.more'))}</button>` + (why ? `<span class="why">${esc(why)}</span>` : '');
+    cta = outLink('btn pri lg', mine[0], t(mine[1])) + `<button class="btn lg" type="button" data-act="inMore">${esc(t('in.hero.more'))}</button>`;
   } else {
     cta = `<button class="btn pri lg" type="button" data-act="inMore">${esc(t('in.hero.see'))}</button><span class="why">${esc(t(me === 'mobile' ? 'in.why.mobile' : 'in.why.other'))}</span>`;
   }
@@ -3309,11 +3309,10 @@ function renderInstall() {
 
   const cards = order.map(k => {
     const o = offer[k], isMine = k === me;
-    const badges = (isMine ? badge('acc', t('in.b.yours')) : '') + (o && o[3] ? badge('good', t('in.b.live'), 'ok') : badge('warn', t('in.b.review'), 'wait'));
     return `<div class="card in-b${isMine ? ' mine' : ''}">
-      <div class="in-bh"><span class="in-ico" aria-hidden="true">${esc(NAME[k][0] === 'M' ? 'E' : NAME[k][0])}</span><div><h3>${esc(NAME[k])}</h3><div class="badges">${badges}</div></div></div>
-      <p class="in-d">${esc(t(o ? o[2] : `in.${k}.wait`))}</p>
-      ${o ? outLink('btn wide' + (isMine ? ' pri' : ''), o[0], t(o[1])) : ''}
+      <div class="in-bh"><span class="in-ico" aria-hidden="true">${esc(NAME[k][0] === 'M' ? 'E' : NAME[k][0])}</span><div><h3>${esc(NAME[k])}</h3>${isMine ? `<div class="badges">${badge('acc', t('in.b.yours'))}</div>` : ''}</div></div>
+      <p class="in-d">${esc(t(o[2]))}</p>
+      ${outLink('btn wide' + (isMine ? ' pri' : ''), o[0], t(o[1]))}
     </div>`;
   }).join('');
 
@@ -3321,11 +3320,13 @@ function renderInstall() {
   const how = `<details class="how" data-keep="in-how"${S.open['in-how'] ? ' open' : ''}><summary>${esc(t('in.pkg.how'))}</summary><ul>
       <li>${esc(t('in.pkg.how.c', { file: '\u0001' })).replace('\u0001', file('chrome'))}</li>
       <li>${esc(t('in.pkg.how.f', { file: '\u0001', page: '\u0002' })).replace('\u0001', file('firefox')).replace('\u0002', '<code>about:debugging</code>')}</li>
-    </ul></details>`;
-  const pkgCard = (L.releases || L.guide) ? `<div class="card in-pkg">
+    </ul>${L.guide ? `<p>${outLink('link', L.guide, t('in.pkg.guide'))}</p>` : ''}</details>`;
+  // One way to the packages, and one place that says how to load them (the steps with pictures are a
+  // link at their end, not a second button beside the download).
+  const pkgCard = L.releases ? `<div class="card in-pkg">
     <div><h2>${esc(t('in.pkg.h'))}</h2><p class="lead">${esc(t('in.pkg.lead'))}</p></div>
-    <div class="acts">${L.releases ? outLink('btn', L.releases, t('in.pkg.btn')) : ''}${L.guide ? outLink('btn', L.guide, t('in.pkg.guide')) : ''}</div>
-    ${L.releases ? how : ''}
+    <div class="acts">${outLink('btn', L.releases, t('in.pkg.btn'))}</div>
+    ${how}
   </div>` : '';
 
   const feats = [['in.f1.h', 'in.f1.d', I.skip], ['in.f2.h', 'in.f2.d', I.tag], ['in.f3.h', 'in.f3.d', I.keyi]].map(f =>
@@ -3421,7 +3422,16 @@ const ACT = {
     syncControls();
   },
   closeDrawer() { closeDrawer(); },
-  inMore() { const el = $('in-browsers'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
+  inMore() {
+    const el = $('in-browsers'); if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // On a tall screen nothing moves, so the buttons that were meant show themselves: the other
+    // browsers' and the package's light up twice.
+    const meant = document.querySelectorAll('#in-body .in-b:not(.mine) .btn, #in-body .in-pkg .acts .btn');
+    meant.forEach(b => { b.classList.remove('flash'); void b.offsetWidth; b.classList.add('flash'); });
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => document.querySelectorAll('#in-body .btn.flash').forEach(b => b.classList.remove('flash')), 2200);
+  },
   getStripClose() { hideTip(); dropStrip(); },
 };
 async function copyText(text, btn) {

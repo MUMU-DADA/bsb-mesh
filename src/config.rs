@@ -31,10 +31,6 @@ pub struct Config {
     pub risk: RiskConfig,
     #[serde(default)]
     pub clients: ClientsConfig,
-    /// The file this configuration was read from, when the node serves (`None` in tests and in
-    /// one-off commands). Only `[clients]` is read from it again while the node runs.
-    #[serde(skip, default)]
-    pub config_path: Option<PathBuf>,
     /// Simulated wall-clock offset in milliseconds (0 in production; shared across nodes/restarts in tests).
     #[serde(skip, default)]
     pub clock_offset_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -58,7 +54,6 @@ impl Default for Config {
             settlement: SettlementConfig::default(),
             risk: RiskConfig::default(),
             clients: ClientsConfig::default(),
-            config_path: None,
             clock_offset_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             skip_preflight: false,
         }
@@ -68,41 +63,19 @@ impl Default for Config {
 /// The page of this node's web console that tells visitors where to get a client of the network
 /// (the browser extension): `/install`, fed by `GET /api/clients` (`src/clients.rs`).
 ///
-/// This section alone is read from the file again while the node runs, so that an address can
-/// be written in on the day a store listing goes live, with no restart. An address left empty
-/// is the one built into this program; `"none"` offers nothing in that place.
+/// Where the extension is to be had is fixed in the program. (Up to v0.2.1 the addresses could
+/// be set here, and the section was read again while the node ran; such settings in an older
+/// file are passed over.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientsConfig {
     /// `false`: no such page on this node, and no way to it in the console.
     #[serde(default = "default_true")]
     pub show: bool,
-    /// The extension's listing in the Chrome Web Store,
-    #[serde(default)]
-    pub chrome_store: String,
-    /// among Microsoft Edge Add-ons,
-    #[serde(default)]
-    pub edge_store: String,
-    /// and among the add-ons for Firefox.
-    #[serde(default)]
-    pub firefox_store: String,
-    /// Where the packages for installing by hand are (the newest release).
-    #[serde(default)]
-    pub releases: String,
-    /// A page that shows step by step how to install such a package.
-    #[serde(default)]
-    pub guide: String,
 }
 
 impl Default for ClientsConfig {
     fn default() -> Self {
-        Self {
-            show: true,
-            chrome_store: String::new(),
-            edge_store: String::new(),
-            firefox_store: String::new(),
-            releases: String::new(),
-            guide: String::new(),
-        }
+        Self { show: true }
     }
 }
 
