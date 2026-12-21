@@ -309,6 +309,7 @@ impl AuditRouteTemplate {
                 | "/monitor/"
                 | "/install"
                 | "/install/"
+                | "/avatar"
                 | "/metrics"
                 | "/openapi.json"
         ) {
@@ -850,6 +851,10 @@ mod tests {
             AuditRouteTemplate::from_path("/random/scanner/secret_token_123").as_str(),
             "/*"
         );
+        // The console's pages, the avatar maker among them, are one class.
+        for page in ["/", "/dashboard", "/install", "/avatar", "/metrics"] {
+            assert_eq!(AuditRouteTemplate::from_path(page).as_str(), "/ui|metrics", "{page}");
+        }
     }
 
     #[test]

@@ -121,6 +121,8 @@ async fn every_answer_names_the_program_and_the_rules_before_and_after_rule_set_
                 .await
                 .unwrap();
             assert_eq!(named(resp.headers()), (version.clone(), rules.clone(), newest.clone()));
+            // ... and may keep that answer for two hours instead of asking before every request.
+            assert_eq!(resp.headers()["access-control-max-age"], "7200");
             let resp = http
                 .get(format!("{base}/mesh/v1/network"))
                 .header("origin", "https://www.bilibili.com")

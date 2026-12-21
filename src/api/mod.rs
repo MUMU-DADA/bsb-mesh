@@ -156,7 +156,11 @@ pub fn build_router(state: AppState) -> Router {
             NODE_VERSION_HEADER,
             RULES_IN_FORCE_HEADER,
             RULES_SUPPORTED_HEADER,
-        ]);
+        ])
+        // The browser may keep its answer to the question it asks before a cross-site request
+        // (JSON posts, votes): without this, Chromium 155 asked again every 5 s. The answer is
+        // the same for every origin; two hours still lets a later change of it arrive soon.
+        .max_age(std::time::Duration::from_secs(2 * 60 * 60));
 
     // What depends on the anchor list is not served by a node that does not know the list yet.
     let needs_the_list = Router::new()

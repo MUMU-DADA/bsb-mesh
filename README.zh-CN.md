@@ -40,9 +40,11 @@ SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记�
 | 站点与终端 | 支持客户端 | 上游与社区生态 |
 | --- | --- | --- |
 | **Bilibili · 浏览器** | BilibiliSponsorBlock / BiliFlashDrop（Chrome、Edge、Firefox、Safari）及油猴脚本 | [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin) |
-| **Bilibili · 移动 / 桌面 / TV** | PiliPlus（PilipalX / PiliPala）、哔哩漫游（BiliRoamingX）、BiliPai、BiliSB、bilibili-linux、BiliTV / BBLL、ATV-Bilibili | [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) · [BiliPai](https://github.com/jay3-yy/BiliPai) · [bilibili-linux](https://github.com/msojocs/bilibili-linux) |
+| **Bilibili · 移动 / 桌面 / TV** | PiliPlus、BiliPai | [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) · [BiliPai](https://github.com/jay3-yy/BiliPai) |
 | **YouTube · 浏览器** | SponsorBlock（Chrome、Firefox、Edge、Safari、Opera） | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
-| **YouTube / 双站 · 客户端与 CLI** | ReVanced（RVX）、SmartTube（Android TV）、PipePipe / Tubular（NewPipe，支持双站）、LibreTube、FreeTube、iSponsorBlock（uYouPlus / YTLite）、MPV、Kodi、`yt-dlp --sponsorblock-api` | [第三方移植列表](https://wiki.sponsor.ajay.app/w/3rd_Party_Ports) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
+| **YouTube / 双站 · 客户端与 CLI** | ReVanced Extended、FreeTube、Tubular（应该可以）、iSponsorBlockTV、mpv_sponsorblock、Kodi、`yt-dlp --sponsorblock-api` | [第三方移植列表](https://wiki.sponsor.ajay.app/w/3rd_Party_Ports) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
+
+**暂时接不进来**（服务器地址写死在程序里）：bilibili-linux、LibreTube、SmartTube、PipePipe。**没有空降功能**：pilipala、哔哩漫游（BiliRoamingX）。**还没核对**（没有源码或还没看过）：BiliRoaming、BBLL、BiliSB、BiliTV、ATV-Bilibili、iSponsorBlock（uYouPlus / YTLite）。
 
 **接入方式**：客户端设置 → **服务器地址** → 填入任意 HTTPS `bsb-mesh` 节点根地址（如 `https://your-node.example.com`；服务端亦自动兼容末尾多余 `/`、附带 `/api` 后缀及缺省 `service` 参数的第三方客户端）；可通过 `GET /api/capabilities` 查看节点所托管站点。每个客户端在哪里改、填什么，以及哪几个客户端把地址写死在程序里、接不进来，见 [docs/CLIENTS.zh-CN.md](docs/CLIENTS.zh-CN.md)。
 

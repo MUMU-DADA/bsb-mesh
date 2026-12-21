@@ -40,9 +40,11 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 | Scope | Clients | Upstream / Ecosystem |
 | --- | --- | --- |
 | **Bilibili · Browser** | BilibiliSponsorBlock / BiliFlashDrop (Chrome, Edge, Firefox, Safari) & userscripts | [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin) |
-| **Bilibili · Mobile / Desktop / TV** | PiliPlus (PilipalX / PiliPala), BiliRoamingX, BiliPai, BiliSB, bilibili-linux, BiliTV / BBLL, ATV-Bilibili | [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) · [BiliPai](https://github.com/jay3-yy/BiliPai) · [bilibili-linux](https://github.com/msojocs/bilibili-linux) |
+| **Bilibili · Mobile / Desktop / TV** | PiliPlus, BiliPai | [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) · [BiliPai](https://github.com/jay3-yy/BiliPai) |
 | **YouTube · Browser** | SponsorBlock (Chrome, Firefox, Edge, Safari, Opera) | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
-| **YouTube / Multi-Site · Apps & CLI** | ReVanced (RVX), SmartTube (Android TV), PipePipe / Tubular (NewPipe), LibreTube, FreeTube, iSponsorBlock (uYouPlus / YTLite), MPV, Kodi, `yt-dlp --sponsorblock-api` | [3rd-Party Ports](https://wiki.sponsor.ajay.app/w/3rd_Party_Ports) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
+| **YouTube / Multi-Site · Apps & CLI** | ReVanced Extended, FreeTube, Tubular (probably), iSponsorBlockTV, mpv_sponsorblock, Kodi, `yt-dlp --sponsorblock-api` | [3rd-Party Ports](https://wiki.sponsor.ajay.app/w/3rd_Party_Ports) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
+
+**Cannot be pointed at a node for now** (the address is built into the program): bilibili-linux, LibreTube, SmartTube, PipePipe. **No SponsorBlock feature**: pilipala, BiliRoamingX. **Not checked** (no source, or not looked at yet): BiliRoaming, BBLL, BiliSB, BiliTV, ATV-Bilibili, iSponsorBlock (uYouPlus / YTLite).
 
 **Connect**: Client Settings → **Server Address** → set any HTTPS `bsb-mesh` root URL (e.g. `https://your-node.example.com`; trailing `/` or `/api` suffixes and omitted `service` parameters are automatically normalized for 3rd-party clients). Check `GET /api/capabilities` for hosted sites. Where each client keeps this setting and what to type, and which clients have the address built in and cannot be pointed at a node: [docs/CLIENTS.md](docs/CLIENTS.md).
 
