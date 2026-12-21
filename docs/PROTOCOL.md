@@ -215,7 +215,7 @@ Nodes can act as first-class native contributors for automated server-side segme
   - `POST /api/node/cosign` — Anchor nodes only. The bans and hidings other anchor nodes signed that are not in force yet and that this node said nothing about: `{ dry_run, pending, shown, signed, left }`. `bsb-mesh node cosign [--dry-run]`.
   - `POST /api/node/list-impact` — `{ add?: [node key], remove?: [node key] }`: what such a change of the anchor list would change in what counts, worked out from the records this node holds (`{ impact: { anchors_now, anchors_then, needed_now, needed_then, kinds: [{ kind, lost, gained, lost_shown, gained_shown }] } }`). Signs and stores nothing. `bsb-mesh node list-impact`.
   - `GET /api/node/sources` — What unpinned peers brought (`[risk] sync_mode`): `{ peers: [{ peer_url, records, authors, last_ms, pinned }] }`; `?peer=<url>` lists the authors (`&format=csv`: as a table for `ban-list`). This node's own notes, never passed on. `bsb-mesh node sources`.
-  - `POST /api/node/statement` — Signs and broadcasts a presentation-only `SignedStatement` (`{ kind: "bio" | "avatar" | "announcement" | "hide", ... }` → `{ kind, rev, unchanged, expires_at }`) using `node.key`. Available even before `established`.
+  - `POST /api/node/statement` — Signs and broadcasts a presentation-only `SignedStatement` (`{ kind: "bio" | "avatar" | "announcement" | "hide" | "contact", ... }` → `{ kind, rev, unchanged, expires_at }`) using `node.key`. Available even before `established`.
 - **Authentication Boundary**:
   - Mounted outside the permissive public CORS layer; any request carrying an `Origin` header or a non-`none` `Sec-Fetch-Site` header is rejected immediately with `403 Forbidden`.
   - **Always requires constant-time `Authorization: Bearer <token>`** (returning `401 Unauthorized` when missing or mismatched; there is no unauthenticated loopback bypass). The token comes from `[node] local_api_token` (auto-generated on `init`/`join`) or, if left empty in an older config, from an auto-generated `0600` file `<node_key_dir>/local_api.token` read automatically by `bsb-mesh node`.
@@ -234,13 +234,14 @@ Record: `{v: 1, kind, network, signer, rev, updated_at, [expires_at], body, pow_
 | `service` | `{url}` | Where the node serves clients; empty: it does not. Repeated every 10 days, ignored after 45 |
 | `announcement` | `{level, title, text, link}` with `expires_at` at most 30 days ahead | Shown while the signer is an anchor node in force. `level`: `info`, `maintenance`, `critical`. Title and text empty: withdrawn |
 | `hide` | `{keys}`, sorted, at most 100 | Introductions and pictures of these keys are not shown while the signer is an anchor node in force. Has no effect on anchor nodes' own |
+| `contact` | `{address}`: an e-mail address (`name@example.org`, plain ASCII, at most 254 bytes) or a plain `https://` page | How to reach whoever runs the node, for instance to appeal against a ban (which the anchor nodes decide together) or against a node's limits. Appeals go to the operators who decide, not to the authors of the program. Optional: an operator who keeps to themselves publishes none. Empty: none. Hidden together with the introduction by `hide` |
 
 - `GET /fed/v1/statements?since_seq=&limit=&if_root=`, `POST /fed/v1/statements`: exchange between nodes. Older nodes answer 404 and are left alone.
 - `POST /mesh/v1/statements`: from a client that signs for itself. `GET /mesh/v1/statements/{key_id}`: introduction, picture, `deactivated`, `hidden_by`, and the revision in force per kind.
 - `GET /mesh/v1/avatars?keys=<id>,<id>,...`: the pictures of up to 50 keys at once. `GET /avatar`: a page that makes an avatar code from a picture, in the browser alone.
 - `GET /mesh/v1/announcements`: current announcements, the most urgent first.
 - `GET /mesh/v1/nodes`: addresses clients can use. Every node looks for itself every 5 minutes: the address must be named by an anchor node or by a node an anchor node saw at work since yesterday, and a node of this network that names it must answer there. A client takes the list from any address it knows and moves on when one fails. `by_anchor: false` means only community nodes vouch for the address; they may answer whatever they like, so do not send people there unasked.
-- `POST /api/node/statement` (with `local_api_token`), or `bsb-mesh node set-bio | set-avatar | announce | hide-profile`: this node's own statements.
+- `POST /api/node/statement` (with `local_api_token`), or `bsb-mesh node set-bio | set-contact | set-avatar | announce | hide-profile`: this node's own statements.
 - `GET /api/mirror/nodes`: the same answer as `GET /mesh/v1/nodes`, under the address other clients of the old interface ask for when a user gives them one server and wants the rest found.
 
 ## 9. Native Decentralized Client API (`/mesh/v1/*`)

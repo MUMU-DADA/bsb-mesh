@@ -304,6 +304,9 @@ fn hidden_keys<C: DbConn + ?Sized>(
 pub struct Introduction {
     pub bio: String,
     pub avatar: Option<AvatarBody>,
+    /// How to reach whoever runs the key's node, if published (`ContactBody`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub contact: String,
     /// The owner switched the key off.
     pub deactivated: bool,
     /// Anchor nodes that hide introduction and picture (both are empty then).
@@ -322,18 +325,20 @@ pub fn introduction_of<C: DbConn + ?Sized>(
     if out.deactivated || trust.is_banned(key) {
         return Ok(out);
     }
-    for kind in [StatementKind::Bio, StatementKind::Avatar] {
+    for kind in [StatementKind::Bio, StatementKind::Avatar, StatementKind::Contact] {
         match load_statement(conn, kind, key)?.and_then(|s| s.body()).filter(|b| b.is_live()) {
             Some(StatementBody::Bio(b)) => out.bio = b.text,
             Some(StatementBody::Avatar(a)) if !a.looks_like_a_qr_code() => out.avatar = Some(a),
+            Some(StatementBody::Contact(c)) => out.contact = c.address,
             _ => {}
         }
     }
-    if !out.bio.is_empty() || out.avatar.is_some() {
+    if !out.bio.is_empty() || out.avatar.is_some() || !out.contact.is_empty() {
         if let Some(by) = hidden_keys(conn, trust)?.remove(key) {
             out.hidden_by = by;
             out.bio.clear();
             out.avatar = None;
+            out.contact.clear();
         }
     }
     Ok(out)
@@ -369,6 +374,31 @@ pub fn bios_of<C: DbConn + ?Sized>(
         if let Some(StatementBody::Bio(b)) = st.and_then(|s| s.body()) {
             if !b.text.is_empty() {
                 out.insert(key.to_string(), b.text);
+            }
+        }
+    }
+    if !out.is_empty() {
+        let found: Vec<&str> = out.keys().map(String::as_str).collect();
+        let off = deactivated_among(conn, &found)?;
+        let hidden = hidden_keys(conn, trust)?;
+        out.retain(|k, _| !off.contains(k) && !hidden.contains_key(k));
+    }
+    Ok(out)
+}
+
+/// The contacts to show for `keys` (see `ContactBody`); keys without one are left out, and so are
+/// keys whose owner switched them off or whose introduction the anchor nodes hide.
+pub fn contacts_of<C: DbConn + ?Sized>(
+    conn: &C,
+    trust: &TrustSnapshot,
+    keys: &[&str],
+) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for key in keys.iter().filter(|k| !trust.is_banned(k)) {
+        let st = load_statement(conn, StatementKind::Contact, key)?;
+        if let Some(StatementBody::Contact(c)) = st.and_then(|s| s.body()) {
+            if !c.address.is_empty() {
+                out.insert(key.to_string(), c.address);
             }
         }
     }

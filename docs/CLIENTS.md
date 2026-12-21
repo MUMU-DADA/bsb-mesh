@@ -122,6 +122,10 @@ Settings → "SponsorBlock" → switch on "Enable SponsorBlock" → "API Url". I
 - **SmartTube**: only a switch "Use alternative server", no address field.
 - **PipePipe**: segments are read from `https://sponsor.ajay.app/api/`, built in.
 
+## Banned or limited: whom to ask
+
+Bans are decided by a network's anchor nodes together and limits are each node's own setting, so appeals go to those operators, not to the authors of a client or of the node program. Where an operator published a contact, it is on the Governance page of any node's console (on the anchor cards) and on that node's own page; clients find it as `contact` of the nodes in `GET /mesh/v1/nodes`. Publishing one is up to the operator; when none of a network's anchor nodes does, the Governance page says that there is no way to appeal for now.
+
 ## Sources
 
 The source versions this page was checked against. Menu names may change when a client is updated.

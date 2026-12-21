@@ -84,6 +84,9 @@ pub struct SelfNodeStats {
     pub node_name: String,
     /// What this node says about itself (`node set-bio`), or empty.
     pub bio: String,
+    /// How to reach whoever runs this node (`node set-contact`), or empty: publishing one is up to
+    /// the operator.
+    pub contact: String,
     pub bridge_pubkey: String,
     pub public_url: String,
     pub genesis_hash: String,
@@ -210,6 +213,9 @@ pub struct AnchorNodeDto {
     /// On the starting list of the network definition.
     pub seed: bool,
     pub bridges: Vec<String>,
+    /// How to reach whoever runs it, for appeals against bans (which the anchor nodes decide
+    /// together); empty when its operator publishes none.
+    pub contact: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -223,6 +229,9 @@ struct CachedNetworkDbSnapshot {
     total_profiles: usize,
     pubkey_names: std::collections::HashMap<String, String>,
     self_bio: String,
+    /// Contacts of this node and of the anchor nodes, by key.
+    #[serde(default)]
+    contacts: BTreeMap<String, String>,
 }
 
 pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
@@ -295,6 +304,12 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
                         self_bio: crate::db::statements::bios_of(conn, &policy3.trust, &[&me])?
                             .remove(&me)
                             .unwrap_or_default(),
+                        contacts: {
+                            let mut keys: Vec<&str> =
+                                policy3.trust.anchors.iter().map(String::as_str).collect();
+                            keys.push(&me);
+                            crate::db::statements::contacts_of(conn, &policy3.trust, &keys)?
+                        },
                     })
                 })
                 .await?;
@@ -396,12 +411,14 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
                 node_name: pubkey_names.get(a).cloned().unwrap_or_default(),
                 seed: trust_snap.seed_pubkeys.contains(a),
                 bridges,
+                contact: cached_db.contacts.get(a).cloned().unwrap_or_default(),
             }
         })
         .collect();
 
     let self_pk = state.node_kp.pubkey_hex();
     let self_node_name = pubkey_names.get(&self_pk).cloned().unwrap_or_default();
+    let self_contact = cached_db.contacts.get(&self_pk).cloned().unwrap_or_default();
 
     NetworkStatsResponse {
         self_node: SelfNodeStats {
@@ -410,6 +427,7 @@ pub async fn build_network_stats(state: &AppState) -> NetworkStatsResponse {
             node_pubkey: self_pk,
             node_name: self_node_name,
             bio: cached_db.self_bio,
+            contact: self_contact,
             bridge_pubkey: state.bridge_kp.pubkey_hex(),
             public_url: state.config.node.public_url.clone(),
             genesis_hash: self_genesis.clone(),

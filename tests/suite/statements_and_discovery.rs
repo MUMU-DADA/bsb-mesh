@@ -12,8 +12,8 @@ use bsb_mesh::network::NetworkConfig;
 use bsb_mesh::protocol::{EventKind, EventOrigin, SegmentSubmitPayload, SignedEvent};
 use bsb_mesh::state::AppState;
 use bsb_mesh::statements::{
-    AccountBody, AnnouncementBody, AnnouncementLevel, AvatarBody, BioBody, HideBody, ServiceBody,
-    SignedStatement, StatementBody,
+    AccountBody, AnnouncementBody, AnnouncementLevel, AvatarBody, BioBody, ContactBody, HideBody,
+    ServiceBody, SignedStatement, StatementBody,
 };
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use serde_json::{json, Value};
@@ -416,6 +416,64 @@ async fn an_anchor_node_can_hide_an_introduction() {
     assert_eq!(shown(&k2).await["bio"], "second anchor");
     assert_eq!(hide(&user, false).await, 200);
     assert_eq!(shown(&user).await["bio"], "buy my things");
+}
+
+/// A contact for appeals: optional, published by the operator (an e-mail address or an https://
+/// page, nothing else), shown with the introduction and on the anchor nodes' cards of the console,
+/// hidden together with the introduction, and taken back with an empty one.
+#[tokio::test]
+async fn an_operator_can_publish_a_contact_for_appeals() {
+    let dir = crate::common::temp_dir("st_contact");
+    let (k1, k2) = (NodeKeyPair::generate(), NodeKeyPair::generate());
+    let (a, url) = spawn(cfg_of(&dir, "a", &net_of(&[&k1, &k2]), Some(&k1))).await;
+    let say_contact = |address: &str| {
+        let body = json!({ "kind": "contact", "address": address });
+        let url = format!("{url}/api/node/statement");
+        async move { post(url, Some("operator"), &body).await.0 }
+    };
+    let shown = |k: &NodeKeyPair| get(format!("{url}/mesh/v1/statements/{}", k.pubkey_hex()));
+    assert_eq!(shown(&k1).await["contact"], Value::Null, "nothing published, nothing shown");
+    assert_eq!(say_contact("write to me").await, 400);
+    assert_eq!(say_contact("http://example.org/appeals").await, 400);
+    assert_eq!(say_contact("ops@example.org").await, 200);
+    assert_eq!(shown(&k1).await["contact"], "ops@example.org");
+
+    // The other anchor node's, arriving from elsewhere; it shows on the cards of both.
+    let t = a.now_ms();
+    let page = StatementBody::Contact(ContactBody { address: "https://example.org/appeals".into() });
+    a.verify_and_merge_statements(vec![val(&say(&a, &k2, page, 1, t, None))]).await.unwrap();
+    let net = get(format!("{url}/fed/v1/network")).await;
+    assert_eq!(net["self_node"]["contact"], "ops@example.org");
+    let cards: Vec<(String, String)> = net["trust"]["anchor_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["pubkey"].as_str().unwrap().to_string(), n["contact"].as_str().unwrap().to_string()))
+        .collect();
+    assert!(cards.contains(&(k1.pubkey_hex(), "ops@example.org".into())), "{cards:?}");
+    assert!(cards.contains(&(k2.pubkey_hex(), "https://example.org/appeals".into())), "{cards:?}");
+
+    // Hidden with the introduction by an anchor node, back when shown again (as for introductions,
+    // an anchor node cannot hide another anchor node's).
+    let other = NodeKeyPair::generate();
+    let spam = StatementBody::Contact(ContactBody { address: "https://example.org/buy".into() });
+    a.verify_and_merge_statements(vec![val(&say(&a, &other, spam, 1, t, None))]).await.unwrap();
+    let hide = |k: &NodeKeyPair, on: bool| {
+        let body = json!({ "kind": "hide", "key": k.pubkey_hex(), "hidden": on });
+        let url = format!("{url}/api/node/statement");
+        async move { post(url, Some("operator"), &body).await.0 }
+    };
+    assert_eq!(shown(&other).await["contact"], "https://example.org/buy");
+    assert_eq!(hide(&other, true).await, 200);
+    assert_eq!(shown(&other).await["contact"], Value::Null);
+    assert_eq!(hide(&k2, true).await, 200);
+    assert_eq!(shown(&k2).await["contact"], "https://example.org/appeals");
+    assert_eq!(hide(&other, false).await, 200);
+    assert_eq!(shown(&other).await["contact"], "https://example.org/buy");
+
+    // An empty one takes it back.
+    assert_eq!(say_contact("").await, 200);
+    assert_eq!(shown(&k1).await["contact"], Value::Null);
 }
 
 /// Pictures: set with the operator's command, fetched in one go for a list, and gone when hidden,

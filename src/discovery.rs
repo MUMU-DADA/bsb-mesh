@@ -73,6 +73,10 @@ pub struct ServiceNode {
     pub node_pubkey: String,
     pub name: String,
     pub is_anchor: bool,
+    /// How to reach whoever runs the node (an e-mail address or an `https://` page), when its
+    /// operator published one: the anchor nodes' are where to appeal against a ban.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub contact: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -236,11 +240,15 @@ pub async fn listing(state: &AppState) -> Result<Vec<ServiceAddress>> {
     let trust = state.db.current_trust();
     let keys: Vec<String> = seen.iter().flat_map(|(_, s)| s.nodes.iter().cloned()).collect();
     let trust_q = trust.clone();
-    let names = state
+    let (names, contacts) = state
         .db
         .reader
         .with_db(move |conn| {
-            db_profiles::load_display_profiles_for_subjects(conn, &trust_q, None, &keys, &[])
+            let names =
+                db_profiles::load_display_profiles_for_subjects(conn, &trust_q, None, &keys, &[])?;
+            let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let contacts = db_statements::contacts_of(conn, &trust_q, &refs)?;
+            Ok((names, contacts))
         })
         .await?;
     let mut out: Vec<ServiceAddress> = seen
@@ -255,6 +263,7 @@ pub async fn listing(state: &AppState) -> Result<Vec<ServiceAddress>> {
                 .map(|n| ServiceNode {
                     name: names.resolve_node_name(&n),
                     is_anchor: trust.is_anchor(&n),
+                    contact: contacts.get(&n).cloned().unwrap_or_default(),
                     node_pubkey: n,
                 })
                 .collect(),

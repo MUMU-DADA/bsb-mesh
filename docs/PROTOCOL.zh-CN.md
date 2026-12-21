@@ -217,7 +217,7 @@ council_notice_secs=<u64>
   - `POST /api/node/cosign` — 仅限锚点节点。其他锚点节点已签发、尚未生效、且本节点未表态的封禁和隐藏：`{ dry_run, pending, shown, signed, left }`。对应命令 `bsb-mesh node cosign [--dry-run]`。
   - `POST /api/node/list-impact` — 请求 `{ add?: [节点密钥], remove?: [节点密钥] }`：按本节点持有的记录，算出这样变更锚点名单会让哪些裁定失效或开始生效（`{ impact: { anchors_now, anchors_then, needed_now, needed_then, kinds: [{ kind, lost, gained, lost_shown, gained_shown }] } }`）。不签名、不保存。对应命令 `bsb-mesh node list-impact`。
   - `GET /api/node/sources` — 未置顶的对等节点带来了什么（`[risk] sync_mode`）：`{ peers: [{ peer_url, records, authors, last_ms, pinned }] }`；加 `?peer=<地址>` 列出作者（再加 `&format=csv` 输出成 `ban-list` 可用的表格）。这是本节点自己的记录，不传给别人。对应命令 `bsb-mesh node sources`。
-  - `POST /api/node/statement` — 使用 `node.key` 签名并广播仅影响展示的 `SignedStatement`（请求 `{ kind: "bio" | "avatar" | "announcement" | "hide", ... }`，返回 `{ kind, rev, unchanged, expires_at }`）；在 `established` 之前即可调用。
+  - `POST /api/node/statement` — 使用 `node.key` 签名并广播仅影响展示的 `SignedStatement`（请求 `{ kind: "bio" | "avatar" | "announcement" | "hide" | "contact", ... }`，返回 `{ kind, rev, unchanged, expires_at }`）；在 `established` 之前即可调用。
 - **鉴权边界**：
   - 挂载在宽松的公共 CORS 层之外；任何携带 `Origin` 请求头或非 `none` 的 `Sec-Fetch-Site` 请求头的请求都会立即返回 `403 Forbidden`。
   - **始终要求恒定时间比对的 `Authorization: Bearer <token>`**（缺失或不匹配时返回 `401 Unauthorized`；不存在面向本地回环的无鉴权豁免）。令牌取自 `[node] local_api_token`（执行 `init`/`join` 时自动生成）；若旧配置文件中留空，则取自自动生成的 `0600` 权限文件 `<node_key_dir>/local_api.token`，并由 `bsb-mesh node` 自动读取。
@@ -236,13 +236,14 @@ council_notice_secs=<u64>
 | `service` | `{url}` | 节点在哪里接待客户端；空表示不接待。每 10 天重发一次，超过 45 天的不再采信 |
 | `announcement` | `{level, title, text, link}`，`expires_at` 最多 30 天后 | 签名者是现任锚点节点时显示。`level`：`info`、`maintenance`、`critical`。标题和正文都为空表示撤回 |
 | `hide` | `{keys}`，已排序，最多 100 个 | 签名者是现任锚点节点时，这些密钥的简介和头像不显示。对锚点节点自己的无效 |
+| `contact` | `{address}`：邮箱地址（`name@example.org`，纯 ASCII，最多 254 字节），或 `https://` 开头的普通网页地址 | 怎样联系这个节点的运营者，例如对封禁（由锚点共同决定）或某个节点的限速提出申诉。申诉找做决定的运营者，不找程序作者。可以不公开：运营者出于隐私不发也很正常。空表示没有。和简介一起被 `hide` 隐藏 |
 
 - `GET /fed/v1/statements?since_seq=&limit=&if_root=`、`POST /fed/v1/statements`：节点之间交换。旧版节点返回 404，不受影响。
 - `POST /mesh/v1/statements`：自己签名的客户端提交。`GET /mesh/v1/statements/{key_id}`：简介、头像、`deactivated`、`hidden_by`，以及每类声明当前的版本号。
 - `GET /mesh/v1/avatars?keys=<id>,<id>,...`：一次取最多 50 把密钥的头像。`GET /avatar`：头像制作页，图片只在浏览器里处理。
 - `GET /mesh/v1/announcements`：当前公告，最紧急的在前。
 - `GET /mesh/v1/nodes`：客户端可用的地址。每个节点每 5 分钟自己检查一遍：地址必须由锚点节点，或昨天以来被锚点节点见证在线的节点声明，并且那里确实有一个声明了该地址的本网节点应答。客户端从任何一个已知地址取得列表，某个地址失败就换下一个。`by_anchor: false` 表示只有社区节点为该地址担保；社区节点可以随意作答，不要在用户没有选择的情况下把人带过去。
-- `POST /api/node/statement`（需要 `local_api_token`），或 `bsb-mesh node set-bio | set-avatar | announce | hide-profile`：本节点自己的声明。
+- `POST /api/node/statement`（需要 `local_api_token`），或 `bsb-mesh node set-bio | set-contact | set-avatar | announce | hide-profile`：本节点自己的声明。
 - `GET /api/mirror/nodes`：与 `GET /mesh/v1/nodes` 的回答完全相同，地址是其他旧接口客户端在“用户给出一个服务器、其余自动发现”时会请求的那个。
 
 ## 9. 原生去中心化客户端 API（`/mesh/v1/*`）

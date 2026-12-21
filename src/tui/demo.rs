@@ -160,6 +160,7 @@ pub struct Stage {
     records: u64,
     name: String,
     bio: String,
+    contact: String,
     avatar: Value,
     announcements: Vec<Value>,
     anchors: Vec<usize>,
@@ -191,6 +192,7 @@ impl Stage {
             records: 5_173,
             name: name(0, lang),
             bio: lang.pick("A small machine in Tokyo, always on.", "东京的小机器，常年在线，欢迎使用。").into(),
+            contact: String::new(),
             avatar: avatar(),
             announcements: vec![json!({
                 "level": "maintenance",
@@ -735,6 +737,7 @@ impl Stage {
                 let text = |f: &str| b[f].as_str().unwrap_or("").to_string();
                 match b["kind"].as_str() {
                     Some("bio") => self.bio = text("text"),
+                    Some("contact") => self.contact = text("address"),
                     Some("avatar") if text("pixels").is_empty() => self.avatar = Value::Null,
                     Some("avatar") => self.avatar = json!({"palette": b["palette"], "pixels": b["pixels"]}),
                     _ => {
@@ -883,15 +886,20 @@ impl Stage {
     }
 
     fn introduction(&self, k: &str) -> Value {
-        let (bio, avatar) = match (0..5).find(|i| key(*i) == k) {
-            Some(0) => (self.bio.clone(), self.avatar.clone()),
+        let (bio, avatar, contact) = match (0..5).find(|i| key(*i) == k) {
+            Some(0) => (self.bio.clone(), self.avatar.clone(), self.contact.clone()),
             Some(1) => (
                 self.lang.pick("Runs on an old hard disk, slowly but surely.", "跑在老机械硬盘上，慢但是稳。").into(),
                 Value::Null,
+                "https://example.org/contact".into(),
             ),
-            _ => (String::new(), Value::Null),
+            _ => (String::new(), Value::Null, String::new()),
         };
-        json!({"bio": bio, "avatar": avatar, "deactivated": false, "hidden_by": []})
+        let mut v = json!({"bio": bio, "avatar": avatar, "deactivated": false, "hidden_by": []});
+        if !contact.is_empty() {
+            v["contact"] = json!(contact);
+        }
+        v
     }
 
     fn federation(&self) -> BsbStatsFederationMeta {

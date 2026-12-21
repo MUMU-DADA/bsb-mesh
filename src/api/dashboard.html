@@ -1127,6 +1127,10 @@ const I18N = {
     'cn.members.h': 'Anchor Nodes',
     'cn.mod.h': 'Moderation Actions',
     'cn.mod.hint': 'Take effect network-wide once signed by an anchor majority',
+    'cn.contact': 'Operator contact:',
+    'cn.appeal': 'Disagree with a ban or a hidden segment? The anchor nodes decide these together: ask their operators (contacts on the cards above). For the limits of a single node, ask the operator of that node.',
+    'cn.appealNone': "None of this network's anchor nodes publishes a contact, so for now there is no way to appeal.",
+    'nw.contact': 'Operator contact: ',
     'cn.res.h': 'Resolutions',
     'cn.st.est': 'Establishing roster',
     'cn.st.estD': 'Verifying with pinned peers.',
@@ -1734,6 +1738,10 @@ const I18N = {
     'cn.members.h': '锚点节点',
     'cn.mod.h': '管理动作',
     'cn.mod.hint': '由锚点节点多数签署后全网生效',
+    'cn.contact': '运营者联系方式：',
+    'cn.appeal': '对封禁或隐藏有异议？这些由锚点共同决定，请联系锚点的运营者（联系方式见上方各锚点卡片）。单个节点的限速，请联系那个节点的运营者。',
+    'cn.appealNone': '本网络的锚点都没有公开联系方式，所以暂时没有申诉途径。',
+    'nw.contact': '运营者联系方式：',
     'cn.res.h': '决议记录',
     'cn.st.est': '正在确立名单',
     'cn.st.estD': '正在向置顶节点核对。',
@@ -2679,6 +2687,7 @@ function renderNetwork() {
         <span class="badges">${roleBadge(tr.self_is_anchor ? 'anchor' : 'community', selfAnchor && selfAnchor.seed)}${sites.map(s => ' ' + `<span class="b" data-tip="${esc(siteNote)}">${esc(siteName(s))}</span>`).join('')}</span>
       </div>
       ${me.bio ? `<p class="bio">${esc(me.bio)}</p>` : howIntro(true)}
+      ${me.contact ? `<div class="meta">${esc(t('nw.contact'))}${contactLink(me.contact)}</div>` : ''}
       <div class="meta">${esc(t('nw.meta', { ver: me.version, up: span(me.uptime_secs), rules: tr.rules_version }))}${me.public_url ? ` · <span class="mono">${esc(me.public_url)}</span>` : ''}${(me.node_name || '').trim() ? '' : esc(t('nw.meta.nameHint'))}</div>
     </div><ul class="chk">${checks}</ul></div>`);
 
@@ -2971,10 +2980,15 @@ function renderCouncil() {
       <div class="row">${nodeWho(a.pubkey, a.node_name, shortId(a.pubkey), 36)}<span>${a.seed ? badge('', t('role.seed')) : ''} ${a.pubkey === me.node_pubkey ? badge('acc', t('cn.selfBadge')) : ''}</span></div>
       <div class="stat">${statMain}${num(m.proposals_created) ? esc(t('cn.mem.proposed', { n: int(m.proposals_created) })) : ''}${num(m.pending_open) ? ` · <b>${esc(t('cn.mem.pending', { n: int(m.pending_open) }))}</b>` : ''}</div>
       ${(a.bridges || []).map(b => `<div class="br">${esc(t('cn.bridge'))} <span class="mono">${esc(shortId(b))}</span>${b === me.bridge_pubkey ? ' ' + badge('acc', t('cn.selfBridge')) : ''}${copyBtn(b)}</div>`).join('')}
+      ${a.contact ? `<div class="br">${esc(t('cn.contact'))} ${contactLink(a.contact)}</div>` : ''}
     </div>`;
   }).join('') : `<div class="card" style="grid-column:1/-1">${empty(t('cn.members.empty'))}</div>`);
 
-  put('cn-mod', '<div class="facts four">' + [[t('cn.mod.bannedPk'), tr.banned_pubkeys], [t('cn.mod.bannedLegacy'), tr.banned_legacy_users], [t('cn.mod.hiddenSegs'), tr.hidden_segments], [t('cn.mod.lockedCats'), tr.locked_categories]].map(x => `<div><div class="l">${esc(x[0])}</div><div class="v" style="font-size:20px">${int(x[1])}</div></div>`).join('') + '</div>');
+  // Appeals go to the operators who decide (never to the authors of the program); an operator may
+  // well publish no contact, and when none of the anchor nodes does, the page says so plainly.
+  const appeal = !anchors.length ? '' : anchors.some(a => a.contact) ? t('cn.appeal') : t('cn.appealNone');
+  put('cn-mod', '<div class="facts four">' + [[t('cn.mod.bannedPk'), tr.banned_pubkeys], [t('cn.mod.bannedLegacy'), tr.banned_legacy_users], [t('cn.mod.hiddenSegs'), tr.hidden_segments], [t('cn.mod.lockedCats'), tr.locked_categories]].map(x => `<div><div class="l">${esc(x[0])}</div><div class="v" style="font-size:20px">${int(x[1])}</div></div>`).join('') + '</div>'
+    + (appeal ? `<p class="note">${esc(appeal)}</p>` : ''));
 
   const res = cd.resolutions || [];
   $('cn-sum').textContent = res.length ? t('cn.sum', {
@@ -3151,11 +3165,18 @@ function howIntro(isNode) {
     ? `<p>${esc(t('in.hNode'))}</p><div class="cmd"><code>${esc(cmd)}</code>${copyBtn(cmd)}</div>`
     : `<p>${esc(t('in.hUser'))}</p>`}<p><a class="link" href="/avatar">${esc(t('in.hAv'))} →</a></p></details>`;
 }
+// A published contact (e-mail address or https:// page; the node checked the form): a link to it.
+function contactLink(addr) {
+  const a = String(addr || '');
+  if (/^https:\/\//.test(a)) return `<a class="link" href="${esc(a)}" target="_blank" rel="noopener noreferrer">${esc(a.replace(/^https:\/\//, ''))}</a>`;
+  return `<a class="link" href="mailto:${esc(a)}">${esc(a)}</a>`;
+}
 function introBlock(x, isNode) {
   if (!x) return '';
   if (x.deactivated) return `<p style="margin-top:14px">${badge('warn', t('dr.off'))}</p>`;
   if ((x.hidden_by || []).length) return `<p class="bio muted">${esc(t('dr.bioHidden'))}</p>`;
   return `<p class="bio${x.bio ? '' : ' muted'}">${esc(x.bio || t('in.none'))}</p>`
+    + (x.contact ? `<p class="meta" style="margin-top:6px">${esc(t('nw.contact'))}${contactLink(x.contact)}</p>` : '')
     + (x.avatar ? `<p style="margin-top:8px"><a class="link" href="/avatar">${esc(t('av.mine'))} →</a></p>` : howIntro(isNode));
 }
 function closeDrawer() {

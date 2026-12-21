@@ -33,6 +33,8 @@ pub const MAX_ANNOUNCEMENT_TITLE_CHARS: usize = 80;
 pub const MAX_ANNOUNCEMENT_TEXT_CHARS: usize = 1_000;
 pub const MAX_ANNOUNCEMENT_DAYS: u64 = 30;
 pub const MAX_LINK_BYTES: usize = 300;
+/// The longest contact: an e-mail address (RFC 5321) or an `https://` page up to [`MAX_LINK_BYTES`].
+pub const MAX_EMAIL_BYTES: usize = 254;
 pub const MAX_HIDDEN_KEYS: usize = 100;
 /// A picture is `AVATAR_SIDE` x `AVATAR_SIDE` pixels in 16 colours of its own choice.
 pub const AVATAR_SIDE: usize = 32;
@@ -50,16 +52,18 @@ pub enum StatementKind {
     Service,
     Announcement,
     Hide,
+    Contact,
 }
 
 impl StatementKind {
-    pub const ALL: [StatementKind; 6] = [
+    pub const ALL: [StatementKind; 7] = [
         Self::Bio,
         Self::Avatar,
         Self::Account,
         Self::Service,
         Self::Announcement,
         Self::Hide,
+        Self::Contact,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -70,6 +74,7 @@ impl StatementKind {
             Self::Service => "service",
             Self::Announcement => "announcement",
             Self::Hide => "hide",
+            Self::Contact => "contact",
         }
     }
 
@@ -205,6 +210,24 @@ pub struct AnnouncementBody {
     pub link: String,
 }
 
+/// How to reach whoever runs the key's node, for instance to appeal against a ban or a limit. The
+/// people to ask are the operators who decided (the anchor nodes for bans, the node itself for its
+/// own limits), never the authors of the program. Saying nothing is just as normal: an operator who
+/// keeps to themselves publishes no contact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactBody {
+    /// An e-mail address or a plain `https://` page. Empty: no contact (any more).
+    pub address: String,
+}
+
+impl ContactBody {
+    /// Is `address` an e-mail address (as opposed to a page)?
+    pub fn is_email(&self) -> bool {
+        !self.address.starts_with("https://")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HideBody {
@@ -220,6 +243,7 @@ pub enum StatementBody {
     Service(ServiceBody),
     Announcement(AnnouncementBody),
     Hide(HideBody),
+    Contact(ContactBody),
 }
 
 fn bad(msg: impl Into<String>) -> ProtocolError {
@@ -277,6 +301,7 @@ impl StatementBody {
             Self::Service(_) => StatementKind::Service,
             Self::Announcement(_) => StatementKind::Announcement,
             Self::Hide(_) => StatementKind::Hide,
+            Self::Contact(_) => StatementKind::Contact,
         }
     }
 
@@ -288,6 +313,7 @@ impl StatementBody {
             Self::Service(b) => serde_json::to_value(b),
             Self::Announcement(b) => serde_json::to_value(b),
             Self::Hide(b) => serde_json::to_value(b),
+            Self::Contact(b) => serde_json::to_value(b),
         };
         v.map_err(|e| bad(e.to_string()))
     }
@@ -303,7 +329,13 @@ impl StatementBody {
             StatementKind::Service => Self::Service(typed(v)?),
             StatementKind::Announcement => Self::Announcement(typed(v)?),
             StatementKind::Hide => Self::Hide(typed(v)?),
+            StatementKind::Contact => Self::Contact(typed(v)?),
         })
+    }
+
+    /// The check a contact must pass (for a form that wants to say so before signing anything).
+    pub fn check_contact(&self) -> Result<(), ProtocolError> {
+        self.check(0, None)
     }
 
     /// Does the statement say anything, or does it take an earlier one back?
@@ -315,6 +347,7 @@ impl StatementBody {
             Self::Service(b) => !b.url.is_empty(),
             Self::Announcement(b) => !(b.title.is_empty() && b.text.is_empty()),
             Self::Hide(b) => !b.keys.is_empty(),
+            Self::Contact(b) => !b.address.is_empty(),
         }
     }
 
@@ -361,9 +394,42 @@ impl StatementBody {
                 }
                 Ok(())
             }
+            Self::Contact(b) if !b.address.is_empty() => {
+                if b.address.starts_with("https://") {
+                    check_link(&b.address)
+                } else if is_plain_email(&b.address) {
+                    Ok(())
+                } else {
+                    Err(bad("a contact is an e-mail address or a plain https:// address"))
+                }
+            }
             _ => Ok(()),
         }
     }
+}
+
+/// A plain e-mail address: `local@domain`, ASCII, without quotes, comments or blanks (anything a
+/// page could show as a `mailto:` link without surprises).
+pub fn is_plain_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    let local_ok = !local.is_empty()
+        && local.len() <= 64
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&b));
+    let labels: Vec<&str> = domain.split('.').collect();
+    let domain_ok = labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    s.len() <= MAX_EMAIL_BYTES && local_ok && domain_ok
 }
 
 pub fn is_key_id(s: &str) -> bool {
@@ -725,6 +791,45 @@ mod tests {
                 .collect();
             assert!(!picture(|x, y| px[y * 32 + x], "000fff").looks_like_a_qr_code());
         }
+    }
+
+    /// A contact is an e-mail address or a plain https:// page, or nothing; anything else is refused.
+    #[test]
+    fn contacts_are_an_address_a_page_or_nothing() {
+        let kp = NodeKeyPair::generate();
+        let sign = |address: &str| {
+            SignedStatement::build_and_sign(
+                &kp,
+                "net",
+                &StatementBody::Contact(ContactBody { address: address.into() }),
+                1,
+                T,
+                None,
+                0,
+            )
+        };
+        for good in ["", "ops@example.org", "first.last+appeals@mail.example.co.uk", "https://example.org/appeals"] {
+            assert!(sign(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "ops@example",
+            "ops@@example.org",
+            "ops at example.org",
+            "\"ops\"@example.org",
+            ".ops@example.org",
+            "ops@-example.org",
+            "http://example.org/appeals",
+            "https://user:pw@example.org/",
+            "mailto:ops@example.org",
+            " ops@example.org",
+            "联系@example.org",
+        ] {
+            assert!(sign(bad).is_err(), "{bad}");
+        }
+        let st = sign("ops@example.org").unwrap();
+        assert_eq!(st.kind, "contact");
+        assert!(st.is_known());
+        assert!(matches!(st.body(), Some(StatementBody::Contact(c)) if c.is_email()));
     }
 
     #[test]

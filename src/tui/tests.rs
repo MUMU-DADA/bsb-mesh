@@ -331,6 +331,14 @@ fn what_is_published_is_confirmed_first() {
     r.press(&[KeyCode::Esc]).go_to("简介").press(&[ENTER]).write("你好").press(&[YES]);
     assert!(matches!(&r.acted()[..], [Action::Statement(b)] if *b == json!({"kind": "bio", "text": "你好"})));
 
+    // A contact is an e-mail address or an https:// page; anything else is said to be wrong first.
+    r.press(&[KeyCode::Esc]).go_to("联系方式").press(&[ENTER]).write("随便写写");
+    assert!(r.acted().is_empty());
+    assert!(matches!(&r.app.modal, Modal::Message { is_error: true, .. }), "not a contact");
+    r.press(&[KeyCode::Esc]).go_to("联系方式").press(&[ENTER]).write("ops@example.org").press(&[YES]);
+    assert!(matches!(&r.acted()[..], [Action::Statement(b)]
+        if *b == json!({"kind": "contact", "address": "ops@example.org"})));
+
     r.press(&[KeyCode::Esc]).go_to("发布公告").press(&[ENTER, KeyCode::Char('2')]);
     r.write("维护").write("今晚").write("").write("99");
     assert!(matches!(&r.app.modal, Modal::Input { .. }), "99 days are too many");

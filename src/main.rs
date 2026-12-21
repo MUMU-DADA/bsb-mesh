@@ -578,6 +578,17 @@ enum NodeCliCommand {
         #[arg(long, default_value_t = false)]
         withdraw: bool,
     },
+    /// Publish or clear (`--clear`) how to reach whoever runs this node (optional; shown on the
+    /// node's pages and on every node's page as an anchor node's contact for appeals)
+    SetContact {
+        #[command(flatten)]
+        node: LocalNodeArgs,
+        /// An e-mail address or a plain https:// page
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        address: Option<String>,
+        #[arg(long, default_value_t = false)]
+        clear: bool,
+    },
     /// Set or clear (`--clear`) this node's picture (32x32 pixels, 16 colours)
     SetAvatar {
         #[command(flatten)]
@@ -2558,6 +2569,11 @@ async fn run_node_cli(cmd: NodeCliCommand) -> Result<()> {
             let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
             post_node_statement(&client, &base, &tok, &body).await?;
         }
+        NodeCliCommand::SetContact { node, address, clear: _ } => {
+            let body = serde_json::json!({ "kind": "contact", "address": address.unwrap_or_default() });
+            let (base, tok) = resolve_endpoint(&node.config, node.url, node.token)?;
+            post_node_statement(&client, &base, &tok, &body).await?;
+        }
         NodeCliCommand::SetAvatar { node, code, clear: _ } => {
             let code = code.unwrap_or_default();
             let (palette, pixels) = match code.trim().split_once('.') {
@@ -3852,6 +3868,10 @@ fn localize_clap_command(cmd: clap::Command, locale: Locale) -> clap::Command {
             let c = set_arg_help(c, "link", "可选：详情页地址，必须是 https://");
             let c = set_arg_help(c, "days", "多少天后自动消失（1 到 30）");
             set_arg_help(c, "withdraw", "撤回本节点的公告")
+        });
+        let s = localize_sub(s, "set-contact", |c| {
+            let c = c.about("公开或清除（--clear）本节点运营者的联系方式（可选；显示在本节点的页面上，锚点节点的还会作为申诉渠道显示在全网各节点的页面上）");
+            set_arg_help(c, "address", "邮箱地址，或 https:// 开头的网页地址")
         });
         let s = localize_sub(s, "set-avatar", |c| {
             let c = c.about("设置或清除（--clear）本节点的头像（32×32 像素，16 色）");

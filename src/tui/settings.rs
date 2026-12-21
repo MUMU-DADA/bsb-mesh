@@ -29,6 +29,7 @@ use std::path::PathBuf;
 pub enum Ask {
     Rename,
     Bio,
+    Contact,
     Avatar,
     AnnouncementTitle,
     AnnouncementText,
@@ -73,6 +74,7 @@ pub enum Item {
     // The running node
     Name,
     Bio,
+    Contact,
     Avatar,
     Announce,
     Withdraw,
@@ -111,7 +113,7 @@ fn items(app: &App) -> Vec<Item> {
     let w = &app.wizard;
     let mut out = vec![Interface, Language, Mouse];
     if app.online && app.target.token.is_some() {
-        out.extend([Node, Name, Bio, Avatar]);
+        out.extend([Node, Name, Bio, Contact, Avatar]);
         if app.is_anchor() {
             out.extend([Announce, Withdraw]);
         }
@@ -204,6 +206,19 @@ impl App {
                     lang.pick("Introduction", "节点简介"),
                     lang.pick("One or two sentences about this node.", "用一两句话介绍这个节点。留空就是清掉。"),
                     MAX_BIO_CHARS,
+                    now,
+                );
+            }
+            Item::Contact => {
+                let now = self.intros.get(&self.own_key()).map(|i| text(&i["contact"])).unwrap_or_default();
+                self.ask(
+                    Ask::Contact,
+                    lang.pick("Contact of the operator", "运营者联系方式"),
+                    lang.pick(
+                        "An e-mail address or an https:// page, for appeals against bans or limits. Optional: empty publishes none.",
+                        "邮箱或 https:// 开头的网页，供用户对封禁或限速提出申诉。可以不填：留空就是不公开。",
+                    ),
+                    crate::statements::MAX_LINK_BYTES,
                     now,
                 );
             }
@@ -427,6 +442,34 @@ impl App {
                     lang.pick("Publish this introduction?", "发布这段简介？"),
                     body,
                     Action::Statement(json!({ "kind": "bio", "text": value })),
+                );
+            }
+            Ask::Contact => {
+                let contact = crate::statements::ContactBody { address: value.clone() };
+                let fine = value.is_empty()
+                    || crate::statements::StatementBody::Contact(contact).check_contact().is_ok();
+                if !fine {
+                    self.modal = bad(
+                        lang.pick("This is no contact", "这不是联系方式"),
+                        lang.pick(
+                            "Write an e-mail address (name@example.org) or a page that starts with https://.",
+                            "请写邮箱（name@example.org）或以 https:// 开头的网页地址。",
+                        ),
+                    );
+                    return;
+                }
+                let body = if value.is_empty() {
+                    lang.pick("The node will publish no contact.", "本节点将不公开联系方式。").to_string()
+                } else {
+                    match lang {
+                        Locale::En => format!("{value}\n\nEveryone can see it, on every node's pages."),
+                        Locale::ZhCn => format!("{value}\n\n所有人都能看到，全网各节点的页面上都会显示。"),
+                    }
+                };
+                self.confirm(
+                    lang.pick("Publish this contact?", "公开这个联系方式？"),
+                    body,
+                    Action::Statement(json!({ "kind": "contact", "address": value })),
                 );
             }
             Ask::Avatar => {
@@ -685,6 +728,10 @@ fn line_of(app: &App, item: Item, here: bool, columns: usize) -> Line<'static> {
             let bio = intro.map(|i| text(&i["bio"])).filter(|b| !b.is_empty());
             (lang.pick("Introduction", "简介"), bio.unwrap_or_else(none))
         }
+        Item::Contact => {
+            let contact = intro.map(|i| text(&i["contact"])).filter(|c| !c.is_empty());
+            (lang.pick("Contact", "联系方式"), contact.unwrap_or_else(|| lang.pick("not published", "未公开").into()))
+        }
         Item::Avatar => {
             let has = intro.is_some_and(|i| i["avatar"].is_object());
             (lang.pick("Picture", "头像"), if has { lang.pick("set", "已设置").into() } else { none() })
@@ -804,12 +851,18 @@ fn draw_side(f: &mut Frame, area: Rect, app: &App, item: Item) {
             }
             lang.pick("Own announcement", "本节点的公告")
         }
-        Item::Name | Item::Bio | Item::Avatar => {
+        Item::Name | Item::Bio | Item::Contact | Item::Avatar => {
             let intro = app.intros.get(&app.own_key());
             let name = app.monitor.as_ref().map(|m| text(&m["node_name"])).unwrap_or_default();
             lines.push(Line::from(Span::styled(format!(" {name}"), bold())));
             if let Some(bio) = intro.map(|i| text(&i["bio"])).filter(|b| !b.is_empty()) {
                 lines.push(Line::from(format!(" {bio}")));
+            }
+            if let Some(contact) = intro.map(|i| text(&i["contact"])).filter(|c| !c.is_empty()) {
+                lines.push(Line::from(Span::styled(
+                    format!(" {} {contact}", lang.pick("Contact:", "联系方式：")),
+                    soft(),
+                )));
             }
             let picture = intro
                 .and_then(|i| serde_json::from_value::<AvatarBody>(i["avatar"].clone()).ok())

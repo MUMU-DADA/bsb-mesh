@@ -8,7 +8,8 @@ use crate::db::{profiles as db_profiles, statements as db_statements};
 use crate::federation::{broadcast_statements, FedStatementsPage};
 use crate::state::{AppState, MAX_BAD_SIGS_PER_IP_PER_MIN};
 use crate::statements::{
-    is_key_id, AnnouncementBody, AnnouncementLevel, AvatarBody, BioBody, HideBody, StatementBody,
+    is_key_id, AnnouncementBody, AnnouncementLevel, AvatarBody, BioBody, ContactBody, HideBody,
+    StatementBody,
     StatementKind, MAX_ANNOUNCEMENT_DAYS,
 };
 use axum::{
@@ -341,6 +342,10 @@ pub enum NodeStatementBody {
         key: String,
         hidden: bool,
     },
+    /// How to reach whoever runs this node (an e-mail address or an https:// page); empty: none.
+    Contact {
+        address: String,
+    },
 }
 
 /// `POST /api/node/statement`: let this node say something, signed with its own key.
@@ -363,6 +368,9 @@ pub async fn post_node_statement(
     let (body, expires_at) = match req {
         NodeStatementBody::Bio { text } => {
             (StatementBody::Bio(BioBody { text: text.trim().to_string() }), None)
+        }
+        NodeStatementBody::Contact { address } => {
+            (StatementBody::Contact(ContactBody { address: address.trim().to_string() }), None)
         }
         NodeStatementBody::Avatar { palette, pixels } => {
             let avatar = AvatarBody { palette, pixels };

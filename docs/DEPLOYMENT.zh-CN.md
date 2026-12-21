@@ -577,4 +577,6 @@ bsb-mesh node cosign --dry-run            # 其他锚点节点已签、还在等
 bsb-mesh node cosign                      # 附议
 ```
 
-表格第一行是列名，列为 `subject_type`（`pubkey`、`legacy_user`、`segment`）、`subject_id`，以及可选的 `action`（`ban`、`hide`、`revoke`）、`reason`、`expires_days`；其余的列会被忽略。一条声明要有超过半数的锚点节点作出同样表态才生效（[ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 4.1 节），所以三个锚点节点里只有一个签了清单时什么都不会改变，要等第二个也签发这份清单，或用 `cosign` 附议。本节点没有任何记录的对象默认不签，除非加上 `--include-unknown`。请在用户看得到的地方（公告、接入说明页）公布申诉的联系方式。
+表格第一行是列名，列为 `subject_type`（`pubkey`、`legacy_user`、`segment`）、`subject_id`，以及可选的 `action`（`ban`、`hide`、`revoke`）、`reason`、`expires_days`；其余的列会被忽略。一条声明要有超过半数的锚点节点作出同样表态才生效（[ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 4.1 节），所以三个锚点节点里只有一个签了清单时什么都不会改变，要等第二个也签发这份清单，或用 `cosign` 附议。本节点没有任何记录的对象默认不签，除非加上 `--include-unknown`。
+
+**申诉联系方式**（可选）：封禁要撤回，签发 `revoke` 即可（同一张表，`action` 写 `revoke`）；但被误封的人得知道找谁。`bsb-mesh node set-contact --address <邮箱或 https:// 网页>`（或 TUI 设置页的「联系方式」）会把它公开成签名声明：本节点的页面上显示，锚点节点的还会出现在全网各节点「治理」页的锚点卡片上，扩展也能取到（`GET /mesh/v1/nodes` 的 `contact`）。申诉要找做决定的运营者，不是程序作者。也可以不公开，出于隐私不发很正常；一个网络的锚点都不公开时，页面会照实写明暂时没有申诉途径。`--clear` 撤回。

@@ -2598,6 +2598,7 @@
         "type": "object",
         "properties": {
           "bio": {"type": "string"},
+          "contact": {"type": "string", "description": "How to reach whoever runs the key's node (an e-mail address or an https:// page), only when published."},
           "avatar": {"oneOf": [{"$ref": "#/components/schemas/Avatar"}, {"type": "null"}]},
           "deactivated": {"type": "boolean"},
           "hidden_by": {"type": "array", "items": {"type": "string"}}
@@ -2926,7 +2927,8 @@
                     "properties": {
                       "node_pubkey": {"type": "string"},
                       "name": {"type": "string"},
-                      "is_anchor": {"type": "boolean"}
+                      "is_anchor": {"type": "boolean"},
+                      "contact": {"type": "string", "description": "How to reach whoever runs the node (an e-mail address or an https:// page), only when its operator published one. The anchor nodes' are where to appeal against a ban."}
                     }
                   }
                 },
