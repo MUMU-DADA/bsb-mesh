@@ -1,4 +1,5 @@
-//! Page 4: slow requests, errors and refusals, from the list the node keeps in memory.
+//! Page 4: slow requests, errors and refusals, from the list the node keeps in memory, and where
+//! the requests of the browser extension come from.
 
 use super::theme::*;
 use super::{first_shown, moved, App, List};
@@ -57,6 +58,98 @@ fn kind_word(kind: &str, lang: Locale) -> (&'static str, Color) {
         "genesis_chunk_error" => (lang.pick("download", "下载中断"), WARN),
         _ => (lang.pick("other", "其他"), SOFT),
     }
+}
+
+/// The words of the extension's mark (`ch=`, `platform=`, `os=`) as the operator reads them.
+fn client_word(word: &str, lang: Locale) -> String {
+    let known = [
+        ("dev", "dev build", "开发版"),
+        ("cws", "Chrome store", "Chrome 商店"),
+        ("edge-store", "Edge store", "Edge 商店"),
+        ("amo", "Firefox add-ons", "Firefox 商店"),
+        ("github", "GitHub", "GitHub"),
+        ("chrome", "Chrome", "Chrome"),
+        ("edge", "Edge", "Edge"),
+        ("firefox", "Firefox", "Firefox"),
+        ("safari", "Safari", "Safari"),
+        ("opera", "Opera", "Opera"),
+        ("windows", "Windows", "Windows"),
+        ("macos", "macOS", "macOS"),
+        ("linux", "Linux", "Linux"),
+        ("android", "Android", "Android"),
+        ("ios", "iOS", "iOS"),
+        ("chromeos", "ChromeOS", "ChromeOS"),
+        ("other", "other", "其他"),
+    ];
+    match known.iter().find(|k| k.0 == word) {
+        Some((_, en, zh)) => lang.pick(en, zh).to_string(),
+        None => clean(word),
+    }
+}
+
+/// `n` of `total` as a whole percentage; a small share that is not nothing is `<1%`.
+fn share(n: u64, total: u64) -> String {
+    match (n, total) {
+        (_, 0) => "–".into(),
+        _ if n * 100 < total => "<1%".into(),
+        _ => format!("{}%", (n * 100 + total / 2) / total),
+    }
+}
+
+/// The largest shares first; past `most` the rest is put together as "other".
+fn shares(counts: &Value, total: u64, most: usize, lang: Locale) -> String {
+    let mut list: Vec<(String, u64)> = counts
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), num(v)))
+        .filter(|(k, n)| *n > 0 && k != "other")
+        .collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut rest = num(&counts["other"]);
+    if list.len() > most {
+        rest += list.split_off(most).iter().map(|(_, n)| n).sum::<u64>();
+    }
+    if rest > 0 {
+        list.push(("other".into(), rest));
+    }
+    let parts: Vec<String> =
+        list.iter().map(|(k, n)| format!("{} {}", client_word(k, lang), share(*n, total))).collect();
+    if parts.is_empty() {
+        "–".into()
+    } else {
+        parts.join("   ")
+    }
+}
+
+/// Requests of the browser extension since the node started, by the mark it sends: where the copy
+/// came from, browser, system and version. (Counts only; nothing tells one user from another.)
+fn draw_clients(f: &mut Frame, area: Rect, c: &Value, lang: Locale) {
+    let total = num(&c["requests"]);
+    let title = match lang {
+        Locale::En => format!("Extension requests since start: {}", thousands(total)),
+        Locale::ZhCn => format!("扩展请求（自启动以来 {} 次）", thousands(total)),
+    };
+    let lines = if total == 0 {
+        vec![Line::from(Span::styled(
+            lang.pick(" None since the node was started.", " 节点启动以来还没有扩展的请求。"),
+            soft(),
+        ))]
+    } else {
+        // (As wide as the names of the details below, so that both line up.)
+        let w = 8;
+        let row = |name: &str, key: &str, most: usize| {
+            let room = (area.width as usize).saturating_sub(2 + w + 2);
+            field(name, w, fit(&shares(&c[key], total, most, lang), room))
+        };
+        vec![
+            row(lang.pick("Source", "来源"), "channels", 5),
+            row(lang.pick("Browser", "浏览器"), "platforms", 5),
+            row(lang.pick("System", "系统"), "systems", 6),
+            row(lang.pick("Version", "版本"), "versions", 4),
+        ]
+    };
+    f.render_widget(Paragraph::new(lines).block(panel(title)), area);
 }
 
 fn entries(app: &App) -> Vec<&Value> {
@@ -119,7 +212,19 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     }
     let list = entries(app);
     let at = position(&list, app.log_at);
-    let [top, one] = Layout::vertical([Constraint::Min(0), Constraint::Length(6)]).areas(area);
+    let clients = app.monitor.as_ref().map(|m| &m["extension_clients"]).filter(|c| c.is_object());
+    let wanted = match clients {
+        None => 0,
+        Some(c) if num(&c["requests"]) == 0 => 3,
+        Some(_) => 6,
+    };
+    // (The log keeps at least eight lines: in a small window the counts are left out.)
+    let room = if area.height >= 6 + wanted + 8 { wanted } else { 0 };
+    let [top, mid, one] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(room), Constraint::Length(6)]).areas(area);
+    if let Some(c) = clients.filter(|_| room > 0) {
+        draw_clients(f, mid, c, lang);
+    }
 
     let mut filters = vec![Span::raw(" ")];
     for which in Filter::ALL {

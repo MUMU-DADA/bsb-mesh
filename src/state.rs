@@ -297,8 +297,97 @@ pub struct TrafficMinutePoint {
 /// Fixed upper bounds (ms) for the first 7 HTTP duration buckets; the 8th bucket is `+Inf`.
 pub const HTTP_LATENCY_BUCKET_BOUNDS_MS: [u64; 7] = [1, 5, 20, 100, 250, 1000, 5000];
 
+/// Requests of the bsb-mesh browser extension, counted by the mark it puts into `Accept`
+/// (`application/json;client=bsb-mesh-extension;v=0.8.1;ch=cws;platform=chrome;os=windows`, see the
+/// extension's `client-mark.ts`): where the copy came from, the browser, the system and the version.
+/// Only known words are counted (anything else is "other"), nothing that tells people apart is
+/// kept, the counts live in memory until the node stops, and only the operator sees them
+/// (`/api/localMonitor` with the local token).
+#[derive(Default)]
+pub struct ExtensionClients {
+    total: AtomicU64,
+    channels: [AtomicU64; EXT_CHANNELS.len()],
+    platforms: [AtomicU64; EXT_PLATFORMS.len()],
+    systems: [AtomicU64; EXT_SYSTEMS.len()],
+    /// At most [`EXT_MAX_VERSIONS`] versions; requests of further ones count as "other".
+    versions: StdMutex<BTreeMap<String, u64>>,
+}
+
+/// The words the extension uses (`ClientChannel`, `ClientPlatform`, `ClientOs`); "other" last.
+pub const EXT_CHANNELS: [&str; 6] = ["dev", "cws", "edge-store", "amo", "github", "other"];
+pub const EXT_PLATFORMS: [&str; 6] = ["chrome", "edge", "firefox", "safari", "opera", "other"];
+pub const EXT_SYSTEMS: [&str; 7] = ["windows", "macos", "linux", "android", "ios", "chromeos", "other"];
+pub const EXT_MAX_VERSIONS: usize = 32;
+
+/// What the operator sees: counts since the node started, only the non-zero ones.
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize, PartialEq)]
+pub struct ExtensionClientsView {
+    pub requests: u64,
+    pub channels: BTreeMap<String, u64>,
+    pub platforms: BTreeMap<String, u64>,
+    pub systems: BTreeMap<String, u64>,
+    pub versions: BTreeMap<String, u64>,
+}
+
+impl ExtensionClients {
+    /// Count one request whose `Accept` is `accept`, if it carries the extension's mark.
+    pub fn record(&self, accept: &str) {
+        if !accept.contains("client=bsb-mesh-extension") {
+            return;
+        }
+        let (mut client, mut version, mut channel, mut platform, mut system) = ("", "", "", "", "");
+        for part in accept.split([';', ',']) {
+            let Some((k, v)) = part.split_once('=') else { continue };
+            let v = v.trim().trim_matches('"');
+            match k.trim() {
+                "client" => client = v,
+                "v" => version = v,
+                "ch" => channel = v,
+                "platform" => platform = v,
+                "os" => system = v,
+                _ => {}
+            }
+        }
+        if client != "bsb-mesh-extension" {
+            return;
+        }
+        let slot = |words: &[&str], v: &str| words.iter().position(|w| *w == v).unwrap_or(words.len() - 1);
+        self.total.fetch_add(1, Ordering::Relaxed);
+        self.channels[slot(&EXT_CHANNELS, channel)].fetch_add(1, Ordering::Relaxed);
+        self.platforms[slot(&EXT_PLATFORMS, platform)].fetch_add(1, Ordering::Relaxed);
+        self.systems[slot(&EXT_SYSTEMS, system)].fetch_add(1, Ordering::Relaxed);
+        let plain_version = !version.is_empty()
+            && version.len() <= 16
+            && version.split('.').count() <= 4
+            && version.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        let mut versions = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+        let known = plain_version && (versions.contains_key(version) || versions.len() < EXT_MAX_VERSIONS);
+        *versions.entry(if known { version } else { "other" }.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn view(&self) -> ExtensionClientsView {
+        let counts = |words: &[&str], cells: &[AtomicU64]| -> BTreeMap<String, u64> {
+            words
+                .iter()
+                .zip(cells)
+                .map(|(w, c)| (w.to_string(), c.load(Ordering::Relaxed)))
+                .filter(|(_, n)| *n > 0)
+                .collect()
+        };
+        ExtensionClientsView {
+            requests: self.total.load(Ordering::Relaxed),
+            channels: counts(&EXT_CHANNELS, &self.channels),
+            platforms: counts(&EXT_PLATFORMS, &self.platforms),
+            systems: counts(&EXT_SYSTEMS, &self.systems),
+            versions: self.versions.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+}
+
 /// Lock-free local-only HTTP traffic counters, 8-bucket latency histogram & 60-minute ring buffer.
 pub struct LocalTrafficMetrics {
+    /// Requests of the browser extension by the mark it sends (shown to the operator only).
+    pub clients: ExtensionClients,
     pub bsb_prefix_reads: AtomicU64,
     pub bsb_direct_reads: AtomicU64,
     pub stats_and_ui_reads: AtomicU64,
@@ -326,6 +415,7 @@ pub struct LocalTrafficMetrics {
 impl Default for LocalTrafficMetrics {
     fn default() -> Self {
         Self {
+            clients: ExtensionClients::default(),
             bsb_prefix_reads: AtomicU64::new(0),
             bsb_direct_reads: AtomicU64::new(0),
             stats_and_ui_reads: AtomicU64::new(0),
@@ -4807,5 +4897,37 @@ impl AppState {
             });
         }
         Ok((node_pk, norm, next_rev, false))
+    }
+}
+
+#[cfg(test)]
+mod extension_clients_tests {
+    use super::*;
+
+    /// Only the extension's mark counts, only known words are kept, and versions are capped.
+    #[test]
+    fn the_extension_mark_is_counted_by_known_words_only() {
+        let c = ExtensionClients::default();
+        c.record("application/json;client=bsb-mesh-extension;v=0.8.1;ch=cws;platform=chrome;os=windows");
+        c.record("application/json; client=bsb-mesh-extension; v=0.8.0; ch=amo; platform=firefox; os=linux");
+        c.record("application/json;client=bsb-mesh-extension;v=0.8.1;ch=somewhere;platform=netscape;os=beos");
+        c.record("application/json;client=bsb-mesh-extension;v=<script>;ch=dev");
+        c.record("application/json;client=bsb-mesh-extension-fake;v=9.9.9;ch=cws");
+        c.record("application/json, text/plain, */*");
+        let v = c.view();
+        assert_eq!(v.requests, 4);
+        let map = |pairs: &[(&str, u64)]| pairs.iter().map(|(k, n)| (k.to_string(), *n)).collect::<BTreeMap<_, _>>();
+        assert_eq!(v.channels, map(&[("amo", 1), ("cws", 1), ("dev", 1), ("other", 1)]));
+        assert_eq!(v.platforms, map(&[("chrome", 1), ("firefox", 1), ("other", 2)]));
+        assert_eq!(v.systems, map(&[("linux", 1), ("other", 2), ("windows", 1)]));
+        assert_eq!(v.versions, map(&[("0.8.0", 1), ("0.8.1", 2), ("other", 1)]));
+
+        let many = ExtensionClients::default();
+        for i in 0..(EXT_MAX_VERSIONS + 5) {
+            many.record(&format!("application/json;client=bsb-mesh-extension;v=1.0.{i};ch=cws"));
+        }
+        let v = many.view();
+        assert_eq!(v.versions.len(), EXT_MAX_VERSIONS + 1);
+        assert_eq!(v.versions["other"], 5);
     }
 }

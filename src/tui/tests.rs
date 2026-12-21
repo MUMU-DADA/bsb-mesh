@@ -239,6 +239,40 @@ fn every_page_fits_every_window() {
 }
 
 #[test]
+fn the_log_page_counts_the_extension_by_its_mark() {
+    let mut r = Rig::running(Locale::ZhCn);
+    let mut m = monitor(4200);
+    m["extension_clients"] = json!({
+        "requests": 200,
+        "channels": {"cws": 150, "github": 49, "dev": 1},
+        "platforms": {"chrome": 120, "edge": 80},
+        "systems": {"windows": 200},
+        "versions": {"0.8.1": 120, "0.8.0": 40, "0.7.2": 20, "0.7.1": 10, "0.7.0": 6, "0.6.0": 3, "other": 1}
+    });
+    r.app.on_event(Event::Monitor { answer: Ok(m.clone()), own: Own::default(), secs: 1 });
+    r.app.open(Page::Logs);
+    // (The wide characters are followed by a blank in this text.)
+    let shown = r.screen(100, 30).replace(' ', "");
+    for w in [
+        "扩展请求（自启动以来200次）", "Chrome商店75%GitHub25%开发版<1%", "Chrome60%Edge40%", "Windows100%",
+        "0.8.160%0.8.020%0.7.210%0.7.15%其他5%", "1890ms",
+    ] {
+        assert!(shown.contains(w), "{w}\n{shown}");
+    }
+    // A small window keeps the log and leaves the counts out.
+    let small = r.screen(80, 19).replace(' ', "");
+    assert!(small.contains("1890ms") && !small.contains("扩展请求"), "{small}");
+    // None yet: one quiet line.
+    m["extension_clients"] = json!({"requests": 0, "channels": {}, "platforms": {}, "systems": {}, "versions": {}});
+    r.app.on_event(Event::Monitor { answer: Ok(m.clone()), own: Own::default(), secs: 1 });
+    assert!(r.screen(100, 30).contains("节点启动以来还没有扩展的请求。"));
+    // An older node, or no token: no panel.
+    m.as_object_mut().unwrap().remove("extension_clients");
+    r.app.on_event(Event::Monitor { answer: Ok(m), own: Own::default(), secs: 1 });
+    assert!(!r.screen(100, 30).contains("扩展请求"));
+}
+
+#[test]
 fn the_front_page_shows_what_was_agreed() {
     let r = Rig::running(Locale::ZhCn);
     // (The wide characters are followed by a blank in this text.)

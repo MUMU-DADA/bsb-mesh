@@ -982,6 +982,9 @@ pub async fn track_local_http_traffic(
     let method_static = static_http_method(req.method());
     let category = classify_route(req.method(), eff_path);
     let route_tpl = AuditRouteTemplate::from_path(eff_path);
+    if let Some(accept) = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
+        state.traffic.clients.record(accept);
+    }
 
     // `pow_ms`: proof of work the node computed for this request. It counts in the traffic
     // figures but not in the slow-request log.
@@ -1169,6 +1172,10 @@ pub struct LocalMonitorResponse {
     /// Whether `recent_audit_logs` is filled in: only for requests carrying `local_api_token`.
     pub audit_logs_visible: bool,
     pub recent_audit_logs: Vec<AuditLogEntryDto>,
+    /// Requests of the browser extension since the node started, by where the copy came from,
+    /// browser, system and version: like the audit log, only with `local_api_token`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_clients: Option<crate::state::ExtensionClientsView>,
     pub recent_events: Vec<LocalMonitorEventDto>,
 }
 
@@ -1432,6 +1439,7 @@ pub async fn get_local_monitor(State(state): State<AppState>, headers: HeaderMap
         } else {
             Vec::new()
         },
+        extension_clients: audit_logs_visible.then(|| state.traffic.clients.view()),
         recent_events,
     };
 

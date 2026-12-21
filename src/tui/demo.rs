@@ -591,9 +591,24 @@ impl Stage {
             logs_dropped_total: 0,
             audit_logs_visible: true,
             recent_audit_logs: self.logs.iter().cloned().collect(),
+            extension_clients: Some(self.extension_clients()),
             recent_events: Vec::new(),
         })
         .merged("recent_events", json!(self.events))
+    }
+
+    /// Made-up shares of the extension's channels, growing with the demo's clock.
+    fn extension_clients(&self) -> crate::state::ExtensionClientsView {
+        let n = 400 + self.seconds * 3;
+        let part = |pct: u64| n * pct / 100;
+        let map = |pairs: &[(&str, u64)]| pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        crate::state::ExtensionClientsView {
+            requests: n,
+            channels: map(&[("cws", part(71)), ("github", part(17)), ("amo", part(9)), ("dev", n - part(71) - part(17) - part(9))]),
+            platforms: map(&[("chrome", part(64)), ("edge", part(24)), ("firefox", n - part(64) - part(24))]),
+            systems: map(&[("windows", part(70)), ("macos", part(18)), ("linux", n - part(70) - part(18))]),
+            versions: map(&[("0.8.1", part(83)), ("0.8.0", n - part(83))]),
+        }
     }
 
     pub fn metrics(&self) -> String {

@@ -663,6 +663,19 @@ async fn zero_pii_bounded_audit_logging_folding_caps_and_new_prometheus_metrics(
     let lines = state.audit.take_captured_lines();
     assert!(!lines.is_empty());
 
+    // The extension's mark in `Accept` is counted by its words; anything else is "other", and
+    // other programs are not counted at all.
+    for accept in [
+        "application/json;client=bsb-mesh-extension;v=0.8.1;ch=cws;platform=chrome;os=windows",
+        "application/json;client=bsb-mesh-extension;v=0.8.1;ch=amo;platform=firefox;os=linux",
+        "application/json;client=bsb-mesh-extension;v=0.8.1-<b>;ch=nonsense;platform=chrome;os=windows",
+        "application/json;client=someone-else;v=1;ch=cws;platform=chrome;os=windows",
+        "application/json",
+    ] {
+        let r = http.get(format!("{base}/api/status")).header("Accept", accept).send().await.unwrap();
+        assert!(r.status().is_success());
+    }
+
     // Without the operator's token the audit log stays closed; the numbers are open.
     for token in [None, Some("not-the-token")] {
         let mut req = http.get(format!("{base}/api/localMonitor"));
@@ -673,6 +686,7 @@ async fn zero_pii_bounded_audit_logging_folding_caps_and_new_prometheus_metrics(
         assert_eq!(open["audit_logs_visible"], false);
         assert_eq!(open["recent_audit_logs"], json!([]));
         assert!(open["logs_dropped_total"].is_number());
+        assert!(open.get("extension_clients").is_none(), "{open}");
     }
 
     let mon_text = http
@@ -727,6 +741,16 @@ async fn zero_pii_bounded_audit_logging_folding_caps_and_new_prometheus_metrics(
     let mon: Value = serde_json::from_str(&mon_text).unwrap();
     assert_eq!(mon["audit_logs_visible"], true);
     assert!(!mon["recent_audit_logs"].as_array().unwrap().is_empty());
+    assert_eq!(
+        mon["extension_clients"],
+        json!({
+            "requests": 3,
+            "channels": {"amo": 1, "cws": 1, "other": 1},
+            "platforms": {"chrome": 2, "firefox": 1},
+            "systems": {"linux": 1, "windows": 2},
+            "versions": {"0.8.1": 2, "other": 1}
+        })
+    );
     for secret in &forbidden_secrets {
         assert!(
             !mon_text.contains(secret),
