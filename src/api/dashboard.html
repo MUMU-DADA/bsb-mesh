@@ -289,6 +289,10 @@
   .list .r { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .list .no { width: 20px; color: var(--ink3); font-variant-numeric: tabular-nums; flex: none; }
   .empty { padding: 26px 12px; text-align: center; color: var(--ink3); font-size: 13.5px; }
+  .more { display: block; width: 100%; margin-top: 12px; padding: 9px 0 0; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--ink2); font: inherit; font-size: 13px; cursor: pointer; }
+  .more:hover { color: var(--accent); }
+  .g.top { align-items: start; }
+  .segcols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 36px; align-items: start; }
   .empty svg { display: block; margin: 0 auto 8px; opacity: .55; }
 
   /* ---- council ---- */
@@ -434,7 +438,9 @@
     .in-cta .btn.lg { width: 100%; }
   }
   @media (max-width: 960px) {
-    .g2, .g3, .g32, .nh, .hero, .fps { grid-template-columns: minmax(0, 1fr); }
+    .g2, .g3, .g32, .nh, .hero, .fps, .segcols { grid-template-columns: minmax(0, 1fr); }
+    .segcols > .list:first-child li:last-child { border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+    .segcols > .list + .list li:first-child { padding-top: 10px; }
     .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .facts, .facts.four { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 0; }
     .facts > div:nth-child(odd) { padding-left: 0; border-left: 0; }
@@ -1051,6 +1057,9 @@ const I18N = {
     'cm.none': 'No skip records today yet.',
     'cm.noneFull': '{none} Once data arrives, today\'s top segments, top time-savers, and top submitters will appear here.',
     'cm.miniEmpty': 'No data today yet.',
+    'cm.usersEmpty': 'No users on this board yet today.',
+    'cm.more': 'Show top {n} ▾',
+    'cm.less': 'Show less ▴',
     'cm.topSegs': 'Top Segments Today',
     'cm.topSaved': 'Top Time Saved Today',
     'cm.topSubs': 'Top Submitters Today',
@@ -1655,6 +1664,9 @@ const I18N = {
     'cm.none': '今天还没有跳过记录。',
     'cm.noneFull': '{none}有了数据，这里会列出今日热门片段、省时榜和提交榜。',
     'cm.miniEmpty': '今天还没有数据。',
+    'cm.usersEmpty': '今天这个榜上还没有用户。',
+    'cm.more': '展开前 {n} 名 ▾',
+    'cm.less': '收起 ▴',
     'cm.topSegs': '今日热门片段',
     'cm.topSaved': '今日省时榜',
     'cm.topSubs': '今日提交榜',
@@ -1896,6 +1908,7 @@ const S = {
   tab: 'network', site: 'all', sites: [],
   net: null, ov: null, cm: null, lb: null, nd: null, cn: null, mon: null, rate: null, prevMon: null, cl: null,
   ovMetric: 'submissions', lbSort: 'submissions', lbFilter: 'all', lbPage: 1, ndSort: 'skips', ndPage: 1,
+  cmSaved: 'all', cmSubs: 'all', cmOpen: {},
   tables: {}, open: {}, busy: false, again: false, drawer: null,
   onlineState: null, lastClock: '', tabErr: null,
 };
@@ -2348,7 +2361,7 @@ async function api(path, signal) {
 const isAbort = e => Boolean(e && (e.name === 'AbortError' || e.code === 20));
 const sq = lead => S.site !== 'all' ? `${lead}service=${encodeURIComponent(S.site)}` : '';
 const ovUrl = () => '/api/overview?days=14' + sq('&');
-const cmUrl = () => '/api/communityStats' + sq('?');
+const cmUrl = () => '/api/communityStats?limit=20' + sq('&');
 const lbUrl = () => `/api/leaderboard?sort=${encodeURIComponent(S.lbSort)}&filter=${encodeURIComponent(S.lbFilter)}&page=${S.lbPage}&limit=20${sq('&')}`;
 const ndUrl = () => `/api/nodeStats?days=14&sort=${encodeURIComponent(S.ndSort)}&page=${S.ndPage}&limit=20`;
 const cnUrl = () => '/fed/v1/council?detail=1&include_closed=1';
@@ -2613,7 +2626,7 @@ function renderShell() {
 }
 
 function syncControls() {
-  const cur = { ovMetric: S.ovMetric, site: S.site, lbSort: S.lbSort, lbFilter: S.lbFilter, ndSort: S.ndSort };
+  const cur = { ovMetric: S.ovMetric, site: S.site, lbSort: S.lbSort, lbFilter: S.lbFilter, ndSort: S.ndSort, cmSaved: S.cmSaved, cmSubs: S.cmSubs };
   document.querySelectorAll('button[data-act][data-val]').forEach(b => {
     const a = b.dataset.act;
     if (a === 'table') b.setAttribute('aria-pressed', String(Boolean(S.tables[b.dataset.val])));
@@ -2783,6 +2796,11 @@ function renderOverview() {
 }
 
 // ---------------------------------------------------------------- 3. community
+// After a part of the page is drawn again, put the keyboard back on the button that was pressed.
+function refocus(act, val) {
+  const b = document.querySelector(`button[data-act="${act}"][data-val="${val}"]`);
+  if (b) b.focus({ preventScroll: true });
+}
 function renderCommunity() {
   const d = S.cm; if (!d) return;
   const tot = d.totals || {}, day = String(d.today || '');
@@ -2800,13 +2818,28 @@ function renderCommunity() {
     put('cm-today', `<div class="card">${empty(t('cm.noneFull', { none }))}</div>`);
     return;
   }
-  const mini = (rows, right) => rows.length ? '<ol class="list">' + rows.map((u, i) => `<li><span class="no">${i + 1}</span><div class="grow">${userWho(u)}</div><div class="r">${right(u)}</div></li>`).join('') + '</ol>' : empty(t('cm.miniEmpty'));
-  put('cm-today', `<div class="g g32">
-      <div class="card"><div class="card-h"><h2>${esc(t('cm.topSegs'))}</h2></div>${segs.length ? '<ol class="list">' + segs.map((x, i) => `<li><span class="no">${i + 1}</span><div class="grow"><div>${videoLink(x.videoID, x.startTime)} ${catChip(x.category)}</div><div class="sub muted mono" style="margin-top:3px">${range(x.startTime, x.endTime)}</div></div><div class="r"><div><b>${int(x.skips)}</b> ${esc(isZh() ? '次' : pl(x.skips, 'skip'))}</div><div class="muted" style="font-size:12.5px">${esc(dur(x.savedMs))}</div></div></li>`).join('') + '</ol>' : empty(none)}</div>
-      <div class="stack">
-        <div class="card"><div class="card-h"><h2>${esc(t('cm.topSaved'))}</h2></div>${mini(saved, u => `<div><b>${esc(dur(u.savedMs))}</b></div><div class="muted" style="font-size:12.5px">${esc(t('cm.skipsCount', { n: int(u.skips), unit: pl(u.skips, 'skip') }))}</div>`)}</div>
-        <div class="card"><div class="card-h"><h2>${esc(t('cm.topSubs'))}</h2></div>${mini(subs, u => `<div><b>${int(u.submissions)}</b> ${esc(isZh() ? '个片段' : pl(u.submissions, 'segment'))}</div><div class="muted" style="font-size:12.5px">${esc(t('cm.videosCount', { n: int(u.videos), unit: pl(u.videos, 'video') }))}</div>`)}</div>
-      </div></div>`);
+  // Two boards side by side, ten people each with the rest of the twenty behind a button, and a filter
+  // that leaves the nodes out (the node keeps every key on the board: what to show is the page's choice).
+  const board = (key, act, title, rows, right) => {
+    const f = S[act], list = f === 'users' ? rows.filter(u => !u.isNode) : rows, open = Boolean(S.cmOpen[key]);
+    const shown = list.slice(0, open ? 20 : 10);
+    const seg = `<div class="seg" role="group" aria-label="${esc(t('filter.scope'))}">${['all', 'users'].map(v => `<button data-act="${act}" data-val="${v}" aria-pressed="${f === v}">${esc(t('lb.filter.' + v))}</button>`).join('')}</div>`;
+    const body = shown.length
+      ? '<ol class="list">' + shown.map((u, i) => `<li><span class="no">${i + 1}</span><div class="grow">${userWho(u)}</div><div class="r">${right(u)}</div></li>`).join('') + '</ol>'
+      : empty(f === 'users' && rows.length ? t('cm.usersEmpty') : t('cm.miniEmpty'));
+    const more = list.length > 10 ? `<button class="more" data-act="cmMore" data-val="${key}" aria-expanded="${open}">${esc(open ? t('cm.less') : t('cm.more', { n: Math.min(list.length, 20) }))}</button>` : '';
+    return `<div class="card"><div class="card-h"><h2>${esc(title)}</h2>${seg}</div>${body}${more}</div>`;
+  };
+  const segRow = (x, i) => `<li><span class="no">${i + 1}</span><div class="grow"><div>${videoLink(x.videoID, x.startTime)} ${catChip(x.category)}</div><div class="sub muted mono" style="margin-top:3px">${range(x.startTime, x.endTime)}</div></div><div class="r"><div><b>${int(x.skips)}</b> ${esc(isZh() ? '次' : pl(x.skips, 'skip'))}</div><div class="muted" style="font-size:12.5px">${esc(dur(x.savedMs))}</div></div></li>`;
+  const segList = (part, from) => '<ol class="list">' + part.map((x, i) => segRow(x, from + i)).join('') + '</ol>';
+  const top = segs.slice(0, 10);
+  const segBody = !top.length ? empty(none)
+    : top.length > 5 ? `<div class="segcols">${segList(top.slice(0, 5), 0)}${segList(top.slice(5), 5)}</div>` : segList(top, 0);
+  put('cm-today', `<div class="g g2 top">
+      ${board('saved', 'cmSaved', t('cm.topSaved'), saved, u => `<div><b>${esc(dur(u.savedMs))}</b></div><div class="muted" style="font-size:12.5px">${esc(t('cm.skipsCount', { n: int(u.skips), unit: pl(u.skips, 'skip') }))}</div>`)}
+      ${board('subs', 'cmSubs', t('cm.topSubs'), subs, u => `<div><b>${int(u.submissions)}</b> ${esc(isZh() ? '个片段' : pl(u.submissions, 'segment'))}</div><div class="muted" style="font-size:12.5px">${esc(t('cm.videosCount', { n: int(u.videos), unit: pl(u.videos, 'video') }))}</div>`)}
+    </div>
+    <div class="card"><div class="card-h"><h2>${esc(t('cm.topSegs'))}</h2></div>${segBody}</div>`);
 }
 
 function renderLeaderboard() {
@@ -3305,6 +3338,10 @@ const ACT = {
   site(v) { S.site = v; S.lbPage = 1; syncControls(); refresh(false); },
   lbSort(v) { S.lbSort = v; S.lbPage = 1; syncControls(); refreshLeaderboardOnly(); },
   lbFilter(v) { S.lbFilter = v; S.lbPage = 1; syncControls(); refreshLeaderboardOnly(); },
+  // Today's boards are filtered and opened in the page: no new request.
+  cmSaved(v) { S.cmSaved = v; renderCommunity(); refocus('cmSaved', v); },
+  cmSubs(v) { S.cmSubs = v; renderCommunity(); refocus('cmSubs', v); },
+  cmMore(v) { S.cmOpen[v] = !S.cmOpen[v]; renderCommunity(); refocus('cmMore', v); },
   lbPage(v) { const n = S.lbPage + Number(v); if (n >= 1 && n <= (S.lbPages || 1)) { S.lbPage = n; refreshLeaderboardOnly(); } },
   ndSort(v) { S.ndSort = v; S.ndPage = 1; syncControls(); refreshNodesOnly(); },
   ndPage(v) { const n = S.ndPage + Number(v); if (n >= 1 && n <= (S.ndPages || 1)) { S.ndPage = n; refreshNodesOnly(); } },

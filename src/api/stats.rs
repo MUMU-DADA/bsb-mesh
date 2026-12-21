@@ -212,6 +212,9 @@ pub async fn get_leaderboard(
 #[derive(Debug, Deserialize)]
 pub struct CommunityStatsQuery {
     pub service: Option<String>,
+    /// How many people each of today's boards lists: 1 to `TODAY_BOARD_MAX`, 5 when not given
+    /// (what the original server and its extension expect).
+    pub limit: Option<usize>,
 }
 
 /// Mainline BSB compatible `GET /api/communityStats` (today's community stats in `Asia/Shanghai`).
@@ -224,7 +227,11 @@ pub async fn get_community_stats(
         Err(resp) => return resp,
     };
     let svc_key = service_filter.unwrap_or("all");
-    let cache_key = format!("communityStats:{svc_key}");
+    let board_len = q
+        .limit
+        .unwrap_or(db_stats::TODAY_BOARD_DEFAULT)
+        .clamp(1, db_stats::TODAY_BOARD_MAX);
+    let cache_key = format!("communityStats:{svc_key}:{board_len}");
     let st = state.clone();
     let res = state
         .get_or_compute_cached_json(&cache_key, STATS_CACHE_TTL_SECS, true, move || async move {
@@ -245,6 +252,7 @@ pub async fn get_community_stats(
                         now_ms,
                         baseline.as_deref(),
                         service_filter,
+                        board_len,
                     )
                 })
                 .await?;
@@ -775,10 +783,13 @@ pub async fn warm_dashboard_caches_once(state: &AppState) {
             }),
         )
         .await;
+        // Warm what the console and the TUI ask for (20 a board); a client that asks for the
+        // original 5 is answered from its own cache entry.
         let _ = get_community_stats(
             State(state.clone()),
             Query(CommunityStatsQuery {
                 service: svc.clone(),
+                limit: Some(db_stats::TODAY_BOARD_MAX),
             }),
         )
         .await;

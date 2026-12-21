@@ -535,6 +535,59 @@ pub(crate) fn lookup_genesis_user_name<C: DbConn + ?Sized>(
     }
 }
 
+/// [`lookup_genesis_user_name`] for a whole list at once: one query per 250 ids instead of one per
+/// id (a leaderboard page or a today board names up to 40 people; on a slow disk or a database in
+/// another container every round trip counts). Each id gets the same name the single lookup gives:
+/// with a site, the name under that site (the primary key `(scope, public_user_id)`); without one,
+/// the Bilibili name first, otherwise the one under the lowest scope (`idx_unames_uid`). Ids without
+/// a genesis name are left out.
+pub(crate) fn lookup_genesis_user_names<C: DbConn + ?Sized>(
+    conn: &C,
+    public_user_ids: &[String],
+    service_filter: Option<&str>,
+) -> Result<HashMap<String, String>> {
+    let mut seen = HashSet::with_capacity(public_user_ids.len());
+    let ids: Vec<&str> = public_user_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .collect();
+    let order = |scope: &str| (scope != "Bilibili", scope.to_string());
+    let mut best: HashMap<String, (String, String)> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(250) {
+        let marks = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut params: Vec<SqlParam<'_>> = chunk.iter().map(|s| SqlParam::Text(s)).collect();
+        let sql = match service_filter {
+            Some(svc) => {
+                params.push(SqlParam::Text(svc));
+                format!(
+                    "SELECT public_user_id, scope, user_name FROM user_names
+                     WHERE scope = ?{} AND public_user_id IN ({marks})",
+                    chunk.len() + 1
+                )
+            }
+            None => format!(
+                "SELECT public_user_id, scope, user_name FROM user_names
+                 WHERE public_user_id IN ({marks})"
+            ),
+        };
+        conn.query_each(&sql, &params, |r| {
+            let uid: String = r.get(0)?;
+            let scope: String = r.get(1)?;
+            let name: String = r.get(2)?;
+            let better = best.get(&uid).is_none_or(|(s, _)| order(&scope) < order(s));
+            if better {
+                best.insert(uid, (scope, name));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(best.into_iter().map(|(uid, (_, name))| (uid, name)).collect())
+}
+
 /// RAII read snapshot guard (`SAVEPOINT` on SQLite WAL, `REPEATABLE READ READ ONLY` transaction on
 /// PostgreSQL) so multi-statement stats queries read one consistent MVCC snapshot without leaking.
 pub(crate) struct ReadSnapshotGuard<'a, C: DbConn + ?Sized>(&'a C);
@@ -2981,11 +3034,11 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
             policy.self_bridge_pubkey.as_deref(),
             &page_uids,
         )?;
+        let genesis_names = lookup_genesis_user_names(conn, &page_uids, service_filter)?;
         let mut rows: Vec<BsbLeaderboardRow> = Vec::with_capacity(page_items.len());
         for (idx, (uid, submissions, skips, saved_ms)) in page_items.into_iter().enumerate() {
-            let gen_name = lookup_genesis_user_name(conn, &uid, service_filter)?;
             let (user_name, has_custom_name) =
-                profiles.resolve_user_display(&uid, gen_name.as_deref());
+                profiles.resolve_user_display(&uid, genesis_names.get(&uid).map(String::as_str));
             let (is_node, node_role, is_seed) = node_meta_of(&node_ids, &uid);
             rows.push(BsbLeaderboardRow {
                 rank: offset + idx + 1,
@@ -3121,11 +3174,11 @@ pub fn query_bsb_leaderboard_for_service<C: DbConn + ?Sized>(
         policy.self_bridge_pubkey.as_deref(),
         &page_uids,
     )?;
+    let genesis_names = lookup_genesis_user_names(conn, &page_uids, service_filter)?;
     let mut rows: Vec<BsbLeaderboardRow> = Vec::with_capacity(page_items.len());
     for (idx, (uid, submissions, skips, saved_ms)) in page_items.into_iter().enumerate() {
-        let gen_name = lookup_genesis_user_name(conn, &uid, service_filter)?;
         let (user_name, has_custom_name) =
-            profiles.resolve_user_display(&uid, gen_name.as_deref());
+            profiles.resolve_user_display(&uid, genesis_names.get(&uid).map(String::as_str));
         let (is_node, node_role, is_seed) = node_meta_of(&node_ids, &uid);
         rows.push(BsbLeaderboardRow {
             rank: offset + idx + 1,
@@ -3429,14 +3482,14 @@ pub fn query_sb_top_category_users_for_service<C: DbConn + ?Sized>(
         policy.self_bridge_pubkey.as_deref(),
         &top_uids,
     )?;
+    let genesis_names = lookup_genesis_user_names(conn, &top_uids, service_filter)?;
 
     let mut user_names = Vec::with_capacity(list.len());
     let mut view_counts = Vec::with_capacity(list.len());
     let mut total_submissions = Vec::with_capacity(list.len());
     let mut minutes_saved = Vec::with_capacity(list.len());
     for (uid, subs, skips, saved_ms) in list {
-        let gen_name = lookup_genesis_user_name(conn, &uid, service_filter)?;
-        let (uname, _) = profiles.resolve_user_display(&uid, gen_name.as_deref());
+        let (uname, _) = profiles.resolve_user_display(&uid, genesis_names.get(&uid).map(String::as_str));
         user_names.push(uname);
         view_counts.push(skips);
         total_submissions.push(subs);
@@ -3491,8 +3544,17 @@ pub fn query_bsb_community_stats_with_baseline<C: DbConn + ?Sized>(
         now_ms,
         baseline,
         None,
+        TODAY_BOARD_DEFAULT,
     )
 }
+
+/// How many people each of today's boards (`topSaved`, `topSubmissions`) lists when the client does
+/// not ask for a number: 5, as on the original server, whose extension shows every entry it gets.
+pub const TODAY_BOARD_DEFAULT: usize = 5;
+/// The most a client may ask for (`?limit=`). Nodes and automated accounts are on the boards like
+/// anyone else (the protocol favours no key); 20 leaves the dashboard ten people even after it hides
+/// the nodes.
+pub const TODAY_BOARD_MAX: usize = 20;
 
 /// Site-filterable variant of [`query_bsb_community_stats_with_baseline`].
 pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
@@ -3503,7 +3565,9 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
     now_ms: u64,
     baseline: Option<&GenesisStatsBaseline>,
     service_filter: Option<&str>,
+    board_len: usize,
 ) -> Result<BsbCommunityStatsResponse> {
+    let board_len = board_len.clamp(1, TODAY_BOARD_MAX);
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
     let rollup_summary = query_stats_rollup_summary_for_service(conn, policy, service_filter)?;
@@ -3637,7 +3701,7 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
             .then(b.1.cmp(&a.1))
             .then(a.0.cmp(&b.0))
     });
-    top_saved_raw.truncate(5);
+    top_saved_raw.truncate(board_len);
 
     // 3. Today's top submissions (by time_submitted_ms in Asia/Shanghai today bounds).
     //    Always query using `idx_seg_submitted` (today's time window) and filter `service` in Rust:
@@ -3682,7 +3746,7 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
             .then(b.2.cmp(&a.2))
             .then(a.0.cmp(&b.0))
     });
-    top_sub_raw.truncate(5);
+    top_sub_raw.truncate(board_len);
 
     let top_uids: Vec<String> = top_saved_raw
         .iter()
@@ -3695,11 +3759,11 @@ pub fn query_bsb_community_stats_for_service<C: DbConn + ?Sized>(
         policy.self_bridge_pubkey.as_deref(),
         &top_uids,
     )?;
+    // As before, a failed name lookup leaves the names out rather than the whole answer.
+    let genesis_names =
+        lookup_genesis_user_names(conn, &top_uids, service_filter).unwrap_or_default();
     let resolve_name = |uid: &str| -> (String, bool) {
-        let gen_fallback = lookup_genesis_user_name(conn, uid, service_filter)
-            .ok()
-            .flatten();
-        profiles.resolve_user_display(uid, gen_fallback.as_deref())
+        profiles.resolve_user_display(uid, genesis_names.get(uid).map(String::as_str))
     };
     let top_saved: Vec<BsbCommunityTopSaved> = top_saved_raw
         .into_iter()
@@ -5774,6 +5838,33 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    /// The batched genesis-name lookup gives every id exactly what the one-by-one lookup gives:
+    /// with a site, the name under that site; without one, Bilibili first, else the lowest scope.
+    #[test]
+    fn batched_genesis_names_match_the_single_lookup() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user_names (scope TEXT NOT NULL DEFAULT 'Bilibili', public_user_id TEXT NOT NULL,
+                 user_name TEXT NOT NULL, PRIMARY KEY (scope, public_user_id));
+             CREATE INDEX idx_unames_uid ON user_names(public_user_id);
+             INSERT INTO user_names VALUES ('YouTube', 'a', 'a-yt'), ('Bilibili', 'a', 'a-bili'),
+                 ('YouTube', 'b', 'b-yt'), ('Akari', 'b', 'b-akari'), ('YouTube', 'c', 'c-yt');",
+        )
+        .unwrap();
+        // 600 ids: three chunks of up to 250, with names among them, a repeat and an empty id.
+        let mut ids: Vec<String> = (0..597).map(|i| format!("nobody-{i}")).collect();
+        ids.extend(["a", "b", "c", "a", ""].map(String::from));
+        for site in [None, Some("Bilibili"), Some("YouTube")] {
+            let batch = lookup_genesis_user_names(&conn, &ids, site).unwrap();
+            for id in ids.iter().filter(|s| !s.is_empty()) {
+                let one = lookup_genesis_user_name(&conn, id, site).unwrap();
+                assert_eq!(batch.get(id), one.as_ref(), "id {id} site {site:?}");
+            }
+            assert_eq!(batch.len(), if site == Some("Bilibili") { 1 } else { 3 }, "site {site:?}");
+        }
+        assert_eq!(lookup_genesis_user_names(&conn, &ids, None).unwrap()["b"], "b-akari");
+    }
+
     #[test]
     fn p0_defaults_segment_id_set_and_fast_genesis_fingerprint() {
         let cfg = Config::default();
@@ -6610,6 +6701,7 @@ mod tests {
                         now_ms,
                         Some(&baseline),
                         svc_filter,
+                        TODAY_BOARD_MAX,
                     )?;
                     let f_cs = query_bsb_community_stats_for_service(
                         conn,
@@ -6619,12 +6711,36 @@ mod tests {
                         now_ms,
                         None,
                         svc_filter,
+                        TODAY_BOARD_MAX,
                     )?;
                     assert_eq!(
                         serde_json::to_value(&b_cs)?,
                         serde_json::to_value(&f_cs)?,
                         "community_stats mismatch for service={svc_filter:?}"
                     );
+                    // A client that does not ask gets the first five of each board, the rest unchanged.
+                    let short = query_bsb_community_stats_for_service(
+                        conn,
+                        &policy,
+                        true,
+                        &started,
+                        now_ms,
+                        None,
+                        svc_filter,
+                        TODAY_BOARD_DEFAULT,
+                    )?;
+                    let first = |v: serde_json::Value| -> serde_json::Value {
+                        serde_json::Value::Array(
+                            v.as_array().unwrap().iter().take(TODAY_BOARD_DEFAULT).cloned().collect(),
+                        )
+                    };
+                    let (long, short) = (serde_json::to_value(&f_cs)?, serde_json::to_value(&short)?);
+                    for board in ["topSaved", "topSubmissions"] {
+                        assert_eq!(short[board], first(long[board].clone()), "{board} svc={svc_filter:?}");
+                    }
+                    for same in ["totals", "topSegments", "today"] {
+                        assert_eq!(short[same], long[same], "{same} svc={svc_filter:?}");
+                    }
                 }
                 // Regression guard: ensure the today-submissions query plan uses `idx_seg_submitted`
                 // rather than scanning `idx_seg_service_vis`.

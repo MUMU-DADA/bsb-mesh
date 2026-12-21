@@ -1315,7 +1315,10 @@
         "summary": "The community page",
         "operationId": "get_api_communityStats",
         "description": "Totals, the segments that saved the most today, the people who saved and submitted the most. Days are Asia/Shanghai days.",
-        "parameters": [{"$ref": "#/components/parameters/serviceOptional"}],
+        "parameters": [
+          {"$ref": "#/components/parameters/serviceOptional"},
+          {"name": "limit", "in": "query", "required": false, "description": "How many people each of today's boards (topSaved, topSubmissions) lists. Without it 5, as on the original server.", "schema": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5}}
+        ],
         "responses": {
           "200": {
             "description": "",

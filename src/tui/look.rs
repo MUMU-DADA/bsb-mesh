@@ -127,7 +127,10 @@ impl Look {
         };
         let limit = ("limit", PER_PAGE.to_string());
         Some(match self {
-            Look::Today { site } => ("/api/communityStats", on(Vec::new(), site)),
+            Look::Today { site } => (
+                "/api/communityStats",
+                on(vec![("limit", crate::db::stats::TODAY_BOARD_MAX.to_string())], site),
+            ),
             Look::Board { sort, who, site, page } => (
                 "/api/leaderboard",
                 on(
@@ -281,7 +284,7 @@ mod tests {
             q(Look::Board { sort: Sort::Saved, who: Who::Users, site: Site::YouTube, page: 3 }),
             "/api/leaderboard?sort=saved&filter=users&page=3&limit=20&service=YouTube"
         );
-        assert_eq!(q(Look::Today { site: Site::All }), "/api/communityStats?");
+        assert_eq!(q(Look::Today { site: Site::All }), "/api/communityStats?limit=20");
         assert_eq!(
             q(Look::Node { id: "x".into(), days: 90, cursor: Some("c".into()) }),
             "/api/nodeContribution?nodePubkey=x&days=90&limit=20&cursor=c"
