@@ -290,6 +290,26 @@
   .more { display: block; width: 100%; margin-top: 12px; padding: 9px 0 0; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--ink2); font: inherit; font-size: 13px; cursor: pointer; }
   .more:hover { color: var(--accent); }
   .g.top { align-items: start; }
+  /* Today's two boards (community): one card, two columns whose rows line up, a bar behind each
+     row for how much of the first place it is. */
+  .bd2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 44px; position: relative; }
+  .bd2::before { content: ""; position: absolute; top: 4px; bottom: 4px; left: 50%; width: 1px; background: var(--line); }
+  .bdc { min-width: 0; display: flex; flex-direction: column; }
+  .bdc h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 6px; font-size: 13.5px; font-weight: 650; }
+  .bdc h3 small { font-weight: 400; font-size: 12px; color: var(--ink3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .bdl li, .bdl li:first-child, .bdl li:last-child { position: relative; height: 56px; padding: 0 2px 3px; border-bottom: 1px solid var(--line); }
+  .bdl li:last-child { border-bottom-color: transparent; }
+  .bdl li::after { content: ""; position: absolute; left: 0; bottom: -1px; height: 3px; width: var(--p, 0%); min-width: 3px; border-radius: 0 2px 2px 0; background: var(--accent); opacity: .42; }
+  .bdl li:nth-child(-n+3) .no { color: var(--accent-ink); font-weight: 700; }
+  .bdl .whoc { flex-wrap: nowrap; }
+  .bdl .who { flex: 0 1 auto; min-width: 0; }
+  .bdl .who .nm, .bdl .who .id { max-width: 100%; }
+  .bdl .bbtn { flex: none; white-space: nowrap; }
+  .bdl .r .muted { font-size: 12.5px; }
+  .bdi { flex: 1 0 auto; display: grid; place-items: center; text-align: center; min-height: 56px; margin-top: 10px; padding: 12px 18px; border: 1px dashed var(--line2); border-radius: 12px; color: var(--ink2); font-size: 13px; line-height: 1.6; }
+  .bdi b { display: block; color: var(--ink); font-weight: 620; }
+  .bdi a { white-space: nowrap; }
+  .bd .more { margin-top: 14px; }
   .segcols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 36px; align-items: start; }
   .empty svg { display: block; margin: 0 auto 8px; opacity: .55; }
 
@@ -454,7 +474,9 @@
     .in-cta .btn.lg { width: 100%; }
   }
   @media (max-width: 960px) {
-    .g2, .g3, .g32, .nh, .hero, .fps, .segcols { grid-template-columns: minmax(0, 1fr); }
+    .g2, .g3, .g32, .nh, .hero, .fps, .segcols, .bd2 { grid-template-columns: minmax(0, 1fr); }
+    .bd2::before { display: none; }
+    .bdc + .bdc { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
     .segcols > .list:first-child li:last-child { border-bottom: 1px solid var(--line); padding-bottom: 10px; }
     .segcols > .list + .list li:first-child { padding-top: 10px; }
     .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -471,6 +493,7 @@
     .wrap { padding: 0 16px; }
     .card { padding: 16px; } .tw { margin: 0 -16px; padding: 0 16px; }
     .hs { display: none; }
+    .bdl .bbtn .b + .b { display: none; }
     .nav { gap: 0; }
     .nav a { padding: 12px 5px; }
     .nav a[aria-current="page"]::after { left: 5px; right: 5px; }
@@ -1066,13 +1089,19 @@ const I18N = {
     'cm.noneSince': 'No skip records today yet. Daily stats collection started on {since}.',
     'cm.none': 'No skip records today yet.',
     'cm.noneFull': '{none} Once data arrives, today\'s top segments, top time-savers, and top submitters will appear here.',
-    'cm.miniEmpty': 'No data today yet.',
-    'cm.usersEmpty': 'No users on this board yet today.',
     'cm.more': 'Show top {n} ▾',
     'cm.less': 'Show less ▴',
     'cm.topSegs': 'Top Segments Today',
-    'cm.topSaved': 'Top Time Saved Today',
-    'cm.topSubs': 'Top Submitters Today',
+    'cm.boards': 'Today\'s Leaderboards',
+    'cm.inv.free': 'Open places in the top 10: {n}.',
+    'cm.inv.none': 'Nobody is on this board yet today.',
+    'cm.inv.saved': 'Your name appears here when a segment you marked is skipped today.',
+    'cm.inv.subs': 'Submit a segment today and your name appears here.',
+    'cm.inv.get': 'Get the extension',
+    'cm.col.saved': 'Time Saved',
+    'cm.col.savedBy': 'saved for viewers by their segments',
+    'cm.col.subs': 'Submissions',
+    'cm.col.subsBy': 'segments submitted today',
     'cm.skipsCount': '{n} {unit}',
     'cm.videosCount': '{n} {unit}',
     'lb.col.who': 'Contributor',
@@ -1667,13 +1696,19 @@ const I18N = {
     'cm.noneSince': '今天还没有跳过记录。每日统计从 {since} 开始收集。',
     'cm.none': '今天还没有跳过记录。',
     'cm.noneFull': '{none}有了数据，这里会列出今日热门片段、省时榜和提交榜。',
-    'cm.miniEmpty': '今天还没有数据。',
-    'cm.usersEmpty': '今天这个榜上还没有用户。',
     'cm.more': '展开前 {n} 名 ▾',
     'cm.less': '收起 ▴',
     'cm.topSegs': '今日热门片段',
-    'cm.topSaved': '今日省时榜',
-    'cm.topSubs': '今日提交榜',
+    'cm.boards': '今日榜单',
+    'cm.inv.free': '前 10 名还有 {n} 个位置空着。',
+    'cm.inv.none': '今天这个榜上还没有人。',
+    'cm.inv.saved': '你标注的片段今天被人跳过，名字就会出现在这里。',
+    'cm.inv.subs': '今天提交一个片段，名字就会出现在这里。',
+    'cm.inv.get': '获取扩展',
+    'cm.col.saved': '省时榜',
+    'cm.col.savedBy': '标注的片段为大家省下的时间',
+    'cm.col.subs': '提交榜',
+    'cm.col.subsBy': '今天提交的片段',
     'cm.skipsCount': '{n} 次跳过',
     'cm.videosCount': '{n} 个视频',
     'lb.col.who': '贡献者',
@@ -1916,7 +1951,7 @@ const S = {
   tab: 'network', site: 'all', sites: [],
   net: null, ov: null, cm: null, lb: null, nd: null, cn: null, mon: null, rate: null, prevMon: null, cl: null,
   ovMetric: 'submissions', lbSort: 'submissions', lbFilter: 'all', lbPage: 1, ndSort: 'skips', ndPage: 1,
-  cmSaved: 'all', cmSubs: 'all', cmOpen: {},
+  cmWho: 'users', cmOpen: false,
   tables: {}, open: {}, busy: false, again: false, drawer: null,
   onlineState: null, lastClock: '', tabErr: null,
 };
@@ -2634,7 +2669,7 @@ function renderShell() {
 }
 
 function syncControls() {
-  const cur = { ovMetric: S.ovMetric, site: S.site, lbSort: S.lbSort, lbFilter: S.lbFilter, ndSort: S.ndSort, cmSaved: S.cmSaved, cmSubs: S.cmSubs };
+  const cur = { ovMetric: S.ovMetric, site: S.site, lbSort: S.lbSort, lbFilter: S.lbFilter, ndSort: S.ndSort, cmWho: S.cmWho };
   document.querySelectorAll('button[data-act][data-val]').forEach(b => {
     const a = b.dataset.act;
     if (a === 'table') b.setAttribute('aria-pressed', String(Boolean(S.tables[b.dataset.val])));
@@ -2827,26 +2862,36 @@ function renderCommunity() {
     put('cm-today', `<div class="card">${empty(t('cm.noneFull', { none }))}</div>`);
     return;
   }
-  // Two boards side by side, ten people each with the rest of the twenty behind a button, and a filter
-  // that leaves the nodes out (the node keeps every key on the board: what to show is the page's choice).
-  const board = (key, act, title, rows, right) => {
-    const f = S[act], list = f === 'users' ? rows.filter(u => !u.isNode) : rows, open = Boolean(S.cmOpen[key]);
-    const shown = list.slice(0, open ? 20 : 10);
-    const seg = `<div class="seg" role="group" aria-label="${esc(t('filter.scope'))}">${['all', 'users'].map(v => `<button data-act="${act}" data-val="${v}" aria-pressed="${f === v}">${esc(t('lb.filter.' + v))}</button>`).join('')}</div>`;
-    const body = shown.length
-      ? '<ol class="list">' + shown.map((u, i) => `<li><span class="no">${i + 1}</span><div class="grow">${userWho(u)}</div><div class="r">${right(u)}</div></li>`).join('') + '</ol>'
-      : empty(f === 'users' && rows.length ? t('cm.usersEmpty') : t('cm.miniEmpty'));
-    const more = list.length > 10 ? `<button class="more" data-act="cmMore" data-val="${key}" aria-expanded="${open}">${esc(open ? t('cm.less') : t('cm.more', { n: Math.min(list.length, 20) }))}</button>` : '';
-    return `<div class="card"><div class="card-h"><h2>${esc(title)}</h2>${seg}</div>${body}${more}</div>`;
+  // Today's two boards in one card, side by side: the same number of rows in both, so they line up
+  // and the card has no hole. One filter leaves the nodes out (the node keeps every key on the board:
+  // what to show is the page's choice) and one button shows twenty instead of ten, for both at once.
+  const users = S.cmWho === 'users', open = Boolean(S.cmOpen);
+  const pick = rows => users ? rows.filter(u => !u.isNode) : rows;
+  const savedL = pick(saved), subsL = pick(subs), most = Math.min(20, Math.max(savedL.length, subsL.length));
+  // A board with places of its first ten still open says so, and how one gets there: on a quiet day that
+  // is most of what a visitor sees of it.
+  const invite = (key, free) => `<div class="bdi"><div><b>${esc(free >= 10 ? t('cm.inv.none') : t('cm.inv.free', { n: free }))}</b> ${esc(t('cm.inv.' + key))}${S.cl && S.cl.show === false ? '' : ` <a class="link" href="/install" data-nav="install">${esc(t('cm.inv.get'))}</a>`}</div></div>`;
+  const col = (key, title, by, list, value, right) => {
+    const shown = list.slice(0, open ? 20 : 10), first = shown.reduce((m, u) => Math.max(m, num(value(u))), 0);
+    const share = u => first > 0 ? Math.max(0, Math.min(100, Math.round(num(value(u)) / first * 100))) : 0;
+    const rows = shown.length
+      ? '<ol class="list bdl">' + shown.map((u, i) => `<li style="--p:${share(u)}%"><span class="no">${i + 1}</span><div class="grow">${userWho(u)}</div><div class="r">${right(u)}</div></li>`).join('') + '</ol>'
+      : '';
+    return `<section class="bdc"><h3><span>${esc(title)}</span><small>${esc(by)}</small></h3>${rows}${list.length < 10 ? invite(key, 10 - list.length) : ''}</section>`;
   };
+  const who = `<div class="seg" role="group" aria-label="${esc(t('filter.scope'))}">${['users', 'all'].map(v => `<button data-act="cmWho" data-val="${v}" aria-pressed="${S.cmWho === v}">${esc(t('lb.filter.' + v))}</button>`).join('')}</div>`;
+  const more = most > 10 ? `<button class="more" data-act="cmMore" data-val="all" aria-expanded="${open}">${esc(open ? t('cm.less') : t('cm.more', { n: most }))}</button>` : '';
   const segRow = (x, i) => `<li><span class="no">${i + 1}</span><div class="grow"><div>${videoLink(x.videoID, x.startTime)} ${catChip(x.category)}</div><div class="sub muted mono" style="margin-top:3px">${range(x.startTime, x.endTime)}</div></div><div class="r"><div><b>${int(x.skips)}</b> ${esc(isZh() ? '次' : pl(x.skips, 'skip'))}</div><div class="muted" style="font-size:12.5px">${esc(dur(x.savedMs))}</div></div></li>`;
   const segList = (part, from) => '<ol class="list">' + part.map((x, i) => segRow(x, from + i)).join('') + '</ol>';
   const top = segs.slice(0, 10);
   const segBody = !top.length ? empty(none)
     : top.length > 5 ? `<div class="segcols">${segList(top.slice(0, 5), 0)}${segList(top.slice(5), 5)}</div>` : segList(top, 0);
-  put('cm-today', `<div class="g g2 top">
-      ${board('saved', 'cmSaved', t('cm.topSaved'), saved, u => `<div><b>${esc(dur(u.savedMs))}</b></div><div class="muted" style="font-size:12.5px">${esc(t('cm.skipsCount', { n: int(u.skips), unit: pl(u.skips, 'skip') }))}</div>`)}
-      ${board('subs', 'cmSubs', t('cm.topSubs'), subs, u => `<div><b>${int(u.submissions)}</b> ${esc(isZh() ? '个片段' : pl(u.submissions, 'segment'))}</div><div class="muted" style="font-size:12.5px">${esc(t('cm.videosCount', { n: int(u.videos), unit: pl(u.videos, 'video') }))}</div>`)}
+  put('cm-today', `<div class="card bd">
+      <div class="card-h"><h2>${esc(t('cm.boards'))}</h2>${who}</div>
+      <div class="bd2">
+        ${col('saved', t('cm.col.saved'), t('cm.col.savedBy'), savedL, u => u.savedMs, u => `<div><b>${esc(dur(u.savedMs))}</b></div><div class="muted">${esc(t('cm.skipsCount', { n: int(u.skips), unit: pl(u.skips, 'skip') }))}</div>`)}
+        ${col('subs', t('cm.col.subs'), t('cm.col.subsBy'), subsL, u => u.submissions, u => `<div><b>${int(u.submissions)}</b> ${esc(isZh() ? '个片段' : pl(u.submissions, 'segment'))}</div><div class="muted">${esc(t('cm.videosCount', { n: int(u.videos), unit: pl(u.videos, 'video') }))}</div>`)}
+      </div>${more}
     </div>
     <div class="card"><div class="card-h"><h2>${esc(t('cm.topSegs'))}</h2></div>${segBody}</div>`);
 }
@@ -3273,6 +3318,7 @@ function renderInstall() {
   document.querySelectorAll('[data-get]').forEach(el => { el.hidden = off; });
   const strip = off || stripGone ? '' : `<div class="get-strip"><div><b>${esc(t('in.strip.b'))}</b> ${esc(t('in.strip.d'))}</div><div class="gs-a"><a class="btn pri" href="/install" data-nav="install">${esc(t('in.strip.btn'))}</a><button class="ibtn" type="button" data-act="getStripClose" aria-label="${esc(t('in.strip.close'))}" data-tip="${esc(t('in.strip.close'))}">${I.close}</button></div></div>`;
   put('ov-get', strip); put('cm-get', strip);
+  if (S.cm && S.tab === 'community') renderCommunity();
   noteStripSeen();
   if (off) { put('in-body', `<div class="card">${empty(t('in.off'))}</div>`); return; }
 
@@ -3361,9 +3407,17 @@ const ACT = {
   lbSort(v) { S.lbSort = v; S.lbPage = 1; syncControls(); refreshLeaderboardOnly(); },
   lbFilter(v) { S.lbFilter = v; S.lbPage = 1; syncControls(); refreshLeaderboardOnly(); },
   // Today's boards are filtered and opened in the page: no new request.
-  cmSaved(v) { S.cmSaved = v; renderCommunity(); refocus('cmSaved', v); },
-  cmSubs(v) { S.cmSubs = v; renderCommunity(); refocus('cmSubs', v); },
-  cmMore(v) { S.cmOpen[v] = !S.cmOpen[v]; renderCommunity(); refocus('cmMore', v); },
+  cmWho(v) { S.cmWho = v; renderCommunity(); refocus('cmWho', v); },
+  cmMore(v) {
+    // Taking the second ten away again makes the page shorter above the button that was pressed. The
+    // button stays where it is on the screen, so the reader is still at the boards and not further down.
+    const at = () => { const b = document.querySelector('button[data-act="cmMore"]'); return b ? b.getBoundingClientRect().top : null; };
+    const before = at();
+    S.cmOpen = !S.cmOpen; renderCommunity();
+    const after = at();
+    if (!S.cmOpen && before != null && after != null) window.scrollBy(0, after - before);
+    refocus('cmMore', v);
+  },
   lbPage(v) { const n = S.lbPage + Number(v); if (n >= 1 && n <= (S.lbPages || 1)) { S.lbPage = n; refreshLeaderboardOnly(); } },
   ndSort(v) { S.ndSort = v; S.ndPage = 1; syncControls(); refreshNodesOnly(); },
   ndPage(v) { const n = S.ndPage + Number(v); if (n >= 1 && n <= (S.ndPages || 1)) { S.ndPage = n; refreshNodesOnly(); } },
