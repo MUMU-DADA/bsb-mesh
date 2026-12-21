@@ -20,7 +20,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
 hex = "0.4"
 libc = "0.2"
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
 postgres = { version = "0.19", optional = true }
 rand = "0.8"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
