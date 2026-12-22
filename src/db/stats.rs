@@ -3867,20 +3867,98 @@ pub(crate) fn load_clamped_skips_map<C: DbConn + ?Sized>(
          FROM daily_skip_counters
          WHERE skip_count > 0",
         sql_params![],
-        |r| {
-            let node_pk: String = r.get(1)?;
-            if !policy.is_node_eligible(&node_pk) {
-                return Ok(());
-            }
-            let seg_id: String = r.get(0)?;
-            let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(2)?.max(0) as u64);
-            if cnt > 0 {
-                let e = map.entry(seg_id).or_insert(0);
-                *e = e.saturating_add(cnt);
-            }
-            Ok(())
-        },
+        |r| add_clamped_skips(&mut map, policy, r),
     )?;
+    Ok(map)
+}
+
+/// Adds one row (`segment_id, node_pubkey, skip_count`) of the daily counters to `map`, if the node
+/// that reported it counts.
+fn add_clamped_skips(
+    map: &mut HashMap<String, u64>,
+    policy: &StatsPolicyFilter,
+    r: &crate::db::backend::DbRow<'_>,
+) -> Result<()> {
+    let node_pk: String = r.get(1)?;
+    if !policy.is_node_eligible(&node_pk) {
+        return Ok(());
+    }
+    let seg_id: String = r.get(0)?;
+    let cnt = policy.clamp_skips(&node_pk, r.get::<i64>(2)?.max(0) as u64);
+    if cnt > 0 {
+        let e = map.entry(seg_id).or_insert(0);
+        *e = e.saturating_add(cnt);
+    }
+    Ok(())
+}
+
+/// Up to this many segments of one person are looked up one by one (`clamped_skips_of_person`).
+const PERSON_LOOKUP_CAP: usize = 2_000;
+
+/// The counted skips of one person's segments: the same numbers `load_clamped_skips_map` holds for
+/// them. That one reads the counters of the whole network, which grow with every day and every
+/// viewer; an answer about one person has no use for the rest. Only for somebody with very many
+/// segments is reading everything once the shorter way, and for those it still does.
+///
+/// A person's segments are those the statistics below count: by contributor ID (the public ID and the
+/// one this node's old interface files them under), and native ones by the key that signed them.
+fn clamped_skips_of_person<C: DbConn + ?Sized>(
+    conn: &C,
+    policy: &StatsPolicyFilter,
+    public_user_id: &str,
+    door_alias: &str,
+    lookup_cap: usize,
+) -> Result<HashMap<String, u64>> {
+    let mut selections = vec![
+        ("contributor_id = ?1", public_user_id),
+        ("author = ?1 AND origin != 'genesis'", public_user_id),
+    ];
+    if door_alias != public_user_id {
+        selections.push(("contributor_id = ?1", door_alias));
+    }
+    let limit = i64::try_from(lookup_cap).unwrap_or(i64::MAX - 1) + 1;
+    // Counting is answered by the index alone. The rows themselves are not touched for an account
+    // with hundreds of thousands of segments, which on a hard disk would take many seconds.
+    for (which, id) in &selections {
+        let many: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM (SELECT 1 FROM segments_view WHERE {which} LIMIT ?2) AS p"),
+            sql_params![*id, limit],
+            |r| r.get(0),
+        )?;
+        if many >= limit {
+            return load_clamped_skips_map(conn, policy);
+        }
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for (which, id) in &selections {
+        conn.query_each(
+            &format!("SELECT segment_id FROM segments_view WHERE {which}"),
+            sql_params![*id],
+            |r| {
+                ids.push(r.get(0)?);
+                Ok(())
+            },
+        )?;
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut map: HashMap<String, u64> = HashMap::new();
+    for chunk in ids.chunks(250) {
+        let marks = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let params: Vec<SqlParam<'_>> = chunk.iter().map(|s| SqlParam::Text(s)).collect();
+        conn.query_each(
+            &format!(
+                "SELECT segment_id, node_pubkey, skip_count
+                 FROM daily_skip_counters
+                 WHERE segment_id IN ({marks}) AND skip_count > 0"
+            ),
+            &params,
+            |r| add_clamped_skips(&mut map, policy, r),
+        )?;
+    }
     Ok(map)
 }
 
@@ -4356,7 +4434,8 @@ pub fn query_bsb_contribution_stats_paginated<C: DbConn + ?Sized>(
     let limit = limit.clamp(1, 50);
     let today = unix_ms_to_cst_date(now_ms);
     let (today_start_ms, today_end_ms) = cst_date_bounds_ms(&today).unwrap_or((0, i64::MAX));
-    let skips_map = load_clamped_skips_map(conn, policy)?;
+    let skips_map =
+        clamped_skips_of_person(conn, policy, public_user_id, door_alias, PERSON_LOOKUP_CAP)?;
 
     let mut today_submissions = 0u64;
     let mut lifetime = BsbContributionLifetime {
@@ -4829,7 +4908,8 @@ pub fn query_bsb_user_info<C: DbConn + ?Sized>(
     let mut ignored_view_count = 0u64;
     let mut saved_ms = 0u64;
     let mut last_segment_id: Option<String> = None;
-    let skips_map = load_clamped_skips_map(conn, policy)?;
+    let skips_map =
+        clamped_skips_of_person(conn, policy, public_user_id, door_alias, PERSON_LOOKUP_CAP)?;
 
     conn.query_each(
         "SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, time_submitted_ms
@@ -4924,7 +5004,8 @@ pub fn query_bsb_user_views_and_saved<C: DbConn + ?Sized>(
     let mut view_count = 0u64;
     let mut has_saved_row = false;
     let mut saved_ms = 0u64;
-    let skips_map = load_clamped_skips_map(conn, policy)?;
+    let skips_map =
+        clamped_skips_of_person(conn, policy, public_user_id, door_alias, PERSON_LOOKUP_CAP)?;
 
     conn.query_each(
         "SELECT segment_id, start_ms, end_ms, action_type, votes, hidden, views, base_shadow_hidden
@@ -5854,7 +5935,8 @@ pub fn query_bsb_user_stats<C: DbConn + ?Sized>(
         .collect();
     let mut segment_count = 0u64;
     let mut saved_ms = 0u64;
-    let skips_map = load_clamped_skips_map(conn, policy)?;
+    let skips_map =
+        clamped_skips_of_person(conn, policy, public_user_id, door_alias, PERSON_LOOKUP_CAP)?;
 
     conn.query_each(
         "SELECT segment_id, start_ms, end_ms, category, action_type, votes, hidden, views
@@ -5963,6 +6045,88 @@ mod tests {
             assert_eq!(batch.len(), if site == Some("Bilibili") { 1 } else { 3 }, "site {site:?}");
         }
         assert_eq!(lookup_genesis_user_names(&conn, &ids, None).unwrap()["b"], "b-akari");
+    }
+
+    /// Looking up one person's skips gives exactly what the counters of the whole network hold for
+    /// that person's segments, and somebody with very many segments still gets the whole.
+    #[test]
+    fn skips_of_one_person_match_those_of_the_whole_network() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE segments_view (segment_id TEXT PRIMARY KEY, contributor_id TEXT NOT NULL,
+                 author TEXT NOT NULL, origin TEXT NOT NULL);
+             CREATE TABLE daily_skip_counters (service TEXT NOT NULL, stat_date TEXT NOT NULL,
+                 node_pubkey TEXT NOT NULL, segment_id TEXT NOT NULL, skip_count INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (service, stat_date, node_pubkey, segment_id));",
+        )
+        .unwrap();
+        let mut segments: Vec<(String, &str, &str, &str)> = Vec::new();
+        // 600 segments of one person: three lookups of up to 250.
+        segments.extend((0..600).map(|i| (format!("many-{i}"), "many", "bridge-key", "bridge")));
+        segments.extend((0..3).map(|i| (format!("door-{i}"), "door-name-of-many", "b", "bridge")));
+        segments.extend((0..4).map(|i| (format!("old-{i}"), "old", "", "genesis")));
+        segments.extend((0..5).map(|i| (format!("own-{i}"), "native", "native", "native")));
+        // Signed by `native` for somebody else, and a genesis row that only looks like it.
+        segments.push(("for-other".into(), "other", "native", "native"));
+        segments.push(("not-signed".into(), "other", "native", "genesis"));
+        for (id, contributor, author, origin) in &segments {
+            conn.execute(
+                "INSERT INTO segments_view VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![id, contributor, author, origin],
+            )
+            .unwrap();
+        }
+        let too_many = ROLLUP_MAX_SKIPS_PER_SEGMENT as i64 + 7;
+        for (i, (id, ..)) in segments.iter().enumerate() {
+            for (day, node, skips) in [
+                ("2026-12-20", "anchor-1", (i % 4) as i64),
+                ("2026-12-21", "anchor-1", if i % 50 == 0 { too_many } else { 2 }),
+                ("2026-12-21", "anchor-2", 3),
+                ("2026-12-21", "stranger", 1_000),
+            ] {
+                conn.execute(
+                    "INSERT INTO daily_skip_counters VALUES ('Bilibili', ?1, ?2, ?3, ?4, 0)",
+                    rusqlite::params![day, node, id, skips],
+                )
+                .unwrap();
+            }
+        }
+        let trust = TrustSnapshot {
+            anchors: ["anchor-1", "anchor-2"].map(String::from).into(),
+            ..Default::default()
+        };
+        let policy = StatsPolicyFilter::new("anchor-1".into(), trust);
+        let whole = load_clamped_skips_map(&conn, &policy).unwrap();
+        assert_eq!(whole.len(), segments.len());
+
+        for (person, alias, count) in [
+            ("many", "many", 600),
+            ("many", "door-name-of-many", 603),
+            ("old", "old-at-this-door", 4),
+            ("native", "native", 6),
+            ("nobody", "nobody", 0),
+        ] {
+            let expected: HashMap<String, u64> = segments
+                .iter()
+                .filter(|(_, contributor, author, origin)| {
+                    [person, alias].contains(contributor)
+                        || (*author == person && *origin != "genesis")
+                })
+                .map(|(id, ..)| (id.clone(), whole[id]))
+                .collect();
+            assert_eq!(expected.len(), count, "{person}");
+            let got = clamped_skips_of_person(&conn, &policy, person, alias, 2_000).unwrap();
+            assert_eq!(got, expected, "{person}");
+            // Exactly at the limit it is still looked up; one segment more, and all is read.
+            let own = segments.iter().filter(|(_, c, ..)| *c == person).count();
+            if own > 1 {
+                let at = clamped_skips_of_person(&conn, &policy, person, person, own.max(6)).unwrap();
+                assert!(at.len() < whole.len(), "{person}");
+                let over = clamped_skips_of_person(&conn, &policy, person, person, own - 1).unwrap();
+                assert_eq!(over, whole, "{person}");
+            }
+        }
     }
 
     #[test]
