@@ -1,12 +1,13 @@
 //! The console's page about the clients of the network (`/install`) and where its addresses come
 //! from (`GET /api/clients`, `src/clients.rs`).
 //!
-//! The addresses are fixed in the program: the extension is listed in three stores. What an
+//! The addresses are fixed in the program: the extension is listed in three stores, and there is a
+//! userscript for Safari. What an
 //! operator can still say is whether the page is there (`[clients] show`), and a configuration
 //! file written for v0.2.1, which could set the addresses, must still start the node.
 
 use bsb_mesh::api::build_router;
-use bsb_mesh::clients::{CHROME_STORE, EDGE_STORE, FIREFOX_STORE, GUIDE, RELEASES};
+use bsb_mesh::clients::{CHROME_STORE, EDGE_STORE, FIREFOX_STORE, GUIDE, RELEASES, USERSCRIPT};
 use bsb_mesh::config::{ClientsConfig, Config};
 use bsb_mesh::state::AppState;
 use reqwest::StatusCode;
@@ -52,6 +53,7 @@ async fn a_node_sends_visitors_to_the_three_stores() {
     assert_eq!(body["extension"]["firefoxStore"], FIREFOX_STORE);
     assert_eq!(body["extension"]["releases"], RELEASES);
     assert_eq!(body["extension"]["guide"], GUIDE);
+    assert_eq!(body["extension"]["userscript"], USERSCRIPT);
     for store in ["chromeStore", "edgeStore", "firefoxStore"] {
         let address = body["extension"][store].as_str().unwrap();
         assert!(address.starts_with("https://") && address.len() > 20, "{store}: {address}");
@@ -74,7 +76,7 @@ async fn a_node_sends_visitors_to_the_three_stores() {
             "{path} links to the source of the node and of the extension"
         );
         // The addresses of the stores are in one place only, not in the page as well.
-        for built_in in [CHROME_STORE, EDGE_STORE, FIREFOX_STORE, RELEASES, GUIDE] {
+        for built_in in [CHROME_STORE, EDGE_STORE, FIREFOX_STORE, RELEASES, GUIDE, USERSCRIPT] {
             assert!(!html.contains(built_in), "{path} must not carry {built_in}: it comes from /api/clients");
         }
     }

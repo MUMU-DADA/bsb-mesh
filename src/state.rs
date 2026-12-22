@@ -300,6 +300,7 @@ pub const HTTP_LATENCY_BUCKET_BOUNDS_MS: [u64; 7] = [1, 5, 20, 100, 250, 1000, 5
 /// Requests of the bsb-mesh browser extension, counted by the mark it puts into `Accept`
 /// (`application/json;client=bsb-mesh-extension;v=0.8.1;ch=cws;platform=chrome;os=windows`, see the
 /// extension's `client-mark.ts`): where the copy came from, the browser, the system and the version.
+/// The extension as a userscript says `ch=userscript`, and in `via=` which script manager runs it.
 /// Only known words are counted (anything else is "other"), nothing that tells people apart is
 /// kept, the counts live in memory until the node stops, and only the operator sees them
 /// (`/api/localMonitor` with the local token).
@@ -309,14 +310,18 @@ pub struct ExtensionClients {
     channels: [AtomicU64; EXT_CHANNELS.len()],
     platforms: [AtomicU64; EXT_PLATFORMS.len()],
     systems: [AtomicU64; EXT_SYSTEMS.len()],
+    managers: [AtomicU64; EXT_MANAGERS.len()],
     /// At most [`EXT_MAX_VERSIONS`] versions; requests of further ones count as "other".
     versions: StdMutex<BTreeMap<String, u64>>,
 }
 
-/// The words the extension uses (`ClientChannel`, `ClientPlatform`, `ClientOs`); "other" last.
-pub const EXT_CHANNELS: [&str; 6] = ["dev", "cws", "edge-store", "amo", "github", "other"];
+/// The words the extension uses (`ClientChannel`, `ClientPlatform`, `ClientOs`, `ScriptManagerName`);
+/// "other" last.
+pub const EXT_CHANNELS: [&str; 7] = ["dev", "cws", "edge-store", "amo", "github", "userscript", "other"];
 pub const EXT_PLATFORMS: [&str; 6] = ["chrome", "edge", "firefox", "safari", "opera", "other"];
 pub const EXT_SYSTEMS: [&str; 7] = ["windows", "macos", "linux", "android", "ios", "chromeos", "other"];
+pub const EXT_MANAGERS: [&str; 7] =
+    ["tampermonkey", "violentmonkey", "userscripts", "scriptcat", "greasemonkey", "stay", "other"];
 pub const EXT_MAX_VERSIONS: usize = 32;
 
 /// What the operator sees: counts since the node started, only the non-zero ones.
@@ -326,6 +331,9 @@ pub struct ExtensionClientsView {
     pub channels: BTreeMap<String, u64>,
     pub platforms: BTreeMap<String, u64>,
     pub systems: BTreeMap<String, u64>,
+    /// Script managers, of the requests that came from the userscript; left out when there were none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub managers: BTreeMap<String, u64>,
     pub versions: BTreeMap<String, u64>,
 }
 
@@ -336,6 +344,7 @@ impl ExtensionClients {
             return;
         }
         let (mut client, mut version, mut channel, mut platform, mut system) = ("", "", "", "", "");
+        let mut manager = None;
         for part in accept.split([';', ',']) {
             let Some((k, v)) = part.split_once('=') else { continue };
             let v = v.trim().trim_matches('"');
@@ -345,6 +354,7 @@ impl ExtensionClients {
                 "ch" => channel = v,
                 "platform" => platform = v,
                 "os" => system = v,
+                "via" => manager = Some(v),
                 _ => {}
             }
         }
@@ -356,6 +366,9 @@ impl ExtensionClients {
         self.channels[slot(&EXT_CHANNELS, channel)].fetch_add(1, Ordering::Relaxed);
         self.platforms[slot(&EXT_PLATFORMS, platform)].fetch_add(1, Ordering::Relaxed);
         self.systems[slot(&EXT_SYSTEMS, system)].fetch_add(1, Ordering::Relaxed);
+        if let Some(manager) = manager {
+            self.managers[slot(&EXT_MANAGERS, manager)].fetch_add(1, Ordering::Relaxed);
+        }
         let plain_version = !version.is_empty()
             && version.len() <= 16
             && version.split('.').count() <= 4
@@ -379,6 +392,7 @@ impl ExtensionClients {
             channels: counts(&EXT_CHANNELS, &self.channels),
             platforms: counts(&EXT_PLATFORMS, &self.platforms),
             systems: counts(&EXT_SYSTEMS, &self.systems),
+            managers: counts(&EXT_MANAGERS, &self.managers),
             versions: self.versions.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -4921,6 +4935,24 @@ mod extension_clients_tests {
         assert_eq!(v.platforms, map(&[("chrome", 1), ("firefox", 1), ("other", 2)]));
         assert_eq!(v.systems, map(&[("linux", 1), ("other", 2), ("windows", 1)]));
         assert_eq!(v.versions, map(&[("0.8.0", 1), ("0.8.1", 2), ("other", 1)]));
+        assert!(v.managers.is_empty(), "none of them came from the userscript");
+        assert!(serde_json::to_value(&v).unwrap().get("managers").is_none());
+
+        // The userscript names the script manager that runs it; a test build of it is still `dev`.
+        let scripts = ExtensionClients::default();
+        for mark in [
+            "ch=userscript;platform=safari;os=macos;via=userscripts",
+            "ch=userscript;platform=chrome;os=windows;via=tampermonkey",
+            "ch=userscript;platform=firefox;os=linux;via=<b>new</b>",
+            "ch=dev;platform=chrome;os=linux;via=violentmonkey",
+            "ch=cws;platform=chrome;os=linux",
+        ] {
+            scripts.record(&format!("application/json;client=bsb-mesh-extension;v=0.9.0;{mark}"));
+        }
+        let v = scripts.view();
+        assert_eq!(v.requests, 5);
+        assert_eq!(v.channels, map(&[("cws", 1), ("dev", 1), ("userscript", 3)]));
+        assert_eq!(v.managers, map(&[("other", 1), ("tampermonkey", 1), ("userscripts", 1), ("violentmonkey", 1)]));
 
         let many = ExtensionClients::default();
         for i in 0..(EXT_MAX_VERSIONS + 5) {

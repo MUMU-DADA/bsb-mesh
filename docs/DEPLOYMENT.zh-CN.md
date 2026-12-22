@@ -379,7 +379,7 @@ client_ip_header = "cf-connecting-ip"
      -H 'Content-Type: application/json' -d '{}'
    ```
 
-> **关于 `/api/localMonitor` 与 `/monitor` 的访问控制**：`/api/localMonitor` 统计的是**仅本机的流量与进程指标**（不向全网同步），接口本身默认对外只读开放以方便看板展示；其中的最近审计日志（`recent_audit_logs`，含访问者 UA、签名被拒、节点被隔离等）只在请求带上 `Authorization: Bearer <local_api_token>` 时返回，否则为空列表且 `audit_logs_visible` 为 `false`。带同一令牌时还会返回 `extension_clients`：节点启动以来 bsb-mesh 浏览器扩展的请求数，按扩展写在 `Accept` 里的标记分别计数（`ch=` 安装来源：`cws`、`edge-store`、`amo`、`github`、`dev`；以及 `platform=`、`os=`、`v=`；不认识的词记为 `other`）。只保存这些计数，放在内存里，不会发给其他节点；`bsb-mesh tui` 的「日志」页会显示它们。如果运营者不希望公开本机流量与内存数据，请在 Nginx / Caddy 或 Cloudflare Access 中对 `/api/localMonitor` 与 `/monitor` 配置访问限制。
+> **关于 `/api/localMonitor` 与 `/monitor` 的访问控制**：`/api/localMonitor` 统计的是**仅本机的流量与进程指标**（不向全网同步），接口本身默认对外只读开放以方便看板展示；其中的最近审计日志（`recent_audit_logs`，含访问者 UA、签名被拒、节点被隔离等）只在请求带上 `Authorization: Bearer <local_api_token>` 时返回，否则为空列表且 `audit_logs_visible` 为 `false`。带同一令牌时还会返回 `extension_clients`：节点启动以来 bsb-mesh 浏览器扩展的请求数，按扩展写在 `Accept` 里的标记分别计数（`ch=` 安装来源：`cws`、`edge-store`、`amo`、`github`、`userscript`（油猴脚本）、`dev`；以及 `platform=`、`os=`、`v=`；油猴脚本另有 `via=`，写明所用的脚本管理器；不认识的词记为 `other`）。只保存这些计数，放在内存里，不会发给其他节点；`bsb-mesh tui` 的「日志」页会显示它们。如果运营者不希望公开本机流量与内存数据，请在 Nginx / Caddy 或 Cloudflare Access 中对 `/api/localMonitor` 与 `/monitor` 配置访问限制。
 
 ---
 
@@ -441,9 +441,9 @@ client_ip_header = "cf-connecting-ip"
 
 ### 5.3 控制台的“获取扩展”页面（`[clients]`）
 
-控制台有一页 `/install`（导航里的“获取扩展”，“全网总览”和“社区”两页顶部也各有一条入口），告诉访客去哪里安装本网络的浏览器扩展：先用一段画出来、可以自己操作的短片演示扩展怎么跳过片段（画面都在页面里，不请求外部资源）；认出访客用的浏览器，把对应商店的安装按钮放在最前；列出 Chrome 应用商店、Microsoft Edge 加载项、Firefox 附加组件三个商店；另有一块给离线安装的人，指向最新的安装包。
+控制台有一页 `/install`（导航里的“获取扩展”，“全网总览”和“社区”两页顶部也各有一条入口），告诉访客去哪里安装本网络的浏览器扩展：先用一段画出来、可以自己操作的短片演示扩展怎么跳过片段（画面都在页面里，不请求外部资源）；认出访客用的浏览器，把对应商店的安装按钮放在最前；列出 Chrome 应用商店、Microsoft Edge 加载项、Firefox 附加组件三个商店，以及给 Safari 用的油猴脚本；另有一块给离线安装的人，指向最新的安装包。
 
-安装地址固定在程序里（`src/clients.rs`）：三个商店都已经上架。只剩一个设置：
+安装地址固定在程序里（`src/clients.rs`）：三个商店都已经上架，油猴脚本从扩展自己的网页安装。只剩一个设置：
 
 ```toml
 [clients]

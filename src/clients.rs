@@ -1,5 +1,5 @@
 //! What this node's web console tells visitors about the clients of the network: where to get
-//! the browser extension. Page `/install`, data `GET /api/clients`.
+//! the browser extension, and the same as a userscript. Page `/install`, data `GET /api/clients`.
 //!
 //! The addresses are fixed in the program: the extension is listed in three stores, and a
 //! listing keeps its address. (Up to v0.2.1 they could be set under `[clients]`, and the node
@@ -22,6 +22,9 @@ pub const FIREFOX_STORE: &str = "https://addons.mozilla.org/firefox/addon/bsb-me
 pub const RELEASES: &str = "https://github.com/MUMU-DADA/bsb-mesh-extension/releases/latest";
 /// Step by step, with pictures, how such a package is installed.
 pub const GUIDE: &str = "https://mumu-dada.github.io/bsb-mesh-extension/";
+/// For Safari, which has no listing: the extension as one script for a script manager, and how it
+/// is installed.
+pub const USERSCRIPT: &str = "https://mumu-dada.github.io/bsb-mesh-extension/#script";
 
 /// What `GET /api/clients` answers, and what the page is drawn from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -40,6 +43,7 @@ pub struct ExtensionLinks {
     pub firefox_store: &'static str,
     pub releases: &'static str,
     pub guide: &'static str,
+    pub userscript: &'static str,
 }
 
 /// The page's data: the same on every node, but for `show`.
@@ -52,6 +56,7 @@ pub fn page(show: bool) -> ClientsPage {
             firefox_store: FIREFOX_STORE,
             releases: RELEASES,
             guide: GUIDE,
+            userscript: USERSCRIPT,
         },
     }
 }
@@ -73,12 +78,13 @@ mod tests {
     fn every_address_is_there_and_is_a_plain_https_link() {
         let p = page(true);
         let x = &p.extension;
-        for address in [x.chrome_store, x.edge_store, x.firefox_store, x.releases, x.guide] {
+        for address in [x.chrome_store, x.edge_store, x.firefox_store, x.releases, x.guide, x.userscript] {
             assert!(is_plain_https_link(address), "{address}");
         }
         assert!(x.chrome_store.contains("chromewebstore.google.com/"));
         assert!(x.edge_store.contains("microsoftedge.microsoft.com/addons/"));
         assert!(x.firefox_store.contains("addons.mozilla.org/"));
+        assert!(x.userscript.starts_with(x.guide));
         assert!(!is_plain_https_link("http://addons.mozilla.org/firefox/addon/x"));
         assert!(!is_plain_https_link("https://a.example/\"><script>"));
     }
@@ -91,5 +97,6 @@ mod tests {
         let json = serde_json::to_value(page(true)).unwrap();
         assert_eq!(json["extension"]["edgeStore"], EDGE_STORE);
         assert_eq!(json["extension"]["firefoxStore"], FIREFOX_STORE);
+        assert_eq!(json["extension"]["userscript"], USERSCRIPT);
     }
 }

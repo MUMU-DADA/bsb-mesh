@@ -604,9 +604,21 @@ impl Stage {
         let map = |pairs: &[(&str, u64)]| pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         crate::state::ExtensionClientsView {
             requests: n,
-            channels: map(&[("cws", part(71)), ("github", part(17)), ("amo", part(9)), ("dev", n - part(71) - part(17) - part(9))]),
-            platforms: map(&[("chrome", part(64)), ("edge", part(24)), ("firefox", n - part(64) - part(24))]),
+            channels: map(&[
+                ("cws", part(68)),
+                ("github", part(14)),
+                ("amo", part(9)),
+                ("userscript", part(6)),
+                ("dev", n - part(68) - part(14) - part(9) - part(6)),
+            ]),
+            platforms: map(&[
+                ("chrome", part(61)),
+                ("edge", part(23)),
+                ("safari", part(5)),
+                ("firefox", n - part(61) - part(23) - part(5)),
+            ]),
             systems: map(&[("windows", part(70)), ("macos", part(18)), ("linux", n - part(70) - part(18))]),
+            managers: map(&[("userscripts", part(5)), ("tampermonkey", part(6) - part(5))]),
             versions: map(&[("0.8.1", part(83)), ("0.8.0", n - part(83))]),
         }
     }

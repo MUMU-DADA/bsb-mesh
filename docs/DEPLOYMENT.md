@@ -380,7 +380,7 @@ Complete Ruleset `action_parameters` JSON example:
      -H 'Content-Type: application/json' -d '{}'
    ```
 
-> **Access control for `/api/localMonitor` and `/monitor`**: `/api/localMonitor` exposes **node-local traffic and process metrics only** (never synced to the network). It is open read-only by default for dashboard convenience. The recent audit log in it (`recent_audit_logs`: visitors' User-Agents, refused signatures, quarantined peers) is returned only for requests carrying `Authorization: Bearer <local_api_token>`; otherwise the list is empty and `audit_logs_visible` is `false`. The same token also brings `extension_clients`: how many requests of the bsb-mesh browser extension arrived since the node started, counted by the words of the mark the extension puts into `Accept` (`ch=` where the copy came from — `cws`, `edge-store`, `amo`, `github`, `dev` —, `platform=`, `os=` and `v=`; any other word counts as `other`). Only these counts are kept, in memory, and never sent to other nodes; `bsb-mesh tui` shows them on its Log page. If you prefer to keep local traffic and memory metrics private, restrict `/api/localMonitor` and `/monitor` via Nginx/Caddy auth or Cloudflare Access.
+> **Access control for `/api/localMonitor` and `/monitor`**: `/api/localMonitor` exposes **node-local traffic and process metrics only** (never synced to the network). It is open read-only by default for dashboard convenience. The recent audit log in it (`recent_audit_logs`: visitors' User-Agents, refused signatures, quarantined peers) is returned only for requests carrying `Authorization: Bearer <local_api_token>`; otherwise the list is empty and `audit_logs_visible` is `false`. The same token also brings `extension_clients`: how many requests of the bsb-mesh browser extension arrived since the node started, counted by the words of the mark the extension puts into `Accept` (`ch=` where the copy came from — `cws`, `edge-store`, `amo`, `github`, `userscript`, `dev` —, `platform=`, `os=`, `v=`, and for the userscript `via=`, the script manager that runs it; any other word counts as `other`). Only these counts are kept, in memory, and never sent to other nodes; `bsb-mesh tui` shows them on its Log page. If you prefer to keep local traffic and memory metrics private, restrict `/api/localMonitor` and `/monitor` via Nginx/Caddy auth or Cloudflare Access.
 
 ---
 
@@ -442,9 +442,9 @@ Display names and statements are purely human-readable presentation metadata —
 
 ### 5.3 The console's page "Get the Extension" (`[clients]`)
 
-The console has a page `/install` ("Extension" in the navigation, and a line leading to it at the top of "Overview" and "Community") that tells visitors where to install the browser extension of this network: a short drawn film, which they can operate, shows how the extension skips segments (it is part of the page and loads nothing from elsewhere); it recognises the visitor's browser and puts that store's button first, lists the Chrome Web Store, Microsoft Edge Add-ons and Firefox Add-ons, and has a part for people who install by hand, leading to the newest packages.
+The console has a page `/install` ("Extension" in the navigation, and a line leading to it at the top of "Overview" and "Community") that tells visitors where to install the browser extension of this network: a short drawn film, which they can operate, shows how the extension skips segments (it is part of the page and loads nothing from elsewhere); it recognises the visitor's browser and puts that store's button first, lists the Chrome Web Store, Microsoft Edge Add-ons, Firefox Add-ons and, for Safari, the userscript, and has a part for people who install by hand, leading to the newest packages.
 
-The addresses are fixed in the program (`src/clients.rs`): the extension is listed in all three stores. One setting is left:
+The addresses are fixed in the program (`src/clients.rs`): the extension is listed in all three stores, and the userscript is installed from the extension's own page. One setting is left:
 
 ```toml
 [clients]

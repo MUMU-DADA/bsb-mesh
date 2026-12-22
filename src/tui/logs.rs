@@ -60,7 +60,7 @@ fn kind_word(kind: &str, lang: Locale) -> (&'static str, Color) {
     }
 }
 
-/// The words of the extension's mark (`ch=`, `platform=`, `os=`) as the operator reads them.
+/// The words of the extension's mark (`ch=`, `platform=`, `os=`, `via=`) as the operator reads them.
 fn client_word(word: &str, lang: Locale) -> String {
     let known = [
         ("dev", "dev build", "开发版"),
@@ -68,6 +68,13 @@ fn client_word(word: &str, lang: Locale) -> String {
         ("edge-store", "Edge store", "Edge 商店"),
         ("amo", "Firefox add-ons", "Firefox 商店"),
         ("github", "GitHub", "GitHub"),
+        ("userscript", "userscript", "油猴脚本"),
+        ("tampermonkey", "Tampermonkey", "Tampermonkey"),
+        ("violentmonkey", "Violentmonkey", "Violentmonkey"),
+        ("userscripts", "Userscripts", "Userscripts"),
+        ("scriptcat", "ScriptCat", "ScriptCat"),
+        ("greasemonkey", "Greasemonkey", "Greasemonkey"),
+        ("stay", "Stay", "Stay"),
         ("chrome", "Chrome", "Chrome"),
         ("edge", "Edge", "Edge"),
         ("firefox", "Firefox", "Firefox"),
@@ -123,7 +130,8 @@ fn shares(counts: &Value, total: u64, most: usize, lang: Locale) -> String {
 }
 
 /// Requests of the browser extension since the node started, by the mark it sends: where the copy
-/// came from, browser, system and version. (Counts only; nothing tells one user from another.)
+/// came from, browser, system and version, and of the userscript the script manager. (Counts only;
+/// nothing tells one user from another.)
 fn draw_clients(f: &mut Frame, area: Rect, c: &Value, lang: Locale) {
     let total = num(&c["requests"]);
     let title = match lang {
@@ -138,18 +146,30 @@ fn draw_clients(f: &mut Frame, area: Rect, c: &Value, lang: Locale) {
     } else {
         // (As wide as the names of the details below, so that both line up.)
         let w = 8;
-        let row = |name: &str, key: &str, most: usize| {
+        let row_of = |name: &str, key: &str, total: u64, most: usize| {
             let room = (area.width as usize).saturating_sub(2 + w + 2);
             field(name, w, fit(&shares(&c[key], total, most, lang), room))
         };
-        vec![
-            row(lang.pick("Source", "来源"), "channels", 5),
+        let row = |name: &str, key: &str, most: usize| row_of(name, key, total, most);
+        let mut lines = vec![
+            row(lang.pick("Source", "来源"), "channels", 6),
             row(lang.pick("Browser", "浏览器"), "platforms", 5),
             row(lang.pick("System", "系统"), "systems", 6),
-            row(lang.pick("Version", "版本"), "versions", 4),
-        ]
+        ];
+        // (Of the userscript's own requests: they are few among all of them.)
+        let scripts = from_scripts(c);
+        if scripts > 0 {
+            lines.push(row_of(lang.pick("Script", "脚本"), "managers", scripts, 6));
+        }
+        lines.push(row(lang.pick("Version", "版本"), "versions", 4));
+        lines
     };
     f.render_widget(Paragraph::new(lines).block(panel(title)), area);
+}
+
+/// How many of the counted requests came from the userscript.
+fn from_scripts(c: &Value) -> u64 {
+    c["managers"].as_object().into_iter().flatten().map(|(_, n)| num(n)).sum()
 }
 
 fn entries(app: &App) -> Vec<&Value> {
@@ -216,6 +236,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     let wanted = match clients {
         None => 0,
         Some(c) if num(&c["requests"]) == 0 => 3,
+        Some(c) if from_scripts(c) > 0 => 7,
         Some(_) => 6,
     };
     // (The log keeps at least eight lines: in a small window the counts are left out.)

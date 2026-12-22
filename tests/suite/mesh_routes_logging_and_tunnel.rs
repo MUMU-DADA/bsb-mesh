@@ -669,6 +669,7 @@ async fn zero_pii_bounded_audit_logging_folding_caps_and_new_prometheus_metrics(
         "application/json;client=bsb-mesh-extension;v=0.8.1;ch=cws;platform=chrome;os=windows",
         "application/json;client=bsb-mesh-extension;v=0.8.1;ch=amo;platform=firefox;os=linux",
         "application/json;client=bsb-mesh-extension;v=0.8.1-<b>;ch=nonsense;platform=chrome;os=windows",
+        "application/json;client=bsb-mesh-extension;v=0.8.1;ch=userscript;platform=safari;os=macos;via=userscripts",
         "application/json;client=someone-else;v=1;ch=cws;platform=chrome;os=windows",
         "application/json",
     ] {
@@ -744,11 +745,12 @@ async fn zero_pii_bounded_audit_logging_folding_caps_and_new_prometheus_metrics(
     assert_eq!(
         mon["extension_clients"],
         json!({
-            "requests": 3,
-            "channels": {"amo": 1, "cws": 1, "other": 1},
-            "platforms": {"chrome": 2, "firefox": 1},
-            "systems": {"linux": 1, "windows": 2},
-            "versions": {"0.8.1": 2, "other": 1}
+            "requests": 4,
+            "channels": {"amo": 1, "cws": 1, "other": 1, "userscript": 1},
+            "platforms": {"chrome": 2, "firefox": 1, "safari": 1},
+            "systems": {"linux": 1, "macos": 1, "windows": 2},
+            "managers": {"userscripts": 1},
+            "versions": {"0.8.1": 3, "other": 1}
         })
     );
     for secret in &forbidden_secrets {

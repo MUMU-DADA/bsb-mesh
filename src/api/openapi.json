@@ -1566,7 +1566,8 @@
                         "edgeStore": {"type": "string"},
                         "firefoxStore": {"type": "string"},
                         "releases": {"type": "string"},
-                        "guide": {"type": "string"}
+                        "guide": {"type": "string"},
+                        "userscript": {"type": "string"}
                       }
                     }
                   }

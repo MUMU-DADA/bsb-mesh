@@ -259,6 +259,16 @@ fn the_log_page_counts_the_extension_by_its_mark() {
     ] {
         assert!(shown.contains(w), "{w}\n{shown}");
     }
+    // The userscript: its share among all, and the script managers among its own requests.
+    let mut with_scripts = m.clone();
+    with_scripts["extension_clients"]["channels"] = json!({"cws": 150, "userscript": 50});
+    with_scripts["extension_clients"]["managers"] = json!({"userscripts": 30, "tampermonkey": 15, "other": 5});
+    r.app.on_event(Event::Monitor { answer: Ok(with_scripts), own: Own::default(), secs: 1 });
+    let shown = r.screen(100, 30).replace(' ', "");
+    for w in ["Chrome商店75%油猴脚本25%", "脚本Userscripts60%Tampermonkey30%其他10%", "0.8.160%0.8.020%", "1890ms"] {
+        assert!(shown.contains(w), "{w}\n{shown}");
+    }
+    r.app.on_event(Event::Monitor { answer: Ok(m.clone()), own: Own::default(), secs: 1 });
     // A small window keeps the log and leaves the counts out.
     let small = r.screen(80, 19).replace(' ', "");
     assert!(small.contains("1890ms") && !small.contains("扩展请求"), "{small}");

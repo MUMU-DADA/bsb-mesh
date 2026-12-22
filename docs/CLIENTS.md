@@ -6,7 +6,7 @@ Many existing SponsorBlock clients work with bsb-mesh nodes as they are: in the 
 
 - **Main network nodes**, for example `https://bsb-mesh01.mumudada.xyz`. All of them are listed on the "Nodes" page of any node's console, and at `https://bsb-mesh01.mumudada.xyz/api/mirror/nodes` (the `url` of each node).
 - **Usually only the root address**: no `/api`, no `/` at the end. The few clients that want something else are marked below. The nodes themselves also cope with an extra `/` at the end or an extra `/api`.
-- **The bsb-mesh browser extension is the recommended client**: it knows the whole network, picks and changes nodes by itself, and has the network's own features (identities, a line about yourself, a picture). How to get it: the `/install` page of any node.
+- **The bsb-mesh browser extension is the recommended client**: it knows the whole network, picks and changes nodes by itself, and has the network's own features (identities, a line about yourself, a picture). How to get it: the `/install` page of any node. For Safari it comes as a userscript, without marking and voting.
 
 ## At a glance
 

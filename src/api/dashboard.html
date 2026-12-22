@@ -589,7 +589,7 @@
   .fm-kinds button:hover, .fm-kinds button.now { background: rgba(255, 255, 255, .09); }
   .fm-kinds button i { width: 11px; height: 11px; margin-top: 5px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .28); }
   .fm-kinds button b { font-weight: 600; overflow-wrap: anywhere; } .fm-kinds button small { grid-column: 2; color: var(--ink3); font-size: 13.5px; } .fm-kinds button small.on { color: var(--ink2); }
-  .in-bs { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-top: 34px; scroll-margin-top: 84px; }
+  .in-bs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 34px; scroll-margin-top: 84px; }
   .in-b { display: flex; flex-direction: column; gap: 12px; padding: 22px 24px 24px; border-radius: 18px; background: var(--tint); }
   .in-b.mine { background: var(--accent-wash); }
   .in-bh { display: flex; align-items: center; gap: 14px; min-width: 0; }
@@ -639,6 +639,7 @@
     html:lang(en) .nav a.get svg { display: inline; }
   }
   @media (max-width: 1100px) {
+    .in-bs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .chk { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .two, .half, .bd2, .segcols { column-gap: 44px; }
     .fps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -665,6 +666,7 @@
   /* Seven entries never fit one row there: four and three, instead of six and one. */
   @media (max-width: 760px) { html:lang(en) .nav a { flex: 1 1 22%; justify-content: center; } }
   @media (max-width: 560px) {
+    .in-bs { grid-template-columns: minmax(0, 1fr); }
     .top .wrap { padding: 0 14px; }
     .stage { padding-top: 22px; padding-bottom: 24px; border-radius: 18px; }
     .hs { display: none; }
@@ -1057,15 +1059,17 @@ const I18N = {
     'in.hero.lead': 'For Bilibili and YouTube. The segments are marked by the community and kept on every node of this network: no single server is in charge of them.',
     'in.hero.more': 'Other browsers, and installing by hand',
     'in.hero.see': 'See how to install',
-    'in.why.other': 'For Chrome, Edge, Firefox and other browsers built on Chromium.',
-    'in.why.mobile': 'This is an extension for browsers on a computer. Open this page there, in Chrome, Edge or Firefox.',
+    'in.why.other': 'For Chrome, Edge and other browsers built on Chromium, and for Firefox and Safari.',
+    'in.why.mobile': 'This is for browsers on a computer. Open this page there, in Chrome, Edge, Firefox or Safari.',
     'in.cta.chrome': 'Add to Chrome',
     'in.cta.edge': 'Get it for Edge',
     'in.cta.firefox': 'Add to Firefox',
+    'in.cta.safari': 'Get it for Safari',
     'in.b.yours': 'Your browser',
     'in.chrome.live': 'From the Chrome Web Store, with automatic updates.',
     'in.edge.live': 'From Edge Add-ons, with automatic updates.',
     'in.firefox.live': 'From Firefox Add-ons, with automatic updates.',
+    'in.safari.live': 'As a userscript. It skips the same way; only marking and voting are missing.',
     'in.pkg.h': 'Installing by hand',
     'in.pkg.lead': 'When a store cannot be reached, download the package and install it yourself. It is the same build as in the stores.',
     'in.pkg.btn': 'Newest release on GitHub',
@@ -1720,15 +1724,17 @@ const I18N = {
     'in.hero.lead': '支持哔哩哔哩和 YouTube。片段由社区标注，保存在这个网络的每个节点上，没有哪一台服务器说了算。',
     'in.hero.more': '其他浏览器和离线安装',
     'in.hero.see': '查看安装方式',
-    'in.why.other': '适用于 Chrome、Edge、Firefox，以及其他基于 Chromium 的浏览器。',
-    'in.why.mobile': '这个扩展是给电脑上的浏览器用的。请在电脑上用 Chrome、Edge 或 Firefox 打开本页。',
+    'in.why.other': '适用于 Chrome、Edge 等基于 Chromium 的浏览器，以及 Firefox 和 Safari。',
+    'in.why.mobile': '这是给电脑上的浏览器用的。请在电脑上用 Chrome、Edge、Firefox 或 Safari 打开本页。',
     'in.cta.chrome': '添加到 Chrome',
     'in.cta.edge': '从 Edge 加载项安装',
     'in.cta.firefox': '添加到 Firefox',
+    'in.cta.safari': '在 Safari 里安装',
     'in.b.yours': '你的浏览器',
     'in.chrome.live': '从 Chrome 应用商店安装，之后自动更新。',
     'in.edge.live': '从 Edge 加载项商店安装，之后自动更新。',
     'in.firefox.live': '从 Firefox 附加组件商店安装，之后自动更新。',
+    'in.safari.live': '装成油猴脚本：一样会跳过，只是不能标注和投票。',
     'in.pkg.h': '离线安装',
     'in.pkg.lead': '打不开商店时，可以下载安装包自己装。安装包和商店里的是同一份。',
     'in.pkg.btn': '到 GitHub 下载最新版',
@@ -3841,6 +3847,7 @@ function myBrowser() {
   if (/\bEdg(e|A|iOS)?\//.test(ua)) return 'edge';
   if (/\bFirefox\//.test(ua)) return 'firefox';
   if (/\b(Chrome|Chromium)\//.test(ua)) return 'chrome';
+  if (/\bVersion\/[\d.]+.*\bSafari\//.test(ua)) return 'safari';
   return 'other';
 }
 // The addresses come from the node (`GET /api/clients`), where they are fixed in the program. Only a plain
@@ -4039,7 +4046,7 @@ const filmScenes = say => [
 function renderInstall() {
   const d = S.cl; if (!d) return;
   const x = d.extension || {}, off = d.show === false;
-  const L = { chrome: httpsLink(x.chromeStore), edge: httpsLink(x.edgeStore), firefox: httpsLink(x.firefoxStore), releases: httpsLink(x.releases), guide: httpsLink(x.guide) };
+  const L = { chrome: httpsLink(x.chromeStore), edge: httpsLink(x.edgeStore), firefox: httpsLink(x.firefoxStore), safari: httpsLink(x.userscript), releases: httpsLink(x.releases), guide: httpsLink(x.guide) };
   // The ways to this page from elsewhere in the console.
   document.querySelectorAll('[data-get]').forEach(el => { el.hidden = off; });
   placeHop();
@@ -4049,15 +4056,17 @@ function renderInstall() {
   noteStripSeen();
   if (off) { put('in-hero', `<div class="in-hero"><p class="lead">${esc(t('in.off'))}</p></div>`); put('in-body', ''); return; }
 
-  // What each browser is offered: [address, label, text under its name]. Every store lists the extension.
+  // What each browser is offered: [address, label, text under its name]. Every store lists the extension;
+  // Safari has none, there it is a userscript.
   const offer = {
     chrome: [L.chrome, 'in.cta.chrome', 'in.chrome.live'],
     edge: [L.edge, 'in.cta.edge', 'in.edge.live'],
     firefox: [L.firefox, 'in.cta.firefox', 'in.firefox.live'],
+    safari: [L.safari, 'in.cta.safari', 'in.safari.live'],
   };
-  const NAME = { chrome: 'Chrome', edge: 'Microsoft Edge', firefox: 'Firefox' };
+  const NAME = { chrome: 'Chrome', edge: 'Microsoft Edge', firefox: 'Firefox', safari: 'Safari' };
   const me = myBrowser(), mine = offer[me] && offer[me][0] ? offer[me] : null;
-  const order = ['chrome', 'edge', 'firefox'].filter(k => offer[k][0]).sort((a, b) => (b === me) - (a === me));
+  const order = ['chrome', 'edge', 'firefox', 'safari'].filter(k => offer[k][0]).sort((a, b) => (b === me) - (a === me));
 
   let cta;
   if (mine) {
