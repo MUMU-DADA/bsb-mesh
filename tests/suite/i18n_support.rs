@@ -312,6 +312,14 @@ async fn web_console_dashboard_bilingual_payload_and_csp() {
         !html.contains("tb-gov-stats"),
         "council voting-rate table must stay removed"
     );
+    // The network's day is that of UTC+8; the console names the zone (东八区 / UTC+8), never a city.
+    assert!(html.contains("东八区") && html.contains("UTC+8"));
+    for city in ["北京时间", "Beijing"] {
+        assert!(
+            !html.contains(city),
+            "/dashboard names the time zone after a city: '{city}'"
+        );
+    }
     for bad in FORBIDDEN_TERMS {
         assert!(
             !html.contains(bad),

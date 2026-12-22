@@ -206,7 +206,7 @@ fn every_page_fits_every_window() {
             let shown = r.screen(80, 24);
             let wanted: &[&str] = match page {
                 Page::Monitor => &["12:", "0:12 → 0:45", "BV1Test00001"][1..],
-                Page::Community => &["UTC+8", "北京时间"][(lang == Locale::ZhCn) as usize..][..1],
+                Page::Community => &["UTC+8", "东八区"][(lang == Locale::ZhCn) as usize..][..1],
                 Page::Search => &["YouTube"],
                 Page::Nodes => &["node2.example.com"],
                 Page::Council => &["✓"],

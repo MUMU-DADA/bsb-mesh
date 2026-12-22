@@ -262,7 +262,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     let [top, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
     let day = c.today.as_ref().map(|t| text(&t["today"])).unwrap_or_default();
     let block = panel(lang.pick("Today", "今天"))
-        .title_top(Line::from(Span::styled(format!(" {day} {} ", lang.pick("UTC+8", "北京时间")), soft())).right_aligned());
+        .title_top(Line::from(Span::styled(format!(" {day} {} ", lang.pick("UTC+8", "东八区")), soft())).right_aligned());
     let inner = block.inner(top);
     f.render_widget(block, top);
     if let Some(t) = c.today.as_ref().map(|t| &t["totals"]) {
