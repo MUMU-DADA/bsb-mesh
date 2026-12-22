@@ -508,41 +508,87 @@
   .foot a:hover { color: var(--accent-ink); }
   .foot .src svg { flex: none; margin-right: -10px; }
 
-  /* ---- get a client (/install): the stage is the player itself ---- */
+  /* ---- get a client (/install): on the stage a short film shows what the extension does ---- */
   .get-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px 20px; flex-wrap: wrap; margin: 12px calc(var(--edge) - var(--pad)) 0; padding: 13px calc(var(--pad) - var(--edge)); border-radius: 16px; background: var(--tint); }
   .get-strip .gs-t { display: flex; align-items: center; gap: 14px; min-width: 0; }
   .get-strip .gs-t svg { flex: none; }
   .get-strip .btn { flex: none; }
   .get-strip .gs-a { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-  .in-h { grid-template-columns: minmax(0, 1fr) minmax(0, 340px); margin-top: 58px; }
+  .in-h { grid-template-columns: minmax(0, .64fr) minmax(0, 1fr); gap: 30px 56px; align-items: center; margin-top: 30px; }
   .in-hero .free { color: var(--ink2); }
-  .in-hero h2 { font-size: clamp(36px, 5.2vw, 64px); line-height: 1.12; font-weight: 650; letter-spacing: -.025em; margin-top: 10px; word-break: keep-all; overflow-wrap: anywhere; }
-  .in-hero .lead { margin-top: 18px; font-size: 17px; color: var(--ink2); max-width: 46ch; text-wrap: pretty; }
+  .in-hero h2 { font-size: clamp(32px, 3.6vw, 46px); line-height: 1.17; font-weight: 650; letter-spacing: -.025em; margin-top: 10px; word-break: keep-all; overflow-wrap: anywhere; }
+  .in-hero .lead { margin-top: 16px; font-size: 16.5px; color: var(--ink2); max-width: 46ch; text-wrap: pretty; }
   .in-cta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 30px; }
   .in-cta .why { flex: 1 1 100%; margin-top: 2px; color: var(--ink3); font-size: 14px; text-wrap: pretty; }
-  .in-lg .h { padding-bottom: 10px; color: var(--ink2); }
-  .in-lg dl > div { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 9px 0; border-top: 1px solid var(--line); }
-  .in-lg dt { display: flex; align-items: center; gap: 11px; min-width: 0; } .in-lg dt i { flex: none; width: 11px; height: 11px; border-radius: 3px; }
-  .in-lg dd { color: var(--ink3); font-size: 14px; white-space: nowrap; } .in-lg dd.on { color: var(--ink); font-weight: 600; }
-  .in-lg p { padding-top: 10px; border-top: 1px solid var(--line); color: var(--ink3); font-size: 13px; }
-  .in-pl { position: relative; height: 96px; margin-top: 46px; }
-  .in-bar { position: absolute; left: 0; right: 0; bottom: 34px; height: 8px; border-radius: 4px; background: var(--track); }
-  .in-bar > span { position: absolute; top: 0; height: 100%; }
-  .in-bar .played { left: 0; width: 42%; border-radius: 4px 0 0 4px; background: #dfe3e7; }
-  .in-bar .sg { box-shadow: 0 0 0 2px #121416; } .in-bar .sg:nth-of-type(2) { border-radius: 4px 0 0 4px; } .in-bar .sg:nth-last-of-type(2) { border-radius: 0 4px 4px 0; }
-  .in-bar .head { left: 42%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 7px rgba(255, 255, 255, .16); }
-  /* The jump over the marked part: half an ellipse that comes down on the play head. */
-  .in-arc { position: absolute; left: 27%; width: 15%; bottom: 22px; height: 40px; overflow: visible; }
-  .in-arc path { fill: none; stroke: var(--k1); stroke-width: 3; stroke-linecap: round; vector-effect: non-scaling-stroke; }
-  .in-toast { position: absolute; left: calc(42% + 26px); bottom: 66px; display: inline-flex; align-items: center; gap: 9px; padding: 8px 15px 8px 13px; border-radius: 999px; background: rgba(255, 255, 255, .13); font-weight: 600; font-size: 14px; white-space: nowrap; }
-  .in-toast i { width: 9px; height: 9px; border-radius: 3px; background: var(--k1); }
-  .in-time { position: absolute; left: 0; bottom: 0; font: 13px/1 var(--mono); color: var(--ink2); }
-  .view.on .in-bar .head { animation: in-head 3s linear both; } .view.on .in-bar .played { animation: in-played 3s linear both; }
-  .view.on .in-arc { animation: in-arc 3s linear both; } .view.on .in-toast { animation: in-toast 3s ease both; }
-  @keyframes in-head { 0% { left: 15%; animation-timing-function: linear; } 62% { left: 27%; transform: none; animation-timing-function: cubic-bezier(.3, 0, .7, 1); } 68% { transform: translateY(-34px); } 74%, 100% { left: 42%; transform: none; } }
-  @keyframes in-played { 0% { width: 15%; } 62% { width: 27%; } 74%, 100% { width: 42%; } }
-  @keyframes in-arc { 0%, 62% { clip-path: inset(-20px 100% -20px -4px); } 74%, 100% { clip-path: inset(-20px -4px -20px -4px); } }
-  @keyframes in-toast { 0%, 72% { opacity: 0; transform: translateY(8px); } 84%, 100% { opacity: 1; transform: none; } }
+  /* The film: a small player that treats its video as the extension does when it is new (`mountFilm`). */
+  .fm-pl { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 14px; background: #000; user-select: none; -webkit-user-select: none; }
+  .fm-film { position: absolute; inset: 0; width: 100%; height: 100%; font-family: var(--num); font-weight: 800; }
+  .fm-sc { opacity: 0; visibility: hidden; transition: opacity .16s, visibility 0s .16s; } .fm-sc.on { opacity: 1; visibility: visible; transition: opacity .16s; }
+  .fm-pl.still .fm-film *, .fm-sc:not(.on) * { animation-play-state: paused !important; }
+  .fm-film g, .fm-film circle, .fm-film path { transform-box: view-box; }
+  .fm-steam path { animation: fm-steam 4.6s ease-in-out infinite; } .fm-steam path:nth-child(2) { animation-delay: -1.6s; } .fm-steam path:nth-child(3) { animation-delay: -3s; }
+  @keyframes fm-steam { 50% { transform: translateY(-10px); } }
+  .fm-knife { animation: fm-chop .62s cubic-bezier(.5, 0, .7, 1) infinite; }
+  @keyframes fm-chop { 0%, 100% { transform: translateY(0); } 45% { transform: translateY(-32px); } 88% { transform: translateY(0); } }
+  .fm-bub { animation: fm-bub 1.3s ease-in infinite; } .fm-b2 { animation-delay: -.4s; } .fm-b3 { animation-delay: -.8s; } .fm-b4 { animation-delay: -1.1s; }
+  @keyframes fm-bub { 0% { opacity: 0; transform: translateY(5px); } 40% { opacity: .95; } 100% { opacity: 0; transform: translateY(-9px); } }
+  .fm-flame { transform-origin: 226px 213px; animation: fm-flame .42s ease-in-out infinite alternate; }
+  @keyframes fm-flame { to { transform: scaleY(.8); } }
+  .fm-lift { animation: fm-lift 2.6s ease-in-out infinite; }
+  @keyframes fm-lift { 50% { transform: translateY(-15px); } }
+  .fm-rays { animation: fm-spin 26s linear infinite; }
+  @keyframes fm-spin { to { transform: rotate(360deg); } }
+  .fm-pan { transform-origin: 160px 130px; animation: fm-pan 1.1s ease-in-out infinite; }
+  @keyframes fm-pan { 0%, 100% { transform: rotate(-3deg); } 50% { transform: rotate(4deg) translateY(-9px); } }
+  .fm-burst { transform-origin: 398px 96px; animation: fm-spin 14s linear infinite reverse; }
+  .fm-buy { transform-origin: 160px 193px; animation: fm-buy .9s ease-in-out infinite; }
+  @keyframes fm-buy { 50% { transform: scale(1.08); } }
+  .fm-sc.on .fm-pop { animation: fm-pop .42s cubic-bezier(.3, 1.7, .5, 1) both; }
+  .fm-p1 { transform-origin: 132px 88px; } .fm-sc.on .fm-p2 { transform-origin: 240px 88px; animation-delay: .12s; } .fm-sc.on .fm-p3 { transform-origin: 348px 88px; animation-delay: .24s; }
+  @keyframes fm-pop { from { transform: scale(0); } }
+  .fm-sc.on .fm-slide { animation: fm-slide .5s cubic-bezier(.2, .9, .3, 1.1) both; }
+  @keyframes fm-slide { from { transform: translateX(160px); opacity: 0; } }
+  .fm-sc.on .fm-credits { animation: fm-credits 2.6s linear both; }
+  @keyframes fm-credits { from { transform: translateY(40px); } to { transform: translateY(-4px); } }
+  .fm-shade { position: absolute; right: 0; bottom: 0; left: 0; height: 120px; background: linear-gradient(180deg, transparent, rgba(0, 0, 0, .8)); pointer-events: none; }
+  .fm-ctl { position: absolute; right: 16px; bottom: 9px; left: 16px; color: #fff; }
+  .fm-bar { position: relative; height: 6px; border-radius: 3px; background: rgba(255, 255, 255, .34); }
+  .fm-bar i { position: absolute; top: 0; bottom: 0; transition: opacity .24s; }
+  .fm-bar .fm-played { left: 0; width: 0; border-radius: 3px 0 0 3px; background: rgba(255, 255, 255, .62); }
+  .fm-bar .fm-seg { border-radius: 1px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2); } .fm-pl.off .fm-seg { opacity: 0; }
+  .fm-bar .fm-head { top: 50%; bottom: auto; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; background: #fff; }
+  .fm-bar input { position: absolute; top: -12px; left: -8px; width: calc(100% + 16px); height: 30px; margin: 0; opacity: 0; cursor: pointer; }
+  .fm-bar:has(:focus-visible) .fm-head { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .fm-row { display: flex; align-items: center; gap: 13px; height: 40px; margin-top: 5px; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .fm-row button { display: grid; place-items: center; width: 34px; height: 34px; margin-left: -7px; padding: 0; border: 0; border-radius: 8px; background: none; color: #fff; cursor: pointer; } .fm-row button:hover { background: rgba(255, 255, 255, .16); }
+  .fm-row svg { display: block; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .fm-net { color: #8be39b; font-size: 13px; transition: opacity .24s; }
+  .fm-ours { display: flex; gap: 13px; margin-left: auto; transition: opacity .24s; } .fm-pl.off .fm-net, .fm-pl.off .fm-ours { opacity: 0; }
+  .fm-other { width: 16px; height: 16px; border-radius: 5px; background: rgba(255, 255, 255, .3); }
+  .fm-note { position: absolute; right: 14px; bottom: 74px; display: flex; align-items: center; gap: 14px; max-width: calc(100% - 28px); padding: 9px 10px 9px 0; overflow: hidden; border-radius: 11px; background: rgba(18, 20, 22, .96); box-shadow: 0 0 0 1px rgba(255, 255, 255, .1), 0 8px 26px rgba(0, 0, 0, .4); font-size: 14px; line-height: 1.35; animation: fm-note .2s ease-out; }
+  .fm-note[hidden] { display: none; }
+  @keyframes fm-note { from { opacity: 0; transform: translateY(8px); } }
+  .fm-note::before { align-self: stretch; width: 4px; margin: -9px 0; background: var(--c); content: ""; }
+  .fm-note b { display: block; font-weight: 650; } .fm-note small { color: var(--ink3); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .fm-note button { min-height: 32px; padding: 0 13px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, .14); color: #fff; font-size: 13.5px; font-weight: 600; white-space: nowrap; cursor: pointer; } .fm-note button:hover { background: rgba(255, 255, 255, .24); }
+  .fm-note button.go { background: #3f95f2; color: #06101c; } .fm-note button.go:hover { background: #84baf6; }
+  .fm-under { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 24px; margin-top: 16px; }
+  .fm-try { display: flex; align-items: center; gap: 13px; cursor: pointer; line-height: 1.35; } .fm-try b { font-weight: 600; } .fm-try small { display: block; color: var(--ink3); font-size: 13.5px; }
+  .fm-sw { position: relative; flex: none; width: 46px; height: 27px; }
+  .fm-sw input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  .fm-sw i { display: block; height: 100%; border-radius: 99px; background: var(--line2); pointer-events: none; transition: background-color .16s; }
+  .fm-sw i::after { position: absolute; top: 3px; left: 3px; width: 21px; height: 21px; border-radius: 50%; background: #fff; content: ""; transition: transform .16s; }
+  .fm-sw input:checked + i { background: var(--accent); } .fm-sw input:checked + i::after { transform: translateX(19px); }
+  .fm-sw input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .fm-count { text-align: right; line-height: 1.2; } .fm-count small { display: block; margin-bottom: 2px; color: var(--ink2); font-size: 13.5px; } .fm-count b { font: 650 33px/1.1 var(--num); letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+  .fm-kinds { margin-top: 34px; padding-top: 20px; border-top: 1px solid var(--line); }
+  .fm-kinds p { color: var(--ink3); font-size: 14px; } .fm-kinds p b { margin-right: 10px; color: var(--ink2); font-weight: 600; }
+  .fm-kinds > div { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; margin: 12px -9px 0; }
+  .fm-kinds button { display: grid; grid-template-columns: 11px minmax(0, 1fr); gap: 0 10px; align-items: start; align-content: start; min-width: 0; padding: 9px; border: 0; border-radius: 12px; background: none; color: var(--ink); font: inherit; line-height: 1.4; text-align: left; cursor: pointer; }
+  @media (max-width: 1199px) { .fm-kinds > div { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  .fm-kinds button:hover, .fm-kinds button.now { background: rgba(255, 255, 255, .09); }
+  .fm-kinds button i { width: 11px; height: 11px; margin-top: 5px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .28); }
+  .fm-kinds button b { font-weight: 600; overflow-wrap: anywhere; } .fm-kinds button small { grid-column: 2; color: var(--ink3); font-size: 13.5px; } .fm-kinds button small.on { color: var(--ink2); }
   .in-bs { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-top: 34px; scroll-margin-top: 84px; }
   .in-b { display: flex; flex-direction: column; gap: 12px; padding: 22px 24px 24px; border-radius: 18px; background: var(--tint); }
   .in-b.mine { background: var(--accent-wash); }
@@ -568,7 +614,7 @@
   .btn.flash { animation: in-flash 1.4s ease-in-out .2s 1; }
 
   @media (prefers-reduced-motion: reduce) {
-    .dot.pulse, .view.on > *, .view.on > .stage, .mesh .ln i, .view.on .in-bar .head, .view.on .in-bar .played, .view.on .in-arc, .view.on .in-toast, .zoom[open], .zoom[open] .zp { animation: none; }
+    .dot.pulse, .view.on > *, .view.on > .stage, .mesh .ln i, .fm-film *, .fm-note, .zoom[open], .zoom[open] .zp { animation: none; }
     .drawer, .scrim, .mesh .ln, .mesh .pn, .mesh .rg, .mix i, .zb { transition: none !important; }
     .btn.flash { animation: none; outline: 2px solid var(--accent); outline-offset: 2px; }
   }
@@ -642,7 +688,9 @@
     .live b { max-width: 130px; }
     .bars { grid-template-columns: minmax(0, 1fr) max-content; } .bars .nm { grid-column: 1 / -1; margin-bottom: -8px; }
     .in-cta .btn.lg { width: 100%; }
-    .in-toast { left: auto; right: 0; bottom: 78px; } .in-pl { height: 124px; margin-top: 40px; }
+    .fm-ctl { right: 11px; bottom: 4px; left: 11px; } .fm-shade { height: 84px; } .fm-other { display: none; } .fm-count { text-align: left; }
+    .fm-note { right: 9px; bottom: 56px; gap: 9px; padding: 5px 6px 5px 0; font-size: 13px; } .fm-note::before { margin: -5px 0; } .fm-note small { display: none; } .fm-note button { min-height: 27px; padding: 0 10px; font-size: 13px; }
+    .fm-kinds > div { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .get-strip .gs-t svg { display: none; }
     .drawer-h, .drawer-b { padding-left: 20px; padding-right: 20px; }
     .kv { grid-template-columns: minmax(0, 1fr) auto; } .kv .k { grid-column: 1 / -1; }
@@ -924,11 +972,40 @@ const SUPPORTED_LANGS = ['en', 'zh-CN'];
 const I18N = {
   en: {
     'page.title': 'BSB-Mesh · Decentralized SponsorBlock Network',
-    'in.lg.h': 'The colours on the bar',
+    'fm.on': 'Use the extension',
+    'fm.hintOn': 'Switch it off and see',
+    'fm.hintOff': 'Switch it on and watch again',
+    'fm.saved': 'Saved in this 20-minute example',
+    'fm.sat': 'Ads and filler sat through',
+    'fm.play': 'Play',
+    'fm.pause': 'Pause',
+    'fm.seek': 'Position',
+    'fm.skipped': 'Skipped "{kind}"',
+    'fm.undone': 'Back at the start of "{kind}"',
+    'fm.offer': 'This part is "{kind}"',
+    'fm.undo': 'Undo',
+    'fm.again': 'Skip again',
+    'fm.skip': 'Skip',
+    'fm.kinds': 'The colours on the bar',
+    'fm.kindsHint': 'Press one to see what the extension does with it. These are the settings it comes with; each kind can be changed.',
+    'fm.k.intro': 'Intro',
+    'fm.k.sponsor': 'Sponsor',
+    'fm.k.interaction': 'Interaction reminder',
+    'fm.k.selfpromo': 'Self-promotion',
+    'fm.k.padding': 'Blank',
+    'fm.k.outro': 'Endcards / credits',
+    'fm.s.bowl': 'A BOWL OF NOODLES',
+    'fm.s.only': 'ONLY',
+    'fm.s.pan': 'NON-STICK PAN SALE!',
+    'fm.s.buy': 'BUY NOW »',
+    'fm.s.ad': 'AD',
+    'fm.s.like': 'Like and subscribe!',
+    'fm.s.soup': 'SOUP',
+    'fm.s.book': 'My cookbook',
+    'fm.s.out': 'is out, go and buy it!',
+    'fm.s.bye': 'Thanks for watching',
     'in.lg.auto': 'Skip automatically',
     'in.lg.offer': 'Offer to skip',
-    'in.lg.show': 'Only show',
-    'in.lg.note': 'These are the settings it comes with. Each kind can be changed in the extension.',
     'zm.open': 'Enlarge the avatar',
     'zm.round': 'Round',
     'zm.whole': 'Full square',
@@ -982,7 +1059,6 @@ const I18N = {
     'in.hero.see': 'See how to install',
     'in.why.other': 'For Chrome, Edge, Firefox and other browsers built on Chromium.',
     'in.why.mobile': 'This is an extension for browsers on a computer. Open this page there, in Chrome, Edge or Firefox.',
-    'in.toast': 'Skipped: sponsor · 32 s',
     'in.cta.chrome': 'Add to Chrome',
     'in.cta.edge': 'Get it for Edge',
     'in.cta.firefox': 'Add to Firefox',
@@ -991,12 +1067,12 @@ const I18N = {
     'in.edge.live': 'From Edge Add-ons, with automatic updates.',
     'in.firefox.live': 'From Firefox Add-ons, with automatic updates.',
     'in.pkg.h': 'Installing by hand',
-    'in.pkg.lead': 'When a store cannot be reached, download the package and load it yourself. It is the same build as in the stores, but it does not update by itself.',
+    'in.pkg.lead': 'When a store cannot be reached, download the package and install it yourself. It is the same build as in the stores.',
     'in.pkg.btn': 'Newest release on GitHub',
     'in.pkg.guide': 'The same steps with pictures',
-    'in.pkg.how': 'How to load it',
-    'in.pkg.how.c': 'Chrome and Edge: download {file} and unpack it, open the extensions page, switch on Developer mode, and load the unpacked folder.',
-    'in.pkg.how.f': 'Firefox: download {file} and load it as a temporary add-on on the page {page}.',
+    'in.pkg.how': 'How to install it',
+    'in.pkg.how.c': 'Chrome and Edge: download {file} and unpack it, open the extensions page, switch on Developer mode, and load the unpacked folder. A copy loaded this way does not update by itself.',
+    'in.pkg.how.f': 'Firefox: download {file}, drop it onto a Firefox window and press Add. It is signed by Mozilla: it stays after a restart and updates by itself.',
     'in.f1.h': 'Skips by itself',
     'in.f1.d': 'Playback jumps over sponsor reads that somebody has marked. At self-promotion, intros and outros it offers a button to skip.',
     'in.f2.h': 'Know before you click',
@@ -1559,11 +1635,40 @@ const I18N = {
   },
   'zh-CN': {
     'page.title': 'BSB-Mesh · 分布式空降助手网络',
-    'in.lg.h': '进度条上的颜色',
+    'fm.on': '启用扩展',
+    'fm.hintOn': '关掉它，看看会怎样',
+    'fm.hintOff': '打开它，再看一遍',
+    'fm.saved': '这段 20 分钟的示例视频，已经省下',
+    'fm.sat': '已经看掉的广告和废话',
+    'fm.play': '播放',
+    'fm.pause': '暂停',
+    'fm.seek': '播放位置',
+    'fm.skipped': '已跳过「{kind}」',
+    'fm.undone': '已回到「{kind}」开头',
+    'fm.offer': '这段是「{kind}」',
+    'fm.undo': '撤销',
+    'fm.again': '重新跳过',
+    'fm.skip': '跳过',
+    'fm.kinds': '进度条上的颜色',
+    'fm.kindsHint': '点一类，看扩展怎么处理。这是装好后的默认设置，每一类都可以改。',
+    'fm.k.intro': '片头',
+    'fm.k.sponsor': '赞助广告',
+    'fm.k.interaction': '互动提醒',
+    'fm.k.selfpromo': '自我推广',
+    'fm.k.padding': '空白',
+    'fm.k.outro': '片尾',
+    'fm.s.bowl': '一碗热汤面',
+    'fm.s.only': '只要',
+    'fm.s.pan': '不粘锅 大促销！',
+    'fm.s.buy': '马上下单 »',
+    'fm.s.ad': '广告',
+    'fm.s.like': '记得一键三连！',
+    'fm.s.soup': '汤',
+    'fm.s.book': '我的新书',
+    'fm.s.out': '上架啦，快来买！',
+    'fm.s.bye': '感谢观看',
     'in.lg.auto': '自动跳过',
     'in.lg.offer': '提示跳过',
-    'in.lg.show': '只标出',
-    'in.lg.note': '这是装好后的默认设置，每一类都可以在扩展里改。',
     'zm.open': '放大看头像',
     'zm.round': '圆形',
     'zm.whole': '完整方形',
@@ -1617,7 +1722,6 @@ const I18N = {
     'in.hero.see': '查看安装方式',
     'in.why.other': '适用于 Chrome、Edge、Firefox，以及其他基于 Chromium 的浏览器。',
     'in.why.mobile': '这个扩展是给电脑上的浏览器用的。请在电脑上用 Chrome、Edge 或 Firefox 打开本页。',
-    'in.toast': '已跳过 赞助广告 · 32 秒',
     'in.cta.chrome': '添加到 Chrome',
     'in.cta.edge': '从 Edge 加载项安装',
     'in.cta.firefox': '添加到 Firefox',
@@ -1626,12 +1730,12 @@ const I18N = {
     'in.edge.live': '从 Edge 加载项商店安装，之后自动更新。',
     'in.firefox.live': '从 Firefox 附加组件商店安装，之后自动更新。',
     'in.pkg.h': '离线安装',
-    'in.pkg.lead': '打不开商店时，可以下载安装包自己加载。安装包和商店里的是同一份，但不会自动更新。',
+    'in.pkg.lead': '打不开商店时，可以下载安装包自己装。安装包和商店里的是同一份。',
     'in.pkg.btn': '到 GitHub 下载最新版',
     'in.pkg.guide': '带图的安装步骤',
-    'in.pkg.how': '怎么加载',
-    'in.pkg.how.c': 'Chrome 和 Edge：下载 {file} 并解压，打开扩展管理页，开启“开发者模式”，加载解压出的文件夹。',
-    'in.pkg.how.f': 'Firefox：下载 {file}，在 {page} 页面里临时载入。',
+    'in.pkg.how': '怎么装',
+    'in.pkg.how.c': 'Chrome 和 Edge：下载 {file} 并解压，打开扩展管理页，开启“开发者模式”，加载解压出的文件夹。这样装的不会自动更新。',
+    'in.pkg.how.f': 'Firefox：下载 {file}，拖进 Firefox 窗口，点“添加”。它由 Mozilla 签名，重启后还在，也会自动更新。',
     'in.f1.h': '自动跳过',
     'in.f1.d': '播放到别人标注好的赞助广告时，自动跳过。自我推广、片头片尾会给出按钮，点一下就跳过。',
     'in.f2.h': '点开之前就知道',
@@ -3760,6 +3864,178 @@ function dropStrip() {
   stripGone = true;
   put('ov-get', ''); put('cm-get', '');
 }
+// ---- the film on the stage of this page
+// Twenty made-up minutes about a bowl of noodles, the same video that the extension's settings page and its
+// install page play. It is drawn here and asks nobody anything. Its segments are treated as the extension
+// treats them when it is new: sponsors and empty stretches are jumped over, the other kinds are offered.
+const FM_LENGTH = 1200;
+// Seconds of the video in one second of the film; a segment has a pace of its own, or it would be gone in a blink.
+const FM_PACE = 76;
+const FM_PARTS = [
+  { id: 'intro', from: 0, to: 18, hue: '#00ffff', does: 'offer', pace: 11, sc: ['intro'] },
+  { id: 'sponsor', from: 206, to: 284, hue: '#00d400', does: 'auto', pace: 23, sc: ['ad'] },
+  { id: 'interaction', from: 336, to: 354, hue: '#cc00ff', does: 'offer', pace: 9, sc: ['pot', 'like'] },
+  { id: 'selfpromo', from: 404, to: 446, hue: '#ffff00', does: 'offer', pace: 19, sc: ['pot', 'shop'] },
+  { id: 'padding', from: 884, to: 904, hue: '#222222', does: 'auto', pace: 13, sc: ['black'] },
+  { id: 'outro', from: 1118, to: FM_LENGTH, hue: '#0202ed', does: 'offer', pace: 31, sc: ['outro'] },
+];
+// What is seen between them, and until when.
+const FM_SCENES = [[292, 'prep'], [640, 'pot'], [960, 'bowl'], [FM_LENGTH + 1, 'eat']];
+const FM_ICON = { play: 'M5 3l8 5-8 5z', pause: 'M5.5 3.5v9M10.5 3.5v9' };
+const fm = { pos: 291, on: true, wanted: true, seen: false, running: false, last: 0, jump: null, rest: 0, saved: 78, gain: 78, sat: 0, undone: {}, note: null, noteFor: 0, frame: 0, shown: '', box: null, eye: null };
+
+const fmClock = s => `${Math.floor(s / 60 + 1e-6)}:${String(Math.floor(s + .001) % 60).padStart(2, '0')}`;
+const fmAt = pos => FM_PARTS.find(p => pos >= p.from && pos < p.to);
+const fmSkips = p => Boolean(p && fm.on && p.does === 'auto' && !fm.undone[p.id]);
+function filmBox() {
+  const say = (key, x, y, zh, en, hue) => `<text x="${x}" y="${y}" font-size="${isZh() ? zh : en}" fill="${hue}" text-anchor="middle">${esc(t('fm.s.' + key))}</text>`;
+  const pct = s => (s / FM_LENGTH * 100).toFixed(3) + '%';
+  const [set, scenes] = filmScenes(say);
+  return `<div class="fm">
+    <div class="fm-pl still" id="fm-pl">
+      <svg class="fm-film" viewBox="0 0 480 270" preserveAspectRatio="xMidYMid slice" aria-hidden="true">${set}${Object.keys(scenes).map(k => `<g class="fm-sc" data-sc="${k}">${scenes[k]}</g>`).join('')}</svg>
+      <div class="fm-shade"></div>
+      <div class="fm-note" id="fm-note" hidden><span><b id="fm-note-t"></b><small id="fm-note-s"></small></span><button type="button" id="fm-note-b" data-act="fmDo"></button></div>
+      <div class="fm-ctl">
+        <div class="fm-bar"><i class="fm-played" id="fm-played"></i>${FM_PARTS.map(p => `<i class="fm-seg" style="left:${pct(p.from)};width:${pct(p.to - p.from)};background:${p.hue}"></i>`).join('')}<i class="fm-head" id="fm-head"></i><input type="range" id="fm-seek" min="0" max="${FM_LENGTH}" step="1" aria-label="${esc(t('fm.seek'))}"></div>
+        <div class="fm-row"><button type="button" id="fm-play" data-act="fmPlay"><svg width="20" height="20" viewBox="0 0 16 16"><path d=""/></svg></button><span><span id="fm-time"></span> / ${fmClock(FM_LENGTH)}</span><span class="fm-net">(${fmClock(FM_LENGTH - FM_PARTS.reduce((sum, p) => sum + (p.does === 'auto' ? p.to - p.from : 0), 0))})</span>
+          <span class="fm-ours" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 16 16"><path d="M5.5 2.8h-2.5v10.4h2.5M10.5 2.8h2.5v10.4h-2.5M8 8h.01"/></svg><svg width="20" height="20" viewBox="0 0 16 16"><path d="M6 4h7.5M6 8h7.5M6 12h7.5M2.8 4h.01M2.8 8h.01M2.8 12h.01"/></svg></span><i class="fm-other"></i><i class="fm-other"></i></div>
+      </div>
+    </div>
+    <div class="fm-under">
+      <label class="fm-try"><span class="fm-sw"><input type="checkbox" id="fm-on"><i></i></span><span><b>${esc(t('fm.on'))}</b><small id="fm-hint"></small></span></label>
+      <div class="fm-count"><small id="fm-what"></small><b id="fm-count"></b></div>
+    </div>
+  </div>`;
+}
+const filmKinds = () => `<div class="fm-kinds"><p><b>${esc(t('fm.kinds'))}</b>${esc(t('fm.kindsHint'))}</p><div>${FM_PARTS.map(p => `<button type="button" data-act="fmGo" data-val="${p.id}"><i style="background:${p.hue}"></i><b>${esc(t('fm.k.' + p.id))}</b><small${p.does === 'auto' ? ' class="on"' : ''}>${esc(t('in.lg.' + p.does))}</small></button>`).join('')}</div></div>`;
+
+// (Written only when it changes: this runs with every picture.)
+const fmWrite = (id, text) => { const el = $(id); if (el.textContent !== text) el.textContent = text; };
+function fmDraw() {
+  // What is skipped by itself is not seen for a moment: the picture is already the one behind it.
+  let pos = fm.jump ? fm.jump.to : fm.pos, part = fmAt(pos);
+  if (fmSkips(part)) { pos = part.to; part = fmAt(pos); }
+  const names = part ? part.sc : [(FM_SCENES.find(x => pos < x[0]) || FM_SCENES[3])[1]], here = fmAt(fm.pos), key = names.join() + '|' + (here ? here.id : '');
+  if (key !== fm.shown) {
+    fm.shown = key;
+    fm.box.querySelectorAll('.fm-sc').forEach(g => g.classList.toggle('on', names.includes(g.dataset.sc)));
+    document.querySelectorAll('.fm-kinds button').forEach(b => b.classList.toggle('now', Boolean(here && here.id === b.dataset.val)));
+  }
+  const at = fm.pos / FM_LENGTH * 100 + '%';
+  $('fm-head').style.left = at; $('fm-played').style.width = at; $('fm-seek').value = fm.pos;
+  fmWrite('fm-time', fmClock(fm.pos)); fmWrite('fm-count', fmClock(fm.on ? fm.saved : fm.sat));
+}
+function fmTell(kind, part) {
+  if (fm.note ? fm.note.kind === kind && fm.note.part === part : !kind) return;
+  fm.note = kind ? { kind, part } : null;
+  const el = $('fm-note'); el.hidden = !kind; if (!kind) return;
+  el.style.setProperty('--c', part.hue);
+  $('fm-note-t').textContent = t('fm.' + kind, { kind: t('fm.k.' + part.id) });
+  $('fm-note-s').textContent = `${fmClock(part.from)} – ${fmClock(part.to)}`;
+  $('fm-note-b').textContent = t({ skipped: 'fm.undo', undone: 'fm.again', offer: 'fm.skip' }[kind]);
+  $('fm-note-b').className = kind === 'skipped' ? '' : 'go';
+  el.style.animation = 'none'; void el.offsetWidth; el.style.animation = '';
+}
+// By itself a segment is jumped over from its very start; a press saves what was left of it.
+function fmLeap(part, byItself) {
+  if (byItself) fm.pos = part.from;
+  fm.gain = part.to - Math.max(part.from, fm.pos); fm.saved += fm.gain;
+  fm.jump = { from: fm.pos, to: part.to, done: 0 }; fm.noteFor = 2300;
+  fmTell('skipped', part);
+}
+function fmStart(from) {
+  Object.assign(fm, { pos: from, jump: null, rest: 0, saved: 0, sat: 0, undone: {}, noteFor: 0 });
+  fmTell(null);
+}
+function fmStep(now) {
+  if (!fm.box.isConnected) { fm.running = false; return; }
+  const ms = Math.min(50, now - (fm.last || now)); fm.last = now;
+  if (fm.rest > 0) {
+    fm.rest -= ms; if (fm.rest <= 0) fmStart(0);
+  } else if (fm.jump) {
+    const j = fm.jump; j.done = still() ? 1 : Math.min(1, j.done + ms / 340);
+    fm.pos = j.done === 1 ? j.to : j.from + (j.to - j.from) * (1 - (1 - j.done) ** 3);
+    if (j.done === 1) fm.jump = null;
+  } else {
+    const part = fmAt(fm.pos); fm.noteFor -= ms;
+    if (fmSkips(part)) fmLeap(part, true);
+    else {
+      const gone = ms / 1000 * (part ? part.pace : FM_PACE);
+      if (part && !fm.on) fm.sat += Math.min(gone, part.to - fm.pos);
+      if (part && fm.on) fmTell(fm.undone[part.id] ? 'undone' : 'offer', part); else if (fm.noteFor <= 0) fmTell(null);
+      fm.pos += gone;
+      if (fm.pos >= FM_LENGTH) { fm.pos = FM_LENGTH; fmTell(null); fm.rest = 2600; }
+    }
+  }
+  fmDraw();
+  fm.frame = requestAnimationFrame(fmStep);
+}
+// It runs while it is wanted and can be seen: on another page of the console, or scrolled away, it stands still.
+function fmSettle() {
+  const run = fm.wanted && fm.seen; if (run === fm.running) return;
+  fm.running = run; fm.last = 0; cancelAnimationFrame(fm.frame);
+  fm.box.classList.toggle('still', !run);
+  if (run) fm.frame = requestAnimationFrame(fmStep);
+}
+function fmLabels() {
+  $('fm-play').querySelector('path').setAttribute('d', FM_ICON[fm.wanted ? 'pause' : 'play']);
+  $('fm-play').setAttribute('aria-label', t(fm.wanted ? 'fm.pause' : 'fm.play'));
+  $('fm-hint').textContent = t(fm.on ? 'fm.hintOn' : 'fm.hintOff');
+  $('fm-what').textContent = t(fm.on ? 'fm.saved' : 'fm.sat');
+  $('fm-on').checked = fm.on; fm.box.classList.toggle('off', !fm.on);
+}
+const fmGoOn = () => { fm.wanted = true; fmLabels(); fmSettle(); fmDraw(); };
+function fmDo() {
+  const n = fm.note; if (!n) return;
+  if (n.kind === 'skipped') {
+    fm.saved = Math.max(0, fm.saved - fm.gain); fm.undone[n.part.id] = true;
+    Object.assign(fm, { pos: n.part.from, jump: null, rest: 0, noteFor: 0 });
+    fmTell('undone', n.part);
+  } else fmLeap(n.part);
+  fmGoOn();
+}
+function fmGo(id) {
+  const part = FM_PARTS.find(p => p.id === id); if (!part) return;
+  delete fm.undone[id];
+  Object.assign(fm, { pos: Math.max(0, part.from - 34), jump: null, rest: 0, noteFor: 0 });
+  fmTell(null); fmGoOn();
+}
+// (Switched on in the system while the page is open: it stops, until somebody presses play.)
+if (window.matchMedia) { const mq = window.matchMedia('(prefers-reduced-motion: reduce)'); if (mq.addEventListener) mq.addEventListener('change', () => { if (mq.matches && fm.box) { fm.wanted = false; fmLabels(); fmSettle(); } }); }
+// After every drawing of the page: a new player goes on where the one before it was.
+function mountFilm() {
+  const box = $('fm-pl'); if (!box || fm.box === box) return;
+  const first = !fm.box, note = fm.note;
+  Object.assign(fm, { box, note: null, shown: '', running: false }); cancelAnimationFrame(fm.frame);
+  $('fm-on').addEventListener('change', ev => { fm.on = ev.target.checked; fmStart(188); fmGoOn(); });   // to just before the sponsor: there is the difference
+  $('fm-seek').addEventListener('input', ev => {
+    Object.assign(fm, { pos: Math.min(FM_LENGTH - 1, Number(ev.target.value)), jump: null, rest: 0, noteFor: 0 });
+    ev.target.setAttribute('aria-valuetext', fmClock(fm.pos)); fmTell(null); fmDraw();
+  });
+  // Who wants no motion finds it standing where a sponsor has just been skipped.
+  if (first && still()) { fm.wanted = false; fmTell('skipped', FM_PARTS[1]); } else if (first) fmStart(0); else if (note) fmTell(note.kind, note.part);
+  fmLabels(); fmDraw();
+  if (fm.eye) fm.eye.disconnect();
+  if ('IntersectionObserver' in window) { fm.eye = new IntersectionObserver(seen => { fm.seen = seen[seen.length - 1].isIntersecting; fmSettle(); }, { threshold: .35 }); fm.eye.observe(box); }
+  else { fm.seen = true; fmSettle(); }
+}
+// The pictures, drawn here: the kitchen, and what stands before it in each scene. `say` writes a word of the catalog.
+const filmScenes = say => [
+  `<defs><linearGradient id="fm-wall" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#173f4d"/><stop offset="1" stop-color="#2f7076"/></linearGradient><linearGradient id="fm-light" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffdf9a" stop-opacity=".5"/><stop offset="1" stop-color="#ffdf9a" stop-opacity=".05"/></linearGradient><linearGradient id="fm-soup" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#f2b04c"/><stop offset="1" stop-color="#d98428"/></linearGradient><clipPath id="fm-bowl"><path d="M112 150c4 62 52 96 128 96s124-34 128-96z"/></clipPath><clipPath id="fm-in"><ellipse cx="240" cy="150" rx="118" ry="30"/></clipPath></defs><rect width="480" height="270" fill="url(#fm-wall)"/><path d="M0 62h118v7H0zM392 92h88v7h-88z" fill="#123440"/><path d="M14 30h20v32H14zM42 20h15v42H42zM66 36h24v26H66zM404 62h22v30h-22zM434 52h13v40h-13z" fill="#1d5160"/><path d="M14 30h20v7H14zM66 36h24v6H66zM404 62h22v7h-22z" fill="#2a6573"/><path d="M214 44h52l108 170H106z" fill="url(#fm-light)"/><path d="M239 0h2v26h-2z" fill="#0c242d"/><path d="M210 46c2-14 14-22 30-22s28 8 30 22z" fill="#e4552f"/><path d="M250 25c11 3 18 10 20 21h-14c0-9-2-16-6-21z" fill="#bd4022"/><path d="M0 206h480v64H0z" fill="#a85c34"/><path d="M0 206h480v7H0z" fill="#c9774a"/>`,
+  {
+    prep: `<ellipse cx="244" cy="234" rx="164" ry="11" fill="#7c3f22"/><rect x="92" y="206" width="300" height="21" rx="7" fill="#dba468"/><path d="M92 217h300v3a7 7 0 0 1-7 7H99a7 7 0 0 1-7-7z" fill="#b97f45"/><g fill="#6cba4f"><ellipse cx="118" cy="202" rx="8" ry="5"/><ellipse cx="137" cy="204" rx="8" ry="5"/><ellipse cx="129" cy="196" rx="8" ry="5"/><ellipse cx="152" cy="201" rx="8" ry="5"/></g><g fill="#e6f5d8"><ellipse cx="118" cy="202" rx="3.4" ry="2"/><ellipse cx="137" cy="204" rx="3.4" ry="2"/><ellipse cx="129" cy="196" rx="3.4" ry="2"/><ellipse cx="152" cy="201" rx="3.4" ry="2"/></g><path d="M184 190h90v16h-90a5 8 0 0 1 0-16z" fill="#4f9a3e"/><path d="M262 190h22c10 0 18 3 24 8-6 5-14 8-24 8h-22z" fill="#eef6e4"/><path d="M188 198h76" stroke="#3b7d2e" stroke-width="2"/><g class="fm-knife"><path d="M166 112h24v80h-24c-7-24-7-54 0-80z" fill="#e4ecef"/><path d="M184 112h6v80h-6z" fill="#b9c6cc"/><rect x="167" y="66" width="23" height="50" rx="9" fill="#5b2f1b"/><circle cx="178" cy="80" r="2.4" fill="#c9774a"/><circle cx="178" cy="98" r="2.4" fill="#c9774a"/></g><path d="M324 170h68c0 22-13 36-34 36s-34-14-34-36z" fill="#f6efe3"/><path d="M326 182h64l-3 9h-58z" fill="#d8432c"/><ellipse cx="358" cy="170" rx="34" ry="8" fill="#fffaf1"/><ellipse cx="347" cy="163" rx="12" ry="14" fill="#fbe3c4"/><ellipse cx="369" cy="164" rx="12" ry="13" fill="#f0cda0"/><path d="M324 170a34 8 0 0 0 68 0c0 5-15 9-34 9s-34-4-34-9z" fill="#fffaf1"/>`,
+    pot: `<ellipse cx="244" cy="240" rx="140" ry="10" fill="#7c3f22"/><rect x="126" y="212" width="228" height="25" rx="7" fill="#1f3038"/><rect x="126" y="212" width="228" height="7" rx="3.5" fill="#36535f"/><circle cx="336" cy="228" r="4" fill="#e4552f"/><g class="fm-flame"><path d="M172 213c-9-9 3-13 1-20 10 5 15 13 9 20zM206 213c-9-11 5-15 2-24 12 7 16 16 9 24zM243 213c-9-11 5-15 2-24 12 7 16 16 9 24zM280 213c-9-9 3-13 1-20 10 5 15 13 9 20z" fill="#ff9f1c"/><path d="M211 213c-5-6 3-8 1-13 7 4 9 9 5 13zM248 213c-5-6 3-8 1-13 7 4 9 9 5 13z" fill="#ffe08a"/></g><path d="M96 122h40v13h-40a6 6 0 0 1 0-13zM344 122h40a6 6 0 0 1 0 13h-40z" fill="#43545d"/><path d="M134 106h212v64c0 17-10 27-27 27H161c-17 0-27-10-27-27z" fill="#8ea2ab"/><path d="M296 106h50v64c0 17-10 27-27 27h-29c12-26 14-60 6-91z" fill="#22323a" opacity=".22"/><ellipse cx="240" cy="106" rx="106" ry="21" fill="#b9c9d0"/><ellipse cx="240" cy="107" rx="95" ry="15" fill="#dfeff3"/><g fill="none" stroke="#ffe0a1" stroke-width="5" stroke-linecap="round"><path d="M166 108c18-9 30 6 48-2s30-8 46 0 28 5 46-2M184 115c18-7 32 3 48-2s28-4 44 1"/></g><g fill="#fff"><circle class="fm-bub" cx="188" cy="106" r="5"/><circle class="fm-bub fm-b2" cx="226" cy="112" r="4"/><circle class="fm-bub fm-b3" cx="262" cy="104" r="5.5"/><circle class="fm-bub fm-b4" cx="298" cy="110" r="4"/></g><g class="fm-steam" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" opacity=".34"><path d="M204 86c-10-14 10-20 0-36"/><path d="M242 80c-10-16 10-22 0-40"/><path d="M280 86c-10-14 10-20 0-36"/></g>`,
+    bowl: `<ellipse cx="252" cy="244" rx="150" ry="15" fill="#7c3f22"/><path d="M150 128l20-62h44l8 62z" fill="#1c3b2c"/><path d="M196 66h18l8 62h-20z" fill="#142c21"/><path d="M330 44 268 146M352 52 282 150" stroke="#5b2f1b" stroke-width="7" stroke-linecap="round"/><path d="M330 44 268 146" stroke="#7c4529" stroke-width="2.5" stroke-linecap="round"/><g clip-path="url(#fm-bowl)"><path d="M100 146h280v110H100z" fill="#f6efe3"/><path d="M100 176h280v26H100z" fill="#d8432c"/><path d="M286 140h100v110H266c18-30 24-66 20-110z" fill="#2b1a12" opacity=".14"/></g><path d="M200 240h80l-6 12h-68z" fill="#d9cfbf"/><ellipse cx="240" cy="150" rx="130" ry="36" fill="#fffaf1"/><ellipse cx="240" cy="151" rx="118" ry="30" fill="url(#fm-soup)"/><g clip-path="url(#fm-in)" fill="none" stroke-linecap="round"><path d="M122 158c24-18 44 10 70-6s40-16 62-2 40 12 62-4 32-8 46 2M130 172c26-14 50 8 78-6s50-6 74 4 44 2 66-10M150 142c22-10 38 6 60-4s42-10 62-2" stroke="#c97a22" stroke-width="9"/><path d="M122 156c24-18 44 10 70-6s40-16 62-2 40 12 62-4 32-8 46 2M130 170c26-14 50 8 78-6s50-6 74 4 44 2 66-10M150 140c22-10 38 6 60-4s42-10 62-2" stroke="#ffe0a1" stroke-width="5.5"/></g><ellipse cx="296" cy="150" rx="29" ry="15" fill="#fffdf8"/><ellipse cx="296" cy="149" rx="14" ry="7.6" fill="#ff9f1c"/><ellipse cx="292" cy="147" rx="5" ry="2.4" fill="#ffc766"/><ellipse cx="180" cy="156" rx="21" ry="10.5" fill="#fffdf8"/><path d="M170 156c0-6 20-6 20 0s-14 6-14 1 8-3 8 0" fill="none" stroke="#f2608f" stroke-width="2.6" stroke-linecap="round"/><path d="M228 142h8v4h-8zM244 166h7v4h-7zM214 170h7v4h-7zM262 138h6v4h-6zM232 158h6v4h-6z" fill="#4f9a3e"/><g class="fm-steam" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" opacity=".34"><path d="M206 118c-10-14 10-20 0-36"/><path d="M244 112c-10-16 10-22 0-40"/><path d="M282 118c-10-14 10-20 0-36"/></g>`,
+    eat: `<ellipse cx="252" cy="244" rx="150" ry="15" fill="#7c3f22"/><path d="M150 128l20-62h44l8 62z" fill="#1c3b2c"/><path d="M196 66h18l8 62h-20z" fill="#142c21"/><g clip-path="url(#fm-bowl)"><path d="M100 146h280v110H100z" fill="#f6efe3"/><path d="M100 176h280v26H100z" fill="#d8432c"/><path d="M286 140h100v110H266c18-30 24-66 20-110z" fill="#2b1a12" opacity=".14"/></g><path d="M200 240h80l-6 12h-68z" fill="#d9cfbf"/><ellipse cx="240" cy="150" rx="130" ry="36" fill="#fffaf1"/><ellipse cx="240" cy="151" rx="118" ry="30" fill="url(#fm-soup)"/><g clip-path="url(#fm-in)" fill="none" stroke-linecap="round"><path d="M122 158c24-18 44 10 70-6s40-16 62-2 40 12 62-4 32-8 46 2M130 172c26-14 50 8 78-6s50-6 74 4 44 2 66-10M150 142c22-10 38 6 60-4s42-10 62-2" stroke="#c97a22" stroke-width="9"/><path d="M122 156c24-18 44 10 70-6s40-16 62-2 40 12 62-4 32-8 46 2M130 170c26-14 50 8 78-6s50-6 74 4 44 2 66-10M150 140c22-10 38 6 60-4s42-10 62-2" stroke="#ffe0a1" stroke-width="5.5"/></g><ellipse cx="296" cy="150" rx="29" ry="15" fill="#fffdf8"/><ellipse cx="296" cy="149" rx="14" ry="7.6" fill="#ff9f1c"/><ellipse cx="292" cy="147" rx="5" ry="2.4" fill="#ffc766"/><ellipse cx="180" cy="156" rx="21" ry="10.5" fill="#fffdf8"/><path d="M170 156c0-6 20-6 20 0s-14 6-14 1 8-3 8 0" fill="none" stroke="#f2608f" stroke-width="2.6" stroke-linecap="round"/><path d="M228 142h8v4h-8zM244 166h7v4h-7zM214 170h7v4h-7zM262 138h6v4h-6zM232 158h6v4h-6z" fill="#4f9a3e"/><g class="fm-lift"><g fill="none" stroke-linecap="round"><path d="M222 82c-6 24 7 40-1 70M233 80c6 24-7 42 1 74M244 80c-6 24 7 42 0 74M255 81c6 22-6 40 2 72" stroke="#c97a22" stroke-width="8"/><path d="M221 80c-6 24 7 40-1 70M232 78c6 24-7 42 1 74M243 78c-6 24 7 42 0 74M254 79c6 22-6 40 2 72" stroke="#ffe0a1" stroke-width="5"/></g><path d="M392 6 206 86M404 24 212 96" stroke="#5b2f1b" stroke-width="8" stroke-linecap="round"/><path d="M392 5 206 85" stroke="#8a5233" stroke-width="3" stroke-linecap="round"/></g>`,
+    intro: `<rect width="480" height="270" fill="#d8432c"/><path class="fm-rays" style="transform-origin:240px 80px" d="M240 80L660 80L649 173zM240 80L618 262L568 342zM240 80L502 408L422 458zM240 80L333 489L240 500zM240 80L147 489L58 458zM240 80L-22 408L-88 342zM240 80L-138 262L-169 173zM240 80L-180 80L-169 -13zM240 80L-138 -102L-88 -182zM240 80L-22 -248L58 -298zM240 80L147 -329L240 -340zM240 80L333 -329L422 -298zM240 80L502 -248L568 -182zM240 80L618 -102L649 -13z" fill="#e4664b"/><circle cx="240" cy="78" r="54" fill="#fffaf1"/><path d="M202 78h76c0 23-15 36-38 36s-38-13-38-36z" fill="#d8432c"/><path d="M208 78c4-9 11-9 16-4 5-8 13-8 17-1 5-7 14-6 17 2 5-4 11-2 14 3z" fill="#ffc766"/><path d="M262 44 246 74M273 48 254 75" stroke="#5b2f1b" stroke-width="5" stroke-linecap="round"/><g class="fm-steam" fill="none" stroke="#e9b8a8" stroke-width="4" stroke-linecap="round"><path d="M218 64c-5-8 5-11 0-19"/><path d="M232 62c-5-8 5-11 0-20"/></g>${say('bowl', 240, 172, 38, 30, '#fffaf1')}`,
+    ad: `<rect width="480" height="270" fill="#ffcf1c"/><path class="fm-rays" style="transform-origin:160px 122px" d="M160 122L580 122L572 204zM160 122L548 283L509 355zM160 122L457 419L393 471zM160 122L321 510L242 534zM160 122L160 542L78 534zM160 122L-1 510L-73 471zM160 122L-137 419L-189 355zM160 122L-228 283L-252 204zM160 122L-260 122L-252 40zM160 122L-228 -39L-189 -111zM160 122L-137 -175L-73 -227zM160 122L-1 -266L78 -290zM160 122L160 -298L242 -290zM160 122L321 -266L393 -227zM160 122L457 -175L509 -111zM160 122L548 -39L572 40z" fill="#ffe06a"/><g class="fm-pan"><path d="M236 122h112a10 10 0 0 1 0 20H236z" fill="#2a2d31"/><ellipse cx="160" cy="132" rx="98" ry="38" fill="#1c1f22"/><ellipse cx="160" cy="124" rx="98" ry="36" fill="#3a3f45"/><ellipse cx="160" cy="126" rx="83" ry="28" fill="#24282c"/><path d="M98 116c15-12 40-17 66-16-24 3-42 8-57 21z" fill="#5b646c"/><ellipse cx="166" cy="128" rx="33" ry="13" fill="#fffdf8"/><ellipse cx="168" cy="125" rx="13" ry="7" fill="#ff9f1c"/></g><path class="fm-burst" d="M456.0 96.0L443.8 106.5L450.3 121.2L434.7 125.3L434.2 141.3L418.4 138.3L410.9 152.5L398.0 143.0L385.1 152.5L377.6 138.3L361.8 141.3L361.3 125.3L345.7 121.2L352.2 106.5L340.0 96.0L352.2 85.5L345.7 70.8L361.3 66.7L361.8 50.7L377.6 53.7L385.1 39.5L398.0 49.0L410.9 39.5L418.4 53.7L434.2 50.7L434.7 66.7L450.3 70.8L443.8 85.5z" fill="#e02d1b"/>${say('only', 398, 85, 18, 18, '#fff')}<text x="398" y="121" font-size="40" fill="#fff" text-anchor="middle">99</text>${say('pan', 186, 54, 37, 27, '#b01509')}<g class="fm-buy"><rect x="82" y="174" width="156" height="38" rx="19" fill="#e02d1b"/>${say('buy', 160, 200, 20, 20, '#fff')}</g><rect x="432" y="11" width="37" height="18" rx="5" fill="#000" opacity=".3"/>${say('ad', 450.5, 24.5, 12, 12, '#fff')}`,
+    like: `<rect width="480" height="270" fill="#0c1418" opacity=".56"/><g class="fm-pop fm-p1"><circle cx="132" cy="88" r="37" fill="#cc00ff"/><path d="M118 86h9v22h-9zM130 86l8-20c5 0 8 4 7 9l-2 8h13c4 0 6 3 5 7l-3 13c-1 3-3 5-6 5h-22z" fill="#fff"/></g><g class="fm-pop fm-p2"><circle cx="240" cy="88" r="37" fill="#cc00ff"/><circle cx="240" cy="88" r="20" fill="none" stroke="#fff" stroke-width="5"/><path d="M234 82l7-5v22" fill="none" stroke="#fff" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/></g><g class="fm-pop fm-p3"><circle cx="348" cy="88" r="37" fill="#cc00ff"/><path d="M348 65l7 15 16 2-12 11 3 16-14-8-14 8 3-16-12-11 16-2z" fill="#fff"/></g>${say('like', 240, 170, 32, 30, '#fff')}`,
+    shop: `<rect width="480" height="270" fill="#0c1418" opacity=".6"/><g class="fm-slide"><g transform="translate(-6 -18) rotate(-6 150 128)"><rect x="98" y="52" width="108" height="150" rx="6" fill="#b01509"/><rect x="98" y="52" width="14" height="150" rx="5" fill="#7f0e05"/>${say('soup', 160, 134, 54, 28, '#ffe0a1')}<path d="M134 160h52" stroke="#ffe0a1" stroke-width="3"/></g>${say('book', 336, 104, 38, 30, '#fff')}${say('out', 336, 139, 22, 19, '#ffff00')}</g>`,
+    black: `<rect width="480" height="270" fill="#050607"/>`,
+    outro: `<rect width="480" height="270" fill="#141b52"/>${say('bye', 240, 74, 38, 34, '#fff')}<g class="fm-tiles"><g transform="translate(58 104)"><rect width="110" height="62" rx="7" fill="#232048"/><circle cx="84" cy="17" r="8" fill="#ffd98b"/><path d="M0 36h18V26h14v12h12V20h18v20h14V30h16v12h18v13a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7z" fill="#38326e"/></g><g transform="translate(185 104)"><rect width="110" height="62" rx="7" fill="#f7b267"/><circle cx="38" cy="26" r="10" fill="#fff0cf"/><path d="M0 40l24-16 20 14 24-20 42 28v9a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7z" fill="#e2703a"/></g><g transform="translate(312 104)"><rect width="110" height="62" rx="7" fill="#8fd3e8"/><path d="M0 34h110v21a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7z" fill="#1f7fb0"/><path d="M62 40V13l18 25z" fill="#fff"/><path d="M59 40V19L46 37z" fill="#f05a3c"/><path d="M44 42h40l-7 8H51z" fill="#5b2f1b"/></g></g><g class="fm-credits" fill="#8d97d8"><rect x="170" y="192" width="140" height="7" rx="3.5"/><rect x="190" y="208" width="100" height="7" rx="3.5"/><rect x="180" y="224" width="120" height="7" rx="3.5"/></g>`,
+  }
+];
 function renderInstall() {
   const d = S.cl; if (!d) return;
   const x = d.extension || {}, off = d.show === false;
@@ -3789,22 +4065,13 @@ function renderInstall() {
   } else {
     cta = `<button class="btn pri lg" type="button" data-act="inMore">${esc(t('in.hero.see'))}</button><span class="why">${esc(t(me === 'mobile' ? 'in.why.mobile' : 'in.why.other'))}</span>`;
   }
-  // The stage is the player here: the bar at its foot plays up to a marked piece and jumps over it, once.
-  const kinds = [['k1', 'sponsor', 'auto'], ['k4', 'selfpromo', 'offer'], ['k5', 'interaction', 'offer'], ['k2', 'intro', 'offer'], ['k3', 'outro', 'offer'], ['k6', 'poi_highlight', 'show']];
-  const piece = (k, at, w) => `<span class="sg ${k}" style="left:${at}%;width:${w}%"></span>`;
   put('in-hero', `<div class="hero in-h"><div class="in-hero">
       <span class="free">${esc(t('in.eyebrow'))}</span>
       <h2>${esc(t('in.hero.h'))}</h2>
       <p class="lead">${esc(t('in.hero.lead'))}</p>
       <div class="in-cta">${cta}</div>
-    </div>
-    <div class="in-lg"><div class="h">${esc(t('in.lg.h'))}</div><dl>${kinds.map(([k, id, act]) => `<div><dt><i class="${k}"></i>${esc(t('cat.' + id))}</dt><dd${act === 'auto' ? ' class="on"' : ''}>${esc(t('in.lg.' + act))}</dd></div>`).join('')}</dl><p>${esc(t('in.lg.note'))}</p></div></div>
-    <div class="in-pl" aria-hidden="true">
-      <div class="in-toast"><i></i><span>${esc(t('in.toast'))}</span></div>
-      <svg class="in-arc" viewBox="0 0 100 40" preserveAspectRatio="none"><path d="M1.5 27C8 -4 92 -4 98.5 20"/></svg>
-      <div class="in-bar"><span class="played"></span>${piece('k2', 0, 5)}${piece('k1', 27, 15)}${piece('k6', 52, .7)}${piece('k4', 61, 5)}${piece('k5', 78, 2.4)}${piece('k3', 91, 9)}<span class="head"></span></div>
-      <div class="in-time">1:29 / 3:33</div>
-    </div>`);
+    </div>${filmBox()}</div>${filmKinds()}`);
+  mountFilm();
 
   const cards = order.map(k => {
     const o = offer[k], isMine = k === me;
@@ -3815,10 +4082,10 @@ function renderInstall() {
     </div>`;
   }).join('');
 
-  const file = kind => `<code>bsb-mesh-extension-…-${kind}.zip</code>`;
+  const file = (kind, ext) => `<code>bsb-mesh-extension-…-${kind}.${ext}</code>`;
   const how = `<details class="how" data-keep="in-how"${S.open['in-how'] ? ' open' : ''}><summary>${esc(t('in.pkg.how'))}</summary><ul>
-      <li>${esc(t('in.pkg.how.c', { file: '\u0001' })).replace('\u0001', file('chrome'))}</li>
-      <li>${esc(t('in.pkg.how.f', { file: '\u0001', page: '\u0002' })).replace('\u0001', file('firefox')).replace('\u0002', '<code>about:debugging</code>')}</li>
+      <li>${esc(t('in.pkg.how.c', { file: '\u0001' })).replace('\u0001', file('chrome', 'zip'))}</li>
+      <li>${esc(t('in.pkg.how.f', { file: '\u0001' })).replace('\u0001', file('firefox', 'xpi'))}</li>
     </ul>${L.guide ? `<p>${outLink('link', L.guide, t('in.pkg.guide'))}</p>` : ''}</details>`;
   // One way to the packages, and one place that says how to load them (the steps with pictures are a
   // link at their end, not a second button beside the download).
@@ -3947,6 +4214,9 @@ const ACT = {
     flashTimer = setTimeout(() => document.querySelectorAll('#in-body .btn.flash').forEach(b => b.classList.remove('flash')), 2200);
   },
   getStripClose() { hideTip(); dropStrip(); },
+  fmPlay() { fm.wanted = !fm.wanted; fmLabels(); fmSettle(); },
+  fmDo() { fmDo(); },
+  fmGo(id) { fmGo(id); },
 };
 async function copyText(text, btn) {
   let ok = false;

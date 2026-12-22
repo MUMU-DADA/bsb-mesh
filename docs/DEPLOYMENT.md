@@ -442,7 +442,7 @@ Display names and statements are purely human-readable presentation metadata —
 
 ### 5.3 The console's page "Get the Extension" (`[clients]`)
 
-The console has a page `/install` ("Extension" in the navigation, and a line leading to it at the top of "Overview" and "Community") that tells visitors where to install the browser extension of this network: it recognises the visitor's browser and puts that store's button first, lists the Chrome Web Store, Microsoft Edge Add-ons and Firefox Add-ons, and has a part for people who install by hand, leading to the newest packages.
+The console has a page `/install` ("Extension" in the navigation, and a line leading to it at the top of "Overview" and "Community") that tells visitors where to install the browser extension of this network: a short drawn film, which they can operate, shows how the extension skips segments (it is part of the page and loads nothing from elsewhere); it recognises the visitor's browser and puts that store's button first, lists the Chrome Web Store, Microsoft Edge Add-ons and Firefox Add-ons, and has a part for people who install by hand, leading to the newest packages.
 
 The addresses are fixed in the program (`src/clients.rs`): the extension is listed in all three stores. One setting is left:
 
