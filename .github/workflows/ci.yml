@@ -84,6 +84,7 @@ jobs:
           --test-threads=1 --nocapture
           storage_backends ipv6_and_db_hardening identities_and_node_submit
           causal_and_disorder_matrix statements_and_discovery restart_and_kept_answers
+          answer_timing
 
   formal-model:
     name: Lean Model of the Rules (formal/)

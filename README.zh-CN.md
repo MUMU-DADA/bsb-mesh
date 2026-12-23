@@ -73,7 +73,7 @@ sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilib
 # Docker Compose（默认 SQLite；可选 `--profile postgres` / `--profile tunnel`）
 docker compose up -d
 
-# 运行测试套件（182 项单测 + 251 项集成测试；纯 SQLite 加 `--no-default-features`）
+# 运行测试套件（183 项单测 + 254 项集成测试；纯 SQLite 加 `--no-default-features`）
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -94,7 +94,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 18、快照导入导出 |
 | `networks/` | 内嵌 `mainnet.toml` 主网模板与 `testnet.toml` 测试网配置 |
 | `docs/` | 中英双语指南、规范、12 张 SVG 架构图与测试向量 |
-| `tests/` 与 `scripts/` | 251 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
+| `tests/` 与 `scripts/` | 254 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
 | `Dockerfile` / `docker-compose.yml` | 多阶段容器构建 + SQLite / PostgreSQL 18 / Cloudflare Tunnel 编排 |
 | `.github/workflows/` | CI + PostgreSQL 跨库检查（`ci.yml`）与多架构 `cargo-zigbuild` 发布（`release.yml`） |
 

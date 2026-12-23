@@ -250,7 +250,7 @@ council_notice_secs=<u64>
 
 `/mesh/v1/*` 是面向本地持有混合密钥对的原生客户端（如 `bsb-mesh-extension`）的专用接口层，与旧版 `/api/*` 兼容层（不经过 `normalize_legacy_api_path`、绝不接受私密 `userID`、绝不根据浏览器请求头猜测 `service`）及节点间 `/fed/v1/*` 协议物理隔离：
 
-- `GET /mesh/v1/network` — O(1) 零数据库 I/O 的节点与网络能力快照（`protocol`、`version`、`network_id`、`genesis_hash`、`node_pubkey`、`node_name`、`bridge_pubkey`、`public_url`、`service_url`、`established`、`rules_version`、`active_rules_version`、`max_supported_rules_version`、`rules_supported`、`supported_services`、`enabled_services`、`pow`、`capabilities`、`anchors`、`peers`）；`Cache-Control: no-store`。 其中 `rules_version` 是程序自带的基础规则集，`active_rules_version` 是网络上现行的规则集，`max_supported_rules_version` 是这个程序最高能执行到的规则集，`rules_supported` 表示它能否执行现行的规则集。
+- `GET /mesh/v1/network` — O(1) 零数据库 I/O 的节点与网络能力快照（`protocol`、`version`、`network_id`、`genesis_hash`、`node_pubkey`、`node_name`、`bridge_pubkey`、`public_url`、`service_url`、`established`、`rules_version`、`active_rules_version`、`max_supported_rules_version`、`rules_supported`、`supported_services`、`enabled_services`、`pow`、`capabilities`、`anchors`、`peers`、`recent_lookups`）；`Cache-Control: no-store`。其中 `recent_lookups` 说明节点有多忙（见 9.2 节）；`rules_version` 是程序自带的基础规则集，`active_rules_version` 是网络上现行的规则集，`max_supported_rules_version` 是这个程序最高能执行到的规则集，`rules_supported` 表示它能否执行现行的规则集。
 - `GET /mesh/v1/segments/{service}/{prefix}` — 路径显式分站的片段与全片标签合并查询（`{service}` 按内置站点表校验，`{prefix}` 为 `4..=32` 位小写十六进制，可选 `category`/`categories` 与 `actionType`/`actionTypes`；受 `established` 门控）。共享进程内 `segment_cache` 与 8 KB `full_label` 前缀位图，始终返回 `200 OK`（空结果返回 `[]`）、`ETag`/`304`、预压缩 `gzip` 与 `Cache-Control: public`。
 - `GET /mesh/v1/locks/{service}/{prefix}` 与 `GET /mesh/v1/lock-reasons/{service}/{video_id}` — 路径显式分站的锁定分类前缀查询（由 8 KB `genesis_lock` 前缀位图加速）与单视频锁定原因查询（受 `established` 门控；`Cache-Control: public`）。
 - `GET /mesh/v1/users/{key_id}` — 原生 64 位十六进制混合公钥 `key_id` 的贡献统计、权威标记（`is_anchor`、`trusted`、`banned`）及扁平化 `Introduction`（`bio`、`avatar`、`deactivated`、`hidden_by`）；拒绝旧版 `userID` 字符串（`400`；受 `established` 门控；`Cache-Control: no-store`）。
@@ -273,3 +273,19 @@ council_notice_secs=<u64>
 - 这三个头已列入 `Access-Control-Expose-Headers`，网页里的脚本也能读到。
 - 由边缘缓存返回的响应，带的是节点生成它那一刻的头。按节点默认设置的缓存时间（`max-age` 15 秒，`stale-while-revalidate` 60 秒），最多旧一分钟左右；这一分钟要紧时，请查询不会被缓存的接口（`GET /mesh/v1/network`，它带 `no-store`）。
 - 看一个节点：`curl -sI https://<节点>/api/ready`。一次看全部：`GET /mesh/v1/nodes` 给每个地址列出 `version` 和 `max_supported_rules_version`（`0` 表示那里的程序没有报告，也就是比这几个响应头更早的版本）。
+
+### 9.2 节点花了多长时间
+
+客户端等待的时间由两部分组成：路上来回的时间，和节点自己处理的时间。为了能把两者分开，每个响应都说明它在节点里花了多少毫秒：
+
+```
+Server-Timing: node;dur=12, queue;dur=8
+```
+
+- `node`：从请求到达节点程序，到响应准备好为止（压缩和发送在这之后）。客户端自己量到的时间减去它，就是网络（以及中间的边缘缓存）花的时间。请按名字取值：节点和客户端之间的服务可能会往这个头里加自己的条目。
+- `queue`：`node` 里面，排队等着读数据库的那一段。只要节点应付得过来，它几乎是 0；应付不过来时，最先变大的就是它。单看一次 `node` 看不出忙不忙：同一个查询，数据在内存里几乎不花时间，要从慢盘读就是几百毫秒。
+- **缓存交出来的响应，带的是当初生成它那一刻的时间。** 有 `Age`，或者 `CF-Cache-Status` 是 `HIT`、`STALE`、`UPDATING` 时，不要采用它；整个请求花的时间比 `node` 还短时（浏览器自己的缓存）也不要采用。这三个头都已列入 `Access-Control-Expose-Headers`。
+- 它放在响应头里，而不是内容的一个字段，所以缓存不受影响：内容相同，`ETag` 就相同；询问内容有没有变，照样得到 `304`。
+- `GET /mesh/v1/network` 里的 `recent_lookups` 是最近五分钟的平均值，统计两套接口里观众关于视频的所有查询：`{"minutes": 5, "count": 2712, "avg_ms": 3.3, "avg_queue_ms": 0.1}`。判断一个节点忙不忙，看这个数。`GET /metrics` 里有启动以来排队时间的总和（`bsb_mesh_http_queue_ms_sum`）。
+- 这些数字是节点自己说的，没有人核对。客户端挑选节点时，以自己量到的时间为准；可以避开自称很忙的节点，但不能因为哪个节点自称很快就优先用它。
+- 没有这些数字的程序（0.2.3 及更早）既不发这个响应头，也没有这个字段。

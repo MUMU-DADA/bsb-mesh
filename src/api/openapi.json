@@ -4,7 +4,7 @@
     "title": "bsb-mesh node",
     "version": "0.0.0",
     "summary": "Segments to skip in Bilibili and YouTube videos, from a decentralized network.",
-    "description": "The HTTP interface of a bsb-mesh node, for clients and tools.\n\n- `/api/*` speaks the interface of the original SponsorBlock servers and of BilibiliSponsorBlock, so existing clients work by changing their server address (docs/CLIENTS.md).\n- `/mesh/v1/*` is the network's own interface for clients that sign their records themselves (docs/PROTOCOL.md).\n\nEvery answer carries `X-Bsb-Mesh-Version` (the program), `X-Bsb-Mesh-Rules` (the rule set in force) and `X-Bsb-Mesh-Rules-Max` (the newest rule set the program follows; below the rule set in force the node refuses writes). Any origin may call (CORS). Request bodies are limited to 512 KiB. Addresses of the original servers are corrected: a doubled `/api/api/`, a missing `/api`, extra `/`.\n\nNot described here: the console's pages and the data behind its monitor (`/api/localMonitor`), node-to-node synchronization (`/fed/v1/*`, docs/PROTOCOL.md) and a node's local administration (`/api/node/*`, which needs the node's own token).\n\n`info.version` is filled in by the node with its own version when this document is served at `/openapi.json`.",
+    "description": "The HTTP interface of a bsb-mesh node, for clients and tools.\n\n- `/api/*` speaks the interface of the original SponsorBlock servers and of BilibiliSponsorBlock, so existing clients work by changing their server address (docs/CLIENTS.md).\n- `/mesh/v1/*` is the network's own interface for clients that sign their records themselves (docs/PROTOCOL.md).\n\nEvery answer carries `X-Bsb-Mesh-Version` (the program), `X-Bsb-Mesh-Rules` (the rule set in force) and `X-Bsb-Mesh-Rules-Max` (the newest rule set the program follows; below the rule set in force the node refuses writes), and `Server-Timing: node;dur=12, queue;dur=8` (how many milliseconds it took in the node, and how many of them it waited for its turn to read the database; docs/PROTOCOL.md 9.2). Any origin may call (CORS). Request bodies are limited to 512 KiB. Addresses of the original servers are corrected: a doubled `/api/api/`, a missing `/api`, extra `/`.\n\nNot described here: the console's pages and the data behind its monitor (`/api/localMonitor`), node-to-node synchronization (`/fed/v1/*`, docs/PROTOCOL.md) and a node's local administration (`/api/node/*`, which needs the node's own token).\n\n`info.version` is filled in by the node with its own version when this document is served at `/openapi.json`.",
     "license": {"name": "BSD-3-Clause", "identifier": "BSD-3-Clause"}
   },
   "externalDocs": {"description": "Source and documentation", "url": "https://github.com/MUMU-DADA/bsb-mesh"},
@@ -2964,7 +2964,17 @@
           "pow": {"type": "object"},
           "capabilities": {"type": "object"},
           "anchors": {"type": "array", "items": {"type": "string"}},
-          "peers": {"type": "object"}
+          "peers": {"type": "object"},
+          "recent_lookups": {
+            "type": "object",
+            "description": "What viewers asked about videos in the last minutes, in both interfaces: how many lookups, and how many milliseconds one took on average in this node, waiting for the database included (`avg_ms`) and by itself (`avg_queue_ms`).",
+            "properties": {
+              "minutes": {"type": "integer", "minimum": 0},
+              "count": {"type": "integer", "minimum": 0},
+              "avg_ms": {"type": "number"},
+              "avg_queue_ms": {"type": "number"}
+            }
+          }
         }
       },
       "MeshUser": {

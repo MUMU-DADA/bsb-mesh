@@ -2,7 +2,8 @@ use crate::crypto::{ip_matches_trusted_proxies, sha256_hex};
 use crate::db::backend::DbConnExt;
 use crate::db::{profiles as db_profiles, repo, stats as db_stats, IngestSource};
 use crate::logging::{
-    AuditInput, AuditKind, AuditReason, AuditRouteTemplate, ExpectedOtaDisabled503,
+    AuditInput, AuditKind, AuditReason, AuditRouteTemplate, ExpectedOtaDisabled503, RequestPart,
+    RequestTimer,
 };
 use crate::protocol::{
     normalize_display_name, EventKind, EventOrigin, ProfileSubjectKind, SegmentSubmitPayload,
@@ -1315,7 +1316,7 @@ enum SubmitCheck {
 }
 
 async fn acquire_pow_slot(state: &AppState) -> Option<PowSlot> {
-    let timer = crate::logging::ServerPowTimer::start();
+    let timer = RequestTimer::start(RequestPart::ServerPow);
     let wait = std::time::Duration::from_secs(state.config.legacy_bridge.pow_wait_timeout_secs.max(1));
     match tokio::time::timeout(wait, state.bridge_pow_sem.clone().acquire_owned()).await {
         Ok(Ok(permit)) => Some(PowSlot { _permit: permit, _timer: timer }),
@@ -1327,7 +1328,7 @@ async fn acquire_pow_slot(state: &AppState) -> Option<PowSlot> {
 /// the request (left out of the slow-request log).
 struct PowSlot {
     _permit: tokio::sync::OwnedSemaphorePermit,
-    _timer: crate::logging::ServerPowTimer,
+    _timer: RequestTimer,
 }
 
 /// Drop-in compatible `POST /api/skipSegments`:

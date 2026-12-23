@@ -248,7 +248,7 @@ Record: `{v: 1, kind, network, signer, rev, updated_at, [expires_at], body, pow_
 
 `/mesh/v1/*` is the clean native client surface for clients holding their own hybrid keypairs (`bsb-mesh-extension`), physically isolated from both legacy `/api/*` compatibility shims (excluded from `normalize_legacy_api_path`, never accepts legacy private `userID`, never infers `service` from browser headers) and peer-to-peer `/fed/v1/*` routes:
 
-- `GET /mesh/v1/network` — O(1) zero-DB-I/O node & network capability snapshot (`protocol`, `version`, `network_id`, `genesis_hash`, `node_pubkey`, `node_name`, `bridge_pubkey`, `public_url`, `service_url`, `established`, `rules_version`, `active_rules_version`, `max_supported_rules_version`, `rules_supported`, `supported_services`, `enabled_services`, `pow`, `capabilities`, `anchors`, `peers`); `Cache-Control: no-store`. `rules_version` is the rule set the program starts from, `active_rules_version` the one in force on the network, `max_supported_rules_version` the newest one the program can follow, `rules_supported` whether it can follow the one in force.
+- `GET /mesh/v1/network` — O(1) zero-DB-I/O node & network capability snapshot (`protocol`, `version`, `network_id`, `genesis_hash`, `node_pubkey`, `node_name`, `bridge_pubkey`, `public_url`, `service_url`, `established`, `rules_version`, `active_rules_version`, `max_supported_rules_version`, `rules_supported`, `supported_services`, `enabled_services`, `pow`, `capabilities`, `anchors`, `peers`, `recent_lookups`); `Cache-Control: no-store`. `recent_lookups` says how busy the node is (§9.2). `rules_version` is the rule set the program starts from, `active_rules_version` the one in force on the network, `max_supported_rules_version` the newest one the program can follow, `rules_supported` whether it can follow the one in force.
 - `GET /mesh/v1/segments/{service}/{prefix}` — Path-scoped segment & full-video label lookup (`{service}` from built-in site registry, `4..=32` lowercase hex `{prefix}`, optional `category`/`categories` & `actionType`/`actionTypes`; gated until `established`). Shares the in-process `segment_cache` and 8 KB `full_label` prefix4 bitmap, always answers `200 OK` (`[]` when empty) with `ETag`/`304`, pre-compressed `gzip`, and `Cache-Control: public`.
 - `GET /mesh/v1/locks/{service}/{prefix}` & `GET /mesh/v1/lock-reasons/{service}/{video_id}` — Path-scoped locked category prefix lookup (backed by the 8 KB `genesis_lock` prefix4 bitmap) and per-video lock reasons (gated until `established`; `Cache-Control: public`).
 - `GET /mesh/v1/users/{key_id}` — Native 64-hex hybrid `key_id` contributor profile, stats, authority flags (`is_anchor`, `trusted`, `banned`), and flattened `Introduction` (`bio`, `avatar`, `deactivated`, `hidden_by`); rejects legacy `userID` strings (`400`; gated until `established`; `Cache-Control: no-store`).
@@ -271,3 +271,19 @@ Every answer of a node, whatever the interface (`/mesh/v1/*`, `/api/*`, `/fed/v1
 - The headers are named in `Access-Control-Expose-Headers`, so a script in a web page can read them.
 - An answer handed out by an edge cache carries the headers of the moment the node made it. With the lifetimes a node sets (`max-age` 15 s, `stale-while-revalidate` 60 s by default) that is about a minute at most; ask an answer that is never cached (`GET /mesh/v1/network`, sent with `no-store`) when the minute matters.
 - To look at one node: `curl -sI https://<node>/api/ready`. To look at all of them at once: `GET /mesh/v1/nodes` lists `version` and `max_supported_rules_version` for every address (`0`: the program there does not say, i.e. it is older than these headers).
+
+### 9.2 How long the node took
+
+The time a client waits is made of the way there and back and of what the node does. So that the two can be told apart, every answer says how long it took in the node, in milliseconds:
+
+```
+Server-Timing: node;dur=12, queue;dur=8
+```
+
+- `node`: from the arrival of the request at the node's program until its answer was ready (before it is compressed and sent). What the client measured beyond that is the network (and an edge cache in between). Go by the names: whatever stands between a node and a client may add entries of its own.
+- `queue`: the part of `node` during which the request waited for its turn to read the database. It is next to nothing as long as the node keeps up with what it is asked, and the first thing to grow when it does not. A single `node` figure says little about that: the same lookup takes no time out of memory and some hundred milliseconds from a slow disk.
+- **An answer that a cache hands out carries the time of the moment it was made.** Do not use it when `Age` is there or `CF-Cache-Status` says `HIT`, `STALE` or `UPDATING`, nor when the whole request took less time than `node` (the browser's own cache). All three headers are named in `Access-Control-Expose-Headers`.
+- It is a header and not a field of the content, so nothing changes for caches: the same content keeps the same `ETag`, and a question whether it still holds is still answered with `304`.
+- `recent_lookups` in `GET /mesh/v1/network` is the average of the last five minutes, over everything viewers ask about videos in both interfaces: `{"minutes": 5, "count": 2712, "avg_ms": 3.3, "avg_queue_ms": 0.1}`. This is the figure for how busy a node is. `GET /metrics` has the sum of all waiting since the start (`bsb_mesh_http_queue_ms_sum`).
+- A node says these numbers about itself, and nobody checks them. A client that chooses between nodes goes by the time it measured itself; it may avoid a node that says it is busy, but must not prefer one because it says it is quick.
+- Programs without these numbers (up to 0.2.3) send neither the header nor the field.

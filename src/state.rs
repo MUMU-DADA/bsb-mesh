@@ -14,7 +14,9 @@ use crate::db::{
     stats::StatsPolicyFilter,
     DbHandle, IngestSource, LocalRollupDraft,
 };
-use crate::logging::{AuditInput, AuditKind, AuditLogger, AuditRouteTemplate};
+use crate::logging::{
+    AuditInput, AuditKind, AuditLogger, AuditRouteTemplate, RequestPart, RequestTimer,
+};
 use crate::network::{
     CENSUS_MAX_ENTRIES, MAX_NAT_NODES_PER_IP_DAY, MAX_PUBLIC_NODES_PER_IP_DAY,
     ROLLUP_MAX_ENTRIES, ROLLUP_MAX_SKIPS_PER_NODE_DAY, ROLLUP_MAX_SKIPS_PER_SEGMENT,
@@ -280,6 +282,21 @@ pub struct TrafficMinuteSlot {
     pub fed_reqs: AtomicU64,
     pub rate_limited_429: AtomicU64,
     pub bytes_out: AtomicU64,
+    lookups: AtomicU64,
+    lookup_us: AtomicU64,
+    lookup_queue_us: AtomicU64,
+}
+
+/// How long the lookups of the last minutes took in this program (`GET /mesh/v1/network`): what
+/// tells a node that is busy from one that is far away.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct RecentLookups {
+    pub minutes: u64,
+    pub count: u64,
+    /// Milliseconds per lookup, from its arrival until its answer was ready ...
+    pub avg_ms: f64,
+    /// ... and how many of them it waited for its turn to read the database.
+    pub avg_queue_ms: f64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -423,6 +440,8 @@ pub struct LocalTrafficMetrics {
     latency_buckets: [AtomicU64; 8],
     pub latency_sum_ms: AtomicU64,
     pub latency_count: AtomicU64,
+    /// Of all requests together: the time spent waiting for a turn to read the database.
+    pub queue_sum_us: AtomicU64,
     slots: [TrafficMinuteSlot; 60],
 }
 
@@ -451,6 +470,7 @@ impl Default for LocalTrafficMetrics {
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_ms: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),
+            queue_sum_us: AtomicU64::new(0),
             slots: std::array::from_fn(|_| TrafficMinuteSlot::default()),
         }
     }
@@ -547,24 +567,7 @@ impl LocalTrafficMetrics {
             self.status_5xx.fetch_add(1, Ordering::Relaxed);
         }
 
-        let cur_min = now_ms / 60_000;
-        let slot = &self.slots[(cur_min % 60) as usize];
-        let prev_min = slot.minute_epoch.load(Ordering::Acquire);
-        if prev_min != cur_min
-            && slot
-                .minute_epoch
-                .compare_exchange(prev_min, cur_min, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            slot.total_reqs.store(0, Ordering::Relaxed);
-            slot.read_reqs.store(0, Ordering::Relaxed);
-            slot.write_reqs.store(0, Ordering::Relaxed);
-            slot.mesh_reqs.store(0, Ordering::Relaxed);
-            slot.fed_reqs.store(0, Ordering::Relaxed);
-            slot.rate_limited_429.store(0, Ordering::Relaxed);
-            slot.bytes_out.store(0, Ordering::Relaxed);
-        }
-
+        let slot = self.slot_of(now_ms);
         slot.total_reqs.fetch_add(1, Ordering::Relaxed);
         if is_read {
             slot.read_reqs.fetch_add(1, Ordering::Relaxed);
@@ -582,6 +585,62 @@ impl LocalTrafficMetrics {
             slot.rate_limited_429.fetch_add(1, Ordering::Relaxed);
         }
         slot.bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
+    }
+
+    /// The counters of the minute `now_ms` lies in, emptied if they still hold an earlier one.
+    fn slot_of(&self, now_ms: u64) -> &TrafficMinuteSlot {
+        let cur_min = now_ms / 60_000;
+        let slot = &self.slots[(cur_min % 60) as usize];
+        let prev_min = slot.minute_epoch.load(Ordering::Acquire);
+        if prev_min != cur_min
+            && slot
+                .minute_epoch
+                .compare_exchange(prev_min, cur_min, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            slot.total_reqs.store(0, Ordering::Relaxed);
+            slot.read_reqs.store(0, Ordering::Relaxed);
+            slot.write_reqs.store(0, Ordering::Relaxed);
+            slot.mesh_reqs.store(0, Ordering::Relaxed);
+            slot.fed_reqs.store(0, Ordering::Relaxed);
+            slot.rate_limited_429.store(0, Ordering::Relaxed);
+            slot.bytes_out.store(0, Ordering::Relaxed);
+            slot.lookups.store(0, Ordering::Relaxed);
+            slot.lookup_us.store(0, Ordering::Relaxed);
+            slot.lookup_queue_us.store(0, Ordering::Relaxed);
+        }
+        slot
+    }
+
+    /// Note how long an answered lookup took in this program, and how much of it was waiting.
+    pub fn record_lookup(&self, took: Duration, queue: Duration, now_ms: u64) {
+        let slot = self.slot_of(now_ms);
+        slot.lookups.fetch_add(1, Ordering::Relaxed);
+        slot.lookup_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        slot.lookup_queue_us.fetch_add(queue.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// The lookups of this minute and the four before it.
+    pub fn recent_lookups(&self, now_ms: u64) -> RecentLookups {
+        const MINUTES: u64 = 5;
+        let this_min = now_ms / 60_000;
+        let (mut count, mut took_us, mut queue_us) = (0u64, 0u64, 0u64);
+        for minute in (this_min + 1).saturating_sub(MINUTES)..=this_min {
+            let slot = &self.slots[(minute % 60) as usize];
+            if slot.minute_epoch.load(Ordering::Acquire) == minute {
+                count += slot.lookups.load(Ordering::Relaxed);
+                took_us += slot.lookup_us.load(Ordering::Relaxed);
+                queue_us += slot.lookup_queue_us.load(Ordering::Relaxed);
+            }
+        }
+        // (Tenths of a millisecond.)
+        let avg_ms = |sum_us: u64| (sum_us as f64 / count.max(1) as f64 / 100.0).round() / 10.0;
+        RecentLookups {
+            minutes: MINUTES,
+            count,
+            avg_ms: avg_ms(took_us),
+            avg_queue_ms: avg_ms(queue_us),
+        }
     }
 
     /// Snapshot cumulative Prometheus histogram `(cumulative_buckets[8], sum_ms, count)`.
@@ -4837,7 +4896,7 @@ impl AppState {
         let kp = self.node_kp.clone();
         let network = self.db.network.network_id.clone();
         let pow_bits = self.statement_pow_bits();
-        let pow_time = crate::logging::ServerPowTimer::start();
+        let pow_time = RequestTimer::start(RequestPart::ServerPow);
         let st = tokio::task::spawn_blocking(move || {
             let _pow_time = pow_time;
             SignedStatement::build_and_sign(
@@ -4890,7 +4949,7 @@ impl AppState {
         let now_ms = self.now_ms();
         let pow_bits = self.profile_pow_bits();
         let norm_c = norm.clone();
-        let pow_time = crate::logging::ServerPowTimer::start();
+        let pow_time = RequestTimer::start(RequestPart::ServerPow);
         let prof = tokio::task::spawn_blocking(move || {
             let _pow_time = pow_time;
             SignedDisplayProfile::build_and_sign_pubkey(&kp, &norm_c, next_rev, now_ms, pow_bits)
@@ -4913,6 +4972,41 @@ impl AppState {
             });
         }
         Ok((node_pk, norm, next_rev, false))
+    }
+}
+
+#[cfg(test)]
+mod recent_lookups_tests {
+    use super::*;
+
+    #[test]
+    fn the_average_is_of_the_last_five_minutes() {
+        let t = LocalTrafficMetrics::default();
+        let at = |minute: u64| minute * 60_000 + 30_000;
+        let ms = Duration::from_millis;
+        assert_eq!(
+            t.recent_lookups(at(100)),
+            RecentLookups { minutes: 5, count: 0, avg_ms: 0.0, avg_queue_ms: 0.0 }
+        );
+        t.record_lookup(ms(900), ms(600), at(100));
+        t.record_lookup(ms(1), Duration::ZERO, at(103));
+        t.record_lookup(Duration::from_micros(340), Duration::ZERO, at(104));
+        let all = t.recent_lookups(at(104));
+        assert_eq!((all.count, all.avg_ms, all.avg_queue_ms), (3, 300.4, 200.0));
+        // A minute later the first one is history.
+        let later = t.recent_lookups(at(105));
+        assert_eq!((later.count, later.avg_ms, later.avg_queue_ms), (2, 0.7, 0.0));
+        // An hour later the same counters are used again, and start from nothing.
+        t.record_lookup(ms(10), ms(4), at(164));
+        let again = t.recent_lookups(at(164));
+        assert_eq!((again.count, again.avg_ms, again.avg_queue_ms), (1, 10.0, 4.0));
+        // Other requests of the same minute are not lookups.
+        t.record_http(TrafficRouteCategory::StatsAndUiRead, 200, 10, 1300, at(164));
+        assert_eq!(t.recent_lookups(at(164)), again);
+        // The first minutes of all.
+        let fresh = LocalTrafficMetrics::default();
+        fresh.record_lookup(ms(2), ms(1), at(0));
+        assert_eq!(fresh.recent_lookups(at(1)).count, 1);
     }
 }
 

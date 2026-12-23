@@ -27,7 +27,7 @@ const BITS: u32 = 4;
 const LABEL_INDEX: &str = "idx_seg_full_labels";
 
 /// A node with `rows` (lines of `sponsorTimes.csv`) as its genesis, not started yet.
-fn node(root: &Path, founder: &NodeKeyPair, rows: &str) -> Config {
+pub fn node(root: &Path, founder: &NodeKeyPair, rows: &str) -> Config {
     let mut cfg = Config::default();
     cfg.network.council_notice_secs = 0;
     cfg.network.seed_keys = vec![founder.pubkey_hex()];
@@ -51,7 +51,7 @@ fn node(root: &Path, founder: &NodeKeyPair, rows: &str) -> Config {
     cfg
 }
 
-async fn start(mut cfg: Config) -> (AppState, String) {
+pub async fn start(mut cfg: Config) -> (AppState, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("http://{addr}");

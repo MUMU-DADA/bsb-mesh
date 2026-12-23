@@ -121,7 +121,13 @@ pub const RULES_IN_FORCE_HEADER: HeaderName = HeaderName::from_static("x-bsb-mes
 /// number here is below the rule set in force refuses writes until it is updated.
 pub const RULES_SUPPORTED_HEADER: HeaderName = HeaderName::from_static("x-bsb-mesh-rules-max");
 
-/// Puts the three headers above on an answer, whatever it is: data, an error, the old
+/// On every answer of a node: how long it took there (`track_local_http_traffic`).
+pub const SERVER_TIMING_HEADER: HeaderName = HeaderName::from_static("server-timing");
+/// An edge cache writes it on what it hands out; `Age` is the general word for it. An answer that was
+/// kept carries the `Server-Timing` of the moment it was made, so scripts may look at both.
+const EDGE_CACHE_STATUS_HEADER: HeaderName = HeaderName::from_static("cf-cache-status");
+
+/// Puts the first three headers above on an answer, whatever it is: data, an error, the old
 /// interface, the node's own pages. One place to look, for a client and for whoever runs
 /// nodes (`curl -sI https://<node>/api/ready`), without knowing which interface says what.
 ///
@@ -156,6 +162,9 @@ pub fn build_router(state: AppState) -> Router {
             NODE_VERSION_HEADER,
             RULES_IN_FORCE_HEADER,
             RULES_SUPPORTED_HEADER,
+            SERVER_TIMING_HEADER,
+            axum::http::header::AGE,
+            EDGE_CACHE_STATUS_HEADER,
         ])
         // The browser may keep its answer to the question it asks before a cross-site request
         // (JSON posts, votes): without this, Chromium 155 asked again every 5 s. The answer is

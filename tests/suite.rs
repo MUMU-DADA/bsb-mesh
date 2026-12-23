@@ -7,6 +7,8 @@
 
 pub mod common;
 
+#[path = "suite/answer_timing.rs"]
+mod answer_timing;
 #[path = "suite/audit_2026_12_12.rs"]
 mod audit_2026_12_12;
 #[path = "suite/causal_and_disorder_matrix.rs"]

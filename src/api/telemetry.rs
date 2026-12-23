@@ -698,7 +698,10 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
          bsb_mesh_http_request_duration_ms_bucket{{le=\"5000\"}} {}\n\
          bsb_mesh_http_request_duration_ms_bucket{{le=\"+Inf\"}} {}\n\
          bsb_mesh_http_request_duration_ms_sum {}\n\
-         bsb_mesh_http_request_duration_ms_count {}\n",
+         bsb_mesh_http_request_duration_ms_count {}\n\
+         # HELP bsb_mesh_http_queue_ms_sum Part of bsb_mesh_http_request_duration_ms_sum that requests spent waiting for their turn to read the database\n\
+         # TYPE bsb_mesh_http_queue_ms_sum counter\n\
+         bsb_mesh_http_queue_ms_sum {}\n",
         s.self_node.uptime_secs,
         s.self_node.total_events,
         s.data.visible_segments,
@@ -762,6 +765,7 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         lat_buckets[7],
         lat_sum_ms,
         lat_count,
+        t.queue_sum_us.load(Ordering::Relaxed) / 1000,
     );
     // (0: not done here, because the database is PostgreSQL or the label index is still being built.)
     body += &format!(
@@ -974,8 +978,16 @@ fn classify_route(method: &Method, path: &str) -> TrafficRouteCategory {
     TrafficRouteCategory::StatsAndUiRead
 }
 
+/// `node;dur=12, queue;dur=8`: how many milliseconds the answer took in this program, and how
+/// many of them the request waited for its turn to read the database.
+fn server_timing(took: std::time::Duration, queue: std::time::Duration) -> String {
+    let ms = |d: std::time::Duration| (d.as_micros() + 500) / 1000;
+    format!("node;dur={}, queue;dur={}", ms(took), ms(queue))
+}
+
 /// Lock-free outer HTTP middleware recording local-only traffic counters, 8-bucket latency
-/// histogram, 60-minute ring buffer, and zero-PII slow/429/5xx audit entries.
+/// histogram, 60-minute ring buffer, and zero-PII slow/429/5xx audit entries. It also tells the
+/// client how long the node took (`Server-Timing`).
 pub async fn track_local_http_traffic(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -988,14 +1000,22 @@ pub async fn track_local_http_traffic(
     let method_static = static_http_method(req.method());
     let category = classify_route(req.method(), eff_path);
     let route_tpl = AuditRouteTemplate::from_path(eff_path);
+    // (A submission goes to the address of a lookup, and so does what a browser asks before it.)
+    let is_lookup = route_tpl.is_lookup()
+        && category != TrafficRouteCategory::BridgeSubmit
+        && *req.method() != Method::OPTIONS;
     if let Some(accept) = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
         state.traffic.clients.record(accept);
     }
 
-    // `pow_ms`: proof of work the node computed for this request. It counts in the traffic
-    // figures but not in the slow-request log.
-    let (resp, pow_ms) = crate::logging::with_server_pow_clock(next.run(req)).await;
-    let duration_ms = started.elapsed().as_millis() as u64;
+    let (mut resp, counted) = crate::logging::with_request_clock(next.run(req)).await;
+    let took = started.elapsed();
+    // (Queries that wait side by side count each on its own.)
+    let queue = counted.queue.min(took);
+    if let Ok(v) = HeaderValue::from_str(&server_timing(took, queue)) {
+        resp.headers_mut().insert(super::SERVER_TIMING_HEADER, v);
+    }
+    let duration_ms = took.as_millis() as u64;
     let status = resp.status().as_u16();
     let bytes_out = resp
         .headers()
@@ -1007,6 +1027,14 @@ pub async fn track_local_http_traffic(
     state
         .traffic
         .record_http(category, status, bytes_out, duration_ms, state.now_ms());
+    state
+        .traffic
+        .queue_sum_us
+        .fetch_add(queue.as_micros() as u64, Ordering::Relaxed);
+    let answered = resp.status().is_success() || matches!(status, 304 | 404);
+    if answered && is_lookup {
+        state.traffic.record_lookup(took, queue, state.now_ms());
+    }
 
     let expected_ota_503 =
         status == 503 && resp.extensions().get::<ExpectedOtaDisabled503>().is_some();
@@ -1062,7 +1090,8 @@ pub async fn track_local_http_traffic(
         }
     } else if !expected_ota_503
         && state.audit.slow_request_ms > 0
-        && duration_ms.saturating_sub(pow_ms) > state.audit.slow_request_ms
+        // (Proof of work the node computed for the request is not slowness.)
+        && took.saturating_sub(counted.server_pow).as_millis() as u64 > state.audit.slow_request_ms
     {
         state.audit.record(AuditInput::http(
             AuditKind::SlowRequest,
@@ -1071,7 +1100,8 @@ pub async fn track_local_http_traffic(
             status,
             duration_ms,
             bytes_out,
-            "slow_request",
+            // (Which of the two says what to do about it: too much at once, or a slow query.)
+            if queue * 2 > took { "slow_queue" } else { "slow_request" },
         ));
     }
 

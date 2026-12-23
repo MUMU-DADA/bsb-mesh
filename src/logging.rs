@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 pub const AUDIT_CHANNEL_CAPACITY: usize = 256;
@@ -42,44 +43,69 @@ pub struct ExpectedOtaDisabled503;
 #[derive(Debug, Clone, Copy)]
 pub struct AuditReason(pub &'static str);
 
+/// A part of the time a request takes that is counted on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPart {
+    /// Proof of work the node computes itself (waiting for a mining slot included). Mining is
+    /// meant to take time, so the slow-request log leaves this time out.
+    ServerPow = 0,
+    /// Waiting for a turn to read the database: next to nothing as long as the node keeps up
+    /// with what it is asked, and the first thing to grow when it does not.
+    Queue = 1,
+}
+
+/// Microseconds per `RequestPart`.
+type RequestClock = [AtomicU64; 2];
+
 tokio::task_local! {
-    /// Milliseconds the request being served spent on proof of work the node computes itself
-    /// (waiting for a mining slot included). Mining is meant to take time, so the slow-request
-    /// log leaves this time out.
-    static SERVER_POW_MS: Arc<AtomicU64>;
+    /// The clock of the request being served.
+    static REQUEST_CLOCK: Arc<RequestClock>;
 }
 
-/// Runs `fut` (one HTTP request) with a fresh proof-of-work clock. Returns its output and the
-/// milliseconds the `ServerPowTimer`s started inside it counted.
-pub async fn with_server_pow_clock<F: std::future::Future>(fut: F) -> (F::Output, u64) {
-    let clock = Arc::new(AtomicU64::new(0));
-    let out = SERVER_POW_MS.scope(clock.clone(), fut).await;
-    (out, clock.load(Ordering::Relaxed))
+/// What the `RequestTimer`s started inside one request counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CountedTime {
+    pub server_pow: Duration,
+    pub queue: Duration,
 }
 
-/// Counts the time from `start()` until it is dropped as proof-of-work time of the request being
-/// served. Started outside a request (background jobs, the command line), it counts nothing.
-/// It may be moved into a blocking mining thread: it keeps its own handle on the clock.
-pub struct ServerPowTimer {
-    since: std::time::Instant,
-    clock: Option<Arc<AtomicU64>>,
+/// Runs `fut` (one HTTP request) with a fresh clock. Returns its output and what was counted.
+pub async fn with_request_clock<F: std::future::Future>(fut: F) -> (F::Output, CountedTime) {
+    let clock = Arc::new(RequestClock::default());
+    let out = REQUEST_CLOCK.scope(clock.clone(), fut).await;
+    let counted = |part: RequestPart| Duration::from_micros(clock[part as usize].load(Ordering::Relaxed));
+    let time = CountedTime {
+        server_pow: counted(RequestPart::ServerPow),
+        queue: counted(RequestPart::Queue),
+    };
+    (out, time)
 }
 
-impl ServerPowTimer {
-    pub fn start() -> Self {
+/// Counts the time from `start()` until it is dropped as this part of the request being served.
+/// Started outside a request (background jobs, the command line), it counts nothing. It may be
+/// moved into another thread (a query, mining): it keeps its own handle on the clock.
+pub struct RequestTimer {
+    since: Instant,
+    part: RequestPart,
+    clock: Option<Arc<RequestClock>>,
+}
+
+impl RequestTimer {
+    pub fn start(part: RequestPart) -> Self {
         Self {
-            since: std::time::Instant::now(),
-            clock: SERVER_POW_MS.try_with(Arc::clone).ok(),
+            since: Instant::now(),
+            part,
+            clock: REQUEST_CLOCK.try_with(Arc::clone).ok(),
         }
     }
 }
 
-impl Drop for ServerPowTimer {
+impl Drop for RequestTimer {
     fn drop(&mut self) {
         if let Some(clock) = &self.clock {
             // At most ~49 days a timer: the sum cannot overflow.
-            let ms = self.since.elapsed().as_millis().min(u128::from(u32::MAX)) as u64;
-            clock.fetch_add(ms, Ordering::Relaxed);
+            let us = self.since.elapsed().as_micros().min(u128::from(u32::MAX) * 1000) as u64;
+            clock[self.part as usize].fetch_add(us, Ordering::Relaxed);
         }
     }
 }
@@ -172,6 +198,24 @@ impl AuditRouteTemplate {
             Self::InternalSystem => "internal/system",
             Self::UnknownRoute => "/*",
         }
+    }
+
+    /// What players ask about the videos in front of somebody: segments, labels, locks. (Sent as
+    /// `POST`, `/api/skipSegments` is a submission.)
+    pub const fn is_lookup(self) -> bool {
+        matches!(
+            self,
+            Self::ApiSkipSegmentsPrefix
+                | Self::ApiSkipSegments
+                | Self::ApiVideoLabelsPrefix
+                | Self::ApiVideoLabels
+                | Self::ApiLockCategoriesPrefix
+                | Self::ApiLockCategories
+                | Self::ApiLockReason
+                | Self::MeshSegments
+                | Self::MeshLocks
+                | Self::MeshLockReasons
+        )
     }
 
     /// Map a raw or legacy-normalized URI path to a fixed compile-time template in O(1) with zero
@@ -874,35 +918,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proof_of_work_timers_count_only_inside_their_request() {
-        let pause = std::time::Duration::from_millis(30);
-        let untimed = std::time::Duration::from_millis(200);
+    async fn request_timers_count_only_inside_their_request_and_each_part_on_its_own() {
+        let pause = Duration::from_millis(30);
+        let untimed = Duration::from_millis(200);
         // Outside a request: counts nothing (and does not fail).
-        drop(ServerPowTimer::start());
+        drop(RequestTimer::start(RequestPart::ServerPow));
 
-        let started = std::time::Instant::now();
-        let ((), ms) = with_server_pow_clock(async {
+        let started = Instant::now();
+        let ((), counted) = with_request_clock(async {
             // Waiting in the request itself counts.
-            let waiting = ServerPowTimer::start();
+            let waiting = RequestTimer::start(RequestPart::ServerPow);
             tokio::time::sleep(pause).await;
             drop(waiting);
             // So does a timer handed to a blocking mining thread.
-            let mining = ServerPowTimer::start();
+            let mining = RequestTimer::start(RequestPart::ServerPow);
             tokio::task::spawn_blocking(move || {
                 let _mining = mining;
                 std::thread::sleep(pause);
             })
             .await
             .unwrap();
-            // Time with no timer running does not.
+            // Standing in line is another part.
+            let in_line = RequestTimer::start(RequestPart::Queue);
+            tokio::time::sleep(pause).await;
+            drop(in_line);
+            // Time with no timer running does not count.
             tokio::time::sleep(untimed).await;
         })
         .await;
-        let total = started.elapsed().as_millis() as u64;
-        assert!(ms >= 60, "both timers counted: {ms} ms");
-        assert!(ms + 200 <= total, "the untimed pause is left out: {ms} of {total} ms");
+        let total = started.elapsed();
+        let CountedTime { server_pow, queue } = counted;
+        assert!(server_pow >= 2 * pause, "both timers counted: {counted:?}");
+        assert!(queue >= pause, "the other part too: {counted:?}");
+        assert!(
+            server_pow + queue + untimed <= total,
+            "the untimed pause is left out: {counted:?} of {total:?}"
+        );
 
-        let ((), none) = with_server_pow_clock(async { tokio::time::sleep(pause).await }).await;
-        assert_eq!(none, 0, "a request with no proof of work has none");
+        let ((), none) = with_request_clock(async { tokio::time::sleep(pause).await }).await;
+        assert_eq!(none, CountedTime::default(), "a request without either has none");
     }
 }

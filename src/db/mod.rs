@@ -29,6 +29,7 @@ use crate::db::traits::{
     CouncilStore, EventStore, GenesisStore, NodeCensusStore, ProfileStore, RecentEventRow,
     SegmentViewStore, StatsStore,
 };
+use crate::logging::{RequestPart, RequestTimer};
 use crate::network::NetworkParams;
 use crate::protocol::{
     now_unix_ms, parse_cst_date, unix_ms_to_cst_date, DailySkipEntry, EventKind, EventOrigin,
@@ -1540,11 +1541,18 @@ impl ReadPool {
     /// The semaphore permit and the connection are both owned by the blocking task itself, so a
     /// caller that goes away mid-query (client disconnect, timeout, cancelled future) can no longer
     /// strand a connection outside the pool.
+    ///
+    /// Until `f` has its connection, the time counts as the request's waiting (`RequestPart::Queue`).
     pub async fn with_db<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&dyn DbConn) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
+        let waiting = RequestTimer::start(RequestPart::Queue);
+        let f = move |conn: &dyn DbConn| {
+            drop(waiting);
+            f(conn)
+        };
         match &self.inner {
             ReadPoolInner::Sqlite { path, conns, sem } => {
                 let permit = sem.clone().acquire_owned().await?;
@@ -3645,7 +3653,9 @@ impl DbHandle {
         if !wide || (digits > 4 && finds_part) {
             return self.quick_read(f).await;
         }
+        let waiting = RequestTimer::start(RequestPart::Queue);
         let permit = self.wide_reads.clone().acquire_owned().await?;
+        drop(waiting);
         self.reader
             .with_db(move |conn| {
                 // (Held until the query is over, also when nobody waits for the answer any more.)

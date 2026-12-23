@@ -92,6 +92,7 @@ pub struct MeshNetworkSnapshotResponse {
     pub capabilities: MeshCapabilitiesDto,
     pub anchors: Vec<String>,
     pub peers: MeshPeersBriefDto,
+    pub recent_lookups: crate::state::RecentLookups,
 }
 
 /// `GET /mesh/v1/network`: O(1) zero-DB-I/O topology, capability & dynamic PoW difficulty snapshot
@@ -173,6 +174,7 @@ pub async fn get_mesh_network(State(state): State<AppState>) -> Response {
             quarantined,
             healthy_urls: state.peers.healthy_urls(16),
         },
+        recent_lookups: state.traffic.recent_lookups(now_ms),
     };
 
     let mut headers = HeaderMap::new();
