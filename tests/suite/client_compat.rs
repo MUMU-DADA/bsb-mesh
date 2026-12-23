@@ -1037,22 +1037,12 @@ async fn mainline_edge_compat_endpoints_behave_as_specified() {
         assert_eq!(resp.json::<Value>().await.unwrap()["error"], "cid_replacement_unsupported");
     }
 
-    assert_eq!(
-        http.get(format!("{url}/api/portVideo?videoID=BV1LblTest01"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        404
-    );
-    assert_eq!(
-        http.get(format!("{url}/api/portVideo/abcd"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        404
-    );
+    // Older extensions ask this for every video: nothing there, and that may be kept for a while.
+    for path in ["/api/portVideo?videoID=BV1LblTest01", "/api/portVideo/abcd"] {
+        let resp = http.get(format!("{url}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+        assert_eq!(resp.headers()["cache-control"], "public, max-age=300", "{path}");
+    }
     for path in ["/api/portVideo", "/api/votePort", "/api/updatePortedSegments"] {
         let resp = http.post(format!("{url}{path}")).send().await.unwrap();
         assert_eq!(resp.status(), 501, "{path}");

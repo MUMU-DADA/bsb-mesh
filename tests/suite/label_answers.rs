@@ -8,7 +8,8 @@ use bsb_mesh::db::backend::DbConnExt;
 use bsb_mesh::db::genesis::import_database_zip;
 use bsb_mesh::db::IngestSource;
 use bsb_mesh::protocol::{
-    now_unix_ms, EventKind, EventOrigin, SignedEvent, TrustAction, TrustAttestPayload, TrustSubjectType,
+    now_unix_ms, EventKind, EventOrigin, SegmentSubmitPayload, SignedEvent, TrustAction, TrustAttestPayload,
+    TrustSubjectType,
 };
 use bsb_mesh::sql_params;
 use bsb_mesh::state::AppState;
@@ -188,6 +189,106 @@ async fn labels_are_the_same_whichever_way_they_are_read() {
         per_layout.push(answers);
     }
     assert_eq!(per_layout[0], per_layout[1], "both index layouts");
+}
+
+/// A label signed with somebody's own key. The door for extensions takes only 0 to 0 without a
+/// text, but a record from another node may carry both, and it is shown as it is.
+fn unusual_label(video: &str, cid: &str, category: &str, times: (u64, u64), text: &str) -> (SignedEvent, u8, Vec<u8>) {
+    let kp = NodeKeyPair::generate();
+    let event = SignedEvent::build_and_sign(
+        &kp,
+        EventOrigin::Native,
+        EventKind::SegmentSubmit,
+        serde_json::to_value(SegmentSubmitPayload {
+            video_id: video.into(),
+            cid: cid.into(),
+            start_ms: times.0,
+            end_ms: times.1,
+            video_duration_ms: 300_000,
+            category: category.into(),
+            action_type: "full".into(),
+            description: text.into(),
+            service: "Bilibili".into(),
+            legacy_user_hash: None,
+        })
+        .unwrap(),
+        now_unix_ms(),
+        BITS,
+    )
+    .unwrap();
+    (event, kp.suite(), kp.public_key_bytes().to_vec())
+}
+
+/// 4. What our extension asks for the covers in a list (`?actionType=full`) is found through the
+///    small index of the labels. The answer is still exactly the labels out of the general answer:
+///    also for a label with times or a text, also where several labels compete, with every length
+///    of prefix, in both index layouts, and while a hard-disk node still builds that index.
+#[tokio::test]
+async fn labels_for_covers_are_those_of_the_general_answer() {
+    let ids: Vec<String> = (0..400).map(bv).collect();
+    let mut rows = String::new();
+    for (i, id) in ids.iter().enumerate() {
+        let (category, votes, locked) = [("sponsor", 3, 0), ("selfpromo", 0, 1), ("exclusive_access", 1, 0), ("sponsor", -2, 0)][i % 4];
+        let at = 1_700_000_000_000u64 + i as u64;
+        rows += &format!("{id},0,0,{votes},{locked},cov-{i}-a,u{},{at},1,{category},full,Bilibili,300,0,0,,{},\n", i % 9, 10 + i % 3);
+        if i % 3 == 0 {
+            rows += &format!("{id},0,0,{votes},{locked},cov-{i}-b,u1,{},1,sponsor,full,Bilibili,300,0,0,,{},\n", at + 5_000, 10 + i % 3);
+        }
+        rows += &format!("{id},5,9,7,0,cov-{i}-c,u1,{at},1,sponsor,skip,Bilibili,300,0,0,,10,\n");
+        rows += &format!("{id},20,29,2,0,cov-{i}-d,u2,{at},1,intro,skip,Bilibili,300,0,0,,10,\n");
+    }
+    let founder = NodeKeyPair::generate();
+    let http = reqwest::Client::new();
+    for hdd in [false, true] {
+        let tmp = crate::common::temp_dir(if hdd { "label_covers_hdd" } else { "label_covers_ssd" });
+        let mut cfg = node(tmp.as_path(), &founder, &rows);
+        cfg.storage.hdd_covering_index = hdd;
+        if hdd {
+            drop(AppState::build(cfg.clone()).unwrap());
+            rusqlite::Connection::open(&cfg.node.db_path).unwrap().execute(&format!("DROP INDEX {LABEL_INDEX}"), []).unwrap();
+        }
+        let (state, url) = start(cfg.clone()).await;
+        let unusual = vec![
+            unusual_label(&ids[0], "77", "sponsor", (0, 0), "a text"),
+            unusual_label(&ids[1], "77", "sponsor", (5_000, 90_000), ""),
+            unusual_label(&ids[2], "12", "selfpromo", (1, 299_999), "both"),
+            unusual_label("BV1Unusual01", "1", "exclusive_access", (2_500, 2_500), "alone"),
+        ];
+        state.db.ingest_events(unusual, IngestSource::PeerPull).await.unwrap();
+        let mut asked: Vec<String> = ids.clone();
+        asked.push("BV1Unusual01".into());
+        let rounds = if hdd { vec!["without the index", "with the index"] } else { vec!["with the index"] };
+        for round in rounds {
+            if hdd && round == "with the index" {
+                state.db.build_late_index(&cfg, LABEL_INDEX).await.unwrap();
+                state.db.segment_epochs.bump_all();
+            }
+            let (mut labels, mut unusual_seen) = (0, 0);
+            for id in &asked {
+                let hash = video_id_sha256_hex(id);
+                for n in [4, 5, 8, 12] {
+                    let at = format!("{url}/mesh/v1/segments/Bilibili/{}", &hash[..n]);
+                    let general: Value = http.get(&at).send().await.unwrap().json().await.unwrap();
+                    let mut expected = Vec::new();
+                    for video in general.as_array().unwrap() {
+                        let mut video = video.clone();
+                        let kept: Vec<Value> = video["segments"].as_array().unwrap().iter().filter(|s| s["actionType"] == "full").cloned().collect();
+                        if !kept.is_empty() {
+                            labels += kept.len();
+                            unusual_seen += kept.iter().filter(|s| s["segment"] != json!([0.0, 0.0]) || s["description"] != "").count();
+                            video["segments"] = Value::from(kept);
+                            expected.push(video);
+                        }
+                    }
+                    let answer: Value = http.get(format!("{at}?actionType=full")).send().await.unwrap().json().await.unwrap();
+                    assert_eq!(answer, Value::from(expected.clone()), "hdd={hdd}, {round}, {}", &hash[..n]);
+                    let old = http.get(format!("{url}/api/skipSegments/{}?service=Bilibili&actionType=full", &hash[..n])).send().await.unwrap();
+                    assert_eq!(old.json::<Value>().await.unwrap(), Value::from(expected), "the older address");
+                }
+            }
+            assert!(labels > 1_000 && unusual_seen >= 4 * 3, "hdd={hdd}, {round}: {labels} labels, {unusual_seen} unusual ones");
+        }
+    }
 }
 
 /// What the database holds: video → (cid, category), one label per video in these tests.

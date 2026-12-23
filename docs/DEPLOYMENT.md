@@ -294,6 +294,7 @@ Because Cloudflare only caches static file extensions by default and skips exten
     starts_with(http.request.uri.path, "/api/skipSegments")
     or starts_with(http.request.uri.path, "/api/videoLabels")
     or starts_with(http.request.uri.path, "/api/lockCategories")
+    or starts_with(http.request.uri.path, "/api/portVideo")
     or starts_with(http.request.uri.path, "/mesh/v1/segments/")
     or starts_with(http.request.uri.path, "/mesh/v1/locks/")
     or starts_with(http.request.uri.path, "/mesh/v1/lock-reasons/")

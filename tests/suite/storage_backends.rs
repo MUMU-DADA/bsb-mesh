@@ -1703,6 +1703,17 @@ async fn optional_hdd_covering_index_uses_index_only_scan_and_toggles_cleanly() 
             )),
             "{plan:?}"
         );
+        // Labels only (`?actionType=full`): their rows and no others are read from the table.
+        for (sql, params) in [
+            (bsb_mesh::db::repo::SQL_LABEL_SEGMENTS_PREFIX, &["abcd", "Bilibili"][..]),
+            (bsb_mesh::db::repo::SQL_LABEL_SEGMENTS_LONG_PREFIX, &["abcd", "YouTube", "e", "eg"][..]),
+        ] {
+            let plan = explain(&conn, sql, params);
+            assert!(
+                plan.iter().any(|p| p.contains("INDEX idx_seg_full_labels (action_type=? AND service=? AND hash_prefix4=?)")),
+                "{plan:?}"
+            );
+        }
         conn.execute("DROP INDEX idx_seg_full_labels", []).unwrap();
         let free = explain(&conn, &in_one_piece.replace("INDEXED BY idx_seg_full_labels", ""), &["Bilibili", "abc0", "abcf"]);
         assert!(!free.iter().any(|p| p.contains("COVERING INDEX")), "the trap is gone? {free:?}");

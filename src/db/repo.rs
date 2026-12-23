@@ -2136,6 +2136,27 @@ pub const SQL_SKIP_SEGMENTS_LONG_PREFIX: &str =
      WHERE hash_prefix4 = ?1 AND service = ?2 AND hidden = 0 AND votes > -2
        AND substr(hash_full, 5, 4) >= ?3 AND substr(hash_full, 5, 4) < ?4";
 
+/// `SQL_SKIP_SEGMENTS_PREFIX` for whole-video labels only (`?actionType=full`, which our extension
+/// asks for the covers in a list). The small index of the labels says which rows they are, so only
+/// those are read from the table and not every segment of the bucket: for Bilibili about one row
+/// instead of seven, for YouTube with five digits usually none instead of eighteen. The rows
+/// themselves decide everything else, as before: a signed record may carry a label with times or a
+/// text, so nothing may be taken for granted here.
+pub const SQL_LABEL_SEGMENTS_PREFIX: &str =
+    "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
+            category, action_type, description, votes, vote_score, locked, service
+     FROM segments_view INDEXED BY idx_seg_full_labels
+     WHERE hash_prefix4 = ?1 AND service = ?2 AND action_type = 'full' AND hidden = 0 AND votes > -2";
+
+/// `SQL_SKIP_SEGMENTS_LONG_PREFIX` for whole-video labels only. (The index holds the hash as well,
+/// so labels under other digits are left out before their row is read.)
+pub const SQL_LABEL_SEGMENTS_LONG_PREFIX: &str =
+    "SELECT segment_id, video_id, cid, hash_full, start_ms, end_ms, video_duration_ms,
+            category, action_type, description, votes, vote_score, locked, service
+     FROM segments_view INDEXED BY idx_seg_full_labels
+     WHERE hash_prefix4 = ?1 AND service = ?2 AND action_type = 'full' AND hidden = 0 AND votes > -2
+       AND substr(hash_full, 5, 4) >= ?3 AND substr(hash_full, 5, 4) < ?4";
+
 /// The labels of one site under neighbouring four-digit buckets (`?2` to `?3`, both included): one
 /// short piece of `idx_seg_full_labels`. The index is named on purpose (SQLite only). Where it is
 /// missing, SQLite would not take the wide `idx_seg_prefix_cover` for a range of buckets but walk
@@ -2272,15 +2293,28 @@ pub fn query_by_hash_prefix<C: DbConn + ?Sized>(
     };
 
     let more = &prefix[4..prefix.len().min(8)];
-    if more.is_empty() {
-        conn.query_each(SQL_SKIP_SEGMENTS_PREFIX, sql_params![prefix4, req_norm], &mut push_row)?;
-    } else {
-        let end = format!("{more}g");
-        conn.query_each(
-            SQL_SKIP_SEGMENTS_LONG_PREFIX,
-            sql_params![prefix4, req_norm, more, &end],
-            &mut push_row,
-        )?;
+    let end = format!("{more}g");
+    let mut read = |bucket: &str, part_of_it: &str| {
+        if more.is_empty() {
+            conn.query_each(bucket, sql_params![prefix4, req_norm], &mut push_row)
+        } else {
+            conn.query_each(part_of_it, sql_params![prefix4, req_norm, more, &end], &mut push_row)
+        }
+    };
+    let only_labels = matches!(action_types, [only] if only == "full");
+    let through_the_labels = match conn.dialect() {
+        _ if !only_labels => None,
+        SqlDialect::Sqlite => Some(read(SQL_LABEL_SEGMENTS_PREFIX, SQL_LABEL_SEGMENTS_LONG_PREFIX)),
+        // (PostgreSQL finds the index by itself and has no word for naming it.)
+        SqlDialect::Postgres => {
+            let unnamed = |sql: &str| sql.replace(" INDEXED BY idx_seg_full_labels", "");
+            Some(read(&unnamed(SQL_LABEL_SEGMENTS_PREFIX), &unnamed(SQL_LABEL_SEGMENTS_LONG_PREFIX)))
+        }
+    };
+    match through_the_labels {
+        Some(Err(e)) if label_index_is_missing(&e) => read(SQL_SKIP_SEGMENTS_PREFIX, SQL_SKIP_SEGMENTS_LONG_PREFIX)?,
+        Some(done) => done?,
+        None => read(SQL_SKIP_SEGMENTS_PREFIX, SQL_SKIP_SEGMENTS_LONG_PREFIX)?,
     }
 
     let mut out = Vec::with_capacity(by_video.len());

@@ -4131,8 +4131,11 @@ pub async fn cid_replacement_unsupported() -> Response {
 }
 
 /// Read-only `GET /api/portVideo` & `/api/portVideo/{prefix}` return 404 (matching mainline empty result).
+/// Older extensions ask this for every video they open, and the answer is always the same, so
+/// browsers and the edge cache may keep it for five minutes.
 pub async fn get_port_video_empty() -> Response {
-    StatusCode::NOT_FOUND.into_response()
+    let keep = [(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"))];
+    (StatusCode::NOT_FOUND, keep).into_response()
 }
 
 /// Cross-platform YouTube porting writes require centralized YouTube/Bilibili API scraping.
