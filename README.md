@@ -39,6 +39,7 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 
 | Scope | Clients | Upstream / Ecosystem |
 | --- | --- | --- |
+| **Bilibili + YouTube · Browser (recommended)** | **bsb-mesh-extension**, this project's own extension: from the Chrome, Edge and Firefox stores, for Safari as a userscript | [Install](https://mumu-dada.github.io/bsb-mesh-extension/) · [MUMU-DADA/bsb-mesh-extension](https://github.com/MUMU-DADA/bsb-mesh-extension) |
 | **Bilibili · Browser** | BilibiliSponsorBlock / BiliFlashDrop (Chrome, Edge, Firefox, Safari) & userscripts | [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin) |
 | **Bilibili · Mobile / Desktop / TV** | PiliPlus, BiliPai | [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) · [BiliPai](https://github.com/jay3-yy/BiliPai) |
 | **YouTube · Browser** | SponsorBlock (Chrome, Firefox, Edge, Safari, Opera) | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
@@ -46,7 +47,9 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 
 **Cannot be pointed at a node for now** (the address is built into the program): bilibili-linux, LibreTube, SmartTube, PipePipe. **No SponsorBlock feature**: pilipala, BiliRoamingX. **Not checked** (no source, or not looked at yet): BiliRoaming, BBLL, BiliSB, BiliTV, ATV-Bilibili, iSponsorBlock (uYouPlus / YTLite).
 
-**Connect**: Client Settings → **Server Address** → set any HTTPS `bsb-mesh` root URL (e.g. `https://your-node.example.com`; trailing `/` or `/api` suffixes and omitted `service` parameters are automatically normalized for 3rd-party clients). Check `GET /api/capabilities` for hosted sites. Where each client keeps this setting and what to type, and which clients have the address built in and cannot be pointed at a node: [docs/CLIENTS.md](docs/CLIENTS.md).
+**Connect**: Client Settings → **Server Address** → set any HTTPS `bsb-mesh` root URL (e.g. `https://your-node.example.com`, without the path of a console page such as `/dashboard` or `/monitor`; trailing `/` or `/api` suffixes and omitted `service` parameters are automatically normalized for 3rd-party clients). Check `GET /api/capabilities` for hosted sites. Where each client keeps this setting and what to type, and which clients have the address built in and cannot be pointed at a node: [docs/CLIENTS.md](docs/CLIENTS.md).
+
+**For developers**: every node serves `GET /openapi.json` (all endpoints, OpenAPI 3.1), `GET /api/capabilities` (the sites this node hosts) and `GET /mesh/v1/nodes` (the addresses of the network's nodes at the moment).
 
 **Open snapshots**: nodes P2P-bootstrap pinned genesis data automatically, or import/export upstream `database.zip` via `import-genesis` / `export-snapshot`. Respect upstream dataset licenses (e.g. [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)).
 
@@ -70,7 +73,7 @@ sudo ./target/release/bsb-mesh join --name "Community Node" --services Bilibili
 # Docker Compose (SQLite default; optional `--profile postgres` / `--profile tunnel`)
 docker compose up -d
 
-# Run test suite (134 unit + 215 integration tests; pure SQLite: `--no-default-features`)
+# Run test suite (182 unit + 251 integration tests; pure SQLite: `--no-default-features`)
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -91,7 +94,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 18, snapshot import/export |
 | `networks/` | Built-in `mainnet.toml` template and `testnet.toml` fixture |
 | `docs/` | Bilingual guides, specifications, 12 SVG diagrams, and test vectors |
-| `tests/` & `scripts/` | 215-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
+| `tests/` & `scripts/` | 251-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
 | `Dockerfile` / `docker-compose.yml` | Multi-stage image + SQLite / PostgreSQL 18 / Cloudflare Tunnel profiles |
 | `.github/workflows/` | CI + PostgreSQL parity (`ci.yml`) and multi-arch `cargo-zigbuild` releases (`release.yml`) |
 

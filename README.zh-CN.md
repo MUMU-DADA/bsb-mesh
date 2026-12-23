@@ -39,6 +39,7 @@ SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记�
 
 | 站点与终端 | 支持客户端 | 上游与社区生态 |
 | --- | --- | --- |
+| **Bilibili + YouTube · 浏览器（推荐）** | **bsb-mesh-extension**，本项目自己的扩展：Chrome、Edge、Firefox 商店直装，Safari 用油猴脚本版 | [安装](https://mumu-dada.github.io/bsb-mesh-extension/) · [MUMU-DADA/bsb-mesh-extension](https://github.com/MUMU-DADA/bsb-mesh-extension) |
 | **Bilibili · 浏览器** | BilibiliSponsorBlock / BiliFlashDrop（Chrome、Edge、Firefox、Safari）及油猴脚本 | [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin) |
 | **Bilibili · 移动 / 桌面 / TV** | PiliPlus、BiliPai | [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus) · [BiliPai](https://github.com/jay3-yy/BiliPai) |
 | **YouTube · 浏览器** | SponsorBlock（Chrome、Firefox、Edge、Safari、Opera） | [ajayyy/SponsorBlock](https://github.com/ajayyy/SponsorBlock) |
@@ -46,7 +47,9 @@ SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记�
 
 **暂时接不进来**（服务器地址写死在程序里）：bilibili-linux、LibreTube、SmartTube、PipePipe。**没有空降功能**：pilipala、哔哩漫游（BiliRoamingX）。**还没核对**（没有源码或还没看过）：BiliRoaming、BBLL、BiliSB、BiliTV、ATV-Bilibili、iSponsorBlock（uYouPlus / YTLite）。
 
-**接入方式**：客户端设置 → **服务器地址** → 填入任意 HTTPS `bsb-mesh` 节点根地址（如 `https://your-node.example.com`；服务端亦自动兼容末尾多余 `/`、附带 `/api` 后缀及缺省 `service` 参数的第三方客户端）；可通过 `GET /api/capabilities` 查看节点所托管站点。每个客户端在哪里改、填什么，以及哪几个客户端把地址写死在程序里、接不进来，见 [docs/CLIENTS.zh-CN.md](docs/CLIENTS.zh-CN.md)。
+**接入方式**：客户端设置 → **服务器地址** → 填入任意 HTTPS `bsb-mesh` 节点根地址（如 `https://your-node.example.com`，不要带 `/dashboard`、`/monitor` 这类控制台页面的路径；服务端亦自动兼容末尾多余 `/`、附带 `/api` 后缀及缺省 `service` 参数的第三方客户端）；可通过 `GET /api/capabilities` 查看节点所托管站点。每个客户端在哪里改、填什么，以及哪几个客户端把地址写死在程序里、接不进来，见 [docs/CLIENTS.zh-CN.md](docs/CLIENTS.zh-CN.md)。
+
+**开发者速查**：每个节点都提供 `GET /openapi.json`（全部接口的说明，OpenAPI 3.1）、`GET /api/capabilities`（这个节点托管哪些站点）和 `GET /mesh/v1/nodes`（这个网络当前的节点地址）。
 
 **开放快照**：新节点自动 P2P 拉取并校验创世数据，亦可通过 `import-genesis` / `export-snapshot` 导入导出上游 `database.zip`。使用上游公开数据集（如 `https://sponsor.ajay.app/database`）请遵守其许可协议（[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)）。
 
@@ -70,7 +73,7 @@ sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilib
 # Docker Compose（默认 SQLite；可选 `--profile postgres` / `--profile tunnel`）
 docker compose up -d
 
-# 运行测试套件（134 项单测 + 215 项集成测试；纯 SQLite 加 `--no-default-features`）
+# 运行测试套件（182 项单测 + 251 项集成测试；纯 SQLite 加 `--no-default-features`）
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -91,7 +94,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 18、快照导入导出 |
 | `networks/` | 内嵌 `mainnet.toml` 主网模板与 `testnet.toml` 测试网配置 |
 | `docs/` | 中英双语指南、规范、12 张 SVG 架构图与测试向量 |
-| `tests/` 与 `scripts/` | 215 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
+| `tests/` 与 `scripts/` | 251 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
 | `Dockerfile` / `docker-compose.yml` | 多阶段容器构建 + SQLite / PostgreSQL 18 / Cloudflare Tunnel 编排 |
 | `.github/workflows/` | CI + PostgreSQL 跨库检查（`ci.yml`）与多架构 `cargo-zigbuild` 发布（`release.yml`） |
 
