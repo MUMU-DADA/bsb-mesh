@@ -1668,28 +1668,56 @@ async fn optional_hdd_covering_index_uses_index_only_scan_and_toggles_cleanly() 
         "SSD YouTube videoLabels must use COVERING INDEX idx_seg_full_labels, got {p_yt_lbl:?}"
     );
 
-    // 2. Opt-in (`hdd_covering_index = true`): drops SSD indexes and uses unified `idx_seg_prefix_cover`
-    //    as a 100% COVERING INDEX across BOTH skipSegments and videoLabels!
+    // 2. Opt-in (`hdd_covering_index = true`): drops `idx_seg_hash4` and uses `idx_seg_prefix_cover` as a
+    //    100% COVERING INDEX for skipSegments. The small index of the labels stays.
     cfg.storage.hdd_covering_index = true;
     {
         let _db = DbHandle::open(&cfg, &node_kp, &bridge_kp).unwrap();
     }
     let (h4, fl, cov, p_skip, p_bili_lbl, p_yt_lbl) = check_state(&cfg.node.db_path);
     assert!(
-        !h4 && !fl && cov,
-        "enabled hdd_covering_index must drop SSD indexes and create idx_seg_prefix_cover"
+        !h4 && fl && cov,
+        "enabled hdd_covering_index must drop idx_seg_hash4, create idx_seg_prefix_cover and keep idx_seg_full_labels"
     );
-    for (label, plans) in [
-        ("HDD skipSegments", &p_skip),
-        ("HDD Bilibili videoLabels", &p_bili_lbl),
-        ("HDD YouTube videoLabels", &p_yt_lbl),
-    ] {
+    assert!(
+        p_skip.iter().any(|p| p.contains("COVERING INDEX idx_seg_prefix_cover")),
+        "HDD skipSegments must stay in the wide index, got {p_skip:?}"
+    );
+    for (label, plans) in [("Bilibili", &p_bili_lbl), ("YouTube", &p_yt_lbl)] {
         assert!(
-            plans
-                .iter()
-                .any(|p| p.contains("COVERING INDEX idx_seg_prefix_cover")),
-            "expected COVERING INDEX idx_seg_prefix_cover for {label}, got {plans:?}"
+            plans.iter().any(|p| p.contains("COVERING INDEX")),
+            "HDD {label} videoLabels must not touch the table, got {plans:?}"
         );
+    }
+    // A run of buckets (a three-digit prefix) is one piece of the small index, in both layouts and
+    // with or without statistics. Without that index SQLite would walk every segment of the site
+    // for the same question, which is why the index is named in the query and only asked for when
+    // it is there; until then the labels come from the wide index, bucket by bucket.
+    {
+        let conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+        let in_one_piece = bsb_mesh::db::repo::SQL_VIDEO_LABELS_IN_ONE_PIECE;
+        let plan = explain(&conn, in_one_piece, &["Bilibili", "abc0", "abcf"]);
+        assert!(
+            plan.iter().any(|p| p.contains(
+                "COVERING INDEX idx_seg_full_labels (action_type=? AND service=? AND hash_prefix4>? AND hash_prefix4<?)"
+            )),
+            "{plan:?}"
+        );
+        conn.execute("DROP INDEX idx_seg_full_labels", []).unwrap();
+        let free = explain(&conn, &in_one_piece.replace("INDEXED BY idx_seg_full_labels", ""), &["Bilibili", "abc0", "abcf"]);
+        assert!(!free.iter().any(|p| p.contains("COVERING INDEX")), "the trap is gone? {free:?}");
+        assert!(conn.prepare(in_one_piece).is_err(), "an error, not a walk through the whole site");
+        for site in ["Bilibili", "YouTube"] {
+            let plan = explain(&conn, bsb_mesh::db::repo::SQL_VIDEO_LABELS_PREFIX, &["abcd", site]);
+            assert!(plan.iter().any(|p| p.contains("COVERING INDEX idx_seg_prefix_cover")), "{site}: {plan:?}");
+        }
+    }
+    // The node notices that it is missing, and adds it while it runs.
+    {
+        let db = DbHandle::open(&cfg, &node_kp, &bridge_kp).unwrap();
+        assert!(db.missing_late_indexes().await.unwrap().contains(&"idx_seg_full_labels"));
+        db.build_late_index(&cfg, "idx_seg_full_labels").await.unwrap();
+        assert!(!db.missing_late_indexes().await.unwrap().contains(&"idx_seg_full_labels"));
     }
 
     // 3. Toggling back to `false` drops `idx_seg_prefix_cover` and restores SSD indexes.

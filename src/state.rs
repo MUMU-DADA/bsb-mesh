@@ -653,6 +653,8 @@ pub struct NodeMetrics {
     pub genesis_rate_limited: AtomicU64,
     pub fed_ingress_rate_limited: AtomicU64,
     pub http_5xx_faults_total: AtomicU64,
+    /// How long reading all Bilibili labels took the last time (`DbHandle::keep_labels_in_memory`).
+    pub labels_read_through_ms: AtomicU64,
     pub logs_dropped_total: Arc<AtomicU64>,
     pub reconcile_queries_served: AtomicU64,
     pub announces_received: AtomicU64,

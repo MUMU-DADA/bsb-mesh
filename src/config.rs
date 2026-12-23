@@ -196,9 +196,10 @@ pub struct StorageConfig {
     /// `[node] read_pool_size` on SQLite, or `16` on PostgreSQL.
     #[serde(default)]
     pub max_connections: usize,
-    /// Build a covering partial index (`idx_seg_prefix_cover`) for `hash_prefix4` segment/label
+    /// Build a covering partial index (`idx_seg_prefix_cover`) for `hash_prefix4` segment
     /// queries so mechanical HDD storage nodes serve cold 4-hex prefix lookups in 1 sequential
     /// index scan instead of hundreds of random table seeks. Default `false` (saves ~2.2 GiB on SSDs).
+    /// (Whole-video labels have a small index of their own on every node, `idx_seg_full_labels`.)
     #[serde(default)]
     pub hdd_covering_index: bool,
 }

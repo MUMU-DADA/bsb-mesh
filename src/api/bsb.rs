@@ -3558,13 +3558,7 @@ pub async fn get_video_labels_by_hash(
 
     let use_cache = state.segment_cache.is_enabled();
     // The four-digit buckets the prefix covers: one, or sixteen for three digits.
-    let buckets = if prefix.len() >= 4 {
-        let only = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
-        only..=only
-    } else {
-        let first = u16::from_str_radix(&prefix, 16).unwrap_or(0) << 4;
-        first..=first + 15
-    };
+    let buckets = repo::hash_prefix_buckets(&prefix);
     let version_now = || state.db.segment_epochs.version_for_buckets(buckets.clone());
     let (cache_key, cur_epoch) = if use_cache {
         let ep = version_now();
@@ -3604,10 +3598,10 @@ pub async fn get_video_labels_by_hash(
     let p_clone = prefix.clone();
     match state
         .db
-        .quick_read(move |conn| {
+        .read_labels(move |conn, bitmaps| {
             let mut merged = Vec::new();
             for &svc in &services {
-                merged.extend(repo::query_video_labels_by_hash(conn, &p_clone, svc)?);
+                merged.extend(repo::query_video_labels_by_hash(conn, &p_clone, svc, bitmaps)?);
             }
             if services.len() > 1 {
                 merged.sort_by(|a, b| a.video_id.cmp(&b.video_id));
@@ -3697,12 +3691,12 @@ pub async fn post_video_labels_batch(
     };
 
     // Only buckets that may hold a full-video label are read at all.
-    let mut wanted: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut wanted: std::collections::BTreeMap<u16, Vec<String>> = Default::default();
     for id in &ids {
         let hash = crate::crypto::video_id_sha256_hex(id);
         let bucket = u16::from_str_radix(&hash[..4], 16).unwrap_or(0);
         if state.db.prefix_bitmaps.full_label_may_contain(service, bucket) {
-            wanted.entry(hash[..4].to_string()).or_default().push(id.clone());
+            wanted.entry(bucket).or_default().push(id.clone());
         }
     }
     let mut labels = if wanted.is_empty() {
@@ -3710,7 +3704,9 @@ pub async fn post_video_labels_batch(
     } else {
         match state
             .db
-            .quick_read(move |conn| repo::query_video_labels_of_videos(conn, &wanted, service))
+            .read_labels(move |conn, bitmaps| {
+                repo::query_video_labels_of_videos(conn, &wanted, service, bitmaps)
+            })
             .await
         {
             Ok(labels) => labels,

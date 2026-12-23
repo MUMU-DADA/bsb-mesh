@@ -2136,8 +2136,19 @@ pub const SQL_SKIP_SEGMENTS_LONG_PREFIX: &str =
      WHERE hash_prefix4 = ?1 AND service = ?2 AND hidden = 0 AND votes > -2
        AND substr(hash_full, 5, 4) >= ?3 AND substr(hash_full, 5, 4) < ?4";
 
-/// Production covering-index SQL for `GET /api/videoLabels/{prefix}` across all sites.
-/// Covered 100% by `idx_seg_full_labels` (SSD) and `idx_seg_prefix_cover` (HDD).
+/// The labels of one site under neighbouring four-digit buckets (`?2` to `?3`, both included): one
+/// short piece of `idx_seg_full_labels`. The index is named on purpose (SQLite only). Where it is
+/// missing, SQLite would not take the wide `idx_seg_prefix_cover` for a range of buckets but walk
+/// every visible segment of the site, half a million on the main network; an error is better.
+pub const SQL_VIDEO_LABELS_IN_ONE_PIECE: &str =
+    "SELECT segment_id, video_id, cid, hash_full, video_duration_ms,
+            category, votes, locked
+     FROM segments_view INDEXED BY idx_seg_full_labels
+     WHERE action_type = 'full' AND service = ?1 AND hash_prefix4 >= ?2 AND hash_prefix4 <= ?3
+       AND hidden = 0 AND votes > -2";
+
+/// Production covering-index SQL for the labels of one four-digit bucket, for PostgreSQL and for a
+/// hard-disk node whose `idx_seg_full_labels` is still being built (`idx_seg_prefix_cover`).
 pub const SQL_VIDEO_LABELS_PREFIX: &str =
     "SELECT segment_id, video_id, cid, hash_full, video_duration_ms,
             category, votes, locked
@@ -2526,6 +2537,60 @@ pub fn query_video_labels_by_video_id<C: DbConn + ?Sized>(
     Ok(choose_video_labels(rows))
 }
 
+/// Is this SQLite's answer that `idx_seg_full_labels` does not exist? (On a hard-disk node that was
+/// updated from an older version it is still being built for some minutes after the start.)
+fn label_index_is_missing(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("no such index")
+}
+
+/// Hand every label of `service` in `buckets` to `keep`: in one piece where the small index of the
+/// labels is there, else bucket by bucket, without those that hold none (more than half of
+/// Bilibili's). Whether the index is there is not kept anywhere, the database says so each time.
+fn each_label<C: DbConn + ?Sized>(
+    conn: &C,
+    service: &str,
+    buckets: std::ops::RangeInclusive<u16>,
+    bitmaps: &crate::db::ServicePrefixBitmaps,
+    mut keep: impl FnMut(ViewSegmentRow),
+) -> Result<()> {
+    let service = canonical_query_service(service);
+    let mut row = |r: &DbRow<'_>| {
+        keep(video_label_row(r)?);
+        Ok(())
+    };
+    let name = |bucket: u16| format!("{bucket:04x}");
+    if conn.dialect() == SqlDialect::Sqlite {
+        let ends = (name(*buckets.start()), name(*buckets.end()));
+        let read = conn.query_each(SQL_VIDEO_LABELS_IN_ONE_PIECE, sql_params![service, &ends.0, &ends.1], &mut row);
+        match read {
+            Err(e) if label_index_is_missing(&e) => {} // (Said before the first row.)
+            done => return done,
+        }
+    }
+    for bucket in buckets.filter(|b| bitmaps.full_label_may_contain(service, *b)) {
+        conn.query_each(SQL_VIDEO_LABELS_PREFIX, sql_params![&name(bucket), service], &mut row)?;
+    }
+    Ok(())
+}
+
+/// Read every label of `service` once and count them. What matters is that the pages of the index
+/// pass by (`DbHandle::keep_labels_in_memory`). `None` without that index, and on PostgreSQL.
+pub fn read_all_labels_once<C: DbConn + ?Sized>(conn: &C, service: &str) -> Result<Option<i64>> {
+    if conn.dialect() != SqlDialect::Sqlite {
+        return Ok(None);
+    }
+    let counted = conn.query_row(
+        "SELECT COUNT(*) FROM segments_view INDEXED BY idx_seg_full_labels
+         WHERE action_type = 'full' AND service = ?1 AND hidden = 0 AND votes > -2",
+        sql_params![canonical_query_service(service)],
+        |r| r.get(0),
+    );
+    match counted {
+        Err(e) if label_index_is_missing(&e) => Ok(None),
+        n => n.map(Some),
+    }
+}
+
 /// One row of a label query: the columns of `SQL_VIDEO_LABELS_PREFIX`, in its order.
 fn video_label_row(r: &DbRow<'_>) -> Result<ViewSegmentRow> {
     Ok(ViewSegmentRow {
@@ -2549,40 +2614,30 @@ fn video_label_row(r: &DbRow<'_>) -> Result<ViewSegmentRow> {
 
 /// The four-digit buckets a hash prefix of three or more hex digits falls in: `abcd…` is all in
 /// `abcd`, `abc` takes in the sixteen from `abc0` to `abcf`.
-pub fn hash_prefix_buckets(prefix: &str) -> Vec<String> {
+pub fn hash_prefix_buckets(prefix: &str) -> std::ops::RangeInclusive<u16> {
     if prefix.len() >= 4 {
-        vec![prefix[..4].to_string()]
+        let only = u16::from_str_radix(&prefix[..4], 16).unwrap_or(0);
+        only..=only
     } else {
-        "0123456789abcdef"
-            .chars()
-            .map(|digit| format!("{prefix}{digit}"))
-            .collect()
+        let first = u16::from_str_radix(prefix, 16).unwrap_or(0) << 4;
+        first..=first + 15
     }
 }
 
 /// Mainline-compatible `GET /api/videoLabels/{prefix}?service=<svc>`. Three digits are enough here
-/// (SponsorBlock asked so up to 5.11.1, the Bilibili extension up to 0.9.4): their sixteen buckets
-/// are read one after the other with the same covering-index query.
+/// (SponsorBlock asked so up to 5.11.1, the Bilibili extension up to 0.9.4).
 pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
     conn: &C,
     prefix: &str,
     service: &str,
+    bitmaps: &crate::db::ServicePrefixBitmaps,
 ) -> Result<Vec<BsbVideoLabelHashGroup>> {
-    let req_norm = canonical_query_service(service);
     let mut by_video: BTreeMap<String, Vec<ViewSegmentRow>> = BTreeMap::new();
-    for prefix4 in hash_prefix_buckets(prefix) {
-        conn.query_each(
-            SQL_VIDEO_LABELS_PREFIX,
-            sql_params![prefix4.as_str(), req_norm],
-            |r| {
-                let row = video_label_row(r)?;
-                if row.hash_full.starts_with(prefix) {
-                    by_video.entry(row.video_id.clone()).or_default().push(row);
-                }
-                Ok(())
-            },
-        )?;
-    }
+    each_label(conn, service, hash_prefix_buckets(prefix), bitmaps, |row| {
+        if row.hash_full.starts_with(prefix) {
+            by_video.entry(row.video_id.clone()).or_default().push(row);
+        }
+    })?;
 
     let mut out = Vec::with_capacity(by_video.len());
     for (video_id, segs) in by_video {
@@ -2604,29 +2659,23 @@ pub fn query_video_labels_by_hash<C: DbConn + ?Sized>(
 }
 
 /// `POST /api/videoLabels/batch`: the labels of the videos in `wanted` (four-digit hash bucket →
-/// video ids in it). Every bucket is read with the covering-index query of the prefix endpoint,
-/// which needs no table pages (that matters on a hard disk), and only the wanted videos are
-/// kept; so a video gets exactly the labels the prefix endpoint gives it, with the fields of
-/// `GET /api/videoLabels?videoID=`. Videos without labels are left out of the map.
+/// video ids in it). Every bucket is read as for the prefix endpoint, which needs no table pages
+/// (that matters on a hard disk), and only the wanted videos are kept; so a video gets exactly the
+/// labels the prefix endpoint gives it, with the fields of `GET /api/videoLabels?videoID=`. Videos
+/// without labels are left out of the map.
 pub fn query_video_labels_of_videos<C: DbConn + ?Sized>(
     conn: &C,
-    wanted: &BTreeMap<String, Vec<String>>,
+    wanted: &BTreeMap<u16, Vec<String>>,
     service: &str,
+    bitmaps: &crate::db::ServicePrefixBitmaps,
 ) -> Result<HashMap<String, Vec<BsbVideoLabelItem>>> {
-    let req_norm = canonical_query_service(service);
     let mut by_video: HashMap<String, Vec<ViewSegmentRow>> = HashMap::new();
-    for (prefix4, ids) in wanted {
-        conn.query_each(
-            SQL_VIDEO_LABELS_PREFIX,
-            sql_params![prefix4.as_str(), req_norm],
-            |r| {
-                let row = video_label_row(r)?;
-                if ids.contains(&row.video_id) {
-                    by_video.entry(row.video_id.clone()).or_default().push(row);
-                }
-                Ok(())
-            },
-        )?;
+    for (&bucket, ids) in wanted {
+        each_label(conn, service, bucket..=bucket, bitmaps, |row| {
+            if ids.contains(&row.video_id) {
+                by_video.entry(row.video_id.clone()).or_default().push(row);
+            }
+        })?;
     }
     Ok(by_video
         .into_iter()

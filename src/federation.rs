@@ -861,6 +861,33 @@ pub fn spawn_background_loops(state: AppState) {
         });
     }
 
+    // 1c3. The labels of the Bilibili covers stay in the system's file cache: they are read through
+    //      at the start and then every ten seconds, which takes some milliseconds while they are
+    //      there. A backup or the node's own maintenance can push them all out within a second; then
+    //      the next round fetches them back. When that is slow, the disk has enough to do: the
+    //      pause is twenty times as long as the round took, up to a minute.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let (often, seldom) = (Duration::from_secs(10), Duration::from_secs(60));
+            loop {
+                let pause = match st.db.keep_labels_in_memory().await {
+                    Ok(Some(took)) => {
+                        let ms = took.as_millis().max(1) as u64;
+                        st.metrics.labels_read_through_ms.store(ms, Ordering::Relaxed);
+                        (took * 20).clamp(often, seldom)
+                    }
+                    Ok(None) => seldom,
+                    Err(e) => {
+                        warn!("could not read the video labels through: {e:#}");
+                        seldom
+                    }
+                };
+                tokio::time::sleep(pause).await;
+            }
+        });
+    }
+
     // 1d. Proactive in-memory dashboard stats cache pre-warmer: warms standard dashboard views at
     //     startup and immediately whenever `stats_epoch` increments (or before TTL expiry) so
     //     human UI interactions hit pre-serialized RAM entries in <1 ms instead of cold DB scans.

@@ -522,8 +522,7 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
     if hdd_covering_index {
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_seg_hash4;
-             DROP INDEX IF EXISTS idx_seg_hash8;
-             DROP INDEX IF EXISTS idx_seg_full_labels;",
+             DROP INDEX IF EXISTS idx_seg_hash8;",
         )?;
     } else {
         let old_hash4_sql: Option<String> = conn
@@ -586,14 +585,12 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
             "CREATE INDEX IF NOT EXISTS idx_seg_hash4
                 ON segments_view(hash_prefix4, service, action_type) WHERE hidden = 0 AND votes > -2",
         ));
-        segment_indexes.push((
-            "idx_seg_full_labels",
-            "CREATE INDEX IF NOT EXISTS idx_seg_full_labels
-                ON segments_view(
-                    action_type, service, hash_prefix4, video_id, cid, hash_full,
-                    category, segment_id, locked, votes, video_duration_ms, hidden
-                ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2",
-        ));
+    }
+    // (A database that already served a hard-disk node gets it after the start, see `LATE_INDEXES`:
+    // here nobody is answered yet.)
+    let labels = format!("CREATE INDEX IF NOT EXISTS {LABEL_INDEX}");
+    if !hdd_covering_index || log_progress {
+        segment_indexes.push((LABEL_INDEX_NAME, &labels));
     }
     for (idx, (name, ddl)) in segment_indexes.iter().enumerate() {
         let t0 = std::time::Instant::now();
@@ -613,9 +610,11 @@ pub(crate) fn init_secondary_indexes_sqlite_with_progress(
 
 /// Synchronize the optional HDD covering index (`idx_seg_prefix_cover`) with `[storage] hdd_covering_index`.
 ///
-/// - When `enabled == true`: drops redundant `idx_seg_hash4` / `idx_seg_full_labels` and creates
-///   `idx_seg_prefix_cover` covering all columns read by `/api/skipSegments/{prefix}` and
-///   `/api/videoLabels/{prefix}` across every site so mechanical HDDs perform a single contiguous index scan.
+/// - When `enabled == true`: drops the redundant `idx_seg_hash4` and creates `idx_seg_prefix_cover`
+///   covering all columns read by `/api/skipSegments/{prefix}` across every site so mechanical HDDs
+///   perform a single contiguous index scan. The small `idx_seg_full_labels` stays (or is built after
+///   the start, see [`LATE_INDEXES`]): in the wide index the labels of one three-digit prefix lie in
+///   sixteen places.
 /// - When `enabled == false` (default): drops `idx_seg_prefix_cover` if present and ensures composite
 ///   `idx_seg_hash4(hash_prefix4, service, action_type)` plus compact partial covering index
 ///   `idx_seg_full_labels` (`action_type = 'full'`) exist so SSD / low-RAM nodes filter cross-site rows
@@ -645,15 +644,12 @@ pub(crate) fn sync_hdd_covering_index<C: DbConn + ?Sized>(conn: &C, enabled: boo
 
     if enabled {
         conn.execute("DROP INDEX IF EXISTS idx_seg_hash8", sql_params![])?;
-        if has_cover && !has_hash4 && !has_full_lbl {
+        if has_cover && !has_hash4 {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
         if has_hash4 {
             conn.execute("DROP INDEX IF EXISTS idx_seg_hash4", sql_params![])?;
-        }
-        if has_full_lbl {
-            conn.execute("DROP INDEX IF EXISTS idx_seg_full_labels", sql_params![])?;
         }
         if !has_cover {
             let ddl = match conn.dialect() {
@@ -706,23 +702,10 @@ pub(crate) fn sync_hdd_covering_index<C: DbConn + ?Sized>(conn: &C, enabled: boo
         if !has_full_lbl {
             let t0 = std::time::Instant::now();
             let ddl = match conn.dialect() {
-                SqlDialect::Sqlite => {
-                    "CREATE INDEX IF NOT EXISTS idx_seg_full_labels
-                        ON segments_view(
-                            action_type, service, hash_prefix4, video_id, cid, hash_full,
-                            category, segment_id, locked, votes, video_duration_ms, hidden
-                        ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2"
-                }
-                SqlDialect::Postgres => {
-                    "CREATE INDEX IF NOT EXISTS idx_seg_full_labels
-                        ON segments_view(action_type, service, hash_prefix4)
-                        INCLUDE (
-                            video_id, cid, hash_full, category, segment_id,
-                            locked, votes, video_duration_ms, hidden
-                        ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2"
-                }
+                SqlDialect::Sqlite => LABEL_INDEX,
+                SqlDialect::Postgres => LABEL_INDEX_POSTGRES,
             };
-            conn.execute(ddl, sql_params![])?;
+            conn.execute(&format!("CREATE INDEX IF NOT EXISTS {ddl}"), sql_params![])?;
             info!(
                 "Built partial covering index `idx_seg_full_labels` in {:.2}s",
                 t0.elapsed().as_secs_f64()
@@ -751,12 +734,30 @@ const NAME_INDEX: &str = "idx_unames_name ON user_names(user_name, public_user_i
 const CONTRIBUTOR_INDEX: &str = "idx_seg_bili_contrib
     ON segments_view(contributor_id, time_submitted_ms, hidden, votes, segment_id) WHERE service = 'Bilibili'";
 
+/// The whole-video labels and nothing else, with every column the label endpoints read. The labels
+/// of one site under neighbouring hash prefixes lie side by side, so a three-digit prefix is one
+/// short piece of it. 43 MB on the main network, 7.6 MB of them Bilibili's (measured, 2026-12).
+const LABEL_INDEX: &str = "idx_seg_full_labels
+    ON segments_view(
+        action_type, service, hash_prefix4, video_id, cid, hash_full,
+        category, segment_id, locked, votes, video_duration_ms, hidden
+    ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2";
+const LABEL_INDEX_POSTGRES: &str = "idx_seg_full_labels
+    ON segments_view(action_type, service, hash_prefix4)
+    INCLUDE (
+        video_id, cid, hash_full, category, segment_id,
+        locked, votes, video_duration_ms, hidden
+    ) WHERE action_type = 'full' AND hidden = 0 AND votes > -2";
+const LABEL_INDEX_NAME: &str = "idx_seg_full_labels";
+
 /// Indexes that are not made at the start, because that means reading large tables while nobody is
-/// answered: [`DbHandle::build_late_index`] adds them while the node is running.
-const LATE_INDEXES: [(&str, &str); 3] = [
+/// answered: [`DbHandle::build_late_index`] adds them while the node is running. (The label index
+/// is only ever missing where version 0.2.3 or an older one ran with `hdd_covering_index`.)
+const LATE_INDEXES: [(&str, &str); 4] = [
     ("idx_seg_hash8", LONG_PREFIX_INDEX),
     ("idx_unames_name", NAME_INDEX),
     ("idx_seg_bili_contrib", CONTRIBUTOR_INDEX),
+    (LABEL_INDEX_NAME, LABEL_INDEX),
 ];
 
 /// Tell SQLite what a new index is like. An index without statistics makes the next `PRAGMA
@@ -790,6 +791,17 @@ fn note_index_statistics(tx: &dyn DbConn, index: &str) -> Result<()> {
         )?;
         let rows = rows.max(1);
         ("segments_view", format!("{rows} {} 1 1 1 1", (rows / people.max(1)).max(1)))
+    } else if index == LABEL_INDEX_NAME {
+        // The labels, how many a site has, and how many share one four-digit bucket of a site.
+        let (rows, sites): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT service) FROM segments_view INDEXED BY idx_seg_full_labels
+             WHERE action_type = 'full' AND hidden = 0 AND votes > -2",
+            sql_params![],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (rows, a_site) = (rows.max(1), (rows / sites.max(1)).max(1));
+        let bucket = (a_site / 65_536).max(1) + 1;
+        ("segments_view", format!("{rows} {rows} {a_site} {bucket}{}", " 1".repeat(9)))
     } else {
         let rows = tx.query_opt("SELECT COUNT(*) FROM user_names", sql_params![], |r| r.get::<i64>(0))?;
         ("user_names", format!("{} 2 1", rows.unwrap_or(0)))
@@ -1414,6 +1426,10 @@ enum ReadPoolInner {
 
 /// SQLite connections reserved for [`DbHandle::quick_read`].
 const QUICK_READ_CONNECTIONS: usize = 4;
+
+/// SQLite connections reserved for [`DbHandle::read_labels`]. One such query takes well under a
+/// millisecond, because its pages are kept in memory; one more connection keeps them there.
+const LABEL_READ_CONNECTIONS: usize = 3;
 
 /// Backend-agnostic pool of read connections (SQLite read-only pool or PostgreSQL connection pool).
 pub struct ReadPool {
@@ -2762,6 +2778,8 @@ pub struct DbHandle {
     long_prefix_ready: Arc<AtomicBool>,
     /// [`CONTRIBUTOR_INDEX`] was seen to be there.
     contributor_index_ready: Arc<AtomicBool>,
+    /// Connections for whole-video labels only (see [`Self::read_labels`]).
+    label_reader: Arc<ReadPool>,
     /// The writer is busy for minutes: new submissions are refused instead of left waiting.
     writes_paused: Arc<AtomicBool>,
     writer: Arc<WriterInner>,
@@ -3401,6 +3419,12 @@ impl DbHandle {
             }
             StorageBackendKind::Postgres => reader.clone(),
         };
+        let label_reader = match cfg.storage_backend_kind()? {
+            StorageBackendKind::Sqlite => {
+                Arc::new(ReadPool::open(&cfg.node.db_path, LABEL_READ_CONNECTIONS)?)
+            }
+            StorageBackendKind::Postgres => reader.clone(),
+        };
         let slow_disk = cfg.storage.hdd_covering_index || crate::config::is_low_memory_host();
         let wide_reads = Arc::new(Semaphore::new(if slow_disk {
             1
@@ -3503,6 +3527,7 @@ impl DbHandle {
             wide_reads,
             long_prefix_ready: Arc::default(),
             contributor_index_ready: Arc::default(),
+            label_reader,
             writes_paused: Arc::default(),
             writer: Arc::new(WriterInner {
                 tx: Some(tx),
@@ -3546,6 +3571,35 @@ impl DbHandle {
         R: Send + 'static,
     {
         self.quick_reader.with_db(f).await
+    }
+
+    /// Run a lookup of whole-video labels. Labels are asked for more than anything else (one
+    /// request per cover, dozens at once from one page), and [`Self::keep_labels_in_memory`] sees
+    /// to it that they need not wait for the disk. So they have connections of their own: in
+    /// `quick_read` they would stand in line behind lookups that do.
+    pub async fn read_labels<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn DbConn, &ServicePrefixBitmaps) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let bitmaps = self.prefix_bitmaps.clone();
+        self.label_reader.with_db(move |conn| f(conn, &bitmaps)).await
+    }
+
+    /// Read the Bilibili labels once from end to end (7.6 MB on the main network). They are nothing
+    /// but pages of the database file, and pages that are read again and again stay in the system's
+    /// file cache, so nobody who asks for labels has to wait for the disk. There is no second copy
+    /// of anything that could fall behind the database. Returns how long it took: milliseconds
+    /// while the pages are in memory, longer after something else pushed them out.
+    /// `None`: nothing to do here (PostgreSQL has a cache of its own; or the index is still missing).
+    pub async fn keep_labels_in_memory(&self) -> Result<Option<std::time::Duration>> {
+        self.label_reader
+            .with_db(|conn| {
+                let started = std::time::Instant::now();
+                let labels = repo::read_all_labels_once(conn, crate::sites::DEFAULT_SITE)?;
+                Ok(labels.map(|_| started.elapsed()))
+            })
+            .await
     }
 
     /// Run a lookup of all segments under one hash prefix on `services`. For a site with hundreds
@@ -3716,6 +3770,7 @@ impl DbHandle {
                 tokio::task::spawn_blocking(move || {
                     backend::run_outside_tokio(move || {
                         let conn = backend::pg::PgConn::connect(&url)?;
+                        let definition = if name == LABEL_INDEX_NAME { LABEL_INDEX_POSTGRES } else { definition };
                         // (What an earlier attempt left unfinished would count as existing.)
                         conn.execute_batch(&format!("DROP INDEX CONCURRENTLY IF EXISTS {name}"))?;
                         conn.execute_batch(&format!("CREATE INDEX CONCURRENTLY {definition}"))
@@ -4415,6 +4470,7 @@ fn writer_loop(
                 // The chain may advance on records of this batch; if the batch is not stored
                 // after all, the chain goes back with it.
                 rules.chain.mark();
+                let seq_before = latest_seq.load(Ordering::Relaxed);
                 let res = repo::ingest_batch_tx(
                     conn.as_ref(),
                     &events,
@@ -4436,6 +4492,12 @@ fn writer_loop(
                 );
                 if res.is_err() {
                     rules.chain.rollback();
+                    if latest_seq.load(Ordering::Relaxed) != seq_before {
+                        // The records are stored; what failed is recomputing the results that depend
+                        // on them. How far that got nobody knows, so no kept answer may survive it.
+                        stats_epoch.fetch_add(1, Ordering::Relaxed);
+                        segment_epochs.bump_all();
+                    }
                 }
                 if let Ok(ref out) = res {
                     if out.inserted > 0 {
@@ -4533,7 +4595,7 @@ fn writer_loop(
                             &new_snap,
                             &mat,
                             Some(prefix_bitmaps.as_ref()),
-                        )?
+                        )
                     } else {
                         repo::rematerialize_dirty_from_trust_diff_with_bitmaps(
                             conn.as_ref(),
@@ -4541,8 +4603,12 @@ fn writer_loop(
                             &new_snap,
                             &mat,
                             Some(prefix_bitmaps.as_ref()),
-                        )?
+                        )
                     };
+                    // Again, whether it worked or not: an answer made while the results were being
+                    // recomputed may hold some of the old ones, and would be kept for good.
+                    segment_epochs.bump_all();
+                    let count = count?;
                     if reimported {
                         conn.execute(
                             "DELETE FROM meta WHERE key = 'rematerialize_all_on_start'",
@@ -5227,6 +5293,10 @@ fn writer_loop(
                     }
                     Ok(imported)
                 })();
+                if res.is_err() {
+                    // (The import may have been stored before something after it failed.)
+                    segment_epochs.bump_all();
+                }
                 let _ = reply.send(res);
             }
             WriteCommand::PersistMeta { key, value, reply } => {

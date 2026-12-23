@@ -763,6 +763,13 @@ pub async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
         lat_sum_ms,
         lat_count,
     );
+    // (0: not done here, because the database is PostgreSQL or the label index is still being built.)
+    body += &format!(
+        "# HELP bsb_mesh_labels_read_through_ms How long it last took to read all Bilibili labels once, which keeps them in memory: some milliseconds, more when the disk had to be asked\n\
+         # TYPE bsb_mesh_labels_read_through_ms gauge\n\
+         bsb_mesh_labels_read_through_ms {}\n",
+        m.labels_read_through_ms.load(Ordering::Relaxed)
+    );
     body.push_str(
         "# HELP bsb_mesh_prefix_requests_total Hash-prefix requests of older extensions by how their site was found\n\
          # TYPE bsb_mesh_prefix_requests_total counter\n",
