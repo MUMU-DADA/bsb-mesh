@@ -159,6 +159,56 @@ async fn totals(st: &AppState) -> Value {
         .unwrap()
 }
 
+/// A start asks two questions about the records whose answer is nearly always "none": is one of
+/// them in an old format, and does one lack the hash of its user. It still finds such records, but
+/// no longer reads all the others from the disk for it (on the main network's hard-disk node that
+/// took two and a half minutes, during which nobody was answered).
+#[tokio::test]
+async fn a_start_does_not_read_every_record() {
+    let root = temp_dir("start_reads");
+    let cfg = node_with_genesis(&root, "a", None, 2);
+    let by = NodeKeyPair::generate();
+    let st = AppState::build(cfg.clone()).unwrap();
+    add(&st, (0..30).map(|i| segment(&by, "BV1Start0001", "skip", 40_000 * i)).collect()).await;
+    let before = count(&st, "SELECT COUNT(*) FROM events").await;
+    assert!(before >= 30, "{before}");
+    stop(st).await;
+    let hash = "ab".repeat(32);
+    let (old, unfilled): (String, String) = {
+        // What a much older version could have left behind, without the two indexes.
+        let conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+        let id = |n: i64| -> String {
+            conn.query_row("SELECT event_id FROM events WHERE kind = 'segment.submit' ORDER BY event_id LIMIT 1 OFFSET ?1", [n], |r| r.get(0)).unwrap()
+        };
+        let (old, unfilled) = (id(3), id(17));
+        conn.execute_batch("DROP INDEX idx_ev_unfilled; DROP INDEX idx_ev_not_v2;").unwrap();
+        conn.execute("UPDATE events SET v = 1 WHERE event_id = ?1", [&old]).unwrap();
+        conn.execute(
+            "UPDATE events SET origin = 'bridge', legacy_user_hash = NULL,
+                    payload_json = json_set(payload_json, '$.legacy_user_hash', ?2) WHERE event_id = ?1",
+            [&unfilled, &hash],
+        )
+        .unwrap();
+        (old, unfilled)
+    };
+    let st = AppState::build(cfg.clone()).unwrap();
+    assert_eq!(count(&st, "SELECT COUNT(*) FROM events").await, before - 1, "only the old one is gone");
+    stop(st).await;
+    let conn = rusqlite::Connection::open(&cfg.node.db_path).unwrap();
+    let there = |id: &str| -> i64 { conn.query_row("SELECT COUNT(*) FROM events WHERE event_id = ?1", [id], |r| r.get(0)).unwrap() };
+    assert_eq!((there(&old), there(&unfilled)), (0, 1));
+    let filled: Option<String> = conn.query_row("SELECT legacy_user_hash FROM events WHERE event_id = ?1", [&unfilled], |r| r.get(0)).unwrap();
+    assert_eq!(filled, Some(hash));
+    for (sql, index) in [
+        (bsb_mesh::db::sql_fill_records(), "idx_ev_unfilled"),
+        (bsb_mesh::db::sql_drop_records_of_other_formats(), "idx_ev_not_v2"),
+    ] {
+        let plan: String = conn.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3)).unwrap();
+        assert!(plan.contains(&format!("USING INDEX {index}")) || plan.contains(&format!("USING COVERING INDEX {index}")), "{plan}");
+        assert_eq!(conn.execute(&sql, []).unwrap(), 0, "{index} holds nothing on a database in use");
+    }
+}
+
 #[tokio::test]
 async fn a_restart_continues_where_the_last_one_stopped() {
     restart(None).await;

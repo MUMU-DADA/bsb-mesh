@@ -811,6 +811,34 @@ fn note_index_statistics(tx: &dyn DbConn, index: &str) -> Result<()> {
     Ok(())
 }
 
+/// Records that came through a bridge before the column for the user's hash existed.
+const UNFILLED_RECORDS: &str = "idx_ev_unfilled";
+const IS_UNFILLED: &str = "origin = 'bridge' AND legacy_user_hash IS NULL
+        AND json_extract(payload_json, '$.legacy_user_hash') IS NOT NULL";
+
+/// Records in a format other than the present one. (The number is written out, because an index is
+/// only used for a condition that is word for word its own.)
+fn is_other_format() -> String {
+    format!("v != {}", crate::protocol::PROTOCOL_VERSION)
+}
+
+fn other_format_index() -> String {
+    format!("idx_ev_not_v{}", crate::protocol::PROTOCOL_VERSION)
+}
+
+/// What [`init_schema`] does about the two kinds of records at every start. The index is named, so
+/// that these can never go back to reading everything unnoticed.
+pub fn sql_fill_records() -> String {
+    format!(
+        "UPDATE events INDEXED BY {UNFILLED_RECORDS}
+         SET legacy_user_hash = json_extract(payload_json, '$.legacy_user_hash') WHERE {IS_UNFILLED}"
+    )
+}
+
+pub fn sql_drop_records_of_other_formats() -> String {
+    format!("DELETE FROM events INDEXED BY {} WHERE {}", other_format_index(), is_other_format())
+}
+
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     apply_pragmas(conn, false)?;
     init_base_tables_sqlite(conn)?;
@@ -1101,14 +1129,21 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             )?;
         }
     }
+    // Two questions about the records are asked at every start (this one and the one about old
+    // formats below), and on a database in use the answer is always "none". To find that out, every
+    // record was read from the disk, signature and all: with the main network's 92,000 records two
+    // and a half minutes on a hard disk before the node answered anybody. Now an index holds just
+    // the records each question is about. Both are empty, cost nothing when a record is added, and
+    // SQLite itself keeps them right. (Making them reads the records one last time.)
+    conn.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS {UNFILLED_RECORDS} ON events(ingest_seq) WHERE {IS_UNFILLED};
+         CREATE INDEX IF NOT EXISTS {} ON events(ingest_seq) WHERE {};",
+        other_format_index(),
+        is_other_format()
+    ))?;
     // Backfills are idempotent and run on every start, so a crash between adding a column and
     // filling it cannot leave the new column empty for good.
-    conn.execute(
-        "UPDATE events SET legacy_user_hash = json_extract(payload_json, '$.legacy_user_hash')
-         WHERE origin = 'bridge' AND legacy_user_hash IS NULL
-           AND json_extract(payload_json, '$.legacy_user_hash') IS NOT NULL",
-        [],
-    )?;
+    conn.execute(&sql_fill_records(), [])?;
     conn.execute("UPDATE stats_rollups SET recv_seq = rowid WHERE recv_seq = 0", [])?;
     // Backfill derived hash-prefix lookup index for `genesis_lock_categories` (idempotent).
     {
@@ -1148,10 +1183,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     // Pre-v2 (legacy Ed25519-only) events are not valid under Rule Set 6 and have no hybrid public
     // key row in `keys`. Drop them if an older pre-launch test database is opened.
-    let purged_legacy_events = conn.execute(
-        "DELETE FROM events WHERE v != ?1",
-        [crate::protocol::PROTOCOL_VERSION as i64],
-    )?;
+    let purged_legacy_events = conn.execute(&sql_drop_records_of_other_formats(), [])?;
     conn.execute(
         "DELETE FROM events_set_aside WHERE v != ?1",
         [crate::protocol::PROTOCOL_VERSION as i64],
@@ -3383,18 +3415,15 @@ impl DbHandle {
             cfg.storage.hdd_covering_index,
         )?;
 
-        let non_gen_segs: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM segments_view WHERE origin != 'genesis'",
-            sql_params![],
-            |r| r.get(0),
-        )?;
-        let seg_count: u64 = if let Some(ref base) = genesis_baseline_opt {
-            base.all_segments().saturating_add(non_gen_segs.max(0) as u64)
-        } else {
-            conn.query_row("SELECT COUNT(*) FROM segments_view", sql_params![], |r| {
-                r.get::<i64>(0)
-            })?
-            .max(0) as u64
+        let count = |sql: &str| -> Result<u64> {
+            Ok(conn.query_row(sql, sql_params![], |r| r.get::<i64>(0))?.max(0) as u64)
+        };
+        // (Only whether there are too many matters here, and the genesis alone may settle that.)
+        let seg_count: u64 = match genesis_baseline_opt.as_ref().map(|base| base.all_segments()) {
+            Some(genesis) if genesis > EAGER_SEGMENT_SET_MAX => genesis,
+            Some(genesis) => genesis
+                .saturating_add(count("SELECT COUNT(*) FROM segments_view WHERE origin != 'genesis'")?),
+            None => count("SELECT COUNT(*) FROM segments_view")?,
         };
 
         let known_segs = if seg_count <= EAGER_SEGMENT_SET_MAX {
@@ -3406,7 +3435,7 @@ impl DbHandle {
             set
         } else {
             info!(
-                "Segment count ({seg_count}) exceeds eager threshold ({EAGER_SEGMENT_SET_MAX}); \
+                "Segment count (at least {seg_count}) exceeds eager threshold ({EAGER_SEGMENT_SET_MAX}); \
                  using bounded hot-cache SegmentIdSet backed by PK index lookups"
             );
             SegmentIdSet::new_hot_cache()
