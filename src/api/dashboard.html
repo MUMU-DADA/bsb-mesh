@@ -2541,32 +2541,83 @@ function hashHex(s) {
 const avCache = new Map();
 // Pictures people made themselves (32x32 pixels, 16 colours), fetched for what is on the page;
 // everybody else keeps the pattern drawn from the key.
-const ownPic = new Map(), askedPic = new Set();
-let picTimer = 0;
+const ownPic = new Map(), noPic = new Set(), pendingPic = new Set();
+let picTimer = 0, picFail = 0;
 function picUrl(a) {
   const c = document.createElement('canvas'); c.width = c.height = 32;
-  const g = c.getContext('2d'), d = g.createImageData(32, 32), raw = atob(a.pixels.replace(/-/g, '+').replace(/_/g, '/'));
+  const g = c.getContext('2d'), d = g.createImageData(32, 32);
+  const b64 = a.pixels.replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(b64 + '='.repeat((4 - b64.length % 4) % 4));
   const pal = a.palette.match(/.{3}/g).map(x => [0, 1, 2].map(i => parseInt(x[i], 16) * 17));
   for (let i = 0; i < 1024; i++) { const b = raw.charCodeAt(i >> 1); d.data.set([...pal[i & 1 ? b & 15 : b >> 4], 255], 4 * i); }
   g.putImageData(d, 0, 0);
   return c.toDataURL();
 }
-const picImg = (key, size, round) => `<img class="av own${round ? ' u' : ''}" src="${ownPic.get(key)}" width="${size}" height="${size}" alt="">`;
+const picImg = (key, size, round) => `<img class="av own${round ? ' u' : ''}" src="${ownPic.get(key)}" width="${esc(size)}" height="${esc(size)}" alt="">`;
+function applyPics() {
+  document.querySelectorAll('svg[data-av]').forEach(e => {
+    const k = e.dataset.av;
+    if (ownPic.has(k)) e.outerHTML = picImg(k, e.getAttribute('width'), e.classList.contains('u'));
+    else if (noPic.has(k)) e.removeAttribute('data-av');
+  });
+  if (zoomed && $('zoom').open && ownPic.has(zoomed.key)) {
+    const cap = $('zoom').querySelector('.zn span');
+    if (cap) cap.textContent = t('zm.own');
+  }
+}
+function rememberPic(key, a) {
+  if (!/^[0-9a-f]{64}$/.test(key || '') || !a || !a.pixels || !a.palette) return;
+  try {
+    ownPic.set(key, picUrl(a));
+    noPic.delete(key);
+    applyPics();
+  } catch (_) {}
+}
+function schedulePics(delay) {
+  clearTimeout(picTimer);
+  picTimer = setTimeout(() => { picTimer = 0; fetchPics(); }, delay == null ? 120 : delay);
+}
+function nextPicKeys() {
+  const seen = new Set(), out = [];
+  const take = sel => document.querySelectorAll(sel).forEach(e => {
+    const k = e.dataset.av;
+    if (!k || seen.has(k) || ownPic.has(k) || noPic.has(k) || pendingPic.has(k)) return;
+    seen.add(k); out.push(k);
+  });
+  take('#zoom[open] svg[data-av], #drawer.on svg[data-av], .view.on svg[data-av]');
+  take('svg[data-av]');
+  return out.slice(0, 50).sort();
+}
 function avatar(key, size, round) {
   if (ownPic.has(key)) return picImg(key, size, round);
-  if (!/^[0-9a-f]{64}$/.test(key) || askedPic.has(key)) return pattern(key, size, round);
-  clearTimeout(picTimer); picTimer = setTimeout(fetchPics, 150);
+  if (!/^[0-9a-f]{64}$/.test(key) || noPic.has(key)) return pattern(key, size, round);
+  if (!pendingPic.has(key)) schedulePics(120);
   return pattern(key, size, round).replace('<svg ', `<svg data-av="${key}" `);
 }
 function fetchPics() {
-  const keys = [...new Set([...document.querySelectorAll('svg[data-av]')].map(e => e.dataset.av))].filter(k => !askedPic.has(k)).slice(0, 50);
+  const keys = nextPicKeys();
   if (!keys.length) return;
-  keys.forEach(k => askedPic.add(k));
-  fetch('/mesh/v1/avatars?keys=' + keys.join(',')).then(r => r.ok ? r.json() : { avatars: {} }).then(d => {
-    for (const [k, a] of Object.entries(d.avatars || {})) { try { ownPic.set(k, picUrl(a)); } catch (_) {} }
-    document.querySelectorAll('svg[data-av]').forEach(e => { if (ownPic.has(e.dataset.av)) e.outerHTML = picImg(e.dataset.av, e.getAttribute('width'), e.classList.contains('u')); });
-    fetchPics();
-  }, () => {});
+  keys.forEach(k => pendingPic.add(k));
+  fetch('/mesh/v1/avatars?keys=' + keys.join(','))
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(d => {
+      picFail = 0;
+      const avs = (d && d.avatars) || {};
+      keys.forEach(k => {
+        pendingPic.delete(k);
+        if (Object.prototype.hasOwnProperty.call(avs, k)) {
+          try { ownPic.set(k, picUrl(avs[k])); noPic.delete(k); } catch (_) { noPic.add(k); }
+        } else {
+          noPic.add(k);
+        }
+      });
+      applyPics();
+      if (nextPicKeys().length) fetchPics();
+    }, () => {
+      keys.forEach(k => pendingPic.delete(k));
+      picFail = Math.min(picFail + 1, 5);
+      if (picFail <= 4 && nextPicKeys().length) schedulePics(1500 * (1 << (picFail - 1)));
+    });
 }
 function pattern(key, size, round) {
   const ck = key + '|' + size + '|' + (round ? 1 : 0);
@@ -3042,6 +3093,7 @@ async function refresh(background) {
     renderTabErr();
     $('view-' + S.tab).classList.toggle('dimmed', Boolean(tabErr));
     online(true);
+    if (!picTimer && nextPicKeys().length) schedulePics(120);
   } catch (e) {
     if (isAbort(e) || mySeq !== refreshSeq) return;
     online(false);
@@ -3746,6 +3798,7 @@ function fetchDrawer(isPageTurn) {
   api(url, ctrl ? ctrl.signal : undefined).then(
     data => {
       if (drawerCtrl !== ctrl || !S.drawer || S.drawer.kind !== kind || S.drawer.id !== id || S.drawer.cursor !== cursor || S.drawer.days !== days) return;
+      if (data && data.introduction && !data.introduction.avatar && ownPic.delete(id)) noPic.add(id);
       S.drawer.state = 'ready';
       S.drawer.paging = false;
       S.drawer.data = data;
@@ -3807,6 +3860,7 @@ function drawerPager(dr, total) {
 }
 const segList = (segs, withOrigin, busy) => `<ol class="list${busy ? ' busy-pane' : ''}" id="dr-segs">` + segs.map(s => `<li><div class="grow"><div>${videoLink(s.videoID, s.startTime)} ${catChip(s.category)} ${withOrigin ? originBadge(s.origin) : ''}</div><div class="sub muted" style="margin-top:3px"><span class="mono">${range(s.startTime, s.endTime)}</span>${s.actionType && s.actionType !== 'skip' ? ' · ' + esc(s.actionType) : ''}${s.timeSubmitted ? ' · ' + esc(ago(s.timeSubmitted)) : ''}</div></div><div class="r"><div>${stateBadge(SEG, s.status)}</div><div class="muted" style="margin-top:3px">${esc(t('dr.segSkips', { n: int(s.skips), unit: pl(s.skips, 'skip') }))}</div></div></li>`).join('') + '</ol>';
 function userDrawer(uid, d, dr) {
+  rememberPic(uid, d.introduction && d.introduction.avatar);
   const lt = d.lifetime || {}, named = d.hasCustomName && d.userName && d.userName !== uid, rec = d.recentSubmissions || [];
   const totalListed = d.totalListedSubmissions != null ? num(d.totalListedSubmissions) : Math.max(num(lt.submissions), rec.length);
   const pager = drawerPager(dr, totalListed);
@@ -3823,6 +3877,7 @@ function userDrawer(uid, d, dr) {
 }
 function nodeDrawer(d, dr) {
   const n = d.node || {}, hist = d.history || [], segs = d.recentSegments || [];
+  rememberPic(n.nodePubkey, d.introduction && d.introduction.avatar);
   const winDays = dr.days === 90 ? 90 : 30;
   const pad = Math.max(0, winDays - hist.length);
   const cells = Array.from({ length: pad }, () => '<i class="na"></i>').join('') + hist.slice(-winDays).map(h => {
