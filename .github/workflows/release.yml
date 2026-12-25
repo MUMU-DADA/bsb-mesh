@@ -88,7 +88,7 @@ jobs:
 
       - name: Install cargo-zigbuild
         if: matrix.use_zigbuild
-        uses: taiki-e/install-action@c2464091cc405b0120dd3857384fa0f52970c98f # cargo-zigbuild
+        uses: taiki-e/install-action@4dec2a88414cb234de01b719c5595a0b756a5ae5 # cargo-zigbuild (0.25.1)
 
       - name: Build release binary (cargo-zigbuild)
         if: matrix.use_zigbuild
