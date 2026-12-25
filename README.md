@@ -27,7 +27,7 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 - **Protocol-level decentralization**: post-quantum hybrid identities (`Ed25519 + ML-DSA-44/87`), JCS envelopes, LWW-CRDT votes, and dual-channel HTTP + 65,536-bucket DFS reconciliation.
 - **Multi-site single DB**: built-in `Bilibili` & `YouTube` scopes in bundled SQLite (~70 MB RSS on 1C1G) or PostgreSQL 18; anchor nodes host all sites, community nodes choose hosted sites.
 - **Zero-touch onboarding & TUI**: hardware `preflight`, automatic P2P genesis bootstrap, Linux one-command `systemd` join, and a terminal interface with a live monitor to leave open (`L` toggles `en` / `zh-CN`).
-- **Zero-dependency Web console**: 6 pages (`/dashboard`, `/stats/overview`, `/stats`, `/stats/nodes`, `/council`, `/monitor`), a page that sends visitors to the browser extension in their browser's store (`/install`; Chrome Web Store, Edge Add-ons, Firefox Add-ons, a userscript for Safari, or by hand), plus browser-only pixel avatar maker (`/avatar`), with live `en` / `zh-CN` switching.
+- **Zero-dependency Web console**: 6 pages (`/dashboard`, `/stats/overview`, `/stats`, `/stats/nodes`, `/council`, `/monitor`), a page that sends visitors to the browser extension in their browser's store (`/install`; Chrome Web Store, Edge Add-ons, Firefox Add-ons, a userscript for Safari, or by hand), plus browser-only pixel avatar maker (`/avatar`) and an API page where requests can be tried on the spot (`/docs`), with live `en` / `zh-CN` switching.
 - **Native `/mesh/v1/*` API & signed statements**: clean path-scoped client API, automatic service discovery (`/mesh/v1/nodes`), anchor announcements, user/node bios, 32×32 pixel avatars, and key deactivation.
 - **Auditable stats & 5 root hashes**: signed daily skip & node census rollups, Lamport display-name overlay, and cross-engine byte-identical verification.
 - **Production-ready**: native IPv6 dual-stack, 5-stage anti-DoS funnel, zero-PII bounded audit logging, Bearer-authenticated `/api/node/*` direct write API, and multi-arch Docker (with optional built-in single-container Cloudflare Tunnel) / CI releases.
@@ -49,7 +49,7 @@ SponsorBlock and BilibiliSponsorBlock let viewers crowdsource timestamps to skip
 
 **Connect**: Client Settings → **Server Address** → set any HTTPS `bsb-mesh` root URL (e.g. `https://your-node.example.com`, without the path of a console page such as `/dashboard` or `/monitor`; trailing `/` or `/api` suffixes and omitted `service` parameters are automatically normalized for 3rd-party clients). Check `GET /api/capabilities` for hosted sites. Where each client keeps this setting and what to type, and which clients have the address built in and cannot be pointed at a node: [docs/CLIENTS.md](docs/CLIENTS.md).
 
-**For developers**: every node serves `GET /openapi.json` (all endpoints, OpenAPI 3.1), `GET /api/capabilities` (the sites this node hosts) and `GET /mesh/v1/nodes` (the addresses of the network's nodes at the moment).
+**For developers**: every node has a page `/docs` (every request described; those that only read can be tried on the spot) and serves `GET /openapi.json` (the same for tools, OpenAPI 3.1), `GET /api/capabilities` (the sites this node hosts) and `GET /mesh/v1/nodes` (the addresses of the network's nodes at the moment).
 
 **Open snapshots**: nodes P2P-bootstrap pinned genesis data automatically, or import/export upstream `database.zip` via `import-genesis` / `export-snapshot`. Respect upstream dataset licenses (e.g. [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)).
 
@@ -73,7 +73,7 @@ sudo ./target/release/bsb-mesh join --name "Community Node" --services Bilibili
 # Docker Compose (SQLite default; optional `--profile postgres` / `--profile tunnel`)
 docker compose up -d
 
-# Run test suite (183 unit + 254 integration tests; pure SQLite: `--no-default-features`)
+# Run test suite (183 unit + 258 integration tests; pure SQLite: `--no-default-features`)
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -94,7 +94,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 18, snapshot import/export |
 | `networks/` | Built-in `mainnet.toml` template and `testnet.toml` fixture |
 | `docs/` | Bilingual guides, specifications, 12 SVG diagrams, and test vectors |
-| `tests/` & `scripts/` | 254-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
+| `tests/` & `scripts/` | 258-test integration suite (`tests/suite.rs`) and 6-node loopback simulator (`scripts/simulate_cluster.py`) |
 | `Dockerfile` / `docker-compose.yml` | Multi-stage image + SQLite / PostgreSQL 18 / Cloudflare Tunnel profiles |
 | `.github/workflows/` | CI + PostgreSQL parity (`ci.yml`) and multi-arch `cargo-zigbuild` releases (`release.yml`) |
 
@@ -110,6 +110,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | [docs/SIGNATURES.md](docs/SIGNATURES.md) | Post-quantum hybrid signatures (`Ed25519 + ML-DSA-44/87`) & 5-stage anti-DoS funnel |
 | [config.example.toml](config.example.toml) | Annotated configuration template |
 | [src/api/openapi.json](src/api/openapi.json) | The HTTP interface for clients and tools (OpenAPI 3.1); every node serves it at `GET /openapi.json` |
+| [src/api/docs.html](src/api/docs.html) | The page `/docs`, drawn from `openapi.json`; the text of its guide stands in it as Markdown, in both languages |
 | [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs) · [BSB Server Docs](https://github.com/BilibiliSponsorBlock/server/tree/master/doc) | Upstream REST API references (centralized scraper endpoints `/api/cidReplacement` → `501`; `/api/portVideo` & `/api/branding` → `404` read / `501` write) |
 
 ## Acknowledgments

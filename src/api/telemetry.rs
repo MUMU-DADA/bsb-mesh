@@ -886,6 +886,33 @@ pub async fn get_avatar_maker() -> Response {
         .into_response()
 }
 
+/// `GET /docs`: the description of the node's interface (`/openapi.json`) as a page to read and to
+/// try. The page draws every request with its parameters, answers and fields, and sends those that
+/// only read to this node; of requests that write it only shows the command. The guide on its
+/// first page stands in the file itself, in both languages.
+///
+/// What a node answers holds names and notes that anybody may have written. So the page never makes
+/// HTML out of text, and the policy has the browser refuse it (`require-trusted-types-for`); it
+/// reaches no other server than this node (`connect-src`).
+pub async fn get_docs() -> Response {
+    (
+        [
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+                     img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+                     frame-ancestors 'none'; require-trusted-types-for 'script'",
+                ),
+            ),
+        ],
+        Html(include_str!("docs.html")),
+    )
+        .into_response()
+}
+
 /// `GET /openapi.json`: the description of the node's interface for clients and tools
 /// (OpenAPI 3.1), kept beside this file as `openapi.json`. The file names no version
 /// (`"version": "0.0.0"`); the node fills in its own, once. `tests/suite/openapi_spec.rs` keeps

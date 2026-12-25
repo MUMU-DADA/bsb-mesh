@@ -27,7 +27,7 @@ SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记�
 - **协议级去中心化**：抗量子混合身份（`Ed25519 + ML-DSA-44/87`）、JCS 规范信封、LWW-CRDT 投票与双通道 HTTP + 65,536 桶 DFS 对账。
 - **多站点单库**：内置 `Bilibili` / `YouTube` 逻辑分域，支持内置 SQLite（1C1G 稳态约 70 MB RSS）或 PostgreSQL 18；锚点节点自动全站托管，社区节点按需选站。
 - **零门槛入网与 TUI**：硬件 `preflight` 预检、P2P 自动引导创世数据、Linux 一键 `systemd` 入网与可以一直挂着看的终端监视界面（按 `L` 热切中英文）。
-- **零依赖 Web 控制台**：内置 6 个核心页面（`/dashboard`、`/stats/overview`、`/stats`、`/stats/nodes`、`/council`、`/monitor`）、把访客引到对应浏览器商店安装扩展的“获取扩展”页（`/install`；Chrome 应用商店、Edge 加载项、Firefox 附加组件、给 Safari 用的油猴脚本，或离线安装）与纯前端像素头像制作页（`/avatar`），顶栏一键切换 `EN / 中文`。
+- **零依赖 Web 控制台**：内置 6 个核心页面（`/dashboard`、`/stats/overview`、`/stats`、`/stats/nodes`、`/council`、`/monitor`）、把访客引到对应浏览器商店安装扩展的“获取扩展”页（`/install`；Chrome 应用商店、Edge 加载项、Firefox 附加组件、给 Safari 用的油猴脚本，或离线安装）、纯前端像素头像制作页（`/avatar`）与可以当场试请求的接口文档页（`/docs`），顶栏一键切换 `EN / 中文`。
 - **原生 `/mesh/v1/*` 接口与签名声明**：分站路径隔离客户端 API、自动服务发现（`/mesh/v1/nodes`）、主网公告、用户/节点个性签名、32×32 像素头像与密钥停用。
 - **防作弊统计与五项根指纹**：签名按日跳过汇总与节点普查、Lamport 可变展示名称，跨引擎逐字节核验一致。
 - **生产级特性**：原生 IPv6 双栈、5 层防 DoS 验签漏斗、零敏感抗风暴审计日志、独立鉴权 `/api/node/*` 自动化直投接口与多架构 Docker（内置可选单容器 Cloudflare Tunnel）/ CI 发布流水线。
@@ -49,7 +49,7 @@ SponsorBlock 与 BilibiliSponsorBlock（空降助手）通过社区众包标记�
 
 **接入方式**：客户端设置 → **服务器地址** → 填入任意 HTTPS `bsb-mesh` 节点根地址（如 `https://your-node.example.com`，不要带 `/dashboard`、`/monitor` 这类控制台页面的路径；服务端亦自动兼容末尾多余 `/`、附带 `/api` 后缀及缺省 `service` 参数的第三方客户端）；可通过 `GET /api/capabilities` 查看节点所托管站点。每个客户端在哪里改、填什么，以及哪几个客户端把地址写死在程序里、接不进来，见 [docs/CLIENTS.zh-CN.md](docs/CLIENTS.zh-CN.md)。
 
-**开发者速查**：每个节点都提供 `GET /openapi.json`（全部接口的说明，OpenAPI 3.1）、`GET /api/capabilities`（这个节点托管哪些站点）和 `GET /mesh/v1/nodes`（这个网络当前的节点地址）。
+**开发者速查**：每个节点都有接口文档页 `/docs`（写明每个接口，查询类的可以当场试），并提供 `GET /openapi.json`（同样的内容，给工具读，OpenAPI 3.1）、`GET /api/capabilities`（这个节点托管哪些站点）和 `GET /mesh/v1/nodes`（这个网络当前的节点地址）。
 
 **开放快照**：新节点自动 P2P 拉取并校验创世数据，亦可通过 `import-genesis` / `export-snapshot` 导入导出上游 `database.zip`。使用上游公开数据集（如 `https://sponsor.ajay.app/database`）请遵守其许可协议（[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)）。
 
@@ -73,7 +73,7 @@ sudo ./target/release/bsb-mesh join --name "社区志愿节点" --services Bilib
 # Docker Compose（默认 SQLite；可选 `--profile postgres` / `--profile tunnel`）
 docker compose up -d
 
-# 运行测试套件（183 项单测 + 254 项集成测试；纯 SQLite 加 `--no-default-features`）
+# 运行测试套件（183 项单测 + 258 项集成测试；纯 SQLite 加 `--no-default-features`）
 RUSTFLAGS="-D warnings" cargo test --locked
 ```
 
@@ -94,7 +94,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 18、快照导入导出 |
 | `networks/` | 内嵌 `mainnet.toml` 主网模板与 `testnet.toml` 测试网配置 |
 | `docs/` | 中英双语指南、规范、12 张 SVG 架构图与测试向量 |
-| `tests/` 与 `scripts/` | 254 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
+| `tests/` 与 `scripts/` | 258 项集成测试（`tests/suite.rs`）与 6 节点回环仿真器（`scripts/simulate_cluster.py`） |
 | `Dockerfile` / `docker-compose.yml` | 多阶段容器构建 + SQLite / PostgreSQL 18 / Cloudflare Tunnel 编排 |
 | `.github/workflows/` | CI + PostgreSQL 跨库检查（`ci.yml`）与多架构 `cargo-zigbuild` 发布（`release.yml`） |
 
@@ -109,7 +109,8 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | [docs/PROTOCOL.zh-CN.md](docs/PROTOCOL.zh-CN.md) | 联邦线协议（`bsb-mesh/v1`）、JCS 信封、同步、DFS 对账与 CRDT 统计 |
 | [docs/SIGNATURES.zh-CN.md](docs/SIGNATURES.zh-CN.md) | 抗量子混合签名（`Ed25519 + ML-DSA-44/87`）与 5 层防 DoS 验签漏斗 |
 | [config.example.zh-CN.toml](config.example.zh-CN.toml) | 带中文注释的完整配置模板 |
-| [src/api/openapi.json](src/api/openapi.json) | 面向客户端与工具的 HTTP 接口说明（OpenAPI 3.1，英文）；每个节点都在 `GET /openapi.json` 提供 |
+| [src/api/openapi.json](src/api/openapi.json) | 面向客户端与工具的 HTTP 接口说明（OpenAPI 3.1；中文写在英文旁边的 `x-…-zh` 里）；每个节点都在 `GET /openapi.json` 提供 |
+| [src/api/docs.html](src/api/docs.html) | 接口文档页 `/docs`，由 `openapi.json` 生成；页面里“指南”的文字就写在这个文件里，中英文各一份 Markdown |
 | [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs) · [BSB 服务端文档](https://github.com/BilibiliSponsorBlock/server/tree/master/doc) | 上游 REST API 参考（中心化抓取接口 `/api/cidReplacement` → `501`；`/api/portVideo` 与 `/api/branding` 读 → `404` / 写 → `501`） |
 
 ## 致谢

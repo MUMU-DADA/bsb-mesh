@@ -507,6 +507,7 @@
   .foot a { color: var(--ink2); text-decoration: none; font: 13px var(--mono); }
   .foot a:hover { color: var(--accent-ink); }
   .foot .src svg { flex: none; margin-right: -10px; }
+  .foot a.docs { color: var(--accent-ink); font: inherit; } .foot a.docs:hover { text-decoration: underline; text-underline-offset: 3px; }
 
   /* ---- get a client (/install): on the stage a short film shows what the extension does ---- */
   .get-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px 20px; flex-wrap: wrap; margin: 12px calc(var(--edge) - var(--pad)) 0; padding: 13px calc(var(--pad) - var(--edge)); border-radius: 16px; background: var(--tint); }
@@ -944,6 +945,7 @@
     <span><span data-i18n="footer.src.ext">browser extension</span> <a href="https://github.com/MUMU-DADA/bsb-mesh-extension" target="_blank" rel="noopener noreferrer">github.com/MUMU-DADA/bsb-mesh-extension</a></span>
   </span>
   <span class="api" data-i18n-aria="footer.api" aria-label="Open API">
+    <a class="docs" href="/docs" data-i18n="footer.docs">API documentation</a>
     <a href="/openapi.json" target="_blank" rel="noopener">/openapi.json</a>
     <a href="/api/overview" target="_blank" rel="noopener">/api/overview</a>
     <a href="/api/communityStats" target="_blank" rel="noopener">/api/communityStats</a>
@@ -1073,6 +1075,9 @@ const I18N = {
     'in.pkg.h': 'Installing by hand',
     'in.pkg.lead': 'When a store cannot be reached, download the package and install it yourself. It is the same build as in the stores.',
     'in.pkg.btn': 'Newest release on GitHub',
+    'in.own.h': 'Writing a client of your own?',
+    'in.own.lead': 'Every node answers anybody, no account needed. The documentation describes each request, and those that only read can be tried on the spot.',
+    'in.own.btn': 'API documentation',
     'in.pkg.guide': 'The same steps with pictures',
     'in.pkg.how': 'How to install it',
     'in.pkg.how.c': 'Chrome and Edge: download {file} and unpack it, open the extensions page, switch on Developer mode, and load the unpacked folder. A copy loaded this way does not update by itself.',
@@ -1103,6 +1108,7 @@ const I18N = {
     'live.tip': '{title}: {text}\nUpdated at {clock}',
     'theme.toggle': 'Toggle theme',
     'footer.api': 'Open API',
+    'footer.docs': 'API documentation',
     'footer.src': 'Open source (BSD-3-Clause):',
     'footer.src.node': 'node',
     'footer.src.ext': 'browser extension',
@@ -1738,6 +1744,9 @@ const I18N = {
     'in.pkg.h': '离线安装',
     'in.pkg.lead': '打不开商店时，可以下载安装包自己装。安装包和商店里的是同一份。',
     'in.pkg.btn': '到 GitHub 下载最新版',
+    'in.own.h': '想自己写客户端？',
+    'in.own.lead': '节点的接口都是公开的，不用注册。文档写明了每个接口，查询类的还能当场发请求试一试。',
+    'in.own.btn': '看接口文档',
     'in.pkg.guide': '带图的安装步骤',
     'in.pkg.how': '怎么装',
     'in.pkg.how.c': 'Chrome 和 Edge：下载 {file} 并解压，打开扩展管理页，开启“开发者模式”，加载解压出的文件夹。这样装的不会自动更新。',
@@ -1768,6 +1777,7 @@ const I18N = {
     'live.tip': '{title}：{text}\n更新于 {clock}',
     'theme.toggle': '切换配色',
     'footer.api': '开放接口',
+    'footer.docs': '接口文档',
     'footer.src': '开源代码（BSD-3-Clause）：',
     'footer.src.node': '节点',
     'footer.src.ext': '浏览器扩展',
@@ -1833,7 +1843,7 @@ const I18N = {
     'cat.aigc_video': 'AIGC 视频',
     'cat.aigc_overall': 'AIGC 整体',
     'cat.chapter': '章节',
-    'cat.hook': '开场钩子',
+    'cat.hook': '引子/问候',
     'kind.segment.submit': '提交片段',
     'kind.segment.vote': '片段投票',
     'kind.segment.cid_migrate': '分 P 迁移',
@@ -4107,7 +4117,13 @@ function renderInstall() {
   const feats = [['in.f1.h', 'in.f1.d'], ['in.f2.h', 'in.f2.d'], ['in.f3.h', 'in.f3.d']].map(f =>
     `<div class="in-f"><h3>${esc(t(f[0]))}</h3><p>${esc(t(f[1]))}</p></div>`).join('');
 
-  put('in-body', `<div class="in-bs" id="in-browsers">${cards}</div>${pkgCard}<div class="in-fs">${feats}</div>`);
+  // Whoever would rather write a client of their own finds the interface described.
+  const ownCard = `<div class="in-pkg own">
+    <div><h2>${esc(t('in.own.h'))}</h2><p class="lead">${esc(t('in.own.lead'))}</p></div>
+    <div class="acts"><a class="btn" href="/docs">${esc(t('in.own.btn'))}</a></div>
+  </div>`;
+
+  put('in-body', `<div class="in-bs" id="in-browsers">${cards}</div>${pkgCard}${ownCard}<div class="in-fs">${feats}</div>`);
 }
 
 // ---------------------------------------------------------------- actions, routing, boot
@@ -4217,7 +4233,7 @@ const ACT = {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     // On a tall screen nothing moves, so the buttons that were meant show themselves: the other
     // browsers' and the package's light up twice.
-    const meant = document.querySelectorAll('#in-body .in-b:not(.mine) .btn, #in-body .in-pkg .acts .btn');
+    const meant = document.querySelectorAll('#in-body .in-b:not(.mine) .btn, #in-body .in-pkg:not(.own) .acts .btn');
     meant.forEach(b => { b.classList.remove('flash'); void b.offsetWidth; b.classList.add('flash'); });
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => document.querySelectorAll('#in-body .btn.flash').forEach(b => b.classList.remove('flash')), 2200);

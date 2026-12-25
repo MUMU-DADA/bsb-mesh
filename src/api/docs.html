@@ -1,0 +1,1118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>BSB-Mesh · API</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 26'%3E%3Cpath d='M13 4.5 5 18.5h16zM13 4.5v9.3M5 18.5l8-4.7 8 4.7' fill='none' stroke='%23257de0' stroke-width='1.6' stroke-linejoin='round' opacity='.55'/%3E%3Cg fill='%23257de0'%3E%3Ccircle cx='13' cy='4.5' r='3'/%3E%3Ccircle cx='5' cy='18.5' r='3'/%3E%3Ccircle cx='21' cy='18.5' r='3'/%3E%3Ccircle cx='13' cy='13.8' r='2.4'/%3E%3C/g%3E%3C/svg%3E">
+<script>
+  // Colour theme and language before the first paint, as the console decides them (dashboard.html).
+  (function () {
+    var get = function (k) { try { return localStorage.getItem(k); } catch (_) { return null; } };
+    var norm = function (v) { v = String(v || '').trim().toLowerCase(); return /^en(-|$)/.test(v) ? 'en' : /^zh(-|$)/.test(v) ? 'zh-CN' : null; };
+    var t = get('bsb-theme'), q = null;
+    var dark = t === 'dark' || (t !== 'light' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    try { q = norm(new URLSearchParams(location.search).get('lang')); if (q) localStorage.setItem('bsb-lang', q); } catch (_) {}
+    var nav = (navigator.languages && navigator.languages[0]) || navigator.language || '';
+    document.documentElement.lang = q || norm(get('bsb-lang')) || (/^zh/i.test(nav) ? 'zh-CN' : 'en');
+  })();
+</script>
+<style>
+  /* The page belongs to the console and is laid out like it (dashboard.html): a dark stage at the top,
+     and what belongs to it underneath, on plain ground. Here the stage is a player, and what it plays
+     is a request: its fields, this node's answer, and a bar that says where the time went. The list on
+     the left is the playlist. */
+  :root {
+    color-scheme: light;
+    --sans: system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+    --num: "Segoe UI Variable Display", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --page: #ffffff; --pop: #ffffff; --tint: #f3f4f4; --tint2: #e9ebec;
+    --ink: #131517; --ink2: #4c5258; --ink3: #696f76;
+    --line: #e5e7e9; --line2: #c9cdd1; --track: #e2e5e7;
+    --accent: #2176d9; --accent-ink: #185fb8; --accent-wash: #e6f0fc; --on-accent: #ffffff;
+    --s1: #257de0; --save: #14a44d;
+    --k1: #14a44d; --k2: #0aa2c0; --k3: #3355e6; --k4: #e2a400; --k5: #b23bd6; --k6: #ee2f78; --k0: #a9afb5;
+    --good-ink: #006c10; --good-wash: #e3f5e5; --warn: #e79f00; --warn-ink: #7d5200; --warn-wash: #fdf1d3; --bad-ink: #b3261e; --bad-wash: #fbe7e7;
+    --js: #0b7a3b; --jn: #9a4a00; --jl: #7a34c2; --hit: #ffe9a8;
+    --pad: 52px; --edge: 12px; --bar: 60px;
+  }
+  :root[data-theme="dark"], .stage {
+    --pop: #202327; --tint: #22252a; --tint2: #2c3035;
+    --ink: #f1f2f4; --ink2: #b6bcc3; --ink3: #949ba3;
+    --line: #2b2f34; --line2: #454b52; --track: #343a41;
+    --accent: #3f95f2; --accent-ink: #84baf6; --accent-wash: #17304c; --on-accent: #06101c;
+    --s1: #338ced; --save: #1fb85c;
+    --k1: #1fb85c; --k2: #14a5c4; --k3: #5b78f5; --k4: #c48f08; --k5: #bb55de; --k6: #ef4a88; --k0: #6c737b;
+    --good-ink: #5fcf6d; --good-wash: #12301a; --warn: #e9ab23; --warn-ink: #f4c45c; --warn-wash: #35290f; --bad-ink: #f58f8c; --bad-wash: #3d1c1d;
+    --js: #8bd9a0; --jn: #f2b27a; --jl: #c9a6f5; --hit: #5a4710;
+  }
+  :root[data-theme="dark"] { color-scheme: dark; --page: #17191c; }
+  .stage { color-scheme: dark; --page: #121416; }
+  @media (max-width: 1299px) { :root { --pad: 44px; } }
+  @media (max-width: 960px) { :root { --pad: 28px; --edge: 8px; } }
+  @media (max-width: 560px) { :root { --pad: 20px; --edge: 6px; } }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--bar) + 20px); }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
+  h1, h2, h3, h4, p, ul, ol, dl, dd, pre { margin: 0; padding: 0; }
+  h1, h2, h3, h4 { font-weight: 650; line-height: 1.3; letter-spacing: -.01em; text-wrap: balance; }
+  b, strong { font-weight: 650; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  a { color: var(--accent-ink); text-decoration: none; }
+  a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  code { font: .885em/1.5 var(--mono); background: var(--tint); border-radius: 6px; padding: 1px 5px; overflow-wrap: anywhere; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  [hidden] { display: none !important; }
+  .wrap { max-width: 1304px; margin: 0 auto; padding: 0 var(--pad); }
+  .skip { position: absolute; left: -9999px; }
+  .skip:focus { left: 12px; top: 12px; z-index: 99; background: var(--pop); padding: 8px 12px; border-radius: 8px; }
+  .ic { flex: none; display: block; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .sw { display: inline-block; flex: none; width: 11px; height: 11px; border-radius: 3px; background: var(--c, var(--k0)); }
+
+  /* ---- top bar, as on the avatar page ---- */
+  .top { position: sticky; top: 0; z-index: 20; background: var(--page); background: color-mix(in srgb, var(--page) 90%, transparent); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
+  .top-in { display: flex; align-items: center; gap: 22px; min-height: var(--bar); }
+  .brand { display: flex; align-items: center; gap: 10px; color: inherit; font-weight: 700; font-size: 16.5px; letter-spacing: -.01em; white-space: nowrap; }
+  .brand:hover { text-decoration: none; }
+  .brand svg { flex: none; color: var(--accent); }
+  .nav { display: flex; gap: 3px; align-self: stretch; }
+  .nav a { position: relative; display: inline-flex; align-items: center; justify-content: center; padding: 0 14px; min-height: var(--bar); color: var(--ink2); font-size: 14.5px; white-space: nowrap; }
+  .nav a:hover { text-decoration: none; }
+  .nav a::after { content: ""; position: absolute; left: 0; right: 0; bottom: 6px; height: 3px; border-radius: 1.5px; background: var(--track); }
+  .nav a[href]:hover { color: var(--ink); } .nav a[href]:hover::after { background: var(--line2); }
+  .nav a[aria-current] { color: var(--ink); font-weight: 650; } .nav a[aria-current]::after { background: var(--accent); }
+  .nav a[aria-current]::before { content: ""; position: absolute; z-index: 1; left: 50%; bottom: 1.5px; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--page); }
+  .top-r { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+  .tgl { display: inline-flex; align-items: center; gap: 7px; border: 0; background: transparent; color: var(--ink3); font-size: 14px; line-height: 1.5; padding: 5px 10px; border-radius: 9px; cursor: pointer; white-space: nowrap; }
+  .tgl:hover { color: var(--ink); background: var(--tint); }
+  .ibtn { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; border: 0; background: transparent; color: var(--ink3); cursor: pointer; flex: none; }
+  .ibtn:hover { color: var(--ink); background: var(--tint); }
+  .ibtn.done { color: var(--good-ink); }
+  .stage .ibtn:hover { background: rgba(255, 255, 255, .1); }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--line2); background: transparent; color: var(--ink); font-size: 14px; line-height: 1.5; padding: 5px 14px; border-radius: 10px; cursor: pointer; white-space: nowrap; }
+  .btn:hover { background: var(--tint); text-decoration: none; }
+  .stage .btn.pri { border-color: transparent; background: #f4f5f6; color: #131517; font-weight: 600; } .stage .btn.pri:hover { background: #fff; }
+  .seg { display: inline-flex; padding: 3px; border-radius: 11px; background: var(--tint); gap: 1px; max-width: 100%; overflow-x: auto; }
+  .seg button { border: 0; background: transparent; color: var(--ink2); font-size: 14px; line-height: 1.5; padding: 5px 13px; border-radius: 8.5px; cursor: pointer; white-space: nowrap; }
+  .seg button:hover { color: var(--ink); }
+  .seg button[aria-pressed="true"] { background: var(--page); color: var(--ink); font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, .13); }
+  :root[data-theme="dark"] .seg button[aria-pressed="true"] { background: #3b4148; }
+
+  /* ---- the playlist: every request is a chapter, the play head stands at the one on the stage ---- */
+  .lay { display: grid; grid-template-columns: 244px minmax(0, 1fr); gap: 0 34px; align-items: start; }
+  .side { position: sticky; top: var(--bar); height: calc(100vh - var(--bar)); height: calc(100dvh - var(--bar)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; margin-left: -8px; padding: 0 4px 48px 8px; }
+  .find { position: sticky; top: 0; z-index: 2; padding: 6px 0 12px; background: var(--page); }
+  .find input { width: 100%; height: 40px; padding: 0 34px 0 38px; border: 0; border-radius: 12px; background: var(--tint); font-size: 14px; }
+  .find input::placeholder { color: var(--ink3); opacity: 1; } .find input::-webkit-search-cancel-button { display: none; }
+  .find .ic { position: absolute; left: 13px; top: 18px; color: var(--ink3); pointer-events: none; }
+  .find kbd { position: absolute; right: 10px; top: 16px; min-width: 20px; padding: 0 5px; border-radius: 6px; background: var(--page); color: var(--ink3); font: 12px/20px var(--mono); text-align: center; pointer-events: none; }
+  .find input:focus ~ kbd, .find input:not(:placeholder-shown) ~ kbd { display: none; }
+  .tree ul { list-style: none; padding: 2px 0 10px 5px; }
+  .tree .cap { margin: 14px 0 4px; color: var(--ink3); font-size: 13px; } .tree .cap:first-child { margin-top: 4px; } .tree .cap a { color: inherit; }
+  .tree summary { display: flex; align-items: center; gap: 8px; padding: 6px 0; cursor: pointer; font-weight: 600; font-size: 14.5px; list-style: none; border-radius: 8px; }
+  .tree summary::-webkit-details-marker { display: none; }
+  .tree summary .ic { color: var(--ink3); transition: transform .16s; } .tree details[open] > summary .ic { transform: rotate(90deg); }
+  .tree summary small { margin-left: auto; padding-right: 8px; color: var(--ink3); font-weight: 400; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .tree summary:hover { color: var(--accent-ink); }
+  .tree li a { position: relative; display: flex; align-items: baseline; gap: 8px; padding: 4px 6px 4px 15px; color: var(--ink2); font-size: 14px; line-height: 1.5; }
+  .tree li a::before { content: ""; position: absolute; left: 0; top: 1.5px; bottom: 1.5px; width: 3px; border-radius: 1.5px; background: var(--track); }
+  .tree li a:hover { color: var(--ink); text-decoration: none; } .tree li a:hover::before { background: var(--line2); }
+  .tree li a[aria-current] { color: var(--ink); font-weight: 650; } .tree li a[aria-current]::before { background: var(--accent); }
+  .tree li a[aria-current]::after { content: ""; position: absolute; left: -4.5px; top: 50%; width: 12px; height: 12px; margin-top: -6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--page); }
+  .tree .p { min-width: 0; font: 13px/1.6 var(--mono); overflow-wrap: anywhere; } .tree a[aria-current] .p { font-weight: 650; }
+  .tree li small { display: block; color: var(--ink3); font: 13px/1.45 var(--sans); }
+  .m { flex: none; display: inline-block; width: 34px; color: var(--ink3); font: 600 11px/1.6 var(--mono); letter-spacing: .01em; } .m.w { color: var(--warn-ink); }
+  mark { background: var(--hit); color: inherit; border-radius: 3px; }
+  .none { padding: 14px 0; color: var(--ink3); font-size: 14px; }
+
+  /* ---- the stage ---- */
+  .stage { position: relative; margin: 6px calc(var(--edge) - var(--pad)) 0 0; padding: 28px 32px 28px; border-radius: 22px; color: var(--ink); background: radial-gradient(120% 110% at 10% -10%, #2a2e33 0%, #191c1f 42%, #0f1113 100%); }
+  :root[data-theme="dark"] .stage { background: radial-gradient(120% 110% at 10% -10%, #23272c 0%, #101214 44%, #08090a 100%); }
+  .stage code { background: rgba(255, 255, 255, .1); }
+  .sh { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px 28px; flex-wrap: wrap; }
+  .sh > :first-child { flex: 1 1 220px; min-width: 0; }
+  .sh h1 { font-size: 24px; } .sh h1:focus { outline: 0; }
+  .sh p { margin-top: 4px; color: var(--ink2); max-width: 45em; text-wrap: pretty; }
+  .tag { display: inline-flex; align-items: center; gap: 7px; padding: 3px 11px; border-radius: 9px; background: rgba(255, 255, 255, .09); color: var(--ink2); font-size: 13.5px; line-height: 1.6; white-space: nowrap; } .tag.w { background: var(--warn-wash); color: var(--warn-ink); }
+  .addr { display: flex; align-items: center; gap: 6px 10px; margin-top: 8px; min-width: 0; font: 15px/1.6 var(--mono); color: var(--ink2); }
+  .addr > span { min-width: 0; overflow-wrap: anywhere; } .addr .m { width: auto; font-size: 13px; line-height: inherit; } .addr i { font-style: normal; color: var(--accent-ink); }
+
+  /* From the id of a video to its segments: the four characters that go out are the bright ones. */
+  .walk { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 20px 22px; align-items: baseline; margin-top: 34px; }
+  .walk > dt { color: var(--ink3); font-size: 14px; } .walk > dd { min-width: 0; }
+  .huge { font: 600 clamp(25px, 3.5vw, 42px)/1.15 var(--mono); letter-spacing: -.03em; }
+  .vid { position: relative; display: block; max-width: 560px; }
+  .vid input { display: block; width: 100%; padding: 0 44px 7px 0; border: 0; border-bottom: 2px solid var(--line2); border-radius: 0; background: none; font: inherit; letter-spacing: inherit; } .vid input:hover { border-color: var(--ink3); } .vid input:focus { outline: 0; border-color: var(--accent); }
+  .vid .ic { position: absolute; right: 4px; top: 50%; margin-top: -14px; color: var(--ink3); pointer-events: none; } .vid input:focus + .ic { visibility: hidden; }
+  .hash { overflow: hidden; white-space: nowrap; color: var(--ink3); -webkit-mask-image: linear-gradient(90deg, #000 38%, transparent 96%); mask-image: linear-gradient(90deg, #000 38%, transparent 96%); } .hash b, .req b { color: var(--accent-ink); font-weight: inherit; }
+  .walk p { margin-top: 8px; color: var(--ink2); font-size: 14.5px; text-wrap: pretty; } .walk p.bad { color: var(--bad-ink); }
+  .req { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; font: 17px/1.5 var(--mono); } .req a { color: var(--ink); overflow-wrap: anywhere; } .req small { color: var(--ink3); font: 14px/1.5 var(--sans); font-variant-numeric: tabular-nums; }
+  .film { grid-column: 1 / -1; margin-top: 10px; }
+  .film .bar { position: relative; height: 10px; border-radius: 5px; background: var(--track); }
+  .film .bar i { position: absolute; top: 0; bottom: 0; min-width: 4px; border-radius: 2px; background: var(--c); } .film .bar i.pt { width: 10px; margin-left: -5px; border-radius: 50%; box-shadow: 0 0 0 3px #16191c; }
+  .film .bar .hd, .ctl .bar .hd { position: absolute; top: 50%; bottom: auto; flex: none; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 6px rgba(255, 255, 255, .16); }
+  .film .ends { display: flex; justify-content: space-between; margin-top: 12px; color: var(--ink3); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .film ul { list-style: none; display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 14px; font-size: 14px; }
+  .film li { display: inline-flex; align-items: center; gap: 8px; } .film li small { color: var(--ink3); font-size: 13px; font-variant-numeric: tabular-nums; }
+
+  /* A request on the stage: what is asked on the left, what this node answers on the right. */
+  .pl { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 22px 32px; align-items: start; margin-top: 26px; } .pl.bare { grid-template-columns: minmax(0, 1fr); }
+  .flds { display: grid; gap: 14px; }
+  .fld label { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; font: 600 13px/1.5 var(--mono); } .fld label small { font: 400 13px/1.5 var(--sans); color: var(--ink3); } .fld label .t { margin-left: auto; }
+  .fld input, .fld select, .fld textarea { display: block; width: 100%; height: 38px; padding: 0 12px; border: 1px solid transparent; border-radius: 10px; background: rgba(255, 255, 255, .08); font: 14px/1.5 var(--mono); }
+  .fld select { padding-right: 6px; } .fld option { background: #22252a; }
+  .fld textarea { height: 300px; padding: 9px 12px; resize: vertical; font-size: 13px; white-space: pre; overflow-wrap: normal; overflow: auto; }
+  .fld :is(input, select, textarea):hover { background: rgba(255, 255, 255, .12); } .fld :is(input, select, textarea):focus { outline: 0; border-color: var(--accent); background: rgba(255, 255, 255, .06); }
+  .fld input::placeholder { color: var(--ink3); opacity: .8; }
+  .fld .help { margin-top: 6px; color: var(--ink2); font-size: 13px; line-height: 1.5; } .fld:not(.on) .help { display: none; }
+  .fld .miss { border-color: var(--bad-ink) !important; }
+  .more > summary { width: max-content; cursor: pointer; color: var(--ink2); font-size: 14px; } .more > summary:hover { color: var(--ink); } .more[open] > summary { margin-bottom: 12px; }
+  .ans { min-width: 0; border-radius: 14px; background: rgba(0, 0, 0, .34); overflow: hidden; }
+  .ans-h { display: flex; align-items: center; gap: 4px 12px; min-height: 44px; padding: 6px 8px 0 16px; font-size: 13.5px; color: var(--ink3); font-variant-numeric: tabular-nums; } .ans-h .ibtn { margin-left: auto; }
+  .ans-h b { color: var(--ink2); } .ans-h .st { font-weight: 650; } .ans-h .st.good { color: var(--good-ink); } .ans-h .st.warn { color: var(--warn-ink); } .ans-h .st.bad { color: var(--bad-ink); }
+  .ans pre { height: 312px; padding: 8px 16px 16px; overflow: auto; resize: vertical; font: 13px/1.6 var(--mono); tab-size: 2; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; } .ans pre:focus-visible { outline-offset: -3px; }
+  .ans pre.soft { opacity: .62; } .pl.bare .ans pre { height: auto; min-height: 108px; max-height: 420px; }
+  .j-k { color: var(--accent-ink); } .j-s { color: var(--js); } .j-n { color: var(--jn); } .j-l { color: var(--jl); } .j-x { color: var(--ink3); }
+  /* The controls: the play button sends, the bar shows where the time went. */
+  .ctl { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 22px; align-items: center; margin-top: 26px; }
+  .play { display: grid; place-items: center; width: 52px; height: 52px; border: 0; border-radius: 50%; background: #f4f5f6; color: #131517; cursor: pointer; transition: transform .16s; } .play:hover { background: #fff; transform: scale(1.05); } .play:focus-visible { border-radius: 50%; }
+  .play svg { width: 22px; height: 22px; fill: currentColor; stroke: none; }
+  .ctl .bar { position: relative; display: flex; gap: 3px; height: 8px; } .ctl .bar i { flex: 1 1 0; min-width: 4px; background: var(--c, var(--track)); border-radius: 1.5px; } .ctl .bar i:first-child { border-radius: 4px 1.5px 1.5px 4px; } .ctl .bar i:nth-last-child(2) { border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+  .ctl .bar .hd { left: 100%; } .ctl.idle .bar .hd { left: 9px; } .ctl.busy .bar .hd { left: 92%; transition: left 9s cubic-bezier(.05, .7, .2, 1); }
+  .ctl .sum { min-width: 74px; text-align: right; font: 650 25px/1.1 var(--num); letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: nowrap; } .ctl .sum small { margin-left: 3px; font: 500 14px/1 var(--sans); letter-spacing: 0; color: var(--ink2); }
+  .ctl .lg { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 4px 20px; min-height: 22px; margin-top: 10px; color: var(--ink2); font-size: 13.5px; font-variant-numeric: tabular-nums; } .ctl .lg span { display: inline-flex; align-items: center; gap: 8px; }
+  .hold { display: flex; align-items: center; justify-content: space-between; gap: 14px 24px; flex-wrap: wrap; margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--ink2); } .hold p { flex: 1 1 320px; max-width: 62ch; text-wrap: pretty; }
+
+  /* ---- what is read under the stage ---- */
+  .view > * { animation: rise .3s cubic-bezier(.2, .7, .2, 1) both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .sec { margin-top: 48px; min-width: 0; } .sec-h { display: flex; align-items: center; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; margin-bottom: 14px; }
+  .sec h2 { font-size: 21px; } .sec h2 a { color: inherit; }
+  .txt { color: var(--ink2); overflow-wrap: anywhere; } .txt > * + * { margin-top: 12px; } .txt > p, .txt > ul, .txt > ol { max-width: 74ch; text-wrap: pretty; } .txt ul, .txt ol { padding-left: 21px; display: grid; gap: 7px; } .txt h3 { margin-top: 26px; color: var(--ink); font-size: 17px; } .txt b, .txt strong { color: var(--ink); }
+  .txt blockquote { margin-left: 0; margin-right: 0; padding: 13px 18px; border-radius: 14px; background: var(--accent-wash); color: var(--ink); }
+  .lead { margin-top: 30px; }
+  .cb { position: relative; border-radius: 14px; background: var(--tint); } .cb pre { padding: 14px 52px 14px 18px; overflow-x: auto; color: var(--ink); font: 13px/1.65 var(--mono); tab-size: 2; } .cb.wr pre { white-space: pre-wrap; overflow-wrap: anywhere; } .cb .ibtn { position: absolute; top: 8px; right: 8px; } .cb .ibtn:hover { background: var(--tint2); }
+  .tw { overflow-x: auto; } .tw table { width: 100%; border-collapse: collapse; color: var(--ink2); } .tw th { color: var(--ink3); font-weight: 400; font-size: 13.5px; text-align: left; white-space: nowrap; } .tw th, .tw td { padding: 11px 14px 11px 0; border-bottom: 1px solid var(--line); vertical-align: top; } .tw th:last-child, .tw td:last-child { padding-right: 0; } .tw th { padding-top: 0; } .tw td:first-child { white-space: nowrap; color: var(--ink); } .tw tr:last-child td { border-bottom: 0; } .txt > .tw + .tw { margin-top: 28px; } .c4 td:nth-child(n+3) { white-space: nowrap; }
+
+  /* Parameters, answers and their fields: the name on the left, what it means on the right. */
+  .rows { list-style: none; } .rows > li { display: grid; grid-template-columns: 212px minmax(0, 1fr); gap: 4px 30px; padding: 15px 0; border-top: 1px solid var(--line); } .rows > li:first-child { border-top: 0; padding-top: 4px; }
+  .rows .nm { min-width: 0; } .rows .nm b { font: 650 14px/1.6 var(--mono); overflow-wrap: anywhere; } .rows .nm small { display: block; color: var(--ink3); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; } .rows .nm em { font-style: normal; color: var(--bad-ink); font-size: 13px; margin-left: 7px; }
+  .rows .ex { margin-top: 5px; color: var(--ink3); font-size: 13.5px; } .rows .none { padding: 0; }
+  .rows .code { display: flex; align-items: baseline; gap: 9px; } .rows .code b { font: 650 17px/1.45 var(--num); font-variant-numeric: tabular-nums; } .rows .code small { font-size: 13.5px; } .rows .code::before { content: ""; align-self: center; width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
+  .rows > li.here { margin: 0 -14px; padding: 15px 14px; border-radius: 14px; border-color: transparent; background: var(--tint); } .rows > li.here + li { border-color: transparent; } .rows > li.here code { background: var(--tint2); }
+  .sch { margin-top: 10px; } .sch > summary, .kids > summary { width: max-content; max-width: 100%; cursor: pointer; color: var(--ink3); font-size: 13.5px; } .sch > summary:hover, .kids > summary:hover { color: var(--ink); }
+  .fs { list-style: none; margin-top: 4px; } .fs > li { padding: 6px 0; border-top: 1px solid var(--line); } .fs > li:first-child { border-top: 0; } .fs .r { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; } .fs .r b { font: 600 13px/1.7 var(--mono); overflow-wrap: anywhere; } .fs .r span { color: var(--ink3); font-size: 13px; } .fs .r em { font-style: normal; color: var(--bad-ink); font-size: 13px; } .fs .txt { font-size: 14px; }
+  .kids { margin: 1px 0 3px; } .kids > .fs { margin: 2px 0 2px 5px; padding-left: 16px; border-left: 3px solid var(--track); border-radius: 1.5px; }
+  .fs .or { color: var(--ink3); font-size: 13.5px; }
+
+  /* All requests, group by group. */
+  .grp { margin-top: 34px; } .grp h3 { font-size: 17px; } .grp > p { color: var(--ink3); font-size: 14px; }
+  .ops { list-style: none; margin-top: 8px; } .ops a { display: grid; grid-template-columns: 40px minmax(0, 1.08fr) minmax(0, 1fr); gap: 2px 14px; align-items: baseline; margin: 0 -12px; padding: 8px 12px; border-radius: 10px; color: var(--ink); } .ops a:hover { background: var(--tint); text-decoration: none; } .ops .p { font: 13.5px/1.6 var(--mono); overflow-wrap: anywhere; } .ops .s { color: var(--ink2); font-size: 14.5px; }
+  .hop { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 60px; } .hop a { padding: 15px 20px; border-radius: 16px; background: var(--tint); color: var(--ink); } .hop a:hover { background: var(--tint2); text-decoration: none; } .hop a:last-child { text-align: right; } .hop small { display: block; color: var(--ink3); font-size: 13.5px; } .hop a:only-child:last-child:not(:first-child) { grid-column: 2; } .hop .p { font: 14px/1.6 var(--mono); overflow-wrap: anywhere; }
+  .foot { margin-top: 76px; padding-bottom: 48px; color: var(--ink3); font-size: 13.5px; } .foot > div { display: flex; gap: 6px 22px; flex-wrap: wrap; padding-top: 22px; border-top: 1px solid var(--line); } .foot a { color: var(--ink2); }
+  .wait { display: grid; place-items: center; gap: 16px; min-height: 380px; color: var(--ink2); text-align: center; }
+  .menu, .shut { display: none; }
+
+  @media (max-width: 1299px) { .top .wrap { padding: 0 24px; } }
+  @media (max-width: 1180px) { .lay { grid-template-columns: 220px minmax(0, 1fr); gap: 0 26px; } .pl { grid-template-columns: minmax(0, 250px) minmax(0, 1fr); gap: 22px 26px; } .stage { padding-left: 26px; padding-right: 26px; } .rows > li { grid-template-columns: 176px minmax(0, 1fr); gap: 4px 24px; } }
+  /* The playlist becomes a sheet that a button in the top bar opens. */
+  @media (max-width: 960px) {
+    .lay { grid-template-columns: minmax(0, 1fr); }
+    .menu { display: inline-flex; }
+    .side { position: fixed; z-index: 31; top: 0; left: 0; bottom: 0; width: min(340px, 88vw); height: auto; margin: 0; padding: 10px 14px 48px 20px; background: var(--page); box-shadow: 20px 0 60px rgba(0, 0, 0, .2); transform: translateX(-104%); visibility: hidden; transition: transform .24s cubic-bezier(.2, .8, .2, 1), visibility 0s .24s; }
+    .open .side { transform: none; visibility: visible; transition: transform .24s cubic-bezier(.2, .8, .2, 1); }
+    .open .shut { display: block; position: fixed; z-index: 30; inset: 0; border: 0; background: rgba(8, 10, 12, .48); }
+    .open { overflow: hidden; }
+    .find kbd { display: none; }
+    .stage { margin-left: calc(var(--edge) - var(--pad)); padding-left: calc(var(--pad) - var(--edge)); padding-right: calc(var(--pad) - var(--edge)); }
+  }
+  @media (max-width: 760px) {
+    .pl { grid-template-columns: minmax(0, 1fr); } .ans pre { height: 280px; }
+    .rows > li { grid-template-columns: minmax(0, 1fr); }
+    .ops a { grid-template-columns: 40px minmax(0, 1fr); } .ops .s { grid-column: 2; }
+  }
+  @media (max-width: 640px) {
+    :root { --bar: 98px; }
+    .top-in { flex-wrap: wrap; gap: 0 14px; } .brand { min-height: 50px; }
+    .nav { order: 3; width: 100%; } .nav a { flex: 1 1 40%; min-height: 48px; padding: 0 4px 8px; font-size: 14px; }
+  }
+  @media (max-width: 560px) {
+    .top .wrap { padding: 0 14px; } .stage { padding-top: 22px; padding-bottom: 24px; border-radius: 18px; } .sh > :first-child { flex-basis: 100%; } .sh > .tag { order: -1; margin-bottom: -4px; } .fld textarea { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .walk { grid-template-columns: minmax(0, 1fr); gap: 4px; margin-top: 24px; } .walk > dd + dt { margin-top: 16px; }
+    .req { font-size: 15px; } .ctl { gap: 0 16px; } .play { width: 46px; height: 46px; } .ctl .lg { grid-column: 1 / -1; margin-top: 14px; } .ctl .sum { min-width: 0; padding-left: 8px; font-size: 21px; }
+    /* Four columns do not fit: a row becomes a block, the last cell goes to its corner. */
+    .c4 thead { display: none; } .c4 table, .c4 tbody { display: block; } .c4 tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 14px; padding: 13px 0; border-bottom: 1px solid var(--line); } .c4 tr:last-child { border-bottom: 0; }
+    .c4 td { padding: 0; border: 0; } .c4 td:nth-child(2), .c4 td:nth-child(3) { grid-column: 1 / -1; } .c4 td:nth-child(4) { grid-area: 1 / 2; color: var(--ink3); }
+    .fld :is(input, select, textarea), .find input { font-size: 16px; } .hop { grid-template-columns: minmax(0, 1fr); } .hop a:last-child { text-align: left; } .hop a:only-child:last-child:not(:first-child) { grid-column: auto; }
+  }
+  @media (pointer: coarse) { .ans pre { resize: none; } }
+  @media (prefers-reduced-motion: reduce) { .view > * { animation: none; } .side, .play, .ctl .bar .hd, .tree summary .ic { transition: none !important; } }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-find" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.4"/><path d="m10.3 10.3 3.2 3.2"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.6" y="5.6" width="8" height="8" rx="2"/><path d="M10.4 5.400V4.300a2 2 0 0 0-2-2H4.300a2 2 0 0 0-2 2v4.100a2 2 0 0 0 2 2h1.100"/></symbol>
+  <symbol id="i-done" viewBox="0 0 16 16"><path d="m3.200 8.600 3.100 3.100 6.500-7"/></symbol>
+  <symbol id="i-play" viewBox="0 0 22 22"><path d="M6.500 3.600v14.800a.9.9 0 0 0 1.400.75l11-7.400a.9.9 0 0 0 0-1.500l-11-7.400a.9.9 0 0 0-1.400.75z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 22 22"><rect x="5" y="5" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-next" viewBox="0 0 16 16"><path d="m6 3.500 4.500 4.500L6 12.500"/></symbol>
+  <symbol id="i-pen" viewBox="0 0 16 16"><path d="m10.700 2.700 2.600 2.600-7.900 7.900-3 .4.4-3z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 16 16"><path d="M2.500 4h11M2.500 8h11M2.500 12h7"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/><path d="M8 1.500v1.600M8 12.900v1.600M1.500 8h1.600M12.900 8h1.600M3.400 3.400l1.100 1.100M11.500 11.500l1.100 1.100M3.400 12.600l1.100-1.100M11.500 4.500l1.100-1.100"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 16 16"><path d="M13.200 9.600A5.600 5.600 0 0 1 6.400 2.800a5.600 5.600 0 1 0 6.800 6.800z"/></symbol>
+</svg>
+<a class="skip" href="#main" id="skip"></a>
+<header class="top"><div class="wrap top-in">
+  <a class="brand" href="/dashboard">
+    <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 4.5 5 18.5h16zM13 4.5v9.3M5 18.5l8-4.7 8 4.700" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" opacity=".55"/><circle cx="13" cy="4.5" r="2.6" fill="currentColor"/><circle cx="5" cy="18.5" r="2.6" fill="currentColor"/><circle cx="21" cy="18.5" r="2.6" fill="currentColor"/><circle cx="13" cy="13.8" r="2.2" fill="var(--page)" stroke="currentColor" stroke-width="1.6"/></svg>
+    <span>BSB-Mesh</span></a>
+  <nav class="nav"><a id="back" href="/dashboard"></a><a id="here" href="#" aria-current="page"></a></nav>
+  <div class="top-r"><button class="tgl menu" id="menu" type="button" aria-expanded="false" aria-controls="side"></button><button class="tgl" id="lang" type="button"></button><button class="ibtn" id="theme" type="button"></button></div>
+</div></header>
+<button class="shut" id="shut" type="button" tabindex="-1"></button>
+<div class="wrap lay">
+  <nav class="side" id="side"><div class="find"><svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-find"/></svg><input id="q" type="search" autocomplete="off" spellcheck="false" placeholder=" "><kbd aria-hidden="true">/</kbd></div><div class="tree" id="tree"></div></nav>
+  <main id="main"><noscript><p>This page is drawn by JavaScript. What it draws is at <a href="/openapi.json">/openapi.json</a>.</p><p lang="zh-CN">这个页面要用 JavaScript 显示。它的内容在 <a href="/openapi.json">/openapi.json</a>。</p></noscript></main>
+</div>
+<footer class="foot wrap"><div id="foot"></div></footer>
+
+<!-- ================================ THE GUIDE ================================
+     The sections of the first page, in this order. Each is a pair of blocks with the same `data-guide`,
+     one per language: plain Markdown, nothing needs escaping. The first line, `# …`, is the title and
+     the entry in the list on the left. A section without text in the visitor's language shows the
+     other one; without any text it is not shown. A new section is a new pair of blocks, no script.
+     Known: paragraphs, `- ` and `1. ` lists, `### ` headings, tables, ``` blocks, `> ` notes, `code`,
+     **bold**, [links](https://…), and `docs/PROTOCOL.md` as it stands, which becomes a link to the
+     document in the visitor's language. Everybody's node serves this page, so never write the address
+     of a certain node: `{node}` is the one the page was opened at. `{video}` is the example video, and
+     `{site}` what a lookup of it needs behind the address: `?service=YouTube`, or nothing for Bilibili.
+
+     What single requests, parameters, answers and fields mean is NOT written here but beside them in
+     `openapi.json`: `summary` / `description` in English, `x-summary-zh` / `x-description-zh` in Chinese.
+     An example that belongs to a site stands there in `examples`, once under the name of each site: a
+     node may host only one. What only reads is sent when it is opened, by every visitor: take examples
+     that cost a small node next to nothing.
+     ========================================================================== -->
+<script type="text/markdown" data-guide="start" lang="zh-CN">
+# 快速入门
+
+- 服务器地址就是节点的地址，比如 `{node}`。同一个网络里，托管同一个站点的节点给出的结果都一样；连不上就换一台，[节点列表](#get_api_mirror_nodes)里有当前能用的地址。
+- 不用注册，不用密钥。网页也可以跨站直接请求。
+
+上面演示的几步，写成代码是这样：
+
+```js
+const id = '{video}';
+const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id));
+const hash = [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, '0')).join('');
+const videos = await (await fetch(`{node}/api/skipSegments/${hash.slice(0, 4)}{site}`)).json();
+const segments = videos.find(v => v.videoID === id)?.segments ?? [];
+```
+
+`actionType` 是 `skip` 的片段，播放到 `segment[0]` 秒就跳到 `segment[1]` 秒。跳过以后[告诉节点一声](#post_api_viewedVideoSponsorTime)，标注的人就能看到自己为大家省了多少时间。
+</script>
+<script type="text/markdown" data-guide="start" lang="en">
+# Quick Start
+
+- The server address is the address of a node, such as `{node}`. Nodes of a network that host the same site give the same result; if one cannot be reached, take another from the [list of nodes](#get_api_mirror_nodes).
+- No account and no key. A web page may call from any site.
+
+The steps shown above, as code:
+
+```js
+const id = '{video}';
+const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id));
+const hash = [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, '0')).join('');
+const videos = await (await fetch(`{node}/api/skipSegments/${hash.slice(0, 4)}{site}`)).json();
+const segments = videos.find(v => v.videoID === id)?.segments ?? [];
+```
+
+A segment whose `actionType` is `skip`: when playback reaches second `segment[0]`, go on at second `segment[1]`. Then [tell the node](#post_api_viewedVideoSponsorTime), so that whoever marked it sees how much time it saved.
+</script>
+
+<script type="text/markdown" data-guide="choose" lang="zh-CN">
+# 选哪套接口
+
+只查片段的话，两套都行，`/api/*` 最省事。
+
+| | `/api/*` | `/mesh/v1/*` |
+|---|---|---|
+| 给谁用 | 现成的空降助手、SponsorBlock 客户端：改个服务器地址就能用 | 新写的客户端 |
+| 站点 | 参数 `service`，不写就由节点推断 | 写在网址里 |
+| 身份 | 一串私有 ID，每次发给节点 | 自己保管的密钥，私钥不离开设备 |
+| 提交和投票 | 一个普通请求，由节点代为签名 | 自己签名，并附上工作量证明 |
+</script>
+<script type="text/markdown" data-guide="choose" lang="en">
+# Which Interface
+
+For looking up segments either will do; `/api/*` is the least work.
+
+| | `/api/*` | `/mesh/v1/*` |
+|---|---|---|
+| For | existing SponsorBlock clients: they work once their server address is changed | new clients |
+| Site | the parameter `service`; without it the node infers it | part of the address |
+| Identity | a private ID, sent to the node each time | a key of your own that never leaves the device |
+| Submitting and voting | an ordinary request, signed by the node | signed by you, with a proof of work |
+</script>
+
+<script type="text/markdown" data-guide="categories" lang="zh-CN">
+# 分类和动作
+
+每个片段有一个分类（它是什么）和一个动作（客户端该怎么做）。哪些分类要跳过、哪些只提示，最好让用户自己选。
+
+| 分类 | 是什么 | 可以用的动作 | 站点 |
+|---|---|---|---|
+| `sponsor` | 赞助/恰饭：付费推广和直接广告 | `skip`、`mute`、`full` | 都有 |
+| `selfpromo` | 无偿/自我推广：周边、打赏、介绍合作的人 | `skip`、`mute`、`full` | 都有 |
+| `exclusive_access` | 独家访问/抢先体验：整个视频都在展示免费得到或受资助的东西 | `full` | 都有 |
+| `interaction` | 三连/互动提醒 | `skip`、`mute` | 都有 |
+| `intro` | 过场/开场动画，没有实际内容 | `skip`、`mute` | 都有 |
+| `outro` | 鸣谢/结束画面，没有实际内容 | `skip`、`mute` | 都有 |
+| `preview` | 回顾/概要：内容在别处还会出现 | `skip`、`mute` | 都有 |
+| `hook` | 引子/问候 | `skip`、`mute` | 油管 |
+| `filler` | 离题闲聊/玩笑 | `skip`、`mute` | 都有 |
+| `padding` | 填充内容/前黑/后黑 | `skip` | B 站 |
+| `music_offtopic` | 音乐视频里不是音乐的部分 | `skip` | 都有 |
+| `jumpscare` | 惊吓片段 | `mute` | B 站 |
+| `poi_highlight` | 精彩时刻/重点：大多数人想看的那一刻 | `poi` | 都有 |
+| `chapter` | 章节 | `chapter` | 都有 |
+| `aigc_*` | 由 AI 生成：`aigc_voiceover` 配音、`aigc_script` 文案、`aigc_video` 视频、`aigc_overall` 整体 | `full` | B 站 |
+
+| 动作 | 客户端怎么做 |
+|---|---|
+| `skip` | 跳过这一段，或者给一个跳过按钮 |
+| `mute` | 这一段静音 |
+| `full` | 说的是整个视频，不在进度条上：在标题或封面旁边显示标签 |
+| `poi` | 一个时间点：给一个“跳到重点”的按钮 |
+| `chapter` | 在进度条上显示章节名（`description`） |
+</script>
+<script type="text/markdown" data-guide="categories" lang="en">
+# Categories and Actions
+
+Every segment has a category (what it is) and an action (what a client does with it). Which categories are skipped and which are only offered is best left to the user.
+
+| Category | What it is | Possible actions | Site |
+|---|---|---|---|
+| `sponsor` | Sponsor: paid promotion and direct advertisements | `skip`, `mute`, `full` | both |
+| `selfpromo` | Unpaid or self promotion: merchandise, donations, collaborators | `skip`, `mute`, `full` | both |
+| `exclusive_access` | Exclusive access: the whole video shows something received free or subsidized | `full` | both |
+| `interaction` | Interaction reminder: like, subscribe | `skip`, `mute` | both |
+| `intro` | Intermission or intro animation without content | `skip`, `mute` | both |
+| `outro` | Endcards or credits without content | `skip`, `mute` | both |
+| `preview` | Preview or recap of what is shown elsewhere | `skip`, `mute` | both |
+| `hook` | Hook, greetings and goodbyes | `skip`, `mute` | YouTube |
+| `filler` | Filler tangent, jokes | `skip`, `mute` | both |
+| `padding` | Padding, black screen | `skip` | Bilibili |
+| `music_offtopic` | The parts of a music video that are not music | `skip` | both |
+| `jumpscare` | Jumpscare | `mute` | Bilibili |
+| `poi_highlight` | Highlight: what most people are looking for | `poi` | both |
+| `chapter` | Chapter | `chapter` | both |
+| `aigc_*` | Made by AI: `aigc_voiceover`, `aigc_script`, `aigc_video`, `aigc_overall` | `full` | Bilibili |
+
+| Action | What a client does |
+|---|---|
+| `skip` | skips it, or offers a button to skip |
+| `mute` | mutes this part |
+| `full` | it is about the whole video, not a place on the bar: show a label beside the title or on the cover |
+| `poi` | a point in time: offer a button that jumps there |
+| `chapter` | shows its name (`description`) on the bar |
+</script>
+
+<script type="text/markdown" data-guide="labels" lang="zh-CN">
+# 给封面加标签
+
+视频还没点开，就能在封面上标出“整个视频都是推广”。有两种查法：
+
+- **按哈希前缀**：[`GET /api/videoLabels/{prefix}`](#get_api_videoLabels_prefix)，前缀相同的视频只问一次。节点不知道你在看哪些视频，回答也能被缓存，推荐用它。
+- **一次一批**：[`POST /api/videoLabels/batch`](#post_api_videoLabels_batch)，一次最多 100 个 B 站视频。请求少，但节点会看到完整的视频号，回答也不能缓存。
+
+> B 站取前 4 个字符就好。油管的片段多得多，取 5 个，回答会小很多。查片段也是一样。
+</script>
+<script type="text/markdown" data-guide="labels" lang="en">
+# Labels on Covers
+
+Before anybody opens a video, its cover can say that all of it is an advertisement. There are two ways to ask:
+
+- **By hash prefix**: [`GET /api/videoLabels/{prefix}`](#get_api_videoLabels_prefix), one request for all videos with the same prefix. The node does not learn which videos you look at, and caches can keep the answer: the better way.
+- **In one go**: [`POST /api/videoLabels/batch`](#post_api_videoLabels_batch) for up to 100 Bilibili videos. Fewer requests, but the node sees the full ids, and no cache can help.
+
+> 4 characters are enough for Bilibili. YouTube has far more segments: with 5 the answers are much smaller. The same goes for looking up segments.
+</script>
+
+<script type="text/markdown" data-guide="submit" lang="zh-CN">
+# 提交和投票
+
+### 旧接口（/api/*）
+
+1. 第一次使用时，在设备上随机生成一个私有 ID，以后一直用它。至少 8 个字符，建议 32 个以上。
+2. [提交片段](#post_api_skipSegments)。同样的片段已经有人提交过时回 409。
+3. [投票](#post_api_voteOnSponsorTime)：`type` 写 1 赞成，0 反对，20 撤销。
+
+> 谁拿到私有 ID，谁就能用这个用户的名义提交。只把它发给用户自己选的节点，不要写进日志，也不要显示出来。
+
+### 原生接口（/mesh/v1/*）
+
+1. 在设备上生成一对密钥（Ed25519 加 ML-DSA-44），私钥不离开设备。
+2. 读一次[网络信息](#get_mesh_v1_network)：网络编号，以及各种记录需要多少工作量证明。
+3. 写好记录，算出工作量证明，签名，再[发布](#post_mesh_v1_events)。格式见 docs/PROTOCOL.md，签名见 docs/SIGNATURES.md。
+
+### 马上看到结果
+
+查询的回答会缓存十几秒到一分多钟。用户刚提交或投过票时，在查询网址后面加一个每次都不同的参数，就能绕过缓存，比如 `?service=Bilibili&now=1798128000000`。
+
+> 记录会传到网络里的每一个节点，无法删除。调试时请用 `bsb-mesh init --new-network` 自己起一个网络，不要在主网上试。
+</script>
+<script type="text/markdown" data-guide="submit" lang="en">
+# Submitting and Voting
+
+### The old interface (/api/*)
+
+1. On first use, make a random private ID on the device and keep it. At least 8 characters, better 32 or more.
+2. [Submit segments](#post_api_skipSegments). If somebody submitted the same before, the answer is 409.
+3. [Vote](#post_api_voteOnSponsorTime): `type` is 1 for up, 0 for down, 20 to undo.
+
+> Whoever has the private ID can submit as this user. Send it only to nodes the user has chosen, keep it out of logs, and do not show it.
+
+### The native interface (/mesh/v1/*)
+
+1. Make a key pair on the device (Ed25519 with ML-DSA-44). The private key never leaves it.
+2. Read [the network](#get_mesh_v1_network) once: its id, and how much proof of work the records need.
+3. Write the record, find the proof of work, sign it and [publish it](#post_mesh_v1_events). The format is in docs/PROTOCOL.md, the signatures are in docs/SIGNATURES.md.
+
+### Seeing it at once
+
+Answers to lookups are cached for 15 seconds to a little over a minute. Right after submitting or voting, add a unique query parameter to bypass caches: `?service=Bilibili&now=1798128000000`.
+
+> A record travels to every node of the network and cannot be deleted. To try things out, start a network of your own with `bsb-mesh init --new-network`; do not use the main network.
+</script>
+
+<script type="text/markdown" data-guide="nodes" lang="zh-CN">
+# 选节点，省流量
+
+- **给用户留出改地址的地方。**[节点列表](#get_mesh_v1_nodes)里有当前能用的地址，`sites` 写着每一台托管哪些站点。社区志愿者的节点也在里面，由用户自己选。
+- **一台不行就换下一台。**连不上，或者回 5xx 时，自动换到 `by_anchor` 是 true 的地址；其他地址，用户选过才能用。
+- **同一个前缀尽量问同一台。**缓存更容易命中，回答更快，节点也更轻松。
+- **打开视频时查一次就够。**不要定时反复查；同一个视频的结果，在本地留几分钟。
+- **说出你是谁。**在 `User-Agent` 里写上客户端的名字和版本，比如 `MyClient/1.2 (+https://example.org)`。节点的运营者只能从这里知道是哪个客户端，出了问题才联系得到你。
+</script>
+<script type="text/markdown" data-guide="nodes" lang="en">
+# Choosing Nodes, Saving Traffic
+
+- **Let the user change the address.** The [list of nodes](#get_mesh_v1_nodes) has the addresses that work at the moment, with the `sites` each of them hosts. Nodes run by volunteers are in it too, for the user to choose.
+- **If one fails, go on to the next.** When a node cannot be reached or answers 5xx, a client may move by itself to an address whose `by_anchor` is true; to any other only if the user chose it.
+- **Ask the same node for the same prefix.** Caches help more often, answers come faster, and the nodes have less to do.
+- **Once per video is enough.** Do not ask again and again; keep the result of a video for a few minutes.
+- **Say who you are.** Put the name and version of your client into the `User-Agent`, such as `MyClient/1.2 (+https://example.org)`. It is all an operator can go by, and the only way to reach you when something goes wrong.
+</script>
+
+<script type="text/markdown" data-guide="headers" lang="zh-CN">
+# 响应头
+
+| 响应头 | 意思 |
+|---|---|
+| `X-Bsb-Mesh-Version` | 节点的程序版本 |
+| `X-Bsb-Mesh-Rules` | 网络现在执行的规则集 |
+| `X-Bsb-Mesh-Rules-Max` | 这个节点最高支持的规则集。低于上一项时，节点不接受写入 |
+| `Server-Timing` | `node` 是在节点里花的毫秒数，`queue` 是其中等待读数据库的部分 |
+| `ETag` | 下次把它放进 `If-None-Match`，内容没变就只回 304 |
+| `Retry-After` | 遇到 429 或 503 时，过这么多秒再来 |
+</script>
+<script type="text/markdown" data-guide="headers" lang="en">
+# Response Headers
+
+| Header | Meaning |
+|---|---|
+| `X-Bsb-Mesh-Version` | the version of the node's program |
+| `X-Bsb-Mesh-Rules` | the rule set in force on the network |
+| `X-Bsb-Mesh-Rules-Max` | the newest rule set this node can follow. Below the one in force, the node refuses writes |
+| `Server-Timing` | `node`: milliseconds spent in the node; `queue`: how many of them it waited to read the database |
+| `ETag` | send it back as `If-None-Match`; if nothing changed, the answer is a bare 304 |
+| `Retry-After` | with 429 or 503: come back after this many seconds |
+</script>
+
+<script type="text/markdown" data-guide="errors" lang="zh-CN">
+# 常见错误
+
+| 状态码 | 什么时候 | 怎么办 |
+|---|---|---|
+| 400 | 参数不对，或者这个节点没有托管你要的站点。正文写明是哪一种 | 改请求，或者换一台托管它的节点 |
+| 403 | 写入被拒绝：来自别的网站的网页、用户被封禁，或者这个分类已锁定 | 不要重试 |
+| 404 | 没有结果 | 当作没有 |
+| 429 | 太频繁 | 按 `Retry-After` 等一会儿 |
+| 503 | 节点刚启动、在维护，或者程序太旧 | 换一台节点，或者稍后再试 |
+
+- 视频没有片段时，这个网络的节点默认回 200 和 `[]`，原来的 SponsorBlock 服务器回 404。客户端两种都要认。
+- 有些节点在 Cloudflare 后面，会拦下 Python 自带的 `urllib`，也是 403。原因是它默认的 `User-Agent`，自己写一个就好。
+</script>
+<script type="text/markdown" data-guide="errors" lang="en">
+# Common Errors
+
+| Status | When | What to do |
+|---|---|---|
+| 400 | something in the request is wrong, or this node does not host the site; the text says which | change the request, or ask a node that hosts it |
+| 403 | a write was refused: from a web page of another site, by a banned user, or in a locked category | do not retry |
+| 404 | nothing found | treat it as nothing |
+| 429 | too many requests | wait as `Retry-After` says |
+| 503 | the node has just started, is in maintenance, or its program is too old | take another node, or try later |
+
+- When a video has no segments, nodes of this network answer 200 with `[]` by default; the original SponsorBlock servers answer 404. A client should accept both.
+- Some nodes are behind Cloudflare, which stops Python's own `urllib` with a 403 as well, because of its default `User-Agent`. Set one of your own.
+</script>
+
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------- the words of the page itself
+const WORDS = {
+  'zh-CN': {
+    title: '接口文档', back: '返回控制台', theme: '深色 / 浅色', menu: '目录', shut: '关闭目录', skip: '跳到正文', list: '接口目录', find: '搜索接口和参数', none: '没有找到“{q}”',
+    intro: '这个节点的全部接口，不用注册就能用。先看最常用的一个：从视频号，到要跳过的片段。', guide: '指南', all: '全部接口',
+    vid: '视频号', vidHelp: '视频号，也可以粘贴视频网址', badVid: '这不是 B 站或油管的视频号。', hash: '哈希', ask: '请求', out4: '只有前 4 个字符会发出去。', outN: '只有前 4 个字符会发出去。这次有 {n} 个视频的哈希以它开头，节点不知道你看的是哪一个。',
+    videos: '{n} 个视频', ans: '片段', found: '{n} 个片段，可跳过 {t}', found0: '{n} 个片段', noSeg: '这个网络里还没有人标过这个视频。', full: '整片',
+    read: '只读', write: '会写入网络', gone: '没有提供', need: '必填', more: '还有 {n} 个可选参数', send: '发送', stop: '停止', sample: '回答的样子', real: '这个节点的回答', empty: '回答是空的', cut: '…… 只显示前 {n} KB', copy: '复制', copied: '已复制', copyCmd: '复制命令',
+    idle: '按下播放键，把请求发给这个节点', busy: '正在等回答', way: '路上来回', queue: '排队', work: '节点处理', load: '下载', edge: '边缘缓存直接回答，没有到节点', failed: '没有收到回答：连不上节点，或者等得太久', fill: '先填好标红的参数',
+    holdW: '这个接口会写进全网的记录，无法撤回，所以这里不发送。请复制命令，在自己的环境里运行。', body: '请求体', code: '代码', params: '参数', answers: '可能的回答', fields: '字段', either: '以下任选其一：', anyKey: '任意键', any: '任意', inPath: '路径', inQuery: '查询', eg: '例如 ', range: '取值', prev: '上一个', next: '下一个',
+    wait: '正在读取这个节点的接口说明……', noDoc: '读不到这个节点的接口说明（/openapi.json）。', again: '再试一次', from: '由这个节点的 {f} 生成，版本 {v}', src: '源码', proto: '协议说明', use: '客户端接入指南',
+    s200: '成功', s304: '没有变化', s400: '请求有误', s403: '被拒绝', s404: '没有找到', s409: '已经有了', s413: '请求体太大', s415: '类型不对', s422: '格式不对', s429: '太频繁', s500: '节点出错', s501: '没有提供', s503: '暂不可用',
+    c: { sponsor: '赞助/恰饭', selfpromo: '无偿/自我推广', exclusive_access: '独家访问/抢先体验', interaction: '三连/互动提醒', intro: '过场/开场动画', outro: '鸣谢/结束画面', preview: '回顾/概要', filler: '离题闲聊/玩笑', music_offtopic: '音乐:非音乐部分', poi_highlight: '精彩时刻/重点', padding: '填充内容/前黑/后黑', chapter: '章节', hook: '引子/问候', jumpscare: '惊吓片段', aigc_voiceover: 'AIGC 配音', aigc_script: 'AIGC 文案', aigc_video: 'AIGC 视频', aigc_overall: 'AIGC 整体' },
+  },
+  en: {
+    title: 'API', back: 'Back to the Console', theme: 'Dark / light', menu: 'Contents', shut: 'Close the contents', skip: 'Skip to content', list: 'Contents', find: 'Search', none: 'Nothing found for “{q}”',
+    intro: 'Everything this node answers, no account needed. First the request that is used most: from the id of a video to the segments to skip.', guide: 'Guide', all: 'All Requests',
+    vid: 'Video', vidHelp: 'The id or the address of a video', badVid: 'This is not the id of a Bilibili or YouTube video.', hash: 'Hash', ask: 'Request', out4: 'Only the first 4 characters are sent.', outN: 'Only the first 4 characters are sent. The hashes of {n} videos here begin with them: the node does not know which one you watch.',
+    videos: '{n} videos', video1: '1 video', ans: 'Segments', found: '{n} segments, {t} skipped', found1: '1 segment, {t} skipped', found0: '{n} segments', found01: '1 segment', noSeg: 'Nobody on this network has marked this video yet.', full: 'whole video',
+    read: 'Read only', write: 'Writes to the network', gone: 'Not offered', need: 'required', more: '{n} more, optional', send: 'Send', stop: 'Stop', sample: 'What an answer looks like', real: 'The answer of this node', empty: 'The answer is empty', cut: '… only the first {n} KB are shown', copy: 'Copy', copied: 'Copied', copyCmd: 'Copy the command',
+    idle: 'Press play to send the request to this node', busy: 'Waiting for the answer', way: 'on the way, there and back', queue: 'waiting its turn', work: 'at work in the node', load: 'download', edge: 'answered by the edge cache, not by the node', failed: 'No answer: the node cannot be reached, or it took too long', fill: 'Fill in the fields marked red first',
+    holdW: 'This request writes to the records of the whole network, and that cannot be taken back. So it is not sent from here: copy the command and run it yourself.', body: 'Request Body', code: 'Code', params: 'Parameters', answers: 'Possible Answers', fields: 'Fields', either: 'One of these:', anyKey: 'any key', any: 'any', inPath: 'in the path', inQuery: 'in the query', eg: 'For example ', range: 'Range', prev: 'Previous', next: 'Next',
+    wait: 'Reading the description of this node…', noDoc: 'The description of this node (/openapi.json) cannot be read.', again: 'Try again', from: 'Drawn from {f} of this node, version {v}', src: 'Source', proto: 'Protocol', use: 'Client guide',
+    s200: 'OK', s304: 'not modified', s400: 'bad request', s403: 'refused', s404: 'not found', s409: 'already there', s413: 'too large', s415: 'wrong type', s422: 'wrong shape', s429: 'too many', s500: 'node error', s501: 'not offered', s503: 'not now',
+    c: { sponsor: 'Sponsor', selfpromo: 'Unpaid/Self Promotion', exclusive_access: 'Exclusive Access', interaction: 'Interaction Reminder', intro: 'Intermission/Intro Animation', outro: 'Endcards/Credits', preview: 'Preview/Recap', filler: 'Filler Tangent/Jokes', music_offtopic: 'Music: Non-Music Section', poi_highlight: 'Highlight', padding: 'Padding / Black Screen', chapter: 'Chapter', hook: 'Hook/Greetings', jumpscare: 'Jumpscare', aigc_voiceover: 'AIGC Voiceover', aigc_script: 'AIGC Script', aigc_video: 'AIGC Video', aigc_overall: 'AIGC Overall' },
+  },
+};
+const root = document.documentElement, $ = id => document.getElementById(id);
+const keep = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
+const zh = () => root.lang === 'zh-CN';
+const t = (k, v) => WORDS[zh() ? 'zh-CN' : 'en'][k].replace(/\{(\w+)\}/g, (_, n) => v[n]);
+const NODE = location.origin;   // every request of the page goes to the node it came from (and the CSP allows no other)
+const REPO = 'https://github.com/MUMU-DADA/bsb-mesh', docUrl = name => `${REPO}/blob/main/docs/${name}${zh() ? '.zh-CN' : ''}.md`;
+let SITES = [];   // the sites this node hosts: a community node may have only one of them (empty: it did not say)
+let FIRST = '';   // the video the first page starts with: the example of /api/skipSegments
+
+// ---------------------------------------------------------------- building the page
+// Everything is made of elements and text, never of HTML in a string: what a node answers holds names
+// and notes that anybody may have written. The page's CSP forbids the other way (`require-trusted-types-for`).
+function el(tag, props, ...kids) {
+  const [name, ...cls] = tag.split('.'), e = document.createElement(name || 'div');
+  const css = [];
+  if (cls.length) e.className = cls.join(' ');
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null) continue;
+    if (k.startsWith('aria-')) e.setAttribute(k, v);
+    else if (v === false) continue;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k.startsWith('--') || k === 'style') css.push(k === 'style' ? v : `${k}:${v}`);
+    else if (k === 'value') e.value = v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  if (css.length) e.style.cssText = css.join(';');
+  e.append(...kids.flat(9).filter(x => x != null && x !== false && x !== ''));
+  return e;
+}
+function icon(name, size = 16) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), u = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  s.setAttribute('class', 'ic'); s.setAttribute('width', size); s.setAttribute('height', size); s.setAttribute('aria-hidden', 'true');
+  u.setAttribute('href', '#i-' + name); s.append(u);
+  return s;
+}
+const show = (id, ...kids) => { $(id).replaceChildren(...kids.flat(9).filter(Boolean)); };
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); return; } catch (_) {}
+  // (A page over plain http has no clipboard of its own.)
+  const a = el('textarea', { value: text, style: 'position:fixed;top:0;opacity:0' }); document.body.append(a); a.select(); document.execCommand('copy'); a.remove();
+}
+function copyBtn(text, what) {
+  const b = el('button.ibtn', { type: 'button', 'aria-label': what || t('copy'), title: what || t('copy') }, icon('copy'));
+  b.addEventListener('click', async () => { await copy(typeof text === 'function' ? text() : text); b.classList.add('done'); b.replaceChildren(icon('done')); setTimeout(() => { b.classList.remove('done'); b.replaceChildren(icon('copy')); }, 1400); });
+  return b;
+}
+const codeBox = (text, wraps) => el('div.cb' + (wraps ? '.wr' : ''), null, el('pre', { tabindex: 0 }, text), copyBtn(text));
+
+// ---- Markdown, as much of it as the guide and the descriptions use
+function inline(src) {
+  const out = [], re = /`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\(((?:https?:\/\/|\/|#)[^)\s]*)\)|\bdocs\/([A-Z]+)\.md\b/g;
+  let m, at = 0;
+  while ((m = re.exec(src))) {
+    out.push(src.slice(at, m.index)); at = re.lastIndex;
+    if (m[1] != null) out.push(el('code', null, m[1]));
+    else if (m[2] != null) out.push(el('b', null, inline(m[2])));
+    else if (m[3] != null) out.push(el('a', { href: m[4], ...(/^http/.test(m[4]) ? { target: '_blank', rel: 'noopener noreferrer' } : {}) }, inline(m[3])));
+    else out.push(el('a', { href: docUrl(m[5]), target: '_blank', rel: 'noopener noreferrer' }, m[0]));
+  }
+  out.push(src.slice(at));
+  return out;
+}
+function markdown(src) {
+  const lines = src.replaceAll('{node}', NODE).replaceAll('{video}', FIRST).replaceAll('{site}', siteOf(FIRST) === 'YouTube' ? '?service=YouTube' : '').split('\n'), out = [];
+  const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+  for (let i = 0; i < lines.length;) {
+    const l = lines[i];
+    if (!l.trim()) { i++; continue; }
+    if (/^```/.test(l)) { const from = ++i; while (i < lines.length && !/^```/.test(lines[i])) i++; out.push(codeBox(lines.slice(from, i++).join('\n'))); continue; }
+    if (/^#+ /.test(l)) { out.push(el('h3', null, inline(l.replace(/^#+ /, '')))); i++; continue; }
+    if (/^\|/.test(l) && /^\|[\s:|-]+$/.test(lines[i + 1] || '')) {
+      const head = cells(l), body = []; i += 2;
+      while (i < lines.length && /^\|/.test(lines[i])) body.push(cells(lines[i++]));
+      out.push(el('div.tw.c' + head.length, null, el('table', null, el('thead', null, el('tr', null, head.map(c => el('th', null, inline(c))))), el('tbody', null, body.map(r => el('tr', null, r.map(c => el('td', null, inline(c)))))))));
+      continue;
+    }
+    const item = /^(?:- |(\d+)\. )/.exec(l);
+    if (item) {
+      const li = [], re = item[1] ? /^\d+\. / : /^- /;
+      while (i < lines.length && re.test(lines[i])) li.push(el('li', null, inline(lines[i++].replace(re, ''))));
+      out.push(el(item[1] ? 'ol' : 'ul', null, li)); continue;
+    }
+    if (/^> /.test(l)) { const p = []; while (i < lines.length && /^> /.test(lines[i])) p.push(lines[i++].slice(2)); out.push(el('blockquote', null, inline(p.join(' ')))); continue; }
+    const p = []; while (i < lines.length && lines[i].trim() && !/^(```|#+ |\||- |\d+\. |> )/.test(lines[i])) p.push(lines[i++]);
+    out.push(el('p', null, inline(p.length ? p.join(' ') : lines[i++])));
+  }
+  return out;
+}
+const GUIDE = [];   // [{ id, title(), body() }] from the blocks of the page
+for (const s of document.querySelectorAll('script[data-guide]')) {
+  const text = s.textContent.trim(); if (!text) continue;
+  let g = GUIDE.find(x => x.id === s.dataset.guide); if (!g) GUIDE.push(g = { id: s.dataset.guide, by: {} });
+  const nl = text.indexOf('\n'); g.by[s.lang] = { title: text.slice(0, nl).replace(/^# /, ''), body: text.slice(nl) };
+}
+const said = g => g.by[root.lang] || Object.values(g.by)[0];
+
+// ---------------------------------------------------------------- the description of the node (OpenAPI)
+let DOC = null, OPS = [], TAGS = [];
+/** What stands at a `$ref`; other values as they are. */
+const at = v => { let n = 0; while (v && v.$ref && n++ < 9) v = v.$ref.slice(2).split('/').reduce((o, k) => o && o[k.replace(/~1/g, '/').replace(/~0/g, '~')], DOC); return v || {}; };
+/** The text of a field (`summary`, `description`, `name`) in the visitor's language, else in English. */
+function words(o, field) {
+  const cn = zh() && o['x-' + field + '-zh'], s = cn || o[field] || '';
+  return { s, lang: zh() && !cn && s ? 'en' : null };
+}
+const prose = (o, field = 'description', cls = 'div.txt') => { const w = words(o, field); return w.s ? el(cls, { lang: w.lang }, markdown(w.s)) : null; };
+const line = (o, field, cls = 'span') => { const w = words(o, field); return el(cls, { lang: w.lang }, w.s); };
+/** An address that is too long for its line breaks behind a slash or before a capital letter. */
+const soft = kids => [kids].flat().flatMap(k => typeof k === 'string' ? k.replace(/\/|[a-z](?=[A-Z])/g, '$&\n').split('\n').flatMap((x, i) => i ? [el('wbr'), x] : [x]) : [k]);
+/** An address as the list shows it: without the part that all its neighbours share. */
+const short = p => p.replace(/^\/(api|mesh\/v1)\//, '');
+function read(doc) {
+  DOC = doc; OPS = [];
+  for (const [path, item] of Object.entries(doc.paths)) for (const [method, op] of Object.entries(item)) {
+    if (!op.operationId) continue;
+    // An example that belongs to a site stands under the site's name. A request takes all of them from one
+    // site: the first that this node hosts, in the order of the description.
+    const all = (op.parameters || []).map(at), names = all.map(p => Object.keys(p.examples || {})).reduce((a, b) => b.length > a.length ? b : a, ['']), site = names.find(n => SITES.includes(n)) || names[0];
+    const params = all.map(p => p.examples ? { ...p, example: (p.examples[site] || {}).value } : p).sort((a, b) => !!b.required - !!a.required);
+    const media = op.requestBody && (op.requestBody.content || {})['application/json'];
+    // Whether it changes anything: what is not a GET does, unless the description says otherwise.
+    OPS.push({ id: op.operationId, path, method, op, params, media, tag: op.tags[0], writes: op['x-writes'] ?? method !== 'get' });
+  }
+  TAGS = doc.tags.map(x => ({ ...x, id: 'g-' + x.name.replace(/\W+/g, '-'), ops: OPS.filter(o => o.tag === x.name) })).filter(x => x.ops.length);
+  OPS = TAGS.flatMap(x => x.ops);
+  FIRST = String(OPS.find(o => o.path === '/api/skipSegments' && o.method === 'get').params.find(p => p.name === 'videoID').example);
+}
+const tagName = x => { const w = words(x, 'name').s; return w[0].toUpperCase() + w.slice(1); };
+const offered = o => o.tag !== 'not offered';
+const verb = o => el('span.m' + (o.writes && offered(o) ? '.w' : ''), null, o.method.toUpperCase());
+
+// ---- types, fields and samples of a schema
+const merged = s => { s = at(s); return s.allOf ? s.allOf.map(merged).reduce((a, b) => ({ ...a, ...b, properties: { ...a.properties, ...b.properties }, required: [...(a.required || []), ...(b.required || [])] }), { type: 'object' }) : s; };
+const isNull = s => at(s).type === 'null';
+function typeOf(s) {
+  s = merged(s);
+  if (s.oneOf) return [...new Set(s.oneOf.map(typeOf))].join(' | ');
+  const kinds = [].concat(s.type || []);
+  return kinds.map(k => k === 'array' ? typeOf(s.items || {}) + '[]' : k).join(' | ') || t('any');
+}
+/** What to call one of several shapes: the name it has in the description, else its first fields. */
+const nameOf = s => s.$ref ? s.$ref.split('/').pop() : s.items ? nameOf(s.items) + '[]' : s.properties ? `{ ${Object.keys(s.properties).slice(0, 3).join(', ')} }` : typeOf(s);
+function limits(s) {
+  s = at(s); const out = [];
+  if (s.enum) out.push(s.enum.map(v => el('code', null, String(v))).flatMap((c, i) => i ? [' ', c] : [c]));
+  if (s.minimum != null && s.maximum != null) out.push(`${t('range')} ${s.minimum}–${s.maximum}`);
+  if (s.pattern) out.push(el('code', null, s.pattern));
+  return out;
+}
+/** The fields of a schema as a list that folds out; null when it has none. */
+function fieldList(s, depth = 0) {
+  s = merged(s);
+  if (depth > 7) return null;
+  if ([].concat(s.type || []).includes('array')) return fieldList(s.items || {}, depth);
+  if (s.oneOf) {
+    const kinds = s.oneOf.filter(x => !isNull(x)); if (kinds.length === 1) return fieldList(kinds[0], depth);
+    const lists = kinds.map(k => [nameOf(k), fieldList(k, depth + 1)]);
+    return lists.some(x => x[1]) ? el('ul.fs', null, el('li.or', null, t('either')), lists.map(([n, f]) => el('li', null, f ? el('details.kids', null, el('summary', null, n), f) : el('div.r', null, el('span', null, n))))) : null;
+  }
+  const rows = Object.entries(s.properties || {}).map(([k, v]) => [k, v, (s.required || []).includes(k)]);
+  if (s.additionalProperties && typeof s.additionalProperties === 'object') rows.push([t('anyKey'), s.additionalProperties, false]);
+  if (!rows.length) return null;
+  return el('ul.fs', null, rows.map(([k, v, must]) => {
+    const inner = fieldList(v, depth + 1), full = { ...at(v), ...v };
+    return el('li', null, el('div.r', null, el('b', null, k), el('span', null, typeOf(v)), must && el('em', null, t('need')), limits(v).map(x => el('span', null, x))), prose(full), inner && el('details.kids', { open: depth < 1 && Object.keys(merged(v).properties || merged(merged(v).items || {}).properties || {}).length < 10 }, el('summary', null, t('fields')), inner));
+  }));
+}
+/** A value of that shape: the example of the description where there is one. */
+function sample(s, depth = 0) {
+  s = merged(s);
+  if ('example' in s) return s.example;
+  if (s.examples) return s.examples[0];
+  if ('default' in s) return s.default;
+  if (s.enum) return s.enum[0];
+  if (s.oneOf) return sample(s.oneOf.find(x => !isNull(x)) || {}, depth);
+  const kind = [].concat(s.type || 'object')[0];
+  if (kind === 'array') return depth > 6 ? [] : Array.from({ length: s.minItems || 1 }, () => sample(s.items || {}, depth + 1));
+  if (kind === 'object') return depth > 6 ? {} : Object.fromEntries(Object.entries(s.properties || {}).map(([k, v]) => [k, sample(v, depth + 1)]));
+  return { string: '…', integer: 0, number: 0, boolean: false }[kind] ?? null;
+}
+
+// ---------------------------------------------------------------- JSON on the stage
+/** JSON as a person writes it: what is short stays on one line. */
+function pretty(v, pad = '') {
+  const flat = JSON.stringify(v);
+  if (v === null || typeof v !== 'object' || !Object.keys(v).length) return flat;
+  if (flat.length + pad.length < 58 && !Object.values(v).some(x => x && typeof x === 'object')) return flat.replace(/("(?:\\.|[^"\\])*")|([,:])/g, (_, s, p) => s || p + ' ');
+  const deeper = pad + '  ', all = Array.isArray(v) ? v.map(x => deeper + pretty(x, deeper)) : Object.entries(v).map(([k, x]) => `${deeper}${JSON.stringify(k)}: ${pretty(x, deeper)}`);
+  return `${Array.isArray(v) ? '[' : '{'}\n${all.join(',\n')}\n${pad}${Array.isArray(v) ? ']' : '}'}`;
+}
+function coloured(text) {
+  const out = document.createDocumentFragment(), re = /("(?:\\.|[^"\\])*")(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g; let m, from = 0;
+  while ((m = re.exec(text))) {
+    out.append(text.slice(from, m.index)); from = re.lastIndex;
+    out.append(el('span.' + (m[2] ? 'j-k' : m[1] ? 'j-s' : /^[tfn]/.test(m[0]) ? 'j-l' : 'j-n'), null, m[1] || m[0]), m[2] || '');
+  }
+  out.append(text.slice(from));
+  return out;
+}
+const MOST = 60;   // KB of an answer that are drawn; copying takes all of it
+function drawn(text, json) {
+  if (json) try { text = pretty(JSON.parse(text)); } catch (_) { json = false; }
+  const cut = text.length > MOST * 1024, part = cut ? text.slice(0, text.lastIndexOf('\n', MOST * 1024) + 1 || MOST * 1024) : text;
+  return { text, kids: [json ? coloured(part) : part, cut && el('span.j-x', null, '\n' + t('cut', { n: MOST }))].filter(Boolean) };
+}
+const kb = n => n < 1000 ? `${n} B` : `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+
+// ---------------------------------------------------------------- asking the node
+/** One request to this node, and where its time went. */
+async function ask(url, init) {
+  const stop = new AbortController(), late = setTimeout(() => stop.abort(), 30000), t0 = performance.now();
+  if (init.hand) init.hand(stop);
+  try {
+    const r = await fetch(url, { method: init.method, headers: init.body != null ? { 'Content-Type': 'application/json' } : {}, body: init.body, cache: 'no-store', credentials: 'omit', signal: stop.signal });
+    const t1 = performance.now(), text = await r.text(), t2 = performance.now();
+    const told = Object.fromEntries([...(r.headers.get('server-timing') || '').matchAll(/(\w+);dur=([\d.]+)/g)].map(m => [m[1], +m[2]]));
+    // What an edge cache hands out carries the times of the moment the node made it: not of this request.
+    const edge = /^(HIT|STALE|UPDATING)$/.test(r.headers.get('cf-cache-status') || '');
+    const node = edge || told.node == null ? null : Math.min(told.node, t1 - t0), queue = node == null ? null : Math.min(told.queue || 0, node);
+    return { status: r.status, text, type: (r.headers.get('content-type') || '').split(';')[0], size: new Blob([text]).size, edge, all: t2 - t0, way: t1 - t0 - (node || 0), queue, work: node == null ? null : node - queue, load: t2 - t1 };
+  } finally { clearTimeout(late); }
+}
+const ms = v => v < 10 && v > 0 ? String(Math.round(v * 10) / 10) : String(Math.round(v));
+
+// ---------------------------------------------------------------- the first page: from a video to its segments
+const K = new Uint32Array(64), H0 = new Uint32Array(8);
+for (let n = 2, i = 0; i < 64; n++) { let prime = true; for (let d = 2; d * d <= n; d++) if (n % d === 0) { prime = false; break; } if (prime) { if (i < 8) H0[i] = (n ** .5 % 1) * 2 ** 32; K[i++] = (n ** (1 / 3) % 1) * 2 ** 32; } }
+/** SHA-256 in hex. (The browser's own is missing on pages over plain http, which is how many nodes are opened at home.) */
+function sha256(text) {
+  const src = new TextEncoder().encode(text), len = (src.length + 9 + 63 >> 6) << 6, b = new Uint8Array(len), v = new DataView(b.buffer), h = H0.slice(), w = new Uint32Array(64), rot = (x, n) => x >>> n | x << 32 - n;
+  b.set(src); b[src.length] = 128; v.setUint32(len - 4, src.length * 8);
+  for (let o = 0; o < len; o += 64) {
+    for (let i = 0; i < 64; i++) w[i] = i < 16 ? v.getUint32(o + 4 * i) : w[i - 16] + (rot(w[i - 15], 7) ^ rot(w[i - 15], 18) ^ w[i - 15] >>> 3) + w[i - 7] + (rot(w[i - 2], 17) ^ rot(w[i - 2], 19) ^ w[i - 2] >>> 10);
+    let [a, c, d, e, f, g, j, k] = h;
+    for (let i = 0; i < 64; i++) {
+      const x = k + (rot(f, 6) ^ rot(f, 11) ^ rot(f, 25)) + (f & g ^ ~f & j) + K[i] + w[i] | 0, y = (rot(a, 2) ^ rot(a, 13) ^ rot(a, 22)) + (a & c ^ a & d ^ c & d) | 0;
+      k = j; j = g; g = f; f = e + x | 0; e = d; d = c; c = a; a = x + y | 0;
+    }
+    [a, c, d, e, f, g, j, k].forEach((x, i) => { h[i] += x; });
+  }
+  return [...h].map(x => x.toString(16).padStart(8, '0')).join('');
+}
+const KOLOR = { sponsor: 1, intro: 2, outro: 3, selfpromo: 4, interaction: 5, poi_highlight: 6 };   // as in the console
+const clock = s => { s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
+const idIn = v => { const m = /\bBV[0-9A-Za-z]{10}(?![0-9A-Za-z])/.exec(v) || /(?:[?&]v=|youtu\.be\/|\/shorts\/|\/embed\/)([\w-]{11})(?![\w-])/.exec(v); return m ? m[1] || m[0] : v.trim(); };
+const siteOf = id => /^BV[0-9A-Za-z]{10}$/.test(id) ? 'Bilibili' : /^[\w-]{11}$/.test(id) ? 'YouTube' : null;
+let video = null, walked = null;   // the id in the field, and what the node said about it
+function firstStage() {
+  if (video === null) video = FIRST;
+  const input = el('input', { value: video, 'aria-label': t('vidHelp'), title: t('vidHelp'), spellcheck: 'false', autocomplete: 'off', autocapitalize: 'off' }), hash = el('div.hash.huge'), note = el('p', { role: 'status' }), req = el('div.req'), ans = el('dd'), film = el('div.film');
+  let wait = 0, turn = 0;
+  const draw = () => {
+    const id = video, site = siteOf(id), h = site && sha256(id), my = ++turn;
+    note.className = site ? '' : 'bad'; note.textContent = site ? t('out4') : t('badVid');
+    hash.replaceChildren(...(site ? [el('b', null, h.slice(0, 4)), h.slice(4)] : ['…']));
+    if (!site) { req.replaceChildren('…'); ans.replaceChildren('…'); film.replaceChildren(); return; }
+    const path = `/api/skipSegments/${h.slice(0, 4)}${site === 'YouTube' ? '?service=YouTube' : ''}`, small = el('small', null, t('busy'));
+    req.replaceChildren(el('a', { href: '#get_api_skipSegments_prefix' }, 'GET /api/skipSegments/', el('b', null, h.slice(0, 4)), site === 'YouTube' ? '?service=YouTube' : ''), small);
+    const tell = r => {
+      if (my !== turn) return;
+      let list = null; try { list = r.status === 404 ? [] : JSON.parse(r.text); } catch (_) {}
+      if (!Array.isArray(list)) { small.textContent = `${r.status} ${r.text.slice(0, 160)}`; ans.replaceChildren('…'); film.replaceChildren(); return; }
+      small.textContent = `${r.status} · ${list.length === 1 && !zh() ? t('video1') : t('videos', { n: list.length })} · ${ms(r.all)} ms`;
+      if (list.length) note.textContent = t('outN', { n: list.length });
+      timeline((list.find(v => v.videoID === id) || {}).segments || [], ans, film, !walked || walked.id !== id);
+      walked = { id, r };
+    };
+    if (walked && walked.id === id) return tell(walked.r);
+    ans.replaceChildren('…'); film.replaceChildren();
+    ask(NODE + path, { method: 'GET' }).then(tell, () => { if (my === turn) small.textContent = t('failed'); });
+  };
+  input.addEventListener('input', () => { const id = idIn(input.value); if (id !== input.value.trim()) input.value = id; if (id === video) return; video = id; clearTimeout(wait); turn++; wait = setTimeout(draw, siteOf(id) ? 120 : 500); });
+  input.addEventListener('focus', () => input.select());
+  queueMicrotask(draw);
+  return el('div.stage', null,
+    el('div.sh', null, el('div', null, el('h1', { tabindex: -1 }, t('title')), el('p', null, t('intro'))), el('a.btn', { href: '/openapi.json', target: '_blank', rel: 'noopener' }, 'openapi.json')),
+    el('dl.walk', null, el('dt', null, t('vid')), el('dd', null, el('label.vid.huge', null, input, icon('pen', 20))), el('dt', null, t('hash')), el('dd', null, hash, note), el('dt', null, t('ask')), el('dd', null, req), el('dt', null, t('ans')), ans, film));
+}
+/** The segments on the bar of their video. The head runs through once and leaps over them, as in a client. */
+function timeline(all, ans, film, plays) {
+  const segs = all.filter(s => s.actionType !== 'full').sort((a, b) => a.segment[0] - b.segment[0]), end = Math.max(1, ...all.map(s => Math.max(s.videoDuration || 0, s.segment[1])));
+  if (!all.length) { ans.replaceChildren(t('noSeg')); film.replaceChildren(); return; }
+  const leaps = []; for (const s of segs) if (s.actionType === 'skip') { const last = leaps[leaps.length - 1]; if (last && s.segment[0] <= last[1]) last[1] = Math.max(last[1], s.segment[1]); else leaps.push([...s.segment]); }
+  const gone = leaps.reduce((n, [a, b]) => n + b - a, 0), pc = v => Math.min(100, v / end * 100) + '%', name = c => WORDS[zh() ? 'zh-CN' : 'en'].c[c] || c, colour = s => `var(--k${KOLOR[s.category] || 0})`;
+  ans.replaceChildren(gone > 0 ? (all.length === 1 && !zh() ? t('found1', { t: clock(gone) }) : t('found', { n: all.length, t: clock(gone) })) : (all.length === 1 && !zh() ? t('found01') : t('found0', { n: all.length })));
+  const head = el('i.hd', { style: 'left:100%' });
+  film.replaceChildren(
+    ...(segs.length ? [el('div.bar', null, segs.map(s => el(s.actionType === 'poi' ? 'i.pt' : 'i', { '--c': colour(s), style: `left:${pc(s.segment[0])};${s.actionType === 'poi' ? '' : `width:${pc(s.segment[1] - s.segment[0])}`}` })), head), el('div.ends', null, el('span', null, '0:00'), el('span', null, clock(end)))] : []),
+    el('ul', null, all.map(s => el('li', null, el('i.sw', { '--c': colour(s) }), name(s.category), el('small', null, s.actionType === 'full' ? t('full') : s.actionType === 'poi' ? clock(s.segment[0]) : `${clock(s.segment[0])}–${clock(s.segment[1])}`)))));
+  const watched = end - gone;
+  if (!plays || !segs.length || !leaps.length || watched <= 0 || !head.animate || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const frames = [{ left: '0%', offset: 0 }]; let seen = 0, pos = 0;
+  for (const [a, b] of leaps) { seen += a - pos; const o = Math.min(1, seen / watched); frames.push({ left: pc(a), offset: o }, { left: pc(b), offset: Math.min(1, o + .012) }); pos = b; }
+  frames.push({ left: '100%', offset: 1 });
+  for (let i = 1; i < frames.length; i++) frames[i].offset = Math.max(frames[i].offset, frames[i - 1].offset);
+  head.animate(frames, { duration: 5200, delay: 350, fill: 'backwards' });
+}
+function firstPage() {
+  return [firstStage(),
+    GUIDE.map(g => el('section.sec', { id: g.id, lang: g.by[root.lang] ? null : Object.keys(g.by)[0] }, el('div.sec-h', null, el('h2', null, said(g).title)), el('div.txt', null, markdown(said(g).body)))),
+    el('section.sec', { id: 'all' }, el('h2', null, t('all')), TAGS.map(x => el('div.grp', { id: x.id }, el('h3', null, tagName(x)), line(x, 'description', 'p'), el('ul.ops', null, x.ops.map(o => el('li', null, el('a', { href: '#' + o.id }, verb(o), el('span.p', null, soft(o.path)), line(o.op, 'summary', 'span.s')))))))) ];
+}
+
+// ---------------------------------------------------------------- one request
+const typed = new Map();   // what the visitor filled in, by request: kept while the page is open, never stored
+const LANGS = { curl: 'curl', js: 'JavaScript', py: 'Python' };
+let codeIn = 'curl', stopNow = null;
+function valuesOf(o) {
+  if (!typed.has(o.id)) typed.set(o.id, { ...Object.fromEntries(o.params.map(p => [p.name, p.example != null ? String(p.example) : ''])), body: o.media ? pretty('example' in o.media ? o.media.example : sample(o.media.schema || {})) : null });
+  return typed.get(o.id);
+}
+const enc = v => encodeURIComponent(v).replace(/%2C/g, ',').replace(/%3A/g, ':');
+function addressOf(o, v) {
+  const path = o.path.replace(/\{(\w+)\}/g, (_, n) => v[n] ? enc(v[n]) : `{${n}}`), q = o.params.filter(p => p.in === 'query' && v[p.name] !== '').map(p => `${p.name}=${enc(v[p.name])}`).join('&');
+  return NODE + path + (q ? '?' + q : '');
+}
+function codeOf(o, v, lang) {
+  const url = addressOf(o, v), post = o.method !== 'get', sh = s => `'${s.replace(/'/g, `'\\''`)}'`, isJson = Object.values(o.op.responses).some((r, i) => !i && (at(r).content || {})['application/json']);
+  let body = v.body, value; try { value = body ? JSON.parse(body) : undefined; body = body && JSON.stringify(value); } catch (_) {}
+  if (lang === 'js') return `const res = await fetch(${JSON.stringify(url)}${post ? `, {\n  method: '${o.method.toUpperCase()}',${body ? `\n  headers: { 'Content-Type': 'application/json' },\n  body: ${value === undefined ? JSON.stringify(body) : `JSON.stringify(${pretty(value, '  ')})`},` : ''}\n}` : ''});\nconst data = await res.${isJson ? 'json' : 'text'}();`;
+  if (lang === 'py') return `import requests\n\nres = requests.${o.method}(${JSON.stringify(url)}, ${body ? (value === undefined ? `data=${JSON.stringify(body)}, ` : `json=${pretty(value).replace(/"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b/g, w => ({ true: 'True', false: 'False', null: 'None' })[w] || w)}, `) : ''}timeout=10)\ndata = res.${isJson ? 'json()' : 'text'}`;
+  return `curl ${post ? `-X ${o.method.toUpperCase()} ` : ''}${sh(url)}${body ? ` \\\n  -H 'Content-Type: application/json' \\\n  -d ${sh(body)}` : ''}`;
+}
+const mood = s => s < 400 ? 'good' : s < 500 ? 'warn' : 'bad';
+function opStage(o, changed) {
+  const v = valuesOf(o), live = !o.writes, fields = new Map();
+  const field = p => {
+    const s = at(p.schema || {}), id = 'f-' + p.name, w = words(p, 'description');
+    const input = s.enum ? el('select', { id }, !p.required && el('option', { value: '' }, '—'), s.enum.map(x => el('option', { value: x, selected: String(x) === v[p.name] }, String(x)))) : el('input', { id, value: v[p.name], placeholder: s.examples ? s.examples.slice(0, 3).join(' / ') : ' ', spellcheck: 'false', autocomplete: 'off', autocapitalize: 'off', inputmode: s.type === 'integer' ? 'numeric' : null, list: s.examples ? id + '-l' : null, 'aria-describedby': w.s ? id + '-h' : null });
+    if (s.enum && !v[p.name] && p.required) v[p.name] = String(s.enum[0]);
+    input.addEventListener('input', () => { v[p.name] = input.value.trim(); input.classList.remove('miss'); changed(); });
+    input.addEventListener('keydown', e => { if (e.key === 'Enter' && live && !e.isComposing) run(); });
+    fields.set(p, input);
+    // Its help stays until another field is entered: if it went with the focus, the play button would move away under the press.
+    return el('div.fld', { onfocusin: e => { for (const f of e.currentTarget.closest('.pl').querySelectorAll('.fld.on')) f.classList.remove('on'); e.currentTarget.classList.add('on'); } }, el('label', { for: id }, p.name, p.required && el('small', null, t('need')), el('small.t', null, typeOf(s))), input, s.examples && el('datalist', { id: id + '-l' }, s.examples.map(x => el('option', { value: typeof x === 'string' ? x : JSON.stringify(x) }))), w.s && el('div.help', { id: id + '-h', lang: w.lang }, inline(w.s)));
+  };
+  const first = o.params.filter((p, i) => p.required || p.example != null || (!o.media && i < 3)), rest = o.params.filter(p => !first.includes(p));
+  const area = o.media && el('textarea', { id: 'f-body', spellcheck: 'false', value: v.body }); if (area) area.addEventListener('input', () => { v.body = area.value; changed(); });
+  const flds = el('div.flds', null, first.map(field), rest.length > 0 && el('details.more', null, el('summary', null, t('more', { n: rest.length })), el('div.flds', null, rest.map(field))), area && el('div.fld', null, el('label', { for: 'f-body' }, t('body'), el('small.t', null, 'JSON')), area));
+
+  // The answer: how one looks until there is a real one.
+  const ok = at(o.op.responses['200'] || Object.values(o.op.responses)[0]), shape = (ok.content || {})['application/json'], pre = el('pre.soft', { tabindex: 0 }), head = el('div.ans-h', { role: 'status' });
+  let shown = '';
+  const paint = (text, json) => { const d = drawn(text, json); shown = d.text; pre.replaceChildren(...d.kids); pre.scrollTop = 0; };
+  head.append(el('span', null, t('sample')), copyBtn(() => shown));
+  paint(shape ? JSON.stringify('example' in shape ? shape.example : sample(shape.schema || {})) : ok.content ? '…' : '', !!shape);
+
+  const bar = el('div.bar', { 'aria-hidden': 'true' }, el('i'), el('i.hd')), sum = el('div.sum'), lg = el('div.lg', { role: 'status' }, t('idle')), go = el('button.play', { type: 'button', 'aria-label': t('send'), title: t('send') }, icon('play', 22)), ctl = el('div.ctl.idle', null, go, bar, sum, lg);
+  let mine = null;
+  async function run() {
+    const missing = [...fields].filter(([p, f]) => p.required && !v[p.name] && (f.classList.add('miss'), true)); if (missing.length) { missing[0][1].focus(); lg.replaceChildren(t('fill')); return; }
+    if (mine) mine.abort();
+    let hand; const mark = {}; run.turn = mark;
+    ctl.className = 'ctl idle'; bar.replaceChildren(el('i'), el('i.hd')); void bar.offsetWidth; ctl.className = 'ctl busy'; sum.replaceChildren(); lg.replaceChildren(t('busy')); go.replaceChildren(icon('stop', 22)); go.title = t('stop'); go.setAttribute('aria-label', t('stop'));
+    try {
+      const r = await ask(addressOf(o, v), { method: o.method.toUpperCase(), body: o.method === 'get' ? null : v.body, hand: c => { hand = mine = stopNow = c; } });
+      if (run.turn !== mark) return;
+      const parts = r.edge ? [['way', r.all, 'var(--k2)']] : [['way', r.way, 'var(--s1)'], ['queue', r.queue, 'var(--warn)'], ['work', r.work, 'var(--save)'], ['load', r.load, 'var(--k5)']].filter(p => p[1] != null);
+      bar.replaceChildren(...parts.filter(p => p[1] > 0).map(p => el('i', { '--c': p[2], style: `flex-grow:${p[1].toFixed(2)}` })), el('i.hd'));
+      sum.replaceChildren(ms(r.all), el('small', null, 'ms')); ctl.className = 'ctl done';
+      lg.replaceChildren(...parts.map(([k, n, c]) => el('span', null, el('i.sw', { '--c': c }), `${t(k)} ${ms(n)} ms`)), ...(r.edge ? [t('edge')] : []));
+      head.replaceChildren(el('span.st.' + mood(r.status), null, String(r.status)), el('span', null, t('real')), el('span', null, kb(r.size)), copyBtn(() => shown));
+      pre.classList.toggle('soft', !r.text); if (r.text) paint(r.text, /json/.test(r.type) || /^\s*[[{]/.test(r.text)); else { shown = ''; pre.replaceChildren(t('empty')); }
+      changed(r.status);
+    } catch (_) {
+      if (run.turn !== mark) return;
+      ctl.className = 'ctl idle'; lg.replaceChildren(t(hand && hand.byHand ? 'idle' : 'failed'));
+    } finally {
+      if (run.turn === mark) { mine = null; go.replaceChildren(icon('play', 22)); go.title = t('send'); go.setAttribute('aria-label', t('send')); }
+    }
+  }
+  go.addEventListener('click', () => { if (mine) { mine.byHand = true; mine.abort(); } else run(); });
+  // A request that only reads plays as soon as it is opened, when everything it needs is filled in.
+  if (live && o.params.every(p => !p.required || v[p.name])) queueMicrotask(run);
+
+  const none = !o.params.length && !area;
+  return el('div.stage', null,
+    el('div.sh', null, el('div', null, line(o.op, 'summary', 'h1'), el('div.addr', null, verb(o), el('span', null, soft(o.path.split(/(\{\w+\})/).map(x => /^\{/.test(x) ? el('i', null, x) : x))), copyBtn(() => addressOf(o, v)))), el('span.tag' + (o.writes && offered(o) ? '.w' : ''), null, t(!offered(o) ? 'gone' : o.writes ? 'write' : 'read'))),
+    el('div.pl' + (none ? '.bare' : ''), null, !none && flds, el('div.ans', null, head, pre)),
+    live ? ctl : offered(o) && el('div.hold', null, el('p', null, t('holdW')), (() => { const b = el('button.btn.pri', { type: 'button' }, icon('copy'), t('copyCmd')); b.addEventListener('click', async () => { await copy(codeOf(o, v, 'curl')); b.lastChild.textContent = t('copied'); setTimeout(() => { b.lastChild.textContent = t('copyCmd'); }, 1400); }); return b; })()));
+}
+function opPage(o) {
+  const v = valuesOf(o), code = el('div'), codes = new Map();
+  const draw = () => code.replaceChildren(codeBox(codeOf(o, v, codeIn), true));
+  const seg = el('div.seg', { role: 'group', 'aria-label': t('code') }, Object.entries(LANGS).map(([k, n]) => el('button', { type: 'button', 'aria-pressed': k === codeIn, onclick: e => { codeIn = k; for (const b of e.target.parentNode.children) b.setAttribute('aria-pressed', b === e.target); draw(); } }, n)));
+  const stage = opStage(o, status => { draw(); if (status) codes.forEach((li, c) => li.classList.toggle('here', c === String(status))); });
+  draw();
+  const param = p => { const lim = limits(p.schema || {}); return el('li', null, el('div.nm', null, el('b', null, p.name), p.required && el('em', null, t('need')), el('small', null, `${t(p.in === 'path' ? 'inPath' : 'inQuery')} · ${typeOf(p.schema || {})}`)), el('div', null, prose(p), lim.length > 0 && el('div.ex', null, lim.flatMap((x, i) => i ? [' · ', x] : [x])), p.example != null && el('div.ex', null, t('eg'), el('code', null, String(p.example))))); };
+  const answer = ([c, r]) => {
+    r = at(r); const media = Object.entries(r.content || {}), li = el('li', { '--c': `var(--${{ good: 'save', warn: 'warn', bad: 'bad-ink' }[mood(+c)]})` }, el('div.nm', null, el('div.code', null, el('b', null, c), el('small', null, WORDS.en['s' + c] ? t('s' + c) : '')), media.length > 0 && el('small', null, media.map(([m]) => m).join(' · '))),
+      el('div', null, prose(r), media.map(([, m]) => { const f = m.schema && fieldList(m.schema); return f && el('details.sch', { open: c === '200' }, el('summary', null, `${t('fields')} · ${typeOf(m.schema)}`), f); })));
+    codes.set(c, li); return li;
+  };
+  const i = OPS.indexOf(o), step = (x, k) => x && el('a', { href: '#' + x.id }, el('small', null, t(k)), el('span.p', null, `${x.method.toUpperCase()} ${x.path}`));
+  const bodyFields = o.media && fieldList(o.media.schema || {});
+  return [stage,
+    (w => w && (w.classList.add('lead'), w))(prose(o.op)),
+    el('section.sec', null, el('div.sec-h', null, el('h2', null, t('code')), seg), code),
+    o.params.length > 0 && el('section.sec', null, el('div.sec-h', null, el('h2', null, t('params'))), el('ul.rows', null, o.params.map(param))),
+    bodyFields && el('section.sec', null, el('div.sec-h', null, el('h2', null, t('body'))), prose(o.op.requestBody), bodyFields),
+    el('section.sec', null, el('div.sec-h', null, el('h2', null, t('answers'))), el('ul.rows', null, Object.entries(o.op.responses).sort(([a], [b]) => a - b).map(answer))),
+    el('nav.hop', null, step(OPS[i - 1], 'prev'), step(OPS[i + 1], 'next'))];
+}
+
+// ---------------------------------------------------------------- the list on the left
+const opened = new Set();   // the groups the visitor unfolded
+function marked(text, q) {
+  const i = q ? text.toLowerCase().indexOf(q) : -1;
+  return i < 0 ? text : [text.slice(0, i), el('mark', null, text.slice(i, i + q.length)), text.slice(i + q.length)];
+}
+/** Whether a request has to do with what is searched for: its address and name first, then its parameters and texts. */
+function rank(o, q) {
+  if (short(o.path).toLowerCase().startsWith(q)) return 4;
+  if (`${o.path} ${o.method} ${o.op.summary} ${o.op['x-summary-zh'] || ''}`.toLowerCase().includes(q)) return 3;
+  if (o.params.some(p => p.name.toLowerCase().includes(q))) return 2;
+  return `${o.op.description || ''} ${o.op['x-description-zh'] || ''} ${o.params.map(p => (p.description || '') + (p['x-description-zh'] || '')).join(' ')}`.toLowerCase().includes(q) ? 1 : 0;
+}
+function drawList() {
+  const now = location.hash.slice(1), q = $('q').value.trim().toLowerCase();
+  if (!DOC) return show('tree');
+  const entry = (o, long) => el('li', null, el('a', { href: '#' + o.id, title: words(o.op, 'summary').s, 'aria-current': o.id === now ? 'page' : null }, verb(o), el('span', null, el('span.p', null, soft(marked(short(o.path), q))), long && el('small', null, marked(words(o.op, 'summary').s, q)))));
+  if (q) {
+    const found = OPS.map(o => [rank(o, q), o]).filter(x => x[0]).sort((a, b) => b[0] - a[0]);
+    return show('tree', found.length ? el('ul', null, found.map(x => entry(x[1], true))) : el('p.none', null, t('none', { q: $('q').value.trim() })));
+  }
+  const open = TAGS.find(x => x.ops.some(o => o.id === now)); if (open) opened.add(open.id);
+  show('tree', el('p.cap', null, el('a', { href: '#' }, t('guide'))), el('ul', null, GUIDE.map(g => el('li', null, el('a', { href: '#' + g.id, 'data-spy': g.id }, said(g).title)))),
+    el('p.cap', null, el('a', { href: '#all' }, t('all'))), TAGS.map(x => { const d = el('details', { open: opened.has(x.id) }, el('summary', null, icon('next', 13), tagName(x), el('small', null, String(x.ops.length))), el('ul', null, x.ops.map(o => entry(o)))); d.addEventListener('toggle', () => { d.open ? opened.add(x.id) : opened.delete(x.id); }); return d; }));
+  spy();
+}
+/** On the first page the play head stands at the section that is being read. */
+function spy() {
+  const links = [...document.querySelectorAll('[data-spy]')]; if (!links.length) return;
+  const secs = links.map(a => $(a.dataset.spy)), edge = innerHeight * .4; let at = -1;
+  secs.forEach((s, i) => { if (s && s.getBoundingClientRect().top < edge) at = i; });
+  const all = $('all'); if (all && all.getBoundingClientRect().top < edge) at = -1;
+  links.forEach((a, i) => { if (i === at) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current'); });
+}
+
+// ---------------------------------------------------------------- which page is on
+let page = null, places = new Map(), fresh = false, wasAt = 0;
+function drawPage() {
+  if (stopNow) { stopNow.byHand = true; stopNow.abort(); stopNow = null; }
+  const o = OPS.find(x => x.id === location.hash.slice(1));
+  document.title = `${o ? short(o.path) + ' · ' : ''}BSB-Mesh ${t('title')}`;
+  show('main', el('div.view', null, (o ? opPage(o) : firstPage()).flat(9).filter(Boolean)));
+  page = o ? o.id : '';
+}
+function route() {
+  if (!DOC) return;
+  const id = location.hash.slice(1), next = OPS.some(o => o.id === id) ? id : '', was = page;
+  if (next !== was) { if (was !== null) places.set(was, wasAt); drawPage(); }
+  drawList(); fold(false);
+  const mark = !next && id && $(id);
+  if (mark) mark.scrollIntoView();
+  else if (next !== was) scrollTo(0, fresh || was === null ? 0 : places.get(next) || 0);
+  else if (fresh) scrollTo(0, 0);
+  if (fresh && next !== was) { const h = document.querySelector('#main h1'); if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); } }
+  const cur = document.querySelector('.tree [aria-current="page"]'); if (cur) cur.scrollIntoView({ block: 'nearest' });
+  fresh = false; wasAt = scrollY;
+}
+function fold(open) { root.classList.toggle('open', open); $('menu').setAttribute('aria-expanded', open); }
+function words1() {   // what stands outside the list and the page
+  $('back').textContent = t('back'); $('here').textContent = t('title'); $('skip').textContent = t('skip'); $('shut').setAttribute('aria-label', t('shut')); $('side').setAttribute('aria-label', t('list'));
+  $('menu').replaceChildren(icon('menu'), t('menu')); $('q').placeholder = t('find'); $('q').setAttribute('aria-label', t('find'));
+  $('lang').textContent = zh() ? 'EN' : '中文'; $('lang').lang = zh() ? 'en' : 'zh-CN';
+  const dark = root.dataset.theme === 'dark'; $('theme').replaceChildren(icon(dark ? 'sun' : 'moon')); $('theme').title = t('theme'); $('theme').setAttribute('aria-label', t('theme'));
+  const [a, b] = t('from', { f: '\n', v: DOC ? DOC.info.version : '' }).split('\n'), out = (n, u) => el('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, n);
+  show('foot', DOC && el('span', null, a, el('a', { href: '/openapi.json' }, 'openapi.json'), b), out(t('proto'), docUrl('PROTOCOL')), out(t('use'), docUrl('CLIENTS')), out(t('src'), REPO));
+}
+async function start() {
+  const slow = setTimeout(() => show('main', el('div.stage.wait', null, t('wait'))), 250);
+  words1();
+  try {
+    const sites = fetch(NODE + '/api/capabilities').then(r => r.json()).then(c => c.enabledServices || []).catch(() => []);
+    // Asked for anew each time: a browser may keep the file for an hour, and after an update of the node
+    // the page would be drawn from the description of the version before.
+    const r = await fetch(NODE + '/openapi.json', { cache: 'no-cache' }); if (!r.ok) throw r.status;
+    const doc = await r.json();
+    SITES = await Promise.race([sites, new Promise(f => setTimeout(f, 400, []))]);   // (known to the node by heart; should it be late, the page goes on without)
+    read(doc);
+  } catch (_) {
+    clearTimeout(slow); show('main', el('div.stage.wait', null, el('div', null, el('p', null, t('noDoc')), el('p', { style: 'margin-top:14px' }, el('button.btn.pri', { type: 'button', onclick: start }, t('again'))))));
+    return;
+  }
+  clearTimeout(slow); words1(); route();
+}
+
+$('lang').addEventListener('click', () => { root.lang = zh() ? 'en' : 'zh-CN'; keep('bsb-lang', root.lang); words1(); if (DOC) { const y = scrollY; drawPage(); drawList(); scrollTo(0, y); } else start(); });
+$('theme').addEventListener('click', () => { root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark'; keep('bsb-theme', root.dataset.theme); words1(); });
+$('menu').addEventListener('click', () => fold(!root.classList.contains('open')));
+$('shut').addEventListener('click', () => fold(false));
+$('q').addEventListener('input', drawList);
+$('q').addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  if (e.key === 'Escape') { $('q').value = ''; drawList(); $('q').blur(); }
+  const list = [...document.querySelectorAll('.tree li a')]; if (!list.length || !$('q').value) return;
+  if (e.key === 'Enter') { fresh = true; location.hash = list[0].hash; } else if (e.key === 'ArrowDown') { e.preventDefault(); list[0].focus(); }
+});
+$('tree').addEventListener('keydown', e => {   // up and down through what was found
+  if (!/^Arrow(Up|Down)$/.test(e.key)) return;
+  const list = [...document.querySelectorAll('.tree summary, .tree details[open] a, .tree > ul a')], i = list.indexOf(document.activeElement); if (i < 0) return;
+  e.preventDefault(); const next = list[i + (e.key === 'ArrowDown' ? 1 : -1)]; if (next) next.focus(); else if (i === 0) $('q').focus();
+});
+addEventListener('keydown', e => {
+  if (e.key === 'Escape' && root.classList.contains('open')) { fold(false); $('menu').focus(); }
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) { e.preventDefault(); $('q').focus(); $('q').select(); }
+});
+document.addEventListener('click', e => {
+  const a = e.target.closest && e.target.closest('a[href^="#"]'); if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
+  if (a.id === 'skip') { e.preventDefault(); const h = document.querySelector('#main h1'); if (h) { h.tabIndex = -1; h.focus(); } return; }
+  fresh = true; if (a.hash === location.hash || (a.id === 'here' && !location.hash)) { e.preventDefault(); route(); }
+});
+addEventListener('scroll', () => { wasAt = scrollY; spy(); }, { passive: true });
+addEventListener('hashchange', route);
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+start();
+})();
+</script>
+</body>
+</html>
