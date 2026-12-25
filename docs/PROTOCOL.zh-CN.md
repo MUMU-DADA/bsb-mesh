@@ -10,7 +10,7 @@
 
 1. **协议内零浮点数**：`SignedEvent.payload` 中的所有时间戳和时长均为无符号整数毫秒（`u64`）。与浮点秒数之间的换算严格限定在 `/api/*` BSB 兼容边界进行。
 2. **规范化内容寻址**：每条事件均由 `event_id = SHA-256(JCS(unsigned_envelope))`（64 字符小写十六进制）唯一标识，保证跨语言哈希确定性与全局写入幂等性。
-3. **后量子混合签名（[`docs/SIGNATURES.zh-CN.md`](SIGNATURES.zh-CN.md)）**：每把密钥均为 Ed25519 + ML-DSA 混合密钥（默认 `0x01`：Ed25519 + ML-DSA-44；创世密钥 `0x02`：Ed25519 + ML-DSA-87），在所有位置统一以 64 位十六进制 `key_id = SHA-256("bsb-mesh:key-id:v2:" || pk)` 标识。事件（`v = 2`）使用两半密钥共同对 `"bsb-mesh:event:v2:" || raw_32_bytes(event_id)` 签名；先执行 Ed25519 验签（严格 RFC 8032，规范 `A`），再执行 FIPS 204 `ML-DSA.Verify`（空上下文，`ml-dsa = "=0.1.2"`）。每个批次均自包含（对批次内每位不同作者至少在一条记录上附带 `pubkey`）。
+3. **后量子混合签名（[`docs/SIGNATURES.zh-CN.md`](SIGNATURES.zh-CN.md)）**：每把密钥均为 Ed25519 + ML-DSA 混合密钥（默认 `0x01`：Ed25519 + ML-DSA-44；创世密钥 `0x02`：Ed25519 + ML-DSA-87），在所有位置统一以 64 位十六进制 `key_id = SHA-256("bsb-mesh:key-id:v2:" || pk)` 标识。事件（`v = 2`）使用两半密钥共同对 `"bsb-mesh:event:v2:" || raw_32_bytes(event_id)` 签名；先执行 Ed25519 验签（严格 RFC 8032，规范 `A`），再执行 FIPS 204 `ML-DSA.Verify`（空上下文，`ml-dsa = "=0.1.3"`）。每个批次均自包含（对批次内每位不同作者至少在一条记录上附带 `pubkey`）。
 4. **确定性 CRDT 收敛**：投票携带按 `(author, target_uuid)` 显式单调递增的修订号 `rev: u32`（`1..=32`），遵循确定性 LWW 优先级 `max(rev) > max(created_at) > lex_max(event_id)`，在 `BTreeMap` 中以定点数千分票（`i64`）累加，并具备确定性分类平票决胜规则。
 5. **一网一结果**：创世数据指纹、创世密钥、起始锚点节点及下文规则的每一项参数共同构成*网络定义（network definition）*（第 5 节）。其哈希即为 `network_id`；节点只与 `network_id` 相同的节点交换数据。在同一个网络内，对于节点所托管的站点（社区节点为 `[node] enabled_services`；活跃锚点节点为全部内置站点），对外返回的结果是创世数据、已存储记录、生效中的锚点名单（[ANCHORS.zh-CN.md](ANCHORS.zh-CN.md) 第 3.4–3.5 节）以及网络定义的纯函数：不混入任何节点密钥或记录到达顺序。程序本身不内置任何密钥：使用另一把创世密钥部署即构成另一个网络。
    - **工作量证明（PoW）**：每条事件无论由谁签名都必须满足工作量证明（`submit_pow_bits` 默认 18；`vote_pow_bits` 默认 14）。它仅用于为存储定价，不能换取话语权。节点更换网络定义后，会将不满足新定义的已存储事件暂时搁置（不再计入结果，也不再向对端提供；若日后新定义重新接纳它们则会恢复）。
@@ -265,7 +265,7 @@ council_notice_secs=<u64>
 
 | 响应头 | 含义 | 例子 |
 | --- | --- | --- |
-| `X-Bsb-Mesh-Version` | 节点程序的版本号 | `0.1.7` |
+| `X-Bsb-Mesh-Version` | 节点程序的版本号 | `0.2.0` |
 | `X-Bsb-Mesh-Rules` | 这个节点看到的、网络上现行的规则集 | `9` |
 | `X-Bsb-Mesh-Rules-Max` | 这个程序最高能执行到的规则集 | `9` |
 

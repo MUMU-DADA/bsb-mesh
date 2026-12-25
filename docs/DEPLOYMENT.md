@@ -454,7 +454,7 @@ show = true            # false: this node has no such page, and no way to it
 
 - It is read when the node starts, like every other setting.
 - Up to v0.2.1 this section also took the addresses (`chrome_store`, `edge_store`, `firefox_store`, `releases`, `guide`) and was read again while the node ran, because two of the listings were still in review. Those settings are gone: in a configuration file that still has them they are passed over, and the node starts as before. They can be deleted.
-- To check: `curl -s http://127.0.0.1:8080/api/clients`.
+- To check: `curl -s http://127.0.0.1:9876/api/clients`.
 
 ---
 
@@ -484,7 +484,7 @@ Optional container modes & Compose profiles:
     -v ./data:/data \
     -e CLOUDFLARE_TUNNEL_TOKEN='<tunnel-token>' \
     -e BSB_PUBLIC_URL='https://node.example.com' \
-    ghcr.io/mumudada/bsb-mesh:latest
+    ghcr.io/mumu-dada/bsb-mesh:latest
   ```
 - **High-concurrency PostgreSQL 18 stack**: set `[storage] backend = "postgres"` and `url = "postgres://bsb_mesh:<password>@postgres:5432/bsb_mesh"` in `./data/config.toml`, then run:
   ```bash
@@ -503,7 +503,7 @@ Optional container modes & Compose profiles:
 
 ### 6.2 CI & Multi-Platform Prebuilt Releases (`.github/workflows/`)
 
-- **[ci.yml](../.github/workflows/ci.yml)**: enforces zero `rusqlite` imports outside `src/db/`, warning-free `--no-default-features` SQLite-only builds, full unit/integration tests, real PostgreSQL 18 cross-engine parity / reconnect / causal-disorder / display-profile / statement-discovery tests, and `Dockerfile` build verification.
+- **[ci.yml](../.github/workflows/ci.yml)**: enforces zero `rusqlite` imports outside `src/db/`, warning-free `--no-default-features` SQLite-only builds, full unit/integration tests, real PostgreSQL 18 cross-engine parity / reconnect / causal-disorder / display-profile / statement-discovery / `Server-Timing` tests, Lean 4 formal rule model proofs & test-vector parity (`formal/`), and `Dockerfile` build verification.
 - **[release.yml](../.github/workflows/release.yml)**: pins every third-party GitHub Action to a full commit SHA; on `v*` tag pushes (or manual `workflow_dispatch` dry runs), after all tests pass, cross-compiles and publishes 5 single-binary release archives, `SHA256SUMS.txt`, and GitHub Sigstore **Build Provenance Attestations** (verifiable via `gh attestation verify`):
   - `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` (fully static, zero `glibc` dependency across distros)
   - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` (high-throughput `glibc 2.31` baseline, compatible with Debian 11+ / Ubuntu 20.04+ / RHEL 9+)

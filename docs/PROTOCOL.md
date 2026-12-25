@@ -8,7 +8,7 @@
 
 1. **Zero Floating Point in Protocol**: All timestamps and durations inside `SignedEvent.payload` are unsigned integer milliseconds (`u64`). Conversion to/from floating-point seconds happens strictly at the `/api/*` BSB compatibility boundary.
 2. **Canonical Content Addressing**: Every event is uniquely identified by `event_id = SHA-256(JCS(unsigned_envelope))` (64-char lowercase hex), guaranteeing cross-language hash determinism and global write idempotency.
-3. **Post-Quantum Hybrid Signatures (`docs/SIGNATURES.md`)**: Every key is a hybrid Ed25519 + ML-DSA key (`0x01`: Ed25519 + ML-DSA-44 by default; `0x02`: Ed25519 + ML-DSA-87 for genesis keys), identified everywhere by its 64-hex `key_id = SHA-256("bsb-mesh:key-id:v2:" || pk)`. Events (`v = 2`) sign `"bsb-mesh:event:v2:" || raw_32_bytes(event_id)` with both halves; Ed25519 is checked first (strict RFC 8032 with canonical `A`), followed by FIPS 204 `ML-DSA.Verify` (empty context, `ml-dsa = "=0.1.2"`). Every batch is self-contained (attaches `pubkey` on at least one record per distinct author).
+3. **Post-Quantum Hybrid Signatures ([`docs/SIGNATURES.md`](SIGNATURES.md))**: Every key is a hybrid Ed25519 + ML-DSA key (`0x01`: Ed25519 + ML-DSA-44 by default; `0x02`: Ed25519 + ML-DSA-87 for genesis keys), identified everywhere by its 64-hex `key_id = SHA-256("bsb-mesh:key-id:v2:" || pk)`. Events (`v = 2`) sign `"bsb-mesh:event:v2:" || raw_32_bytes(event_id)` with both halves; Ed25519 is checked first (strict RFC 8032 with canonical `A`), followed by FIPS 204 `ML-DSA.Verify` (empty context, `ml-dsa = "=0.1.3"`). Every batch is self-contained (attaches `pubkey` on at least one record per distinct author).
 4. **Deterministic CRDT Convergence**: Votes carry an explicit per-`(author, target_uuid)` monotonic revision `rev: u32` (`1..=32`) with deterministic LWW precedence `max(rev) > max(created_at) > lex_max(event_id)`, accumulated in `BTreeMap` fixed-point milli-units (`i64`) with deterministic category tie-breaking.
 5. **One Result per Network**: The genesis data fingerprint, the genesis keys, the starting anchor nodes and every parameter of the rules below form the *network definition* (section 5). Its hash is the `network_id`; nodes only exchange data with nodes of the same `network_id`. Within a network, for the sites a node hosts (`[node] enabled_services` on community nodes; all built-in sites on active anchors), the served result is a pure function of the genesis data, the stored records, the applied anchor list (ANCHORS.md §3.4–3.5), and the network definition: no node key and no arrival order enters into it. The program ships no key: a deployment under another genesis key is another network.
    - **Proof-of-work** (`submit_pow_bits`, default 18; `vote_pow_bits`, default 14) is required of every event, whoever signed it. It only prices storage; it does not buy influence. A node that changes network definition sets stored events that do not meet the new one aside (they no longer count and are not served to peers; they are put back if a later definition admits them).
@@ -263,7 +263,7 @@ Every answer of a node, whatever the interface (`/mesh/v1/*`, `/api/*`, `/fed/v1
 
 | Header | Meaning | Example |
 | --- | --- | --- |
-| `X-Bsb-Mesh-Version` | version of the node's program | `0.1.7` |
+| `X-Bsb-Mesh-Version` | version of the node's program | `0.2.0` |
 | `X-Bsb-Mesh-Rules` | the rule set in force on the network, as this node sees it | `9` |
 | `X-Bsb-Mesh-Rules-Max` | the newest rule set this program can follow | `9` |
 

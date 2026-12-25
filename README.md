@@ -90,7 +90,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | Path | Purpose |
 | --- | --- |
 | `src/` | Core node, PQ crypto, protocol, council/trust, federation, TUI, preflight, CLI, i18n |
-| `src/api/` | Upstream-compatible `/api/*`, native `/mesh/v1/*`, `/fed/v1/*`, `/api/node/*`, embedded `dashboard.html`, `avatar.html` & `openapi.json` |
+| `src/api/` | Upstream-compatible `/api/*`, native `/mesh/v1/*`, `/fed/v1/*`, `/api/node/*`, embedded `dashboard.html`, `avatar.html`, `docs.html` & `openapi.json` |
 | `src/db/` | Storage layer: bundled SQLite actor/pool, pure-Rust PostgreSQL 18, snapshot import/export |
 | `networks/` | Built-in `mainnet.toml` template and `testnet.toml` fixture |
 | `docs/` | Bilingual guides, specifications, 12 SVG diagrams, and test vectors |
@@ -104,6 +104,7 @@ All nodes in a network share one `[network]` definition (`genesis_hash` / `genes
 | --- | --- |
 | [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | Illustrated guide to anchor nodes, council resolutions, and genesis certificates |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Production deployment: TUI, `systemd`, Docker, Nginx/Cloudflare, 1C1G, PostgreSQL 18, IPv6 |
+| [docs/CLIENTS.md](docs/CLIENTS.md) | Per-client setup guide for Bilibili & YouTube apps/extensions (exact menus, URL formats, incompatible clients) |
 | [docs/ANCHORS.md](docs/ANCHORS.md) | Formal specification of anchor authority, the council, vote caps and community votes (Rule Sets 8 and 9) |
 | [formal/](formal/README.md) | The rules as a machine-checked model (Lean 4), and the cases the node is tested against |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire protocol (`bsb-mesh/v1`), JCS envelopes, sync, DFS reconciliation, CRDT stats |

@@ -258,7 +258,7 @@ trusted_submits_per_day = 50000
 addr_new_submits_per_10min = 20
 addr_new_submits_per_day = 150
 addr_new_identities_per_day = 10
-# An address refused this often in 10 minutes is watched for addr_watch_secs: the limits of
+# An address refused this many times in 10 minutes is watched for addr_watch_secs: the limits of
 # newcomers behind it are halved. (Addresses are kept in memory only; IPv6 by /64.)
 addr_watch_refusals = 20
 addr_watch_secs = 3600
@@ -285,7 +285,7 @@ sync_new_records_per_day = 2000
 [clients]
 # The page of this node's web console that tells visitors where to get a client of the network
 # (the browser extension): /install, fed by GET /api/clients (docs/DEPLOYMENT.md section 5.3).
-# Where the extension is to be had (Chrome Web Store, Edge Add-ons, Firefox Add-ons, the
+# Where to get the extension (Chrome Web Store, Edge Add-ons, Firefox Add-ons, the
 # packages on GitHub) is fixed in the program. false: this node has no such page, and no way to it.
 show = true
 

@@ -453,7 +453,7 @@ show = true            # false = 本节点不提供这个页面，也没有通�
 
 - 和其他设置一样，在节点启动时读取。
 - v0.2.1 及更早的版本里，这一段还可以填各个地址（`chrome_store`、`edge_store`、`firefox_store`、`releases`、`guide`），并且在节点运行期间会被重新读取，因为当时有两个商店还在审核。这些设置已经取消：配置文件里如果还留着，会被直接跳过，节点照常启动，可以删掉。
-- 检查方法：`curl -s http://127.0.0.1:8080/api/clients`。
+- 检查方法：`curl -s http://127.0.0.1:9876/api/clients`。
 
 ---
 
@@ -483,7 +483,7 @@ docker compose up -d
     -v ./data:/data \
     -e CLOUDFLARE_TUNNEL_TOKEN='<tunnel-token>' \
     -e BSB_PUBLIC_URL='https://node.example.com' \
-    ghcr.io/mumudada/bsb-mesh:latest
+    ghcr.io/mumu-dada/bsb-mesh:latest
   ```
 - **高并发 PostgreSQL 18 组合**：在 `./data/config.toml` 中设置 `[storage] backend = "postgres"` 与 `url = "postgres://bsb_mesh:<密码>@postgres:5432/bsb_mesh"` 后启动：
   ```bash
@@ -502,7 +502,7 @@ docker compose up -d
 
 ### 6.2 CI 与多平台预编译发布（`.github/workflows/`）
 
-- **[ci.yml](../.github/workflows/ci.yml)**：自动校验 `src/db/` 外零 `rusqlite` 引用、`--no-default-features` 纯 SQLite 零警告编译、全量单元/集成测试、真实 PostgreSQL 18 跨引擎对等/断线重连/因果乱序收敛/展示名/签名声明与服务发现测试，以及 `Dockerfile` 构建验证。
+- **[ci.yml](../.github/workflows/ci.yml)**：自动校验 `src/db/` 外零 `rusqlite` 引用、`--no-default-features` 纯 SQLite 零警告编译、全量单元/集成测试、真实 PostgreSQL 18 跨引擎对等/断线重连/因果乱序收敛/展示名/签名声明与服务发现/`Server-Timing` 测试、Lean 4 规则形式化模型证明与测试向量一致性（`formal/`），以及 `Dockerfile` 构建验证。
 - **[release.yml](../.github/workflows/release.yml)**：所有第三方 GitHub Action 均锁定到完整 commit SHA；推送 `v*` 标签（或手动 `workflow_dispatch` 预演）时，在全量测试通过后自动交叉编译并打包 5 份单二进制发行包、`SHA256SUMS.txt` 以及 GitHub Sigstore **Build Provenance Attestation**（可通过 `gh attestation verify` 校验）：
   - `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`（全静态链接，跨发行版零 `glibc` 依赖）
   - `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`（基于 `glibc 2.31` 目标的高吞吐发行版，兼容 Debian 11+ / Ubuntu 20.04+ / RHEL 9+）

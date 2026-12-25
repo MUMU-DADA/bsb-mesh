@@ -21,7 +21,7 @@
 #         -v ./data:/data \
 #         -e CLOUDFLARE_TUNNEL_TOKEN='<token>' \
 #         -e BSB_PUBLIC_URL='https://node.example.com' \
-#         ghcr.io/mumudada/bsb-mesh:latest
+#         ghcr.io/mumu-dada/bsb-mesh:latest
 #       (point Tunnel Public Hostname to http://127.0.0.1:9876; trusted_proxies & cf-connecting-ip are set automatically)
 #   - Sidecar Cloudflare Tunnel ingress via Compose profile:
 #       CLOUDFLARE_TUNNEL_TOKEN='<token>' docker compose --profile tunnel up -d

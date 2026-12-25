@@ -2,7 +2,7 @@
 
 **English | [简体中文](SIGNATURES.zh-CN.md)**
 
-Status: Implemented in Rule Set 6–8 (`RULES_VERSION = 8`, `SignedEvent` `v = 2`, `SignedStatsRollup` `v = 3`, `NodeHeartbeatProof` & `SignedNodeCensusRollup` `v = 1`, `SignedDisplayProfile` `v = 1`, `SignedStatement` `v = 1`). Note: `docs/vectors/hybrid_test_vectors.json` records `rules_version = 6`, the rule set in which the `v = 2` event and `v = 3` rollup signature formats were frozen; the cryptographic wire formats are byte-for-byte unchanged in Rule Set 8.
+Status: Implemented in Rule Sets 6–9 (base `RULES_VERSION = 8`, `SignedEvent` `v = 2`, `SignedStatsRollup` `v = 3`, `NodeHeartbeatProof` & `SignedNodeCensusRollup` `v = 1`, `SignedDisplayProfile` `v = 1`, `SignedStatement` `v = 1`). Note: `docs/vectors/hybrid_test_vectors.json` records `rules_version = 6`, the rule set in which the `v = 2` event and `v = 3` rollup signature formats were frozen; the cryptographic wire formats are byte-for-byte unchanged in Rule Sets 8 and 9.
 
 > **Mainnet Key Isolation Warning**: While `council.*` events and `SignedStatement` records bind `network` (`network_id`), consensus data records (`segment.*`, `trust.attest`, `stats_rollup`, `display_profiles`) deliberately omit `network_id` so history survives future network migrations. **Never reuse testnet keys (node, bridge, or genesis) on mainnet**—a record signed by a key that is an anchor on mainnet is valid on mainnet regardless of which network it was originally created for.
 
@@ -134,7 +134,7 @@ Per event record (verdicts are **never** cached by `event_id`, since `sig` and `
 9. Daily quota (direct posts only) -> store record and, if new, its `keys` row atomically.
 
 - Direct posts (`POST /fed/v1/events`, `POST /mesh/v1/events`, `POST /fed/v1/stats/rollups`, `POST /fed/v1/stats/nodes`, `POST /fed/v1/profiles`, `POST /mesh/v1/profiles`, `POST /fed/v1/statements`, `POST /mesh/v1/statements`, `POST /fed/v1/node-heartbeat`, and `signed_event` on `POST /api/skipSegments`) that fail signature or key-shape/binding verification are charged against a per-IP bad-signature rate limiter (`20` failed signatures/min; valid posts spend zero budget).
-- Verifier pinning: RustCrypto `ml-dsa` pinned exactly to `=0.1.2` (with transitive crates pinned to releases at least two weeks old). Any future upgrade of the ML-DSA verifier is consensus-relevant and must be differential-tested against the previous release using the negative vector sets.
+- Verifier pinning: RustCrypto `ml-dsa` pinned exactly to `=0.1.3` (with transitive crates pinned to releases at least two weeks old). Any future upgrade of the ML-DSA verifier is consensus-relevant and must be differential-tested against the previous release using the negative vector sets.
 
 ## 6. Wire Limits & Budgets
 

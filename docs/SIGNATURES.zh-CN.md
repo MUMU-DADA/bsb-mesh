@@ -4,7 +4,7 @@
 
 > 若中英文措辞存在歧义，以英文规范 [SIGNATURES.md](SIGNATURES.md) 为共识基准。
 
-状态：已在规则集 6–8 中实现（`RULES_VERSION = 8`、`SignedEvent` `v = 2`、`SignedStatsRollup` `v = 3`、`NodeHeartbeatProof` 与 `SignedNodeCensusRollup` `v = 1`、`SignedDisplayProfile` `v = 1`、`SignedStatement` `v = 1`）。注：`docs/vectors/hybrid_test_vectors.json` 记录了 `rules_version = 6`，即 `v = 2` 事件与 `v = 3` 统计汇总签名格式冻结的规则集版本；其密码学传输格式在规则集 8 中保持逐字节不变。
+状态：已在规则集 6–9 中实现（基础 `RULES_VERSION = 8`、`SignedEvent` `v = 2`、`SignedStatsRollup` `v = 3`、`NodeHeartbeatProof` 与 `SignedNodeCensusRollup` `v = 1`、`SignedDisplayProfile` `v = 1`、`SignedStatement` `v = 1`）。注：`docs/vectors/hybrid_test_vectors.json` 记录了 `rules_version = 6`，即 `v = 2` 事件与 `v = 3` 统计汇总签名格式冻结的规则集版本；其密码学传输格式在规则集 8 与 9 中保持逐字节不变。
 
 > **主网密钥隔离警告**：虽然议会治理事件（`council.*`）与签名声明（`SignedStatement`）绑定 `network`（`network_id`），但核心共识数据记录（`segment.*`、`trust.attest`、`stats_rollup`、`display_profiles`）刻意省略 `network_id`，以使历史记录能够跨越未来的网络迁移得以保留。**切勿在主网上复用测试网密钥（节点密钥、桥接密钥或创世密钥）**——凡由主网某锚点节点密钥签名的记录，无论最初是为哪个网络创建的，在主网上都同样有效。
 
@@ -136,7 +136,7 @@
 9. 每日配额检查（仅直连写入）-> 原子化写入记录及（若为新密钥）对应的 `keys` 行。
 
 - 直连写入接口（`POST /fed/v1/events`、`POST /mesh/v1/events`、`POST /fed/v1/stats/rollups`、`POST /fed/v1/stats/nodes`、`POST /fed/v1/profiles`、`POST /mesh/v1/profiles`、`POST /fed/v1/statements`、`POST /mesh/v1/statements`、`POST /fed/v1/node-heartbeat` 以及 `POST /api/skipSegments` 上的 `signed_event`）中，凡签名或密钥形态/绑定校验失败的请求，均会计入按 IP 限流的坏签名速率限制器（每分钟 `20` 次失败签名；合法写入不消耗该额度）。
-- 验证器版本锁定：RustCrypto `ml-dsa` 精确锁定为 `=0.1.2`（传递依赖 crate 锁定为至少发布满两周的版本）。未来任何对 ML-DSA 验证器的升级均属于共识相关变更，必须使用负面测试向量集与上一版本进行差分测试。
+- 验证器版本锁定：RustCrypto `ml-dsa` 精确锁定为 `=0.1.3`（传递依赖 crate 锁定为至少发布满两周的版本）。未来任何对 ML-DSA 验证器的升级均属于共识相关变更，必须使用负面测试向量集与上一版本进行差分测试。
 
 ## 6. 传输限制与预算（Wire Limits & Budgets）
 

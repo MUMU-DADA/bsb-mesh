@@ -11,9 +11,9 @@ It is here for two reasons: so that anybody can check for themselves that the ru
 documents say, and so that a change of the rules can be tried against these properties before it
 is written into the node.
 
-**Reference:** rule sets 8 and 9 as the node implements them (rule set 9 from the version after
-v0.1.7). Where the two differ, the file holds both versions side by side and the names end in
-`8` and `9`. Each file names the sections of the documents and the places in `src/` it follows.
+**Reference:** rule sets 8 and 9 as the node implements them (rule set 9 since v0.2.0). Where
+the two differ, the file holds both versions side by side and the names end in `8` and `9`.
+Each file names the sections of the documents and the places in `src/` it follows.
 
 ## What is modelled
 
@@ -138,7 +138,7 @@ appointments are unit tests of the node (`src/council.rs`).
 - A day's total is at most 500,000 skips per site and anchor node; a node that stops being an
   anchor node takes exactly its own numbers with it. *(proved)*
 
-### Rule set 9 (in preparation)
+### Rule set 9
 
 - One legacy user alone never takes a segment out of service, at however many anchor nodes they
   vote. *(bounded: 2, 3 and 4 anchor nodes, every way one person can vote, for an ordinary user

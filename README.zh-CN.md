@@ -90,7 +90,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | 路径 | 用途 |
 | --- | --- |
 | `src/` | 节点核心、抗量子密码学、线协议、议会与信任、联邦同步、TUI、预检、CLI 与国际化 |
-| `src/api/` | 上游兼容 `/api/*`、原生 `/mesh/v1/*`、`/fed/v1/*`、`/api/node/*` 与内嵌 `dashboard.html` / `avatar.html` / `openapi.json` |
+| `src/api/` | 上游兼容 `/api/*`、原生 `/mesh/v1/*`、`/fed/v1/*`、`/api/node/*` 与内嵌 `dashboard.html` / `avatar.html` / `docs.html` / `openapi.json` |
 | `src/db/` | 存储抽象层：内置 SQLite Actor/只读池、纯 Rust PostgreSQL 18、快照导入导出 |
 | `networks/` | 内嵌 `mainnet.toml` 主网模板与 `testnet.toml` 测试网配置 |
 | `docs/` | 中英双语指南、规范、12 张 SVG 架构图与测试向量 |
@@ -104,6 +104,7 @@ RUSTFLAGS="-D warnings" cargo test --locked
 | --- | --- |
 | [docs/GOVERNANCE.zh-CN.md](docs/GOVERNANCE.zh-CN.md) | 锚点节点、议会决议与创世证书图文指南 |
 | [docs/DEPLOYMENT.zh-CN.md](docs/DEPLOYMENT.zh-CN.md) | 生产部署：TUI、`systemd`、Docker、Nginx/Cloudflare、1C1G、PostgreSQL 18、IPv6 |
+| [docs/CLIENTS.zh-CN.md](docs/CLIENTS.zh-CN.md) | 第三方客户端接入指南（B 站与 YouTube 各客户端菜单路径、地址格式与无法接入清单） |
 | [docs/ANCHORS.zh-CN.md](docs/ANCHORS.zh-CN.md) | 锚点权威、议会机制、票重封顶与社区投票的完整规范（规则集 8 与 9） |
 | [formal/](formal/README.zh-CN.md) | 由机器核对的规则模型（Lean 4），以及用来与节点程序逐条比对的用例 |
 | [docs/PROTOCOL.zh-CN.md](docs/PROTOCOL.zh-CN.md) | 联邦线协议（`bsb-mesh/v1`）、JCS 信封、同步、DFS 对账与 CRDT 统计 |
